@@ -741,13 +741,15 @@ static void apply_mode(const char *name, NSNumber *markerKey) {
   }
 }
 
-// Cua Driver palette: session fill (the anonymous/default session's Cua blue),
-// white ink, and the effect colour (fill lifted 45% toward white) used for the
-// press ripple.
+// Cua Driver palette: session fill (Cua blue unless `--color RRGGBB` gives this
+// cursor's own colour), white ink, a dark edge cut from the fill, and the
+// effect colour (fill lifted 45% toward white) used for the press ripple.
+static CGFloat gFill[3] = {94.0 / 255.0, 192.0 / 255.0, 232.0 / 255.0};
+
 static NSColor *cua_fill(CGFloat alpha) {
-  return [NSColor colorWithSRGBRed:94.0 / 255.0
-                             green:192.0 / 255.0
-                              blue:232.0 / 255.0
+  return [NSColor colorWithSRGBRed:gFill[0]
+                             green:gFill[1]
+                              blue:gFill[2]
                              alpha:alpha];
 }
 
@@ -756,14 +758,51 @@ static NSColor *cua_ink(CGFloat alpha) {
 }
 
 static NSColor *cursor_edge(CGFloat alpha) {
-  return [NSColor colorWithSRGBRed:0.05 green:0.18 blue:0.26 alpha:alpha];
+  return [NSColor colorWithSRGBRed:gFill[0] * 0.22
+                             green:gFill[1] * 0.22
+                              blue:gFill[2] * 0.22
+                             alpha:alpha];
 }
 
 static NSColor *cua_effect(CGFloat alpha) {
-  return [NSColor colorWithSRGBRed:167.0 / 255.0
-                             green:220.0 / 255.0
-                              blue:242.0 / 255.0
+  return [NSColor colorWithSRGBRed:gFill[0] + (1.0 - gFill[0]) * 0.45
+                             green:gFill[1] + (1.0 - gFill[1]) * 0.45
+                              blue:gFill[2] + (1.0 - gFill[2]) * 0.45
                              alpha:alpha];
+}
+
+// Badges (the window frame's and the cursor's purpose label) carry white text,
+// which needs the fill darkened to read on every cursor colour (yellow
+// included).
+static NSColor *badge_fill(void) {
+  return [NSColor colorWithSRGBRed:gFill[0] * 0.55
+                             green:gFill[1] * 0.55
+                              blue:gFill[2] * 0.55
+                             alpha:0.95];
+}
+
+static NSDictionary *badge_text_attributes(void) {
+  return @{
+    NSFontAttributeName : [NSFont systemFontOfSize:11.0
+                                            weight:NSFontWeightSemibold],
+    NSForegroundColorAttributeName : NSColor.whiteColor
+  };
+}
+
+// `--color RRGGBB`: exactly six hex digits, else the default stays.
+static void set_fill_from_hex(const char *hex) {
+  if (strlen(hex) != 6) {
+    return;
+  }
+  for (int i = 0; i < 6; i++) {
+    if (!isxdigit((unsigned char)hex[i])) {
+      return;
+    }
+  }
+  unsigned long value = strtoul(hex, NULL, 16);
+  gFill[0] = (CGFloat)((value >> 16) & 0xff) / 255.0;
+  gFill[1] = (CGFloat)((value >> 8) & 0xff) / 255.0;
+  gFill[2] = (CGFloat)(value & 0xff) / 255.0;
 }
 
 // Piecewise keyframe track {frame, value}, smoothstepped between keys (Cua
@@ -1285,7 +1324,7 @@ static void start_ripple(NSPoint windowOrigin) {
                                                           xRadius:12.0
                                                           yRadius:12.0];
   [outline setLineWidth:5.0];
-  [[NSColor colorWithSRGBRed:0.39 green:0.78 blue:1.0 alpha:0.9] setStroke];
+  [cua_fill(0.9) setStroke];
   [outline stroke];
 }
 @end
@@ -1299,10 +1338,7 @@ static void start_ripple(NSPoint windowOrigin) {
 @implementation FrameView
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;
-  NSColor *accent = [NSColor colorWithSRGBRed:0.20
-                                        green:0.55
-                                         blue:1.0
-                                        alpha:0.9];
+  NSColor *accent = cua_fill(0.9);
   NSRect marked = NSMakeRect(0, 0, NSWidth(self.bounds),
                              NSHeight(self.bounds) - kFrameBadgeRise);
   NSBezierPath *outline =
@@ -1312,11 +1348,7 @@ static void start_ripple(NSPoint windowOrigin) {
   [outline setLineWidth:3.0];
   [accent setStroke];
   [outline stroke];
-  NSDictionary *attributes = @{
-    NSFontAttributeName : [NSFont systemFontOfSize:11.0
-                                            weight:NSFontWeightSemibold],
-    NSForegroundColorAttributeName : NSColor.whiteColor
-  };
+  NSDictionary *attributes = badge_text_attributes();
   NSString *label = @"OpenCUA";
   NSSize text = [label sizeWithAttributes:attributes];
   CGFloat height = 2.0 * kFrameBadgeRise;
@@ -1325,7 +1357,7 @@ static void start_ripple(NSPoint windowOrigin) {
   // traffic lights and over as little of the window's own content as it can.
   NSRect pill = NSMakeRect(NSMaxX(marked) - width - 14.0,
                            NSMaxY(marked) - kFrameBadgeRise, width, height);
-  [accent setFill];
+  [badge_fill() setFill];
   [[NSBezierPath bezierPathWithRoundedRect:pill
                                    xRadius:height / 2.0
                                    yRadius:height / 2.0] fill];
@@ -1338,6 +1370,178 @@ static void start_ripple(NSPoint windowOrigin) {
       withAttributes:attributes];
 }
 @end
+
+// A cursor's purpose (`label <text>`) rides beside its arrow as a badge pill,
+// in a child window of the cursor window so it follows every glide.
+static const NSUInteger kLabelCharacters = 48;
+static const CGFloat kLabelHeight = 20.0;
+static const CGFloat kLabelPadding = 8.0;
+// The pill starts this far right of the arrow tip, clear of the arrow, with
+// its top this far below the tip.
+static const CGFloat kLabelGap = 18.0;
+static const CGFloat kLabelDrop = 4.0;
+
+// Label windows by marker pid; NSNull keys the session's own cursor.
+static NSMutableDictionary<id, NSWindow *> *gLabelWindows = nil;
+
+static id label_key(NSNumber *markerKey) {
+  return markerKey != nil ? markerKey : (id)NSNull.null;
+}
+
+// Control and format characters and runs of whitespace become one space; a
+// label longer than kLabelCharacters is cut with an ellipsis. Nil when nothing
+// printable is left or the bytes are not UTF-8.
+static NSString *label_text(const char *raw) {
+  NSString *text = [NSString stringWithUTF8String:raw];
+  if (text == nil) {
+    return nil;
+  }
+  NSMutableCharacterSet *separators =
+      [NSMutableCharacterSet controlCharacterSet];
+  [separators formUnionWithCharacterSet:NSCharacterSet
+                                            .whitespaceAndNewlineCharacterSet];
+  NSMutableArray<NSString *> *words = [NSMutableArray array];
+  for (NSString *word in
+       [text componentsSeparatedByCharactersInSet:separators]) {
+    if (word.length > 0) {
+      [words addObject:word];
+    }
+  }
+  NSString *clean = [words componentsJoinedByString:@" "];
+  if (clean.length == 0) {
+    return nil;
+  }
+  __block NSUInteger characters = 0;
+  __block NSUInteger cut = clean.length;
+  [clean
+      enumerateSubstringsInRange:NSMakeRange(0, clean.length)
+                         options:
+                             NSStringEnumerationByComposedCharacterSequences |
+                             NSStringEnumerationSubstringNotRequired
+                      usingBlock:^(NSString *substring, NSRange range,
+                                   NSRange enclosing, BOOL *stop) {
+                        (void)substring;
+                        (void)enclosing;
+                        characters++;
+                        if (characters == kLabelCharacters) {
+                          cut = range.location;
+                        } else if (characters > kLabelCharacters) {
+                          *stop = YES;
+                        }
+                      }];
+  return characters <= kLabelCharacters
+             ? clean
+             : [[clean substringToIndex:cut] stringByAppendingString:@"…"];
+}
+
+@interface LabelView : NSView
+@property(nonatomic, copy) NSString *text;
+@end
+
+@implementation LabelView
+- (void)drawRect:(NSRect)dirtyRect {
+  (void)dirtyRect;
+  NSRect pill = self.bounds;
+  [badge_fill() setFill];
+  [[NSBezierPath bezierPathWithRoundedRect:pill
+                                   xRadius:NSHeight(pill) / 2.0
+                                   yRadius:NSHeight(pill) / 2.0] fill];
+  NSDictionary *attributes = badge_text_attributes();
+  NSSize text = [self.text sizeWithAttributes:attributes];
+  [self.text drawAtPoint:NSMakePoint(kLabelPadding,
+                                     (NSHeight(pill) - text.height) / 2.0)
+          withAttributes:attributes];
+}
+@end
+
+static NSSize label_size(NSString *text) {
+  NSSize size = [text sizeWithAttributes:badge_text_attributes()];
+  return NSMakeSize(ceil(size.width) + 2.0 * kLabelPadding, kLabelHeight);
+}
+
+// The pill for an arrow tip (Cocoa coordinates): right of the arrow, or left of
+// the tip when the right side would run off `screen` (empty: no limit).
+static NSRect label_rect(NSPoint tip, NSSize size, NSRect screen) {
+  CGFloat x = tip.x + kLabelGap;
+  if (!NSIsEmptyRect(screen) && x + size.width > NSMaxX(screen)) {
+    x = tip.x - kLabelGap / 2.0 - size.width;
+  }
+  return NSMakeRect(x, tip.y - kLabelDrop - size.height, size.width,
+                    size.height);
+}
+
+static NSRect visible_screen_at(NSPoint point) {
+  for (NSScreen *screen in NSScreen.screens) {
+    if (NSPointInRect(point, screen.frame)) {
+      return screen.visibleFrame;
+    }
+  }
+  return NSZeroRect;
+}
+
+// Places the label of a cursor whose window is heading to `origin` and shows it
+// while that cursor is shown. A child window keeps its offset from its parent,
+// so the pill is placed relative to where the cursor window is now and arrives
+// with it.
+static void refresh_label(NSNumber *markerKey, NSPoint origin) {
+  NSWindow *label = gLabelWindows[label_key(markerKey)];
+  NSWindow *cursor = marker_window(markerKey, NO);
+  if (label == nil || cursor == nil) {
+    return;
+  }
+  NSPoint tip = tip_for_origin(origin);
+  NSRect target = label_rect(tip, label.frame.size, visible_screen_at(tip));
+  NSPoint now = cursor.frame.origin;
+  [label setFrameOrigin:NSMakePoint(NSMinX(target) + now.x - origin.x,
+                                    NSMinY(target) + now.y - origin.y)];
+  if (!cursor.isVisible) {
+    return;
+  }
+  if (label.parentWindow != cursor) {
+    [label.parentWindow removeChildWindow:label];
+    [label setLevel:cursor.level];
+    [cursor addChildWindow:label ordered:NSWindowAbove];
+  }
+  [label orderWindow:NSWindowAbove relativeTo:cursor.windowNumber];
+}
+
+// `label <text>` names what the cursor is doing; nil text (`label`) clears it.
+static void apply_label(NSString *text, NSNumber *markerKey) {
+  id key = label_key(markerKey);
+  NSWindow *label = gLabelWindows[key];
+  if (text == nil) {
+    [label.parentWindow removeChildWindow:label];
+    [label orderOut:nil];
+    [gLabelWindows removeObjectForKey:key];
+    return;
+  }
+  if (label == nil) {
+    label = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 1, 1)
+                                        styleMask:NSWindowStyleMaskBorderless
+                                          backing:NSBackingStoreBuffered
+                                            defer:NO];
+    [label setOpaque:NO];
+    [label setBackgroundColor:[NSColor clearColor]];
+    [label setHasShadow:NO];
+    [label setIgnoresMouseEvents:YES];
+    [label setReleasedWhenClosed:NO];
+    [label setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                 NSWindowCollectionBehaviorStationary |
+                                 NSWindowCollectionBehaviorIgnoresCycle |
+                                 NSWindowCollectionBehaviorFullScreenAuxiliary];
+    [label setContentView:[[LabelView alloc]
+                              initWithFrame:NSMakeRect(0, 0, 1, 1)]];
+    gLabelWindows[key] = label;
+  }
+  LabelView *view = (LabelView *)label.contentView;
+  view.text = text;
+  [label setContentSize:label_size(text)];
+  [view setNeedsDisplay:YES];
+  NSWindow *cursor = marker_window(markerKey, NO);
+  if (cursor != nil) {
+    refresh_label(markerKey, cursor.frame.origin);
+  }
+}
 
 static CGFloat primary_screen_height(void) {
   NSArray<NSScreen *> *screens = [NSScreen screens];
@@ -1374,9 +1578,11 @@ static void apply_set(double x, double y) {
           [[window animator] setAlphaValue:1.0];
         }
         completionHandler:nil];
+    refresh_label(nil, target);
     return;
   }
   [window orderFrontRegardless];
+  refresh_label(nil, target);
   if (gScootTimer != nil) {
     [gScootTimer invalidate];
     gScootTimer = nil;
@@ -1439,6 +1645,7 @@ static void apply_marker_set(double x, double y, NSNumber *markerKey) {
   [window setAlphaValue:1.0];
   [window setFrameOrigin:target];
   stack_marker(window, markerKey);
+  refresh_label(markerKey, target);
 }
 
 static void apply_direct_set(double x, double y) {
@@ -1459,6 +1666,7 @@ static void apply_direct_set(double x, double y) {
   [window setFrameOrigin:target];
   [window orderFrontRegardless];
   gShown = YES;
+  refresh_label(nil, target);
   ensure_status_item();
 }
 
@@ -1581,6 +1789,7 @@ static void apply_hide(NSNumber *markerKey) {
     [gMarkerWindows removeObjectForKey:markerKey];
     [gMarkerViews removeObjectForKey:markerKey];
     [gMarkerModes removeObjectForKey:markerKey];
+    apply_label(nil, markerKey);
     return;
   }
   gGeneration++;
@@ -1604,6 +1813,7 @@ static void apply_hide(NSNumber *markerKey) {
   }
   [gHighlightWindow setAlphaValue:0.0];
   [gHighlightWindow orderOut:nil];
+  apply_label(nil, nil);
   if (gWindow != nil) {
     [gWindow orderOut:nil];
     gShown = NO;
@@ -1624,6 +1834,8 @@ static void play_marker_trajectory(double *samples, size_t count,
                                       length:count * 4 * sizeof(double)
                                 freeWhenDone:YES];
   apply_marker_set(samples[1], samples[2], key);
+  refresh_label(key, origin_for_point(samples[(count - 1) * 4 + 1],
+                                      samples[(count - 1) * 4 + 2]));
   NSWindow *window = marker_window(key, NO);
   OverlayPointerView *view = (OverlayPointerView *)gMarkerViews[key];
   view.heading = samples[3];
@@ -1699,6 +1911,7 @@ static void play_trajectory(double *samples, size_t count, double arrival,
   gTrajStart = [NSDate timeIntervalSinceReferenceDate];
   gTrajArrival = arrival;
   gTrajToOrigin = origin_for_point(last[1], last[2]);
+  refresh_label(nil, gTrajToOrigin);
   uint64_t generation = gGeneration;
   NSTimer *timer = [NSTimer
       timerWithTimeInterval:1.0 / 60.0
@@ -1795,15 +2008,27 @@ static void write_state(int fd, NSNumber *markerKey) {
   }
   BOOL reduced =
       [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+  NSString *label =
+      ((LabelView *)gLabelWindows[label_key(markerKey)].contentView).text;
+  NSData *labelJson = label == nil
+                          ? [@"null" dataUsingEncoding:NSUTF8StringEncoding]
+                          : [NSJSONSerialization
+                                dataWithJSONObject:label
+                                           options:NSJSONWritingFragmentsAllowed
+                                             error:NULL];
   char out[320];
   int length = snprintf(
       out, sizeof(out),
       "{\"x\":%.6f,\"y\":%.6f,\"shown\":%s,\"visible\":%s,"
-      "\"mode\":\"%s\",\"scrollDirection\":\"%s\",\"reducedMotion\":%s}\n",
+      "\"mode\":\"%s\",\"scrollDirection\":\"%s\",\"reducedMotion\":%s,"
+      "\"color\":\"%02x%02x%02x\",\"label\":",
       x, y, shown ? "true" : "false", visible ? "true" : "false", modeName,
-      directionName, reduced ? "true" : "false");
-  if (length > 0) {
+      directionName, reduced ? "true" : "false", (int)lround(gFill[0] * 255.0),
+      (int)lround(gFill[1] * 255.0), (int)lround(gFill[2] * 255.0));
+  if (length > 0 && labelJson != nil) {
     write_all(fd, out, (size_t)length);
+    write_all(fd, labelJson.bytes, labelJson.length);
+    write_all(fd, "}\n", 2);
   }
 }
 
@@ -1923,6 +2148,14 @@ static int dispatch_command_line(const char *line, int replyFd) {
       } else {
         play_trajectory(samples, count, arrival, style);
       }
+      reset_idle_timer();
+    });
+  } else if (strncmp(command, "label", 5) == 0 &&
+             (command[5] == '\0' || command[5] == ' ')) {
+    NSString *text = command[5] == '\0' ? nil : label_text(command + 6);
+    NSNumber *markerKey = key;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      apply_label(text, markerKey);
       reset_idle_timer();
     });
   } else if (strncmp(command, "state", 5) == 0 &&
@@ -2187,14 +2420,62 @@ static void *socket_reader(void *arg) {
   return NULL;
 }
 
+// --snapshot <file>: draws the arrow (with the --label pill beside it), a
+// window outline with its badge and the highlight ring in this cursor's colour
+// into a PNG (or BMP for a .bmp path), offscreen; no window is ever ordered
+// front, so checks leave the screen alone.
+static int write_snapshot(const char *path, const char *labelArgument) {
+  NSRect bounds = NSMakeRect(0, 0, 680, 220);
+  NSWindow *window =
+      [[NSWindow alloc] initWithContentRect:bounds
+                                  styleMask:NSWindowStyleMaskBorderless
+                                    backing:NSBackingStoreBuffered
+                                      defer:NO];
+  NSView *canvas = [[NSView alloc] initWithFrame:bounds];
+  [window setContentView:canvas];
+  [canvas addSubview:[[OverlayPointerView alloc]
+                         initWithFrame:NSMakeRect(10, 110, kOverlaySize,
+                                                  kOverlaySize)]];
+  [canvas addSubview:[[HighlightView alloc]
+                         initWithFrame:NSMakeRect(10, 10, 100, 90)]];
+  [canvas addSubview:[[FrameView alloc]
+                         initWithFrame:NSMakeRect(450, 20, 220,
+                                                  170 + kFrameBadgeRise)]];
+  NSString *text = labelArgument == NULL ? nil : label_text(labelArgument);
+  if (text != nil) {
+    NSSize size = label_size(text);
+    LabelView *label = [[LabelView alloc]
+        initWithFrame:label_rect(tip_for_origin(NSMakePoint(10, 110)), size,
+                                 NSZeroRect)];
+    label.text = text;
+    [canvas addSubview:label];
+  }
+  NSBitmapImageRep *image =
+      [canvas bitmapImageRepForCachingDisplayInRect:bounds];
+  [canvas cacheDisplayInRect:bounds toBitmapImageRep:image];
+  BOOL bmp = [@(path).pathExtension.lowercaseString isEqualToString:@"bmp"];
+  NSData *data = [image representationUsingType:bmp ? NSBitmapImageFileTypeBMP
+                                                    : NSBitmapImageFileTypePNG
+                                     properties:@{}];
+  return [data writeToFile:@(path) atomically:YES] ? 0 : 1;
+}
+
 int main(int argc, const char *argv[]) {
   const char *socketPath = NULL;
+  const char *snapshotPath = NULL;
+  const char *snapshotLabel = NULL;
   pid_t parent = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
       socketPath = argv[++i];
     } else if (strcmp(argv[i], "--idle") == 0 && i + 1 < argc) {
       gIdleTimeout = atof(argv[++i]);
+    } else if (strcmp(argv[i], "--color") == 0 && i + 1 < argc) {
+      set_fill_from_hex(argv[++i]);
+    } else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) {
+      snapshotPath = argv[++i];
+    } else if (strcmp(argv[i], "--label") == 0 && i + 1 < argc) {
+      snapshotLabel = argv[++i];
     } else if (strcmp(argv[i], "--status-only") == 0) {
       gStatusOnly = YES;
     } else if (strcmp(argv[i], "--parent") == 0 && i + 1 < argc) {
@@ -2205,6 +2486,12 @@ int main(int argc, const char *argv[]) {
     }
   }
   signal(SIGPIPE, SIG_IGN);
+  if (snapshotPath != NULL) {
+    @autoreleasepool {
+      [NSApplication sharedApplication];
+      return write_snapshot(snapshotPath, snapshotLabel);
+    }
+  }
   if (gStatusOnly) {
     if (parent > 0) {
       register_stop_menu_parent(parent);
@@ -2248,6 +2535,7 @@ int main(int argc, const char *argv[]) {
     gMarkerHighlights = [NSMutableDictionary dictionary];
     gMarkerHighlightTimers = [NSMutableDictionary dictionary];
     gMarkerFrames = [NSMutableDictionary dictionary];
+    gLabelWindows = [NSMutableDictionary dictionary];
 
     NSRect frame = NSMakeRect(0, 0, kOverlaySize, kOverlaySize);
     gWindow = [[NSWindow alloc] initWithContentRect:frame
