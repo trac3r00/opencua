@@ -7,9 +7,11 @@ form, a single document, or a sequence whose next step depends on the last is fa
 
 ## Desktop apps
 
-1. The coordinator assigns one disjoint app per worker with
-   `manage_workers {op: "assign", assignments: [{worker_id, task, app}, ...]}`.
-   The answer carries each worker's `cursor_id`, its observation, and its one-use token.
+1. The coordinator assigns each worker its own app, or its own window of an app, with
+   `manage_workers {op: "assign", assignments: [{worker_id, task, app, window_id?}, ...]}`.
+   `window_id` comes from `list_windows`; without it the worker holds the whole app. Two workers
+   never share a window. The answer carries each worker's `cursor_id`, its observation, and its
+   one-use token.
 2. The coordinator spawns one host subagent per assignment. Pass only that worker's
    `worker_id`, token, app, task, and expected outcome. A worker id is attribution, not
    authentication; every worker still uses the coordinator's MCP session.
@@ -22,7 +24,23 @@ form, a single document, or a sequence whose next step depends on the last is fa
 
 The host spawns the language-model agents; the MCP server supplies bounded execution and
 cursor ownership. Use one shared server session. Attended input remains serialized; background
-apps can run concurrently. Do not split two windows of one app between workers.
+apps and windows can run concurrently. Two windows of one app may go to two workers, each with its
+`window_id`; their input steps into that app take turns, because keys reach the app's key window and a
+click can change which window that is. A worker that only reads another window still needs its own `window_id`.
+
+Agents that each run their own server can share one app the same way, one window each. Every input
+action, `run_steps`/`run_worker` batch or `run_script` waits for that app's input turn (first come,
+first served, up to 20 s), makes its own window key without activating the app, acts, and lets go; a
+sheet you opened stays on your window and takes your keys again on your next turn. `APP_TURN_BUSY`
+means another agent's batch is still running and nothing was sent: retry. On a shared app keep batches
+and scripts short, put steps that must not be interleaved in one batch, and never count on the app's
+focus staying on your window between calls. The person's own front app is never switched for you.
+
+All agents share one system clipboard and Finder's single undo stack. Put a copy and its paste in
+one batch where you can; a paste after another agent's copy is refused (copy again). Do not use
+Edit > Undo in Finder while other agents work there: it undoes Finder's latest action, which may be
+another agent's move, and another agent's Undo can silently revert yours, so read the folder back
+after a move before reporting it done.
 
 ### Prompt template
 
@@ -51,47 +69,15 @@ Start every worker in one round so they overlap. Worker refreshes omit screensho
 | `claude-code` | One `Task` (Agent) subagent per assignment, all launched in the same message; collect, verify, then release. |
 | `codex` | Its subagent/worker facility when the build has one, keeping one MCP session; otherwise one `run_parallel` call per round. |
 | `hermes`, `openclaw` | The host's delegation channel with the same prompt and worker identity. |
-| `pi`, `gemini`, `cursor`, `unknown` | The host's own spawn tool if it has one; otherwise one `run_parallel` call per round. |
+| `gemini`, `cursor`, `unknown` | The host's own spawn tool if it has one; otherwise one `run_parallel` call per round. |
 
 If the host cannot spawn subagents, keep the coordinator as the only actor and use
 `run_parallel` for independent apps.
 
-## Browser pages
-
-Each browser subagent owns one named space:
-
-1. Coordinator: `browser_space {space: "research-1", worker_id: "research-1"}`.
-2. Keep the returned `cursor_id`; `browser_status` lists it with the space.
-3. Spawn the subagent with its space, page label, worker id, cursor id, goal, and the exact
-   `expect` text. It uses only `browser_*` calls with that space.
-4. The coordinator verifies the combined result, then each subagent calls `browser_finish` for
-   its own space.
-
-Different tabs run concurrently; one tab is serialized. A worker cannot own two spaces. Keep
-the agent window minimized: the virtual cursor is a logical ownership identity, not a visible
-OS mouse or a second browser.
-
-### Browser prompt template
-
-```text
-You own browser space "<space>" as worker "<worker_id>" (cursor "<cursor_id>").
-Page label: "<page>". Goal: <goal>. Verify by expecting "<text>".
-Use browser_find/browser_read to start, then browser_run with this space and page only.
-Never reveal, focus, or move the agent window; never use another worker's token or space.
-Finish with browser_finish for your space and report verified rows or the exact failure.
-```
-
-## iPhone
-
-The phone is one physical surface: one owner at a time. Parallel helpers may plan, summarize,
-or read supplied observations, but do not tap concurrently. Use `ios_run` for a sequence already
-proven on one screen; it takes one token, up to eight steps, and one final `expect`. A covered
-phone window is refused in background delivery rather than raised.
-
 ## Bounds and recovery
 
-- Keep browser workers at four or fewer and desktop workers at the number of independent apps.
+- Keep desktop workers at the number of independent apps.
 - Cancel or release a worker that stalls. Never take its token or app while it is busy.
 - A stale token is refreshed by that worker's own `op: "observe"`, not by a coordinator-wide
   observation.
-- A restarted app or browser connection invalidates ownership; release and reassign.
+- A restarted app invalidates ownership; release and reassign.

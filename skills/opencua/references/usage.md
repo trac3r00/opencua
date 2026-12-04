@@ -2,9 +2,7 @@
 
 Use guarded MCP for autonomous desktop tasks. CLI and programmatic calls are low-level
 interfaces; they do not enforce the MCP context-token workflow. Never use them to bypass a
-paused or denied MCP action. The Pi extension is position-bound but not token-bound: it refuses
-element and coordinate input unless a `get_app_state` in the same session is still the current
-observation, so an index can never outlive the tree it was read from.
+paused or denied MCP action.
 
 ## Guarded MCP workflow
 
@@ -36,7 +34,12 @@ Read-only tools:
   `include_menu_bar: true` adds application menus when the task needs them. The answer names
   the window it scoped to (`windowId`, `windowTitle`) and lists `windowCandidates` when the
   app has several windows; `window_id` observes one specific candidate instead of the app's
-  focused window.
+  focused window. In background delivery a window no display shows is read where it is, without
+  raising, restoring or moving it or switching Spaces: the answer sets `windowOffscreen`
+  (`other-space`, `minimized` or `hidden`) with a `windowOffscreenNote`, and its elements come from the
+  window's own accessibility tree. A minimized window has no image (`screenshotUnavailable:
+  "window-minimized"`) and refuses input until the person restores it. When macOS keeps an
+  other-Space window out of accessibility, `windowSpaceNote` says so and `ocrText` reads its pixels.
 - `find_elements`: resolves a description of a control — `role`, `label`, `label_contains`,
   `value_contains`, `text`, all of which must hold — against the app's live accessibility tree
   and answers the ranked matches with their `element_index`, geometry and `matched_by`
@@ -48,8 +51,12 @@ Read-only tools:
   am describing?" without spreading the whole tree.
 - `verify_state`: re-reads the app freshly (no cached tree, no screenshot) and answers per
   expectation with `verified` plus the `actual` value found: `element_index` alone checks
-  the element still exists, `exists: false` checks it is gone, `value`/`label` compare text,
-  and `window_title` checks that a window of that app is open. `timeout_ms` polls until
+  the element still exists, `exists: false` checks it is gone, `value`/`label` compare text.
+  Instead of `element_index`, a check can name its element with `target` (`role`, `label`,
+  `label_contains`, `value_contains`, `text`, as a click target does); it is matched in the read
+  being checked, best match first, so it still finds a row whose id shifted when the UI inserted
+  another. A matched element's id is in `actual`, and with `exists: false` no element may match.
+  `window_title` checks that a window of that app is open. `timeout_ms` polls until
   every check passes or the deadline passes. Requires the latest `observation_token` and
   returns a fresh one.
 
@@ -57,7 +64,8 @@ Read-only tools:
   until it is observable before answering `launched`/`activated` with its pid and bundle id.
   It needs no `observation_token` and authorizes no observation and no input — call
   `get_app_state` or `find_elements` next. It is the only way to reach an app this server
-  cannot observe yet.
+  cannot observe yet. Pass `file` (absolute path) to open a document in the app in the
+  background, such as a PDF just exported, in Preview; the answer names the new `window`.
 
 Mutation tools all require `observation_token` from the latest applicable state, except
 `click_target`, which observes for itself:
@@ -102,7 +110,9 @@ mapping; window-scoped AX frames must not be scaled a second time.
   steps may instead name a `target` query (role/label/text, with `target_index`), resolved against a
   fresh read right before the step runs, so a batch can open a sheet and then fill it; a `wait_for`
   step (`target`, `gone`, `window_title`, `timeout_ms` up to 10000) waits for the UI to show or
-  stop showing something. Element ids still refer to the token observation; anything else that must
+  stop showing something; its `window_title` matches any part of a title, in any letter case. An
+  `invoke_menu` step takes `target_index` (the `invoke_menu` tool: `index`) to pick one of several
+  same-titled last items, and a last item that only opens a submenu is refused with its items listed. Element ids still refer to the token observation; anything else that must
   react to new UI needs a query target or the returned continuation token.
   A `reveal` step (`target` query required, `target_index`, `find`) scrolls the target into view
   with the bounded find (default 10 pages, max 50) and never clicks or edits it, so it is the way to
@@ -110,7 +120,7 @@ mapping; window-scoped AX frames must not be scaled a second time.
   and `verify_state`. A `find` block (`scroll_within`, `direction`, `max_pages`, `vision`) on an action
   step is for deliberately acting on the target once it shows. `run_script` offers the same as
   `app.reveal(query, { scrollWithin, maxPages, vision, direction })`, which `read_only` rejects. The optional `expect` block verifies the outcome in the same call with
-  the same checks as `verify_state` (`element_index` with `exists`/`value`/`label`,
+  the same checks as `verify_state` (`element_index` or `target` with `exists`/`value`/`label`,
   `window_title`, `timeout_ms`).
 - `run_hands`: one guarded call for a person-like two-handed action. `keyboard` accepts
   `type_text`/`press_keys`; `pointer` accepts `click`/`drag`/`scroll` with an explicit
@@ -120,6 +130,15 @@ mapping; window-scoped AX frames must not be scaled a second time.
   The answer includes per-lane `wait_ms`, `duration_ms`, `overlap_ms`, the final fresh state,
   and the next observation token. Use it when typing and pointing are genuinely independent;
   use `run_steps` when order and intermediate reads matter.
+  `intent: {keyboard, pointer, vision}` (1-200 characters, one line each) says what each hand is
+  doing: the cursor that moves for that lane shows it as its purpose, and the lane report echoes
+  it as `intent`. `chunks: [{keyboard, pointer, vision, intent, expect}, ...]` runs a longer flow
+  in one call: lanes inside a chunk overlap and chunks run in order. A chunk's `expect` (the same
+  checks as the top-level `expect`) is checked on a fresh read once that chunk's input ends; when
+  it misses, no later chunk is sent, the chunk report is `failed` with its `verification`, and
+  `hands.stoppedEarly` is true. That read renumbers element ids, so later chunks aim by `x`/`y`.
+  The top-level `expect` still checks the final state. `app.hands(spec)` in `run_script` takes
+  the same spec.
 - `get_tool_usage`: read-only session counts, errors, bytes, p50/p95/max latency, and per-tool
   stats. Every tool result also carries `timing_ms` (`total`, `handler`, `bytes`, plus the
   existing `capture` phase when `OPENCUA_TIMING=1`); no token is needed for the usage report.
@@ -164,12 +183,15 @@ The same answer closes the loop on the action itself:
 `route`/`delivery` report how the input actually travelled, `effect` reports how far the
 driver can account for the result (`confirmed` from a value read back, `partial` when some
 updates verified, `observed_change` when the window changed after the action, `suspected_noop`
-when nothing changed, `unverifiable` when input went out with no evidence either way, and
+when nothing changed, `no_change` when an accepted menu command opened no window and changed
+nothing, `unverifiable` when input went out with no evidence either way, and
 `refused` when nothing was dispatched), and `evidence` lists what that judgment rests on.
 `escalation` appears when the driver knows the
 next honest step (`target` `pixel`, `foreground`, `page` or `session`, with a `reason`) instead
 of retrying blindly. `windowEvents` names windows that appeared while the action ran, so a
-modal sheet or newly opened window is not missed. A `suspected_noop` is not permission to
+modal sheet or newly opened window is not missed; `new_windows` (`window_id`, `title`, `app`,
+also on `run_applescript`) names the ones this call opened, never another agent's. A
+`suspected_noop` or `no_change` is not permission to
 replay a non-idempotent action: check the specific outcome with `verify_state`, or stop and
 explain what is uncertain.
 
@@ -214,49 +236,6 @@ error, unchanged/unavailable observation, unexpected window transition or missin
 stop input and observe explicitly again. A fresh read is for resolving uncertainty, not
 for automatically repeating a potentially non-idempotent action.
 
-## Phone: iPhone Mirroring
-
-The phone is a second target, driven through the macOS iPhone Mirroring window. Its session is
-checked before every action and reported as `ready`, `blocked`, `no-window` or
-`not-running`; anything other than `ready` is refused with what the user has to do about it.
-A `blocked` session (Unlock iPhone, iPhone in Use, paused, ended, Mac login) is the user's to
-clear: never tap Connect, never type a password, never retry in a loop.
-
-MCP tools: `ios_observe`, `ios_find_text`, `ios_screenshot`, `ios_tap`, `ios_tap_text`,
-`ios_long_press`, `ios_swipe`, `ios_scroll`, `ios_type_text`, `ios_press_keys`,
-`ios_home`, `ios_app_switcher`, `ios_open_app`. Every mutation needs an
-`observation_token` from the newest `ios_observe`; the token is single-use and the answer
-carries a fresh observation with a new token, so a decided follow-up does not need another read.
-
-`ios_find_text` is the phone's bounded, non-tapping search for off-screen text. It takes the
-`observation_token`, `query`, `exact` (default false), `direction` (default `down`), `max_scrolls`
-(default 8, max 30; `0` searches the visible screen only), `timeout_ms` (default 10000, max 30000;
-it bounds starting further scrolls), and optional `amount`, `borrow_pointer` and `at`. The answer
-carries `search.matches` (OCR text with tap-ready `center`), `search.scrolls`, `search.reason`
-(`matched`, `max_scrolls`, `no_progress`, `timeout`, `interrupted`), `verification`
-(`{ verified, query }`) and a fresh `observation_token`. Scrolling still follows the
-`ios_scroll` pointer policy: under background delivery it is refused unless `borrow_pointer: true`
-is passed explicitly. Two unchanged screens end the search as `no_progress` (`suspected_noop`), so
-do not widen `max_scrolls` to push past it. An `interrupted` search answers `isError` with no
-token; if `actionDispatched` is true some scrolling happened (`effect: partial`), so re-observe
-with `ios_observe` and decide again rather than blindly retrying. Tap a match only afterwards, with
-`ios_tap` or `ios_tap_text` and the new token.
-
-CLI:
-
-```bash
-node packages/cli/dist/cli.js ios status
-node packages/cli/dist/cli.js --json ios observe
-node packages/cli/dist/cli.js ios tap-text "Settings"
-node packages/cli/dist/cli.js ios scroll down --amount 0.4
-node packages/cli/dist/cli.js ios type "hello"          # exact paste path
-node packages/cli/dist/cli.js ios key cmd+1             # Home
-```
-
-Directions are stated once and mean it: `scroll` says what you want to SEE (`scroll down`
-reveals content further down the list), `swipe` says which way the finger moves. A vertical
-touch-drag is dropped by macOS 26, so lists move with `scroll`.
-
 ## Human-directed CLI diagnostics
 
 From the checkout, use the built CLI directly (or a configured `opencua` alias):
@@ -286,7 +265,7 @@ node packages/cli/dist/cli.js screenshot -o "$SHOT"
 
 Inspect the captured image through the harness's image-reading capability before choosing
 coordinates; writing an image to disk alone does not mean the model saw it. Remove temporary
-artifacts after use. No Pi-specific Read tool is required.
+artifacts after use.
 
 CLI syntax (only use input verbs for an explicitly authorized, observed target):
 
@@ -305,11 +284,10 @@ Each CLI invocation is a separate process: it does not carry a prior MCP observa
 or the retained native AX snapshot from another invocation. Keep unattended automation on
 one guarded MCP connection instead.
 
-## Pi extension and direct library
+## Direct library
 
-The optional Pi extension and `@opencua/core` remain available for integrations that supply
-their own policy. They are not prerequisites for OpenClaw or Hermes. Installing the extension
-does not turn its provider-native computer tool or raw library calls into guarded MCP calls.
+`@opencua/core` remains available for integrations that supply their own policy. It is not a
+prerequisite for OpenClaw or Hermes, and raw library calls are not guarded MCP calls.
 
 For direct programmatic reads, release the computer in `finally`:
 

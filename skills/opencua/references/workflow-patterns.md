@@ -30,8 +30,8 @@ Do not start independent MCP servers as a substitute.
   current token, a bounded subtask and explicit completion checks. They refresh
   only through `manage_workers {op: "observe", worker_id: ...}` and mutate only
   through `run_worker`. A worker ID is attribution, not authentication.
-- **Coordinator:** resolves planner proposals, assigns non-overlapping app
-  processes, routes observations to their owners, combines results and handles
+- **Coordinator:** resolves planner proposals, assigns each worker its own app
+  or window, routes observations to their owners, combines results and handles
   user decisions. It does not observe or act on an owned app while its worker
   is active. App names, bundle IDs and PID aliases may name the same process;
   separate windows do not create separate owners.

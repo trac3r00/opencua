@@ -66,7 +66,6 @@ which `config`, setup and `update` regenerate. Each client is set up through its
 | Cursor | `cursor` | `~/.cursor/mcp.json`, then `cursor-agent mcp enable opencua` approves it | linked into `~/.cursor/skills` |
 | Hermes Agent | `hermes` | `hermes mcp add` (`HERMES_HOME`) | linked into `<hermes home>/skills` |
 | OpenClaw | `openclaw` | `openclaw mcp set` then `openclaw mcp reload` (`OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH`) | linked into `<state dir>/skills` |
-| pi (the original coding agent) | `pi` | `pi install packages/pi-extension`, a bridge to the same MCP server (`PI_CODING_AGENT_DIR`) | — |
 | anything else | `json` | prints a block to paste | — |
 
 Setup asks before adding OpenCUA to each detected client in a terminal and only re-applies earlier
@@ -93,7 +92,8 @@ The process macOS identifies needs:
 
 - **Screen Recording** for screenshot capture.
 - **Accessibility** for AX queries/actions and native input.
-- **Automation / Apple Events** where System Events or browser scripting is used.
+- **Automation / Apple Events** where System Events or browser scripting is used. Optional: without it
+  OpenCUA falls back to slower ways, so the doctor warns and `opencua permissions grant` still exits 0.
 
 Through the helper that process is **opencua-mcp**, the name macOS shows in its dialogs and in
 **System Settings → Privacy & Security**. `opencua permissions grant` (run by setup and by
@@ -102,7 +102,9 @@ itself as soon as the switch is on. In a terminal, typing `s` skips one. Without
 an agent such as OmO or OpenClaw runs setup, it does the same and gives up on a switch after five
 minutes (re-running it keeps what is already on); on CI, on a locked screen or with `--no-wait` it
 only lists what is missing. Automation of System Events, Finder and approved running browsers is asked up
-front so no dialog interrupts a task. Restart the MCP client afterwards. Older helpers appear as
+front so no dialog interrupts a task. Restart the MCP client afterwards: a running server does not see a
+Screen Recording grant made after it started, and if macOS offers to Quit & Reopen opencua-mcp, choose Later.
+Older helpers appear as
 **node** in those lists; that entry is no longer used. Setup and
 `opencua update` keep the helper, and so the grants, unless its launcher or Info.plist changed;
 `opencua doctor --fix --rebuild-helper` creates a new code identity that macOS asks about again.
@@ -123,7 +125,7 @@ opencua --json doctor           # the same report as JSON
 opencua config --show           # the settings and where each client is registered
 opencua permissions check screen
 opencua permissions check accessibility
-opencua permissions check apple-events
+opencua permissions check apple-events [bundle id]   # default com.apple.finder; the app must be running
 opencua --json apps list
 ```
 
@@ -161,19 +163,6 @@ Normally the harness starts this process and owns stdin/stdout. Configure the sa
 in its MCP server definition instead of starting a competing manual instance. Never run two
 controllers against the same desktop and expect the server's per-process queue to coordinate
 them. See [harnesses.md](harnesses.md) for complete configuration examples.
-
-## iPhone Mirroring permissions
-
-The phone target needs two permissions on the **terminal or launcher that runs the server**, in
-addition to the ones above:
-
-- **Accessibility** for taps and keystrokes. Takes effect immediately.
-- **Screen Recording** for seeing the phone. Takes effect after that terminal restarts.
-
-The user must also pair iPhone Mirroring with the phone by hand once and unlock the phone while
-work is running; a locked phone pauses mirroring. A session that is `blocked` (an interstitial
-is on screen) or `not-running` is refused, with the message relayed to the user. OpenCUA
-never taps through an interstitial and never types a password for the user.
 
 ## Smoke-test without input
 
