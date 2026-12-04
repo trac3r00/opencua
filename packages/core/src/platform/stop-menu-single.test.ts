@@ -7,7 +7,6 @@ import { fileURLToPath } from "node:url";
 const nativeDirectory = fileURLToPath(new URL("../../native/", import.meta.url));
 let scratch: string | undefined;
 let helper: string;
-let recorder: string;
 
 async function compile(source: string, output: string, frameworks: readonly string[]): Promise<void> {
 	const child = Bun.spawn(
@@ -54,11 +53,7 @@ async function hold(command: readonly string[], stateDir: string) {
 beforeAll(async () => {
 	scratch = await mkdtemp(join(tmpdir(), "stop-menu-single-"));
 	helper = join(scratch, "helper");
-	recorder = join(scratch, "recorder");
-	await Promise.all([
-		compile("test/cursor-overlay-stop.m", helper, ["Cocoa"]),
-		compile("test/history-native.m", recorder, ["AppKit", "ApplicationServices", "Carbon"]),
-	]);
+	await compile("test/cursor-overlay-stop.m", helper, ["Cocoa"]);
 }, 60_000);
 
 afterAll(async () => {
@@ -81,7 +76,7 @@ describe("#given several opencua servers #when each starts its menu helper #then
 	});
 });
 
-describe("#given a menu helper or cua-history shows opencua #when the drawing overlay moves #then it adds no second item", () => {
+describe("#given a menu helper shows opencua #when the drawing overlay moves #then it adds no second item", () => {
 	it("hides the drawing overlay's item while another opencua item is shown and shows it when none is", async () => {
 		if (scratch === undefined) throw new Error("missing scratch directory");
 		const state = join(scratch, "drawing");
@@ -94,26 +89,5 @@ describe("#given a menu helper or cua-history shows opencua #when the drawing ov
 		const besideMenu = await hold([helper, "drawing"], state);
 		expect([menu.answer, besideMenu.answer]).toEqual(["shown", "hidden"]);
 		await Promise.all([menu.release(), besideMenu.release()]);
-
-		const history = await hold([recorder, "menubar", state], state);
-		const besideHistory = await hold([helper, "drawing"], state);
-		expect([history.answer, besideHistory.answer]).toEqual(["held", "hidden"]);
-		await Promise.all([history.release(), besideHistory.release()]);
-	});
-});
-
-describe("#given cua-history running #when a menu helper starts #then the history menu is the only opencua item", () => {
-	it("hides the helper while the recorder holds the menu bar and shows it again after", async () => {
-		if (scratch === undefined) throw new Error("missing scratch directory");
-		const state = join(scratch, "history");
-
-		const history = await hold([recorder, "menubar", state], state);
-		const during = await hold([helper, "visible"], state);
-		expect([history.answer, during.answer]).toEqual(["held", "hidden"]);
-
-		await Promise.all([history.release(), during.release()]);
-		const after = await hold([helper, "visible"], state);
-		expect(after.answer).toBe("shown");
-		await after.release();
 	});
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { mulberry32 } from "@opencua/test-support";
 import {
 	HUMAN_BASE_MILLISECONDS,
 	HUMAN_TEXT_BUDGET_MILLISECONDS,
@@ -7,16 +8,7 @@ import {
 	typingRhythm,
 } from "./typing-rhythm.js";
 
-function seededRandom(seed: number): () => number {
-	let state = seed >>> 0;
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0;
-		let t = state;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
-}
+const seededRandom = (seed: number): (() => number) => mulberry32(seed).next;
 
 const SAMPLE_TEXT = "Hello, world!\nThe quick brown fox -- jumps; over 12 lazy dogs.";
 

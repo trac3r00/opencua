@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { activeWindow, openWindows } from "get-windows";
+import type { activeWindow, openWindows } from "get-windows";
 import type { WindowInfo, WindowInterface } from "./interface.js";
 
 const execFileAsync = promisify(execFile);
@@ -11,11 +11,13 @@ type GetWindowResult = NonNullable<ActiveWindowResult> | OpenWindowResult;
 
 export class MacOSWindows implements WindowInterface {
 	async active(): Promise<WindowInfo | null> {
+		const { activeWindow } = await import("get-windows");
 		const window = await activeWindow();
 		return window ? mapWindow(window) : null;
 	}
 
 	async list(): Promise<readonly WindowInfo[]> {
+		const { openWindows } = await import("get-windows");
 		const windows = await withTimeout(openWindows(), 5_000, "openWindows");
 		return windows.map(mapWindow);
 	}

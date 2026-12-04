@@ -1,12 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
+import type { AutomationStatus } from "../platform/macos-ffi/permission-prompts.js";
 
 const macPermissionsMock = vi.hoisted(() => ({
 	askForAccessibilityAccess: vi.fn<() => Promise<void>>(),
-	askForAppleEventsAccess: vi.fn<(bundleId: string) => Promise<void>>(),
 	askForInputMonitoringAccess: vi.fn<() => Promise<void>>(),
 	askForScreenCaptureAccess: vi.fn<() => Promise<void>>(),
 	getAuthStatus: vi.fn<(kind: string) => string>(),
+}));
+
+const automationMock = vi.hoisted(() => ({
+	automationPermission: vi.fn<(bundleId: string, ask: boolean) => AutomationStatus>(),
 }));
 
 vi.mock("node-mac-permissions", () => ({
@@ -14,8 +18,10 @@ vi.mock("node-mac-permissions", () => ({
 	...macPermissionsMock,
 }));
 
+vi.mock("../platform/macos-ffi/permission-prompts.js", () => automationMock);
+
 describe("#given macos permissions", () => {
-	describe("#when checking each permission kind", () => {
+	describe("#when checking screen, accessibility and input monitoring", () => {
 		it("#then calls node-mac-permissions with the matching permission name", async () => {
 			const { MacOSPermissions } = await import("./macos.js");
 			const permissions = new MacOSPermissions();
@@ -24,12 +30,10 @@ describe("#given macos permissions", () => {
 			await expect(permissions.check("screen")).resolves.toBe("authorized");
 			await expect(permissions.check("accessibility")).resolves.toBe("authorized");
 			await expect(permissions.check("input-monitoring")).resolves.toBe("authorized");
-			await expect(permissions.check("apple-events")).resolves.toBe("authorized");
 
 			expect(macPermissionsMock.getAuthStatus).toHaveBeenNthCalledWith(1, "screen");
 			expect(macPermissionsMock.getAuthStatus).toHaveBeenNthCalledWith(2, "accessibility");
 			expect(macPermissionsMock.getAuthStatus).toHaveBeenNthCalledWith(3, "input-monitoring");
-			expect(macPermissionsMock.getAuthStatus).toHaveBeenNthCalledWith(4, "apple-events");
 		});
 	});
 
@@ -52,10 +56,44 @@ describe("#given macos permissions", () => {
 		});
 	});
 
-	describe("#when requesting each permission kind", () => {
-		it("#then calls the matching request method", async () => {
+	describe("#when checking apple-events", () => {
+		it("#then reads the Automation decision without asking, defaulting to Finder", async () => {
 			const { MacOSPermissions } = await import("./macos.js");
 			const permissions = new MacOSPermissions();
+			macPermissionsMock.getAuthStatus.mockClear();
+			automationMock.automationPermission.mockClear();
+			automationMock.automationPermission.mockReturnValue("granted");
+
+			await expect(permissions.check("apple-events")).resolves.toBe("authorized");
+			await expect(permissions.check("apple-events", "com.apple.Safari")).resolves.toBe("authorized");
+
+			expect(automationMock.automationPermission.mock.calls).toEqual([
+				["com.apple.finder", false],
+				["com.apple.Safari", false],
+			]);
+			expect(macPermissionsMock.getAuthStatus).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			["granted", "authorized"],
+			["denied", "denied"],
+			["not-determined", "not-determined"],
+			["not-running", "unknown"],
+			["unknown", "unknown"],
+		] as const)("#then reports Automation %s as %s", async (automation, expected) => {
+			const { MacOSPermissions } = await import("./macos.js");
+			automationMock.automationPermission.mockReturnValue(automation);
+
+			await expect(new MacOSPermissions().check("apple-events")).resolves.toBe(expected);
+		});
+	});
+
+	describe("#when requesting each permission kind", () => {
+		it("#then calls the matching request method, and asks macOS for Automation of the named app", async () => {
+			const { MacOSPermissions } = await import("./macos.js");
+			const permissions = new MacOSPermissions();
+			automationMock.automationPermission.mockClear();
+			automationMock.automationPermission.mockReturnValue("not-determined");
 
 			await permissions.request("screen");
 			await permissions.request("accessibility");
@@ -65,7 +103,7 @@ describe("#given macos permissions", () => {
 			expect(macPermissionsMock.askForScreenCaptureAccess).toHaveBeenCalledTimes(1);
 			expect(macPermissionsMock.askForAccessibilityAccess).toHaveBeenCalledTimes(1);
 			expect(macPermissionsMock.askForInputMonitoringAccess).toHaveBeenCalledTimes(1);
-			expect(macPermissionsMock.askForAppleEventsAccess).toHaveBeenCalledWith("com.apple.Safari");
+			expect(automationMock.automationPermission.mock.calls).toEqual([["com.apple.Safari", true]]);
 		});
 	});
 });

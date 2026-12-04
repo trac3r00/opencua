@@ -5,8 +5,10 @@ import {
 	type TopLevelWindow,
 	fillWindowTitles,
 	isPrivateBrowserTitle,
+	markHiddenAppWindows,
 	markMaskedWindows,
 	markPrivateWindows,
+	markStacking,
 	placeOnSpaces,
 } from "./macos-top-level-windows.js";
 
@@ -115,6 +117,58 @@ describe("placeOnSpaces #given windows spread over two displays' Spaces", () => 
 			{ spaceIds: [7], current: true, display: "side-uuid" },
 			undefined,
 		]);
+	});
+});
+
+describe("markStacking #given a listing with a window off screen between drawn ones listed back to front", () => {
+	it("#when stacking is marked #then only drawn windows get a place, counted in the drawing order given, and the listing keeps its order", () => {
+		const behind = { ...window(3, 30, "behind"), bounds: { x: 50, y: 0, width: 100, height: 100 } };
+		const parked = { ...window(2, 20, "parked"), bounds: { x: 0, y: 0, width: 400, height: 400 } };
+		const front = { ...window(1, 10, "front"), bounds: { x: 0, y: 0, width: 100, height: 100 } };
+		const drawn = (entry: TopLevelWindow, layer = 0) => ({ ...entry, layer, alpha: 1 });
+		const menuBar = {
+			...window(9, 430, ""),
+			ownerName: "Window Server",
+			bounds: { x: 0, y: 0, width: 1000, height: 10 },
+		};
+		const display = { x: 0, y: 0, width: 1000, height: 1000 };
+
+		const marked = markStacking([behind, parked, front], [drawn(menuBar, 24), drawn(front), drawn(behind)], 30, [
+			display,
+		]);
+
+		expect(marked.map((entry) => [entry.id, entry.stacking])).toEqual([
+			[
+				3,
+				{
+					z: 1,
+					occludedBy: [
+						{ id: 9, app: "Window Server" },
+						{ id: 1, app: "app 10" },
+					],
+					visibleFraction: 0.45,
+					frontmost: true,
+				},
+			],
+			[2, undefined],
+			[1, { z: 0, occludedBy: [{ id: 9, app: "Window Server" }], visibleFraction: 0.9 }],
+		]);
+	});
+});
+
+describe("markHiddenAppWindows #given an app the person hid (Cmd-H) among the listed ones", () => {
+	it("#when the windows are listed #then each window of the hidden app is marked hidden, asking each app once", () => {
+		const listed = [window(1, 10, "Start Page"), window(2, 20, "Docs"), window(3, 10, "Other")];
+		const isHidden = vi.fn((pid: number) => pid === 10);
+
+		const marked = markHiddenAppWindows(listed, isHidden);
+
+		expect(marked).toEqual([
+			{ ...window(1, 10, "Start Page"), hidden: true },
+			window(2, 20, "Docs"),
+			{ ...window(3, 10, "Other"), hidden: true },
+		]);
+		expect(isHidden).toHaveBeenCalledTimes(2);
 	});
 });
 

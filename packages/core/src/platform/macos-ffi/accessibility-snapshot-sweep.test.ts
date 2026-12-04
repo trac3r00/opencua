@@ -111,7 +111,10 @@ vi.mock("../app-list.js", () => ({
 	getRunningMacOSApps: fixture.getRunningApps,
 	findRunningApp: fixture.findRunningApp,
 }));
-vi.mock("./power.js", () => ({ createDisplaySleepAssertion: () => ({ release: () => undefined }) }));
+vi.mock("./power.js", () => ({
+	createDisplaySleepAssertion: () => ({ acquire: () => undefined, release: () => undefined }),
+	NOOP_DISPLAY_SLEEP: { acquire: () => undefined, release: () => undefined },
+}));
 vi.mock("./coregraphics.js", () => ({
 	createEvent: vi.fn(),
 	postEvent: vi.fn(),

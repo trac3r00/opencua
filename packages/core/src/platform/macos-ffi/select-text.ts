@@ -121,7 +121,7 @@ function readElementText(element: AXUIElementRef): string {
 	}
 }
 
-function createCFRangeValue(range: { readonly location: number; readonly length: number }): CFTypeRef {
+export function createCFRangeValue(range: { readonly location: number; readonly length: number }): CFTypeRef {
 	const buffer = Buffer.alloc(CF_RANGE_BYTES);
 	buffer.writeBigInt64LE(BigInt(range.location), 0);
 	buffer.writeBigInt64LE(BigInt(range.length), CF_RANGE_LENGTH_OFFSET);

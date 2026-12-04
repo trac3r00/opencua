@@ -55,7 +55,7 @@ const workspaceClass = requireClass("NSWorkspace");
 
 const activationPolicySelector = requireSelector("activationPolicy");
 const activateWithOptionsSelector = requireSelector("activateWithOptions:");
-const unhideSelector = requireSelector("unhide");
+const isHiddenSelector = requireSelector("isHidden");
 const terminateSelector = requireSelector("terminate");
 const allocSelector = requireSelector("alloc");
 const bundleIdentifierSelector = requireSelector("bundleIdentifier");
@@ -112,10 +112,10 @@ export function activateApplication(pid: number): boolean {
 }
 
 /**
- * Un-hide an app without activating it: its windows become visible behind the app in front, and the person's focus
- * does not move. False when the app is not running.
+ * Whether the person hid the app (Hide in its app menu, Cmd-H): none of its windows is drawn on any display, though
+ * each keeps its Space. False when the app is not running.
  */
-export function unhideApplication(pid: number): boolean {
+export function applicationIsHidden(pid: number): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		return false;
 	}
@@ -125,7 +125,7 @@ export function unhideApplication(pid: number): boolean {
 			runningApplicationWithProcessIdentifierSelector,
 			pid,
 		);
-		return application === null ? false : msgBool(application, unhideSelector);
+		return application === null ? false : msgBool(application, isHiddenSelector);
 	});
 }
 

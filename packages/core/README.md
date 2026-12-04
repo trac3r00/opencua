@@ -8,7 +8,7 @@ This package is the engine the other surfaces wrap. It provides:
   and the accessibility operations (set value, secondary actions, selected text).
 - `MacOSHostComputer` — the native macOS implementation for the shared host: Accessibility
   observation only. Capture, input, clipboard, focus, window geometry and overlays refuse with
-  `HostInteractionDenied`; agent work runs in an isolated desktop (`docs/isolated-desktop.md`). `QemuComputer` and `CloudComputer` are interface stubs.
+  `HostInteractionDenied`. `QemuComputer` and `CloudComputer` are interface stubs.
 - The guarded layer — `GuardedComputerInterface`, observation tokens, preflight, and the
   per-app input lanes that stop an action naming an observation it no longer holds.
 - Targeting — `matchElements` / `suggestNearMisses` (describe a control by role, label or text)
@@ -62,7 +62,7 @@ cursorMotionFromEnvironment({ [CURSOR_MOTION_ENV]: '{"style":"signature_arc","gl
 ### Menu bar item
 
 The shared overlay daemon shows one `opencua` menu bar item while it is active (mode and motion style in its menu), but
-only when no other opencua item is up: while an MCP server's Stop/Resume item or cua-history's menu is shown, the
+only when no other opencua item is up: while an MCP server's Stop/Resume item is shown, the
 cursor adds none, so the menu bar never carries two opencua items. It appears on cursor activity, and disappears when the cursor is hidden, the daemon quits, or it has been idle for 15
 seconds. The daemon can outlive a short-lived process, so the item may linger briefly. A disabled caller never starts or
 updates the overlay; another active client can still keep the shared item visible.

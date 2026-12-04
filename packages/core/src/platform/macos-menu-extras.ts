@@ -113,33 +113,3 @@ export function createNativeMenuExtrasSource(access: NativeMenuExtrasAccess = na
 		},
 	};
 }
-
-const nativeSource = createNativeMenuExtrasSource();
-let latestNativeSnapshot: MenuExtraSnapshot | undefined;
-
-/** Read the current Control Center menu-extra controls and their native element ids. */
-export async function listMenuExtras(): Promise<{
-	readonly pid: number;
-	readonly items: readonly {
-		readonly id: number;
-		readonly role: string;
-		readonly label: string | null;
-		readonly frame: AXTreeElement["frame"];
-	}[];
-}> {
-	const snapshot = await nativeSource.read();
-	latestNativeSnapshot = snapshot;
-	return {
-		pid: snapshot.pid,
-		items: snapshot.items.map(({ id, role, label, frame }) => ({ id, role, label, frame })),
-	};
-}
-
-/** Press an observed menu extra after confirming its native element id in the latest tree. */
-export async function pressExtra(pid: number, elementId: number): Promise<void> {
-	const snapshot = latestNativeSnapshot;
-	if (snapshot === undefined || snapshot.pid !== pid) {
-		throw new Error("Control Center menu extra has not been observed for this process");
-	}
-	await nativeSource.act(snapshot, elementId);
-}

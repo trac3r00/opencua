@@ -1,3 +1,4 @@
+import type { InputTurnKeeper } from "../platform/app-turn.js";
 import type { Rect } from "../types/index.js";
 import type { ComputerInterface } from "./interface.js";
 import type { LeaseRefusalCode } from "./window-lease.js";
@@ -14,10 +15,14 @@ export interface InputObservation {
 		readonly bounds: Rect;
 	};
 	readonly observedElementIds: ReadonlySet<number>;
+	/**
+	 * The app showed no window, so this observes the app itself (its menu bar): windowId is 0 (kCGNullWindowID) and the
+	 * bounds are empty. Only app-level input (see {@link PreflightOptions.appLevel}) may use it.
+	 */
+	readonly windowless?: true;
 }
 
 type PreflightRefusalReason =
-	| "isolated-session-required"
 	| "app-not-frontmost"
 	| "app-not-approved"
 	| "url-blocked"
@@ -45,9 +50,17 @@ export interface PreflightOptions {
 	 * Defaults to true.
 	 */
 	readonly requireSameBounds?: boolean;
+	/** The input acts on the app, not a window (a menu command), so a windowless observation may authorize it. */
+	readonly appLevel?: boolean;
 }
 
 export interface GuardedComputerInterface extends ComputerInterface {
 	getInputObservation(targetPid: number): InputObservation | undefined;
 	preflightInput(expected: InputObservation, options?: PreflightOptions): Promise<PreflightResult>;
+	/**
+	 * Input turns on this computer's apps, for a host where agents of several processes share an app's one key window
+	 * (the macOS host, see AppTurns): each action, batch or script sends its input to an app inside a turn on it. A
+	 * computer without the method takes no turns.
+	 */
+	keepInputTurns?(): InputTurnKeeper;
 }

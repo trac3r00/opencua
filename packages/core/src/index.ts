@@ -8,6 +8,7 @@ export {
 	type ElementQuery,
 	describeQuery,
 	matchElements,
+	normalizeText,
 	suggestNearMisses,
 } from "./accessibility/element-query.js";
 export {
@@ -32,17 +33,14 @@ export {
 	type CursorOwner,
 	currentCursorIdentity,
 	currentCursorOwner,
+	currentCursorPurpose,
 	inContextClick,
 	withContextClick,
 	withCursorIdentity,
+	withCursorPurpose,
 } from "./computer/cursor-scope.js";
-export {
-	InputOutsideRegion,
-	assertFocusInInputRegion,
-	assertPointInInputRegion,
-	currentInputRegion,
-	withInputRegion,
-} from "./computer/input-region.js";
+export { hasCursorLanes, splitAppByWindow } from "./platform/cursor-lanes.js";
+export { CursorKeyedObservations } from "./platform/cursor-observations.js";
 export {
 	HandsCoordinator,
 	measureOverlapMs,
@@ -88,8 +86,9 @@ export {
 } from "./platform/macos-top-level-windows.js";
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
 export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
-export { getRunningApplications, terminateApplication, unhideApplication } from "./platform/macos-ffi/workspace.js";
+export { applicationIsHidden, getRunningApplications, terminateApplication } from "./platform/macos-ffi/workspace.js";
 export { frontProcessPid } from "./platform/macos-ffi/skylight.js";
+export { axErrorAfterActing, isAxMessagingTimeout } from "./platform/macos-ffi/ax-timeout.js";
 export {
 	ForegroundKeeper,
 	type ForegroundKeeperDeps,
@@ -129,6 +128,14 @@ export {
 export { type AppApprovalDecision, AppApprovalStore } from "./permission/app-approval.js";
 export { type InputLockRecord, InputLock } from "./platform/input-lock.js";
 export {
+	type AppTurnHolder,
+	type AppTurnOptions,
+	type InputTurnKeeper,
+	AppTurnBusy,
+	AppTurns,
+	appTurnQueuePath,
+} from "./platform/app-turn.js";
+export {
 	type SpawnStopMenu,
 	type StopMenu,
 	type StopMenuProcess,
@@ -149,140 +156,16 @@ export {
 	automationPermission,
 	automationStatusFromCode,
 	requestAccessibility,
-	requestInputMonitoring,
 	requestScreenRecording,
 } from "./platform/macos-ffi/permission-prompts.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";
-export {
-	type PassiveMemoryConfig,
-	type PassiveMemoryContext,
-	shouldRecord,
-} from "./passive-memory/exclusion-policy.js";
-export {
-	type SegmentSink,
-	PassiveMemorySegmentWriter,
-	fileSegmentSink,
-} from "./passive-memory/segment-writer.js";
-export type {
-	HistoryApp,
-	HistoryWindow,
-	HistoryElement,
-	HistoryDocument,
-	HistoryAx,
-	HistoryEvent,
-	HistoryEventKind,
-} from "./passive-memory/history-events.js";
-export { encodeHistoryEvent } from "./passive-memory/history-events.js";
-export {
-	type ObservationDefaultBehavior,
-	type ObservationRule,
-	type AppObservationRule,
-	type UrlObservationRule,
-	type HistoryObservationSettings,
-	type HistoryObservationContext,
-	DEFAULT_HISTORY_OBSERVATION_SETTINGS,
-	shouldObserve,
-} from "./passive-memory/history-settings.js";
-export {
-	type HistoryFs,
-	type SegmentMetadata,
-	HistorySegmentStore,
-	nodeHistoryFs,
-	segmentIdForTimestamp,
-	segmentStartMs,
-	SEGMENT_WINDOW_MS,
-	DEFAULT_RETENTION_MS,
-} from "./passive-memory/history-store.js";
-export {
-	type HistoryRecorderState,
-	type HistoryRecorderOptions,
-	type RecordOutcome,
-	type UnstampedHistoryEvent,
-	HistoryRecorder,
-} from "./passive-memory/history-recorder.js";
-export {
-	type HistoryObservationInput,
-	appStateToHistory,
-} from "./passive-memory/history-observation.js";
-export {
-	type HistorySampler,
-	type CaptureTimer,
-	type HistoryCaptureLoopOptions,
-	HistoryCaptureLoop,
-} from "./passive-memory/history-capture.js";
-export {
-	type HistoryState,
-	type HistoryPaths,
-	type HistoryControlFs,
-	historyPaths,
-	nodeHistoryControlFs,
-	readHistoryState,
-	writeHistoryState,
-	readHistorySettings,
-	writeHistorySettings,
-} from "./passive-memory/history-control.js";
-export {
-	DEFAULT_RAW_RETENTION_HOURS,
-	type HistoryDeletion,
-	type HistorySegmentSummary,
-	deleteHistorySegments,
-	isHistorySegmentId,
-	listHistorySegments,
-	parseHistoryDuration,
-	readRawRetentionMs,
-} from "./passive-memory/history-management.js";
-export {
-	type HistoryClearResult,
-	type HistoryMemory,
-	type HistoryMemoryGenerator,
-	type HistoryMemorySkill,
-	type HistorySession,
-	type HistorySummarizeOptions,
-	type HistorySummarizeResult,
-	clearHistory,
-	historyMemoriesDir,
-	listHistoryMemories,
-	sessionizeHistory,
-	summarizeHistory,
-} from "./passive-memory/history-memories.js";
-export {
-	SKILL_DESCRIPTIONS_FILE,
-	type SkillDescription,
-	type SkillDescriptionGenerator,
-	describeSkillCandidates,
-	parseSkillDescription,
-	readSkillDescriptions,
-	readSkippedSkillCandidates,
-	setSkillDescriptionsEnabled,
-	skillDescriptionPrompt,
-	skillDescriptionsEnabled,
-} from "./passive-memory/history-skill-descriptions.js";
-export { resolveHistoryRecorderBinary } from "./passive-memory/history-recorder-binary.js";
-export {
-	type HistorySegmentEvents,
-	type HistorySkillCandidate,
-	type HistorySkillDetection,
-	type HistorySkillDetectionOptions,
-	type HistoryStep,
-	type HistoryStepAction,
-	describeHistoryStep,
-	detectHistorySkillCandidates,
-} from "./passive-memory/history-skill-candidates.js";
-export {
-	type HistorySkillDraft,
-	readRecentHistorySegments,
-	saveHistorySkillDraft,
-	suggestHistorySkills,
-	validateHistorySkillDraft,
-} from "./passive-memory/history-skill-store.js";
 export type { PermissionInterface, PermissionKind, PermissionStatus } from "./permission/interface.js";
 export { MacOSPermissions } from "./permission/macos.js";
 export { CloudComputer, type CloudComputerOptions } from "./platform/cloud.js";
-export { UTM, UTMError, UTM_BUNDLE_ID, type UTMVirtualMachine, type UTMObservation } from "./platform/utm.js";
 export { HostComputer, type HostComputerOptions } from "./platform/host.js";
 export { MacOSHostComputer, type MacOSHostComputerOptions, agentCursorEnabled } from "./platform/macos.js";
 export type { InputDelivery } from "./platform/macos-input.js";
-export { invokeMenu, type InvokeMenuResult } from "./platform/macos-menu.js";
+export { invokeMenu, type InvokeMenuOptions, type InvokeMenuResult } from "./platform/macos-menu.js";
 export {
 	type AppLister,
 	type AppOpenLauncher,
@@ -292,6 +175,8 @@ export {
 	openArguments,
 	spawnOpenLauncher,
 } from "./platform/macos-open-app.js";
+export { waitForTypingPause } from "./platform/macos-physical-intent.js";
+export { DEFAULT_TASK_HOLD_MILLISECONDS, taskHoldMilliseconds } from "./computer/task-hold.js";
 export { setWindowFrame } from "./platform/macos-window-frame.js";
 export { type ScreenFrames, visibleScreenFrames } from "./platform/macos-ffi/screen-frames.js";
 export {
@@ -340,68 +225,17 @@ export {
 	type StopChordTimer,
 	STOP_CHORD_LABEL,
 	STOP_CHORD_MASK,
-	TALK_CHORD_FORBIDDEN_MASK,
-	TALK_CHORD_MASK,
 	StopChordDetector,
 	startStopChordDetector,
 } from "./platform/stop-chord.js";
 export { readHidModifierFlags } from "./platform/macos-ffi/event-flags.js";
-export {
-	type IOSDelivery,
-	type IOSInputTarget,
-	type IOSScrollOptions,
-	type KeystrokePlanEntry,
-	type SwipeKind,
-	type SwipeOptions,
-	comboParts,
-	gesturePath,
-	longPressMirroring,
-	pressMirroringCombo,
-	scrollMirroring,
-	swipeDurationMs,
-	swipeMirroring,
-	tapMirroring,
-	typeIntoMirroring,
-	typingPlan,
-} from "./platform/ios-input.js";
-export {
-	IPHONE_MIRRORING_APP_NAME,
-	IPHONE_MIRRORING_BUNDLE_ID,
-	type IPhoneMirroringOptions,
-	type MirroringAxEntry,
-	type MirroringFocusProbe,
-	type MirroringObservation,
-	type MirroringSessionState,
-	type MirroringText,
-	type MirroringWindow,
-	IPhoneMirroring,
-	activateMirroring,
-	captureMirroringWindow,
-	classifyMirroringSession,
-	describeInterruption,
-	describeMirroringState,
-	findMirroringWindow,
-	findTexts,
-	isMirroringFrontmost,
-	mirroringProcess,
-	mirroringSessionStatus,
-	mirroringWindowAxContent,
-	observeMirroring,
-	ocrTextsToScreenPoints,
-	probeMirroringFocus,
-	requireMirroringSession,
-	requireMirroringWindow,
-	requireMirroringWindowAt,
-	selectMirroringWindow,
-	toMirroringWindow,
-	windowOwnsPoint,
-} from "./platform/ios-mirroring.js";
 export {
 	type ClipboardWriteInput,
 	type ClipboardWriteResult,
 	readClipboard,
 	writeClipboard,
 } from "./platform/macos-ffi/pasteboard.js";
+export { type ClipboardUse, clipboardUseOfChord, clipboardUseOfMenuPath } from "./platform/clipboard-ownership.js";
 export {
 	type PointerMode,
 	type PointerOverlay,
@@ -441,30 +275,6 @@ export type {
 } from "./types/index.js";
 export type { WindowInfo, WindowInterface } from "./window/interface.js";
 export { MacOSWindows } from "./window/macos.js";
-export { createWindowsHostComputer, WindowsHostComputer, WindowsHostError } from "./platform/windows/index.js";
-export type {
-	WindowsHostComputerOptions,
-	WindowsProcess,
-	WindowsProcessFactory,
-	WindowsTransport,
-} from "./platform/windows/index.js";
-export {
-	createLinuxHostComputer,
-	LinuxHostComputer,
-	LinuxBackendError,
-	LINUX_INSTALL_HINTS,
-} from "./platform/linux/index.js";
-export type {
-	LinuxAppState,
-	LinuxElementRef,
-	LinuxHelperEvents,
-	LinuxHelperFactory,
-	LinuxHelperTransport,
-	LinuxHostComputerOptions,
-	LinuxScreenshotResult,
-	LinuxSemanticAction,
-} from "./platform/linux/index.js";
-export { GuardedPlatformComputer } from "./platform/guarded-platform-computer.js";
 export { denyHostInteraction, HostInteractionDenied } from "./computer/host-interaction-policy.js";
 export {
 	type FailureDelivery,
@@ -499,6 +309,16 @@ export {
 	writeLeases,
 } from "./computer/window-lease.js";
 export { type SurfaceListening, listenToSurface } from "./platform/surface-listen.js";
+export {
+	type FinishedWindowRecording,
+	WINDOW_RECORDING_MAX_SECONDS,
+	type WindowRecorderOptions,
+	WindowRecorder,
+	type WindowRecordingBinding,
+	type WindowRecordingInfo,
+	type WindowRecordingRequest,
+	windowRecorder,
+} from "./platform/window-recording.js";
 export {
 	type ActivityEntry,
 	ActivityFeed,

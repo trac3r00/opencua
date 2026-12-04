@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { classifyContentKind } from "../accessibility/content-kind.js";
-import { diffAxTreeChanges, diffAxTreesByKey } from "../accessibility/diff.js";
+import { diffAxTreeChanges, diffAxTreesByKey, summarizeAxTreeChanges } from "../accessibility/diff.js";
+import { menuBarPathOf } from "../accessibility/menu-path.js";
 import { normalizeAxTree } from "../accessibility/normalize.js";
 import type { AXTreeElement, AppInfo, AppState, DisplayInfo, DisplayInventoryEntry } from "../accessibility/types.js";
 import type { OcrTextEntry, WindowInventoryEntry } from "../accessibility/types.js";
@@ -9,7 +10,6 @@ import { resolveAppInstructions } from "../app-instructions/index.js";
 import { resolveDisplayMetadata } from "../computer/display-metadata.js";
 import type { InputObservation, PreflightOptions, PreflightResult } from "../computer/guarded-interface.js";
 import { setAttendedHostDelivery } from "../computer/host-interaction-policy.js";
-import { assertElementInInputRegion, assertFocusInInputRegion } from "../computer/input-region.js";
 import { currentInputScope } from "../computer/input-scope.js";
 import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } from "../computer/interface.js";
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
@@ -29,7 +29,10 @@ import type {
 	SelectTextOptions,
 } from "../types/index.js";
 import { type RunningAppInfo, collectAppUsage, findRunningApp, getRunningMacOSApps } from "./app-list.js";
+import type { InputTurnKeeper } from "./app-turn.js";
 import { CaptureMaskedError } from "./capture-mask.js";
+import { ClipboardOwnership, clipboardUseOfChord, clipboardUseOfMenuPath } from "./clipboard-ownership.js";
+import { hasCursorLanes } from "./cursor-lanes.js";
 import { CursorKeyedObservations } from "./cursor-observations.js";
 import { execFileStdout, execFileStdoutBuffer } from "./exec-util.js";
 import { HostComputer, type HostComputerOptions } from "./host.js";
@@ -42,11 +45,11 @@ import {
 	currentObservationKey,
 	elementFrameByIndex,
 	extractAccessibilityTree,
+	filePanelRowByIndex,
 	focusWebAreaOfElement,
 	focusedElementFrame,
 	focusedWindowIdsForObservationPid,
 	focusedWindowIsModal,
-	focusedWindowShowsFilePanel,
 	isWebElementByIndex,
 	performActionByIndex,
 	pressElementAtScreenPoint,
@@ -72,8 +75,15 @@ import {
 import { NOOP_POINTER_OVERLAY, type PointerOverlay, createCursorOverlay } from "./macos-ffi/cursor-overlay.js";
 import { onlineDisplayInfo } from "./macos-ffi/display-list.js";
 import { isScreenLocked } from "./macos-ffi/lock-screen.js";
-import { readClipboard, writeClipboard } from "./macos-ffi/pasteboard.js";
-import { NOOP_DISPLAY_SLEEP } from "./macos-ffi/power.js";
+import {
+	type ClipboardWriteInput,
+	type ClipboardWriteResult,
+	pasteboardChangeCount,
+	readClipboard,
+	writeClipboard,
+} from "./macos-ffi/pasteboard.js";
+import { type DisplaySleepAssertion, createDisplaySleepAssertion } from "./macos-ffi/power.js";
+import { processStartTime } from "./macos-ffi/process-info.js";
 import {
 	assertWindowCaptureNotMasked,
 	captureDisplayImage,
@@ -92,18 +102,28 @@ import {
 } from "./macos-ffi/select-text.js";
 import type { SkyLightTargetWindow } from "./macos-ffi/skylight.js";
 import { recognizeTextInImage } from "./macos-ffi/vision.js";
+import { windowFocusIsListSelection, withWindowTextField } from "./macos-ffi/window-text-field.js";
 import { activateApplication } from "./macos-ffi/workspace.js";
 import { MacOSInputController } from "./macos-input.js";
 import type { InputDelivery } from "./macos-input.js";
-import { currentOnscreenWindowIds, guardAgainstFocusSteal } from "./macos-input.js";
+import {
+	currentOnscreenWindowIds,
+	filePanelFocused,
+	guardAgainstFocusSteal,
+	keyFocusElsewhere,
+} from "./macos-input.js";
 import {
 	type BackgroundKeyPlan,
+	type InvokeMenuOptions,
 	type InvokeMenuResult,
+	type WindowMenuRunner,
 	applicationIsFrontmost,
 	commandChordMask,
+	ensureMainWindow,
 	findMenuKeyEquivalent,
 	invokeMenu,
 	invokeWindowMenu,
+	menuCommandIsWindowIndependent,
 	normalizeMenuPath,
 	planBackgroundKeyEquivalent,
 	pressMenuItem,
@@ -111,13 +131,21 @@ import {
 } from "./macos-menu.js";
 import { observedWindowForPid, openWindowsForTargeting } from "./macos-open-windows.js";
 import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.js";
-import { resolveTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
+import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { resolveOcrCrop } from "./ocr-region.js";
 import { isOwnedSurfacePid, surfaceAudioState } from "./owned-surfaces.js";
 import { currentSystemPrompts } from "./system-prompts.js";
 import { settleWebFocus } from "./web-focus-settle.js";
-import { windowMinimizedState, windowOnHiddenSpace } from "./window-minimized.js";
+import {
+	type EditCommand,
+	type TextClipboard,
+	type WindowEditReport,
+	editCommandForChord,
+	editCommandForMenuPath,
+	runWindowEditCommand,
+} from "./window-edit.js";
+import { offscreenWindowState, windowMinimizedState, windowOnHiddenSpace } from "./window-minimized.js";
 
 /** How long a background web click waits for the page to take keyboard focus, and how often it looks. */
 const WEB_FOCUS_SETTLE_LIMIT_MILLISECONDS = 400;
@@ -131,11 +159,33 @@ const SCREENSHOT_MAX_BUFFER_BYTES = 100 * 1024 * 1024;
 const DEFAULT_APP_STATE_SETTLE_MILLISECONDS = 300;
 const WINDOW_APPEAR_WAIT_MILLISECONDS = 3_000;
 const WINDOW_APPEAR_POLL_MILLISECONDS = 150;
+/** An app started this recently is still launching: its first window gets the full wait above. */
+const WINDOW_APPEAR_LAUNCH_MILLISECONDS = 15_000;
+/** The wait for a window of an app that has been running a while (a command it was sent may be opening one). */
+const SETTLED_APP_WINDOW_WAIT_MILLISECONDS = 600;
+/** kCGNullWindowID: the window id of an observation of an app that has no window. */
+const NO_WINDOW_ID = 0;
+const NO_WINDOW_BOUNDS = { x: 0, y: 0, width: 0, height: 0 };
+const WINDOWLESS_INPUT_DETAIL =
+	"the app had no window when observed, so only menu commands (invoke_menu, a script's menu()) can use this observation; open a window, then observe again";
+
+/** Whether `pid` started less than `milliseconds` ago; an unknown start counts as recent (the longer wait). */
+function startedWithin(pid: number, milliseconds: number): boolean {
+	const started = processStartTime(pid);
+	if (started === undefined) return true;
+	return Date.now() - Number(started) * 1000 < milliseconds;
+}
 const SPACE_SLIDE_POLL_MILLISECONDS = 50;
 const SPACE_SLIDE_WAIT_MILLISECONDS = 1_000;
 /** How long an Edit command waits for the focused field of an app just told it is active: 10 x 30 ms. */
 const EDIT_FOCUS_POLLS = 10;
 const EDIT_FOCUS_POLL_MILLISECONDS = 30;
+/** The Command chord of each Edit command, which names the app's own item for it (Finder's "Copy 2 Items"). */
+const EDIT_COMMAND_KEYS: Readonly<Record<EditCommand, string>> = { Copy: "c", Cut: "x", Paste: "v", "Select All": "a" };
+const PASTEBOARD_TEXT: TextClipboard = {
+	read: () => readClipboard().text,
+	write: (text) => writeClipboard({ type: "text", text }),
+};
 const KEYBOARD_FENCE_CLOCK: KeyboardFenceClock = {
 	now: () => performance.now(),
 	sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
@@ -165,6 +215,8 @@ export interface MacOSHostComputerOptions extends HostComputerOptions {
 	delivery?: InputDelivery;
 	/** Reports whether the Mac is locked. Defaults to the console session's lock flag. */
 	isLocked?: () => boolean;
+	/** Keeps the Mac from idle sleep while a task runs; an IOKit PreventUserIdleSystemSleep assertion by default. */
+	displaySleep?: DisplaySleepAssertion;
 }
 
 export class MacOSHostComputer extends HostComputer {
@@ -177,11 +229,15 @@ export class MacOSHostComputer extends HostComputer {
 
 	private readonly input: MacOSInputController;
 	private readonly inputLock = new InputLock();
+	private readonly clipboard = new ClipboardOwnership(pasteboardChangeCount);
 	private readonly lastViewportByPid = new Map<number, ScreenshotViewport>();
-	private readonly lastAxTreeByPid = new Map<
-		number,
-		{ readonly elements: AXTreeElement[]; readonly truncated: boolean; readonly walkKey: string }
-	>();
+	/** Each app's latest tree, per cursor where cursors have lanes, like the element ids it describes. */
+	private readonly lastAxTreeByPid = new CursorKeyedObservations<{
+		readonly elements: AXTreeElement[];
+		readonly truncated: boolean;
+		readonly walkKey: string;
+		readonly walkScopeKey?: string;
+	}>(hasCursorLanes);
 	private readonly observedAxPids = new Set<number>();
 	private readonly appApproval: AppApprovalStore | undefined;
 	readonly delivery: InputDelivery;
@@ -189,7 +245,9 @@ export class MacOSHostComputer extends HostComputer {
 	private readonly overlay: PointerOverlay;
 	private readonly displayId: number | undefined;
 	private readonly highlightedApps = new Set<number>();
-	private readonly inputObservations = new CursorKeyedObservations<InputObservation>((pid) => isOwnedSurfacePid(pid));
+	/** Apps whose window an observation marked, unmarked when the task ends. */
+	private readonly framedPids = new Set<number>();
+	private readonly inputObservations = new CursorKeyedObservations<InputObservation>(hasCursorLanes);
 	private observationGeneration = 0;
 	private readonly isLocked: () => boolean;
 
@@ -215,7 +273,7 @@ export class MacOSHostComputer extends HostComputer {
 			options.defaultTargetPid,
 			this.overlay,
 			this.isLocked,
-			NOOP_DISPLAY_SLEEP,
+			options.displaySleep ?? createDisplaySleepAssertion(),
 			this.delivery,
 			// Background activation (no raise, front app unchanged) follows OPENCUA_BACKGROUND_ACTIVATION; on by default.
 			undefined,
@@ -230,6 +288,20 @@ export class MacOSHostComputer extends HostComputer {
 
 	async rememberTargetWindow(pid: number): Promise<void> {
 		await this.input.rememberTargetWindow(pid);
+	}
+
+	keepInputTurns(): InputTurnKeeper {
+		return this.input.keepAppTurns();
+	}
+
+	/** The task ended: release what it held (apps told active, window marks, the idle-sleep hold). */
+	endTask(): void {
+		this.input.endTask();
+		for (const pid of this.framedPids) {
+			this.overlay.hide(pid);
+		}
+		this.framedPids.clear();
+		this.highlightedApps.clear();
 	}
 
 	async screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult> {
@@ -308,14 +380,41 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async key(key: string, options?: KeyOptions): Promise<void> {
+		const modifiers = options?.modifiers ?? [];
+		await this.clipboard.guard(clipboardUseOfChord(key, modifiers), [...modifiers, key].join("+"), () =>
+			this.pressChord(key, options),
+		);
+	}
+
+	/** Whether the clipboard has held a write of this session's: a paste before any is of the person's or another agent's. */
+	clipboardWrittenBySession(): boolean {
+		return this.clipboard.wroteClipboard;
+	}
+
+	writeClipboard(input: ClipboardWriteInput): ClipboardWriteResult {
+		return this.clipboard.noteWrite(() => writeClipboard(input));
+	}
+
+	private async pressChord(key: string, options: KeyOptions | undefined): Promise<void> {
 		const pid = this.input.currentTargetPid;
 		const modifiers = options?.modifiers ?? [];
 		if (this.delivery === "background" && pid !== undefined && commandChordMask(modifiers) !== undefined) {
 			await this.assertBackgroundFinderCommand(pid, { key, modifiers });
+			const edit = editCommandForChord(key, modifiers);
+			if (edit !== undefined) {
+				const bound = await this.boundWindowEdit(pid, edit);
+				if (bound === "list-selection") {
+					await this.pressWindowMenu(pid, this.editItemPath(pid, edit, ["Edit", edit]), {}, undefined);
+					return;
+				}
+				if (bound !== undefined) {
+					return;
+				}
+			}
 			await this.input.prepareKeyboardTarget();
 			// A file panel owns its shortcuts. Looking up the app menu first turns
 			// Go to Folder into commands such as Keynote's disabled Find Previous.
-			if (focusedWindowShowsFilePanel(pid)) {
+			if (filePanelFocused(pid)) {
 				await this.input.pressKey(key, options);
 				return;
 			}
@@ -334,6 +433,10 @@ export class MacOSHostComputer extends HostComputer {
 				item,
 			});
 			const chord = { key, modifiers };
+			if (plan.kind === "keys" && item !== undefined) {
+				// The chord runs a menu command as posted keys: that command acts on the main window.
+				await this.ensureCommandWindowMain(pid);
+			}
 			if (plan.kind === "refuse" && item !== undefined) {
 				await this.pressKeyEquivalent(pid, chord, item.path, plan.message);
 				this.input.noteKeyboardInput(pid);
@@ -357,9 +460,45 @@ export class MacOSHostComputer extends HostComputer {
 	 * was last observed in: a menu command acts on the app's key window, and an app in the background is
 	 * told it is active when that is what keeps the command disabled (see invokeWindowMenu).
 	 */
-	async invokeMenu(targetPid: number, path: readonly string[]): Promise<InvokeMenuResult> {
+	async invokeMenu(
+		targetPid: number,
+		path: readonly string[],
+		options: InvokeMenuOptions = {},
+	): Promise<InvokeMenuResult> {
 		const normalized = normalizeMenuPath(path);
+		return await this.clipboard.guard(clipboardUseOfMenuPath(normalized), normalized.join(" > "), () =>
+			this.runMenuCommand(targetPid, normalized, options),
+		);
+	}
+
+	private async runMenuCommand(
+		targetPid: number,
+		normalized: readonly string[],
+		options: InvokeMenuOptions,
+	): Promise<InvokeMenuResult> {
 		await this.assertBackgroundFinderCommand(targetPid, { path: normalized });
+		// An app-level observation is bound to no window, so a command that acts on the key window would act on whichever
+		// window that is (the person's, another agent's): only a command the app runs for itself goes out on it.
+		if (
+			this.inputObservations.get(targetPid)?.windowless === true &&
+			focusedWindowIdsForObservationPid(targetPid).focusedWindowId !== undefined &&
+			!menuCommandIsWindowIndependent(targetPid, normalized)
+		) {
+			throw new Error(
+				`${normalized.join(" > ")} acts on the app's key window, and this observation is app-level, bound to no window; nothing was pressed. Observe the window it is for (get_app_state with window_id) and invoke it with that token.`,
+			);
+		}
+		const edit = editCommandForMenuPath(normalized);
+		if (edit !== undefined) {
+			const bound = await this.boundWindowEdit(targetPid, edit);
+			if (bound === "list-selection") {
+				const item = this.editItemPath(targetPid, edit, normalized);
+				return await this.pressWindowMenu(targetPid, item, options, undefined);
+			}
+			if (bound !== undefined) {
+				return { resolvedPath: normalized, action: "accessibility", edit: bound };
+			}
+		}
 		const command = normalized.length === 2 && normalized[0] === "Edit" ? normalized[1] : undefined;
 		if (command !== undefined) {
 			const done = await this.editCommandOnTextField(targetPid, command);
@@ -368,12 +507,40 @@ export class MacOSHostComputer extends HostComputer {
 				return { resolvedPath: normalized, action: "accessibility" };
 			}
 		}
+		return await this.pressWindowMenu(targetPid, normalized, options, command);
+	}
+
+	/** The app's own item for an Edit command, the one its Command chord names; `fallback` when the app has none. */
+	private editItemPath(pid: number, edit: EditCommand, fallback: readonly string[]): readonly string[] {
+		return findMenuKeyEquivalent(pid, EDIT_COMMAND_KEYS[edit], ["cmd"])?.path ?? fallback;
+	}
+
+	/**
+	 * Press `normalized` as a menu item for the window the app was last observed in. `command` is the Edit command whose
+	 * text-field route is tried again once a background app is told it is active; undefined presses the item only.
+	 */
+	private async pressWindowMenu(
+		targetPid: number,
+		normalized: readonly string[],
+		options: InvokeMenuOptions,
+		command: string | undefined,
+	): Promise<InvokeMenuResult> {
 		const window = this.observedWindow(targetPid);
 		let result: InvokeMenuResult;
-		if (window === undefined) {
-			result = await invokeMenu(targetPid, normalized);
+		const chosen = options.index === undefined ? undefined : options;
+		// A command the app runs whichever window is key (File > New, its own menu) needs no window made key or main
+		// first, so it is pressed for the app; with a window observed, the person's front app is still guarded.
+		const appCommand = window !== undefined && menuCommandIsWindowIndependent(targetPid, normalized);
+		if (appCommand && window !== undefined && this.delivery === "background") {
+			guardAgainstFocusSteal(window);
+		}
+		if (window === undefined || appCommand) {
+			result =
+				chosen === undefined
+					? await invokeMenu(targetPid, normalized)
+					: await invokeMenu(targetPid, normalized, undefined, chosen);
 		} else {
-			result = await invokeWindowMenu(targetPid, normalized, (disabled, run) =>
+			const runWindowCommand: WindowMenuRunner = (disabled, run) =>
 				this.input.withWindowCommand(
 					targetPid,
 					window,
@@ -385,10 +552,14 @@ export class MacOSHostComputer extends HostComputer {
 							this.input.showKeyboard();
 							return { resolvedPath: normalized, action: "accessibility" };
 						}
+						await this.ensureCommandWindowMain(targetPid, window);
 						return await run(held);
 					},
-				),
-			);
+				);
+			result =
+				chosen === undefined
+					? await invokeWindowMenu(targetPid, normalized, runWindowCommand)
+					: await invokeWindowMenu(targetPid, normalized, runWindowCommand, undefined, chosen);
 		}
 		this.input.noteKeyboardInput(targetPid);
 		return result;
@@ -433,6 +604,61 @@ export class MacOSHostComputer extends HostComputer {
 		);
 	}
 
+	/**
+	 * Make the observed window its app's main window before a menu command or its shortcut runs, since macOS runs those
+	 * on the main window (see ensureMainWindow). The person's own front app keeps its main window: there the command is
+	 * refused instead while another window is main.
+	 */
+	private async ensureCommandWindowMain(pid: number, window = this.observedWindow(pid)): Promise<void> {
+		if (window === undefined) {
+			return;
+		}
+		const mayChange =
+			this.delivery !== "background" || this.input.holdsActivation(pid) || !applicationIsFrontmost(pid);
+		if ((await ensureMainWindow(pid, window.id, mayChange)) && this.delivery === "background") {
+			guardAgainstFocusSteal(window);
+		}
+	}
+
+	/**
+	 * An Edit command for the window this call is bound to while another window of the app is key: AppKit would send the
+	 * menu item and its chord to that key window (often another agent's), so it runs on the bound window's own text field
+	 * through accessibility (see window-edit.ts), with no activation, raise or key. Undefined when no window is bound or
+	 * the bound one takes the keys itself: the usual path runs then. "list-selection" when the bound window's focus is a
+	 * list of items (Finder's files): the command is the app's own there, so its real menu item is pressed for that window.
+	 * Refused, with nothing sent, when the bound window has no single native text field to run it on.
+	 */
+	private async boundWindowEdit(
+		pid: number,
+		command: EditCommand,
+	): Promise<WindowEditReport | "list-selection" | undefined> {
+		const target = currentInputScope()?.target;
+		const windowId = target?.pid === pid ? target.windowId : this.inputObservations.get(pid)?.windowId;
+		if (this.delivery !== "background" || windowId === undefined || windowId === NO_WINDOW_ID) {
+			return undefined;
+		}
+		const holder = keyFocusElsewhere(pid, windowId);
+		if (holder === undefined) {
+			return undefined;
+		}
+		if (windowFocusIsListSelection(pid, windowId)) {
+			return "list-selection";
+		}
+		const report = withWindowTextField(pid, windowId, (field) =>
+			runWindowEditCommand(command, windowId, field, PASTEBOARD_TEXT),
+		);
+		if (report === undefined) {
+			throw new Error(
+				`Edit > ${command} refused: window ${windowId} is not the app's key window (window ${holder.windowId} is), and it has no single native text field to run the command on through accessibility. No key or menu item was sent, since either would reach window ${holder.windowId}. Use select_text or set_value on the field instead.`,
+			);
+		}
+		if (command === "Cut" || command === "Paste") {
+			await this.settleAccessibilityWrite(pid);
+		}
+		this.input.showKeyboard();
+		return report;
+	}
+
 	/** The window the latest observation of `pid` is scoped to: where window commands for the app are aimed. */
 	private observedWindow(pid: number): SkyLightTargetWindow | undefined {
 		const observation = this.inputObservations.get(pid);
@@ -465,6 +691,7 @@ export class MacOSHostComputer extends HostComputer {
 					if (!held) {
 						return "not-held";
 					}
+					await this.ensureCommandWindowMain(pid, window);
 					const enabled = await waitForKeyEquivalentEnabled(pid, chord.key, chord.modifiers);
 					if (enabled === undefined) {
 						return "still-disabled";
@@ -480,6 +707,7 @@ export class MacOSHostComputer extends HostComputer {
 			if (refusal !== undefined) {
 				throw new Error(refusal);
 			}
+			await this.ensureCommandWindowMain(pid, window);
 			pressMenuItem(pid, path);
 			return;
 		}
@@ -536,7 +764,7 @@ export class MacOSHostComputer extends HostComputer {
 	 * extension, which only the real key does.
 	 */
 	private selectAllInTextField(pid: number): boolean {
-		return !focusedWindowShowsFilePanel(pid) && selectAllInFocusedTextElement(pid);
+		return !filePanelFocused(pid) && selectAllInFocusedTextElement(pid);
 	}
 
 	/** Carries out a Command chord for a background app; false hands the chord back to real key events. */
@@ -667,17 +895,32 @@ export class MacOSHostComputer extends HostComputer {
 		}
 	}
 
-	/** The app's frontmost window that sits on a Space no display shows, if it has one. */
-	private async windowOnHiddenSpaceFor(pid: number): Promise<number | undefined> {
+	/**
+	 * The app's window that no display shows (on a Space nobody looks at, minimized, or hidden with its app), to observe
+	 * where it is. A requested id must name one; otherwise the app's focused window comes first, then one on another
+	 * Space (its pixels are live), then any. A window input may not reach (minimized, or its state unknown) is observed
+	 * without becoming the input target, so preflight refuses input to it.
+	 */
+	private async offscreenWindowFor(
+		pid: number,
+		requestedWindowId: number | undefined,
+		windows: readonly MacOSWindowInfo[],
+	): Promise<SkyLightTargetWindow | undefined> {
 		const listed = await openWindowsForTargeting(undefined, { includeOffscreen: true }).catch(() => []);
 		const onscreen = new Set(currentOnscreenWindowIds() ?? []);
-		return listed.find(
-			(window) =>
-				window.owner?.processId === pid &&
-				(window.layer ?? 0) === 0 &&
-				!onscreen.has(window.id) &&
-				windowOnHiddenSpace(window.id) === true,
-		)?.id;
+		const candidates = visibleWindowsForPid(listed, pid).filter(
+			(window) => (window.layer ?? 0) === 0 && !onscreen.has(window.id),
+		);
+		const preferredId = requestedWindowId ?? focusedWindowIdsForObservationPid(pid).focusedWindowId;
+		const chosen =
+			candidates.find((window) => window.id === preferredId) ??
+			(requestedWindowId === undefined
+				? (candidates.find((window) => windowOnHiddenSpace(window.id) === true) ?? candidates[0])
+				: undefined);
+		if (chosen === undefined) {
+			return undefined;
+		}
+		return (await this.input.rememberTargetWindow(pid, chosen.id, windows)) ?? toTargetWindow(chosen);
 	}
 
 	private async resolveObservationWindow(
@@ -705,55 +948,72 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	private async captureAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState> {
-		// A locked Mac shows only the lock screen and hides every app window from accessibility, so an
-		// observation would return a useless image and a whole-app tree. Stop with the ask instead.
-		assertScreenUnlocked(this.isLocked());
+		// Attended delivery would have to bring the app forward over the lock screen. Background observation reads the
+		// app's elements where it is; behind the lock screen a capture returns black frames, so none is taken (see below).
+		const locked = this.isLocked();
+		if (this.delivery !== "background") assertScreenUnlocked(locked);
+		this.input.touchTask();
 		const settleMs = options?.settleMs ?? DEFAULT_APP_STATE_SETTLE_MILLISECONDS;
 		const app = await resolveObservedApp(targetPid);
 		this.assertAppApproved(app);
-		await this.assertBrowserUrlAllowed(app, options?.requireWindow === true);
+		// An app-only read is the app's menu bar, bound to none of its windows, so nothing waits for, reads or raises one.
+		const appOnly = options?.appOnly === true;
+		const requireWindow = options?.requireWindow === true && !appOnly;
+		await this.assertBrowserUrlAllowed(app, requireWindow);
 		let windows = await openWindowsForTargeting();
-		let targetWindow = await this.resolveObservationWindow(app.pid, options?.windowId, windows);
-		if (options?.requireWindow === true && targetWindow === undefined && this.delivery === "attended") {
+		let targetWindow = appOnly ? undefined : await this.resolveObservationWindow(app.pid, options?.windowId, windows);
+		if (requireWindow && targetWindow === undefined && this.delivery === "attended") {
 			// Attended delivery drives the app like a person: an app whose windows are hidden, behind its own
 			// Space or on another display is brought forward, which puts a window on screen for the wait below. As attended
 			// input does, the window is raised too: activation alone can leave the person on a covering app's Space.
 			activateApplication(app.pid);
-			const hiddenWindowId = options.windowId ?? focusedWindowIdsForObservationPid(app.pid).focusedWindowId;
+			const hiddenWindowId = options?.windowId ?? focusedWindowIdsForObservationPid(app.pid).focusedWindowId;
 			if (hiddenWindowId !== undefined) {
 				raiseWindowInApp(app.pid, hiddenWindowId);
 			}
 		}
-		// An inactive app whose window sits on a Space no display shows has no window on screen and none over
-		// accessibility. Background delivery works on it where it is: its pixels and their text are the observation,
-		// and nothing switches the person's Space.
-		if (
-			options?.requireWindow === true &&
-			targetWindow === undefined &&
-			this.delivery === "background" &&
-			options.windowId === undefined
-		) {
-			const parkedId = await this.windowOnHiddenSpaceFor(app.pid);
-			if (parkedId !== undefined) {
-				targetWindow = await this.input.rememberTargetWindow(app.pid, parkedId);
-			}
+		// An app whose window no display shows (another Space, minimized, hidden) still has that window. Background
+		// delivery reads it where it is, before any wait for a new window: nothing raises it or switches the person's Space.
+		if (requireWindow && targetWindow === undefined && this.delivery === "background") {
+			targetWindow = await this.offscreenWindowFor(app.pid, options?.windowId, windows);
 		}
-		const onHiddenSpace =
-			this.delivery === "background" &&
-			targetWindow !== undefined &&
-			currentOnscreenWindowIds()?.includes(targetWindow.id) !== true &&
-			windowOnHiddenSpace(targetWindow.id) === true;
 		// A window that was just opened (open_app, a new document, a reopened app) can take a moment to
 		// reach the window server. Wait a bounded time for it instead of failing the first observation.
-		const windowDeadline = Date.now() + WINDOW_APPEAR_WAIT_MILLISECONDS;
-		while (options?.requireWindow === true && targetWindow === undefined && Date.now() < windowDeadline) {
+		// An app that has been running a while and shows no window (Finder with none open) is given only a short wait for
+		// a window a command may be opening, so the observation fails fast instead of spending the launch allowance.
+		const windowDeadline =
+			Date.now() +
+			(startedWithin(app.pid, WINDOW_APPEAR_LAUNCH_MILLISECONDS)
+				? WINDOW_APPEAR_WAIT_MILLISECONDS
+				: SETTLED_APP_WINDOW_WAIT_MILLISECONDS);
+		while (requireWindow && targetWindow === undefined && Date.now() < windowDeadline) {
 			await new Promise((resolve) => setTimeout(resolve, WINDOW_APPEAR_POLL_MILLISECONDS));
 			windows = await openWindowsForTargeting();
 			targetWindow = await this.resolveObservationWindow(app.pid, options?.windowId, windows);
 		}
-		if (options?.requireWindow === true && targetWindow === undefined) {
+		// An app with no window at all (launched hidden, or its last window closed) is still an app: its menu bar is
+		// app-level, so it is observed without a window and without an image. Only a requested window that is gone fails.
+		const windowless = appOnly || (requireWindow && targetWindow === undefined && options?.windowId === undefined);
+		if (requireWindow && targetWindow === undefined && !windowless) {
 			throw new Error(`No visible target window available for pid ${app.pid}`);
 		}
+		const offscreen =
+			this.delivery === "background" &&
+			targetWindow !== undefined &&
+			currentOnscreenWindowIds()?.includes(targetWindow.id) !== true
+				? offscreenWindowState(app.pid, targetWindow.id)
+				: undefined;
+		const windowOffscreen =
+			offscreen === undefined
+				? undefined
+				: offscreen.minimized
+					? ("minimized" as const)
+					: offscreen.onHiddenSpace
+						? ("other-space" as const)
+						: ("hidden" as const);
+		// macOS can keep an inactive app's window on another Space out of accessibility: then the app's own root and the
+		// window's pixels are what can be read.
+		const onHiddenSpace = offscreen?.onHiddenSpace === true && !offscreen.accessible;
 		const recorded = this.lastViewportByPid.get(app.pid)?.windowBounds;
 		if (
 			this.delivery === "attended" &&
@@ -782,7 +1042,10 @@ export class MacOSHostComputer extends HostComputer {
 		this.observedAxPids.add(app.pid);
 		const walkOptions = {
 			...(options?.maxElements === undefined ? {} : { maxElements: options.maxElements }),
-			...(options?.includeMenuBar === undefined ? {} : { includeMenuBar: options.includeMenuBar }),
+			...(windowless || options?.includeMenuBar !== undefined
+				? { includeMenuBar: options?.includeMenuBar ?? true }
+				: {}),
+			...(appOnly ? { menuBarOnly: true } : {}),
 			// macOS hides a hidden-Space window from accessibility: the app's own root is what can still be read.
 			...(targetWindow === undefined || onHiddenSpace ? {} : { windowId: targetWindow.id }),
 			...(options?.subtreeOf === undefined ? {} : { subtreeOf: options.subtreeOf }),
@@ -795,20 +1058,24 @@ export class MacOSHostComputer extends HostComputer {
 		const size =
 			options?.screenshotSize ??
 			(targetWindow !== undefined ? resolveWindowScreenshotSize(targetWindow.bounds) : await this.getScreenSize());
-		// Without Screen Recording a capture would raise macOS's permission prompt mid-task; observe the
-		// elements anyway and say why the image is missing.
+		// Without Screen Recording a capture would raise macOS's permission prompt mid-task, and a minimized window has
+		// no current pixels to capture; observe the elements anyway and say why the image is missing.
 		const screenshotUnavailable =
 			options?.includeScreenshot === false
 				? undefined
-				: screenCaptureAllowed()
-					? undefined
-					: ("screen-recording-permission" as const);
+				: offscreen?.minimized === true
+					? ("window-minimized" as const)
+					: locked
+						? ("screen-locked" as const)
+						: screenCaptureAllowed()
+							? undefined
+							: ("screen-recording-permission" as const);
 		const captured = await this.captureSettledObservation({
 			pid: app.pid,
 			settleMs,
 			walkOptions: captureTree ? walkOptions : undefined,
 			screenshot:
-				options?.includeScreenshot === false || screenshotUnavailable !== undefined
+				options?.includeScreenshot === false || screenshotUnavailable !== undefined || windowless
 					? undefined
 					: { size, windowId: targetWindow?.id },
 		});
@@ -852,6 +1119,7 @@ export class MacOSHostComputer extends HostComputer {
 		const systemPrompts = currentSystemPrompts();
 
 		let elements = tree?.elements ?? [];
+		let overlays = tree?.overlays;
 		let windowBounds: ScreenshotViewport["windowBounds"] | undefined;
 		if (targetWindow !== undefined) {
 			const viewport: ScreenshotViewport = {
@@ -862,9 +1130,14 @@ export class MacOSHostComputer extends HostComputer {
 			this.lastViewportByPid.set(app.pid, viewport);
 			windowBounds = viewport.windowBounds;
 			elements = tree === undefined ? [] : remapElementFramesToScreenshot(tree.elements, viewport);
+			overlays = overlays?.map((overlay) => ({
+				...overlay,
+				frame: screenRectToScreenshot(overlay.frame, viewport),
+			}));
 			if (this.delivery !== "background" || cursorBackgroundCuesEnabled()) {
 				// The window stays marked while the agent works in it; an overlay without frames flashes it once.
 				if (this.overlay.frame !== undefined) {
+					this.framedPids.add(app.pid);
 					this.overlay.frame(viewport.windowBounds, app.pid);
 				} else if (!this.highlightedApps.has(app.pid)) {
 					this.highlightedApps.add(app.pid);
@@ -876,11 +1149,25 @@ export class MacOSHostComputer extends HostComputer {
 		}
 		elements = normalizeAxTree(elements);
 		const previousTree = this.lastAxTreeByPid.get(app.pid);
-		const comparable = tree !== undefined && previousTree !== undefined && previousTree.walkKey === tree.walkKey;
-		const axChangeSummary = comparable ? diffAxTreesByKey(previousTree.elements, elements) : undefined;
+		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
+		// read is comparable with the observation before it.
+		const comparable =
+			tree !== undefined &&
+			previousTree !== undefined &&
+			(previousTree.walkKey === tree.walkKey ||
+				(tree.walkScopeKey !== undefined &&
+					previousTree.walkScopeKey === tree.walkScopeKey &&
+					!tree.truncated &&
+					!previousTree.truncated));
 		const axChanges = comparable ? diffAxTreeChanges(previousTree.elements, elements) : undefined;
+		const axChangeSummary = axChanges === undefined ? undefined : summarizeAxTreeChanges(axChanges);
 		if (tree !== undefined && options?.probe !== true) {
-			this.lastAxTreeByPid.set(app.pid, { elements, truncated: tree.truncated, walkKey: tree.walkKey });
+			this.lastAxTreeByPid.set(app.pid, {
+				elements,
+				truncated: tree.truncated,
+				walkKey: tree.walkKey,
+				...(tree.walkScopeKey === undefined ? {} : { walkScopeKey: tree.walkScopeKey }),
+			});
 		}
 		const contentKind =
 			tree === undefined
@@ -888,6 +1175,25 @@ export class MacOSHostComputer extends HostComputer {
 				: classifyContentKind(elements, { width: screenshot.width, height: screenshot.height });
 		const diffOnly = options?.diffOnly === true && previousTree !== undefined && tree !== undefined;
 		const observationKey = currentObservationKey(app.pid);
+		// An app-level read names the app's focused dialog too: an Open panel its menu command opened is followed.
+		const focus = targetWindow === undefined && !appOnly ? undefined : focusedWindowIdsForObservationPid(app.pid);
+		const focusedPanelTitle = windowInventory.find((window) => window.id === focus?.focusedWindowId)?.title;
+		// A standalone Open panel can read as a plain (even main) window; it is still a dialog the action opened.
+		const dialog =
+			focus?.dialog ??
+			(focus?.focusedWindowId !== undefined &&
+			focus.focusedWindowId !== targetWindow?.id &&
+			filePanelFocused(app.pid)
+				? { role: "AXWindow", ...(focusedPanelTitle ? { title: focusedPanelTitle } : {}) }
+				: undefined);
+		const focusedDialog =
+			dialog === undefined || focus?.focusedWindowId === undefined
+				? undefined
+				: {
+						windowId: focus.focusedWindowId,
+						...dialog,
+						...(focus.sheetOwnerWindowId === undefined ? {} : { ownerWindowId: focus.sheetOwnerWindowId }),
+					};
 		const windowDisplays = windowBounds === undefined ? [] : displaysForWindow(windowBounds, displays);
 		const windowDisplayId = windowDisplays[0]?.id;
 
@@ -903,6 +1209,8 @@ export class MacOSHostComputer extends HostComputer {
 			elements: diffOnly ? [] : elements,
 			...(observationKey === undefined ? {} : { observationKey }),
 			...(tree?.truncated === true ? { elementsTruncated: true } : {}),
+			...(tree?.timedOut === true ? { readTimedOut: true } : {}),
+			...(overlays === undefined ? {} : { overlays }),
 			screenshotBase64: screenshot.data.toString("base64"),
 			screenshotWidth: screenshot.width,
 			screenshotHeight: screenshot.height,
@@ -920,9 +1228,12 @@ export class MacOSHostComputer extends HostComputer {
 			...(windowDisplays.length === 0 ? {} : { windowDisplayIds: windowDisplays.map(({ id }) => id) }),
 			...(targetWindow !== undefined ? { windowId: targetWindow.id } : {}),
 			...(targetWindowTitle !== undefined ? { windowTitle: targetWindowTitle } : {}),
+			...(focusedDialog === undefined ? {} : { focusedDialog }),
 			...(windowCandidates !== undefined ? { windowCandidates } : {}),
 			...(tree?.windowContentUnavailable === true ? { windowContentUnavailable: true } : {}),
 			...(onHiddenSpace ? { windowOnHiddenSpace: true } : {}),
+			...(windowOffscreen === undefined ? {} : { windowOffscreen }),
+			...(windowless ? { windowless: true as const } : {}),
 			...(ocrText !== undefined ? { ocrText } : {}),
 			...(screenshotUnavailable !== undefined
 				? { screenshotUnavailable }
@@ -933,22 +1244,24 @@ export class MacOSHostComputer extends HostComputer {
 						: {}),
 			...(systemPrompts.length > 0 ? { systemPrompts } : {}),
 		};
-		if (targetWindow === undefined) {
+		if (targetWindow === undefined && !windowless) {
 			this.inputObservations.delete(app.pid);
 		} else if (tree !== undefined && options?.probe !== true) {
 			this.observationGeneration += 1;
+			const bounds = targetWindow?.bounds ?? NO_WINDOW_BOUNDS;
 			this.inputObservations.set(app.pid, {
 				generation: this.observationGeneration,
 				pid: app.pid,
 				bundleId: app.bundleId,
-				windowId: targetWindow.id,
-				windowBounds: { ...targetWindow.bounds },
+				windowId: targetWindow?.id ?? NO_WINDOW_ID,
+				windowBounds: { ...bounds },
 				screenshotViewport: {
 					width: screenshot.width,
 					height: screenshot.height,
-					bounds: { ...targetWindow.bounds },
+					bounds: { ...bounds },
 				},
 				observedElementIds: new Set(elements.map((element) => element.id)),
+				...(windowless ? { windowless: true as const } : {}),
 			});
 		}
 		// The agent reads this observation next, so the overlay dot pulses until the next action.
@@ -1183,10 +1496,6 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async setValue(targetPid: number, elementIndex: number, value: string): Promise<void> {
-		assertElementInInputRegion(
-			() => elementFrameByIndex(targetPid, elementIndex),
-			`set_value on element ${elementIndex}`,
-		);
 		await this.showElement(targetPid, elementIndex, false);
 		setValueByIndex(targetPid, elementIndex, value);
 		this.input.showKeyboard();
@@ -1194,10 +1503,6 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async selectText(targetPid: number, elementIndex: number, options: SelectTextOptions): Promise<void> {
-		assertElementInInputRegion(
-			() => elementFrameByIndex(targetPid, elementIndex),
-			`select_text on element ${elementIndex}`,
-		);
 		await this.showElement(targetPid, elementIndex, false);
 		selectTextByIndex(targetPid, elementIndex, options);
 		this.input.showKeyboard();
@@ -1207,10 +1512,15 @@ export class MacOSHostComputer extends HostComputer {
 		if (this.delivery === "background" && action === "AXRaise") {
 			throw new Error("AXRaise requires foreground delivery; refusing to raise a window over the user's work");
 		}
-		assertElementInInputRegion(
-			() => elementFrameByIndex(targetPid, elementIndex),
-			`${action} on element ${elementIndex}`,
-		);
+		// AppKit validates a menu bar item only while its menu is shown, so a bare AXPress in a background app does nothing
+		// (Finder's Undo did not undo): the item is run the way invoke_menu runs it.
+		const elements = this.lastAxTreeByPid.get(targetPid)?.elements;
+		const menuPath =
+			action === "AXPress" && elements !== undefined ? menuBarPathOf(elements, elementIndex) : undefined;
+		if (menuPath !== undefined) {
+			await this.invokeMenu(targetPid, menuPath);
+			return;
+		}
 		await this.showElement(targetPid, elementIndex, !action.startsWith("AXScroll"), action.startsWith("AXScroll"));
 		// Pressing or focusing an element can make its app activate itself (Safari does for a web
 		// field); background delivery hands the front back to the person's app when that happens.
@@ -1245,6 +1555,10 @@ export class MacOSHostComputer extends HostComputer {
 
 	async isWebElement(targetPid: number, elementIndex: number): Promise<boolean> {
 		return isWebElementByIndex(targetPid, elementIndex);
+	}
+
+	async filePanelRow(targetPid: number, elementIndex: number): Promise<boolean> {
+		return filePanelRowByIndex(targetPid, elementIndex);
 	}
 
 	async elementHitAt(targetPid: number, elementIndex: number, point: Point): Promise<ElementHit> {
@@ -1302,10 +1616,6 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async scrollElementIntoView(targetPid: number, elementIndex: number): Promise<Rect | undefined> {
-		assertElementInInputRegion(
-			() => elementFrameByIndex(targetPid, elementIndex),
-			`scroll-to-visible on element ${elementIndex}`,
-		);
 		if (!scrollToVisibleByIndex(targetPid, elementIndex)) {
 			return undefined;
 		}
@@ -1355,6 +1665,17 @@ export class MacOSHostComputer extends HostComputer {
 		text: string,
 		options?: { readonly settleWrite?: boolean },
 	): Promise<boolean> {
+		// The element the app calls focused lies in its key window. A call bound to another window types by keys instead,
+		// which make its own window key first or are refused, so its text never lands in another agent's window.
+		const bound = currentInputScope()?.target;
+		if (
+			this.delivery === "background" &&
+			bound?.pid === targetPid &&
+			bound.windowId !== undefined &&
+			keyFocusElsewhere(targetPid, bound.windowId) !== undefined
+		) {
+			return false;
+		}
 		// Keys posted just before (Cmd+A) still wait in the app's event queue, while this write lands at
 		// once: without the fence the text lands at the old caret instead of replacing the selection.
 		await awaitKeyboardFence(
@@ -1372,8 +1693,6 @@ export class MacOSHostComputer extends HostComputer {
 		if (focused !== undefined && focused.width > 0 && focused.height > 0) {
 			this.input.showPointer({ x: focused.x + focused.width / 2, y: focused.y + focused.height / 2 }, false);
 		}
-		// Checked after the fence, right before the write: focus may have moved while it waited.
-		assertFocusInInputRegion(() => focusedElementFrame(targetPid));
 		if (!typeIntoFocusedAXElement(targetPid, text)) {
 			return false;
 		}
@@ -1440,6 +1759,13 @@ export class MacOSHostComputer extends HostComputer {
 			}
 		}
 
+		// A windowless observation has no window to check: menus are app-level, and anything else needs a window.
+		if (expected.windowless === true) {
+			return options?.appLevel === true
+				? { ok: true }
+				: { ok: false, reason: "window-missing", detail: WINDOWLESS_INPUT_DETAIL };
+		}
+
 		let targetWindow: Awaited<ReturnType<typeof queryVisibleTargetWindow>>;
 		try {
 			// Off-Space windows stay legal targets in both modes: attended input brings the app forward first, and another
@@ -1459,6 +1785,11 @@ export class MacOSHostComputer extends HostComputer {
 			return { ok: false, reason: "app-not-approved" };
 		}
 		if (targetWindow === undefined) {
+			// Still open, yet nothing can be sent to it: observing again would name the same window and be refused again,
+			// so the refusal says what is wrong with it instead of that the window changed.
+			if (await windowStillOpen(expected.pid, expected.windowId)) {
+				return { ok: false, reason: "window-missing", detail: UNSHOWN_WINDOW_DETAIL };
+			}
 			const otherWindows = await queryVisibleWindowsForPid(expected.pid, true);
 			return { ok: false, reason: otherWindows.length > 0 ? "window-changed" : "window-missing" };
 		}
@@ -1522,6 +1853,19 @@ async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOff
 	}
 	const resolution = resolveTargetWindow(windows, pid, onscreen);
 	return resolution.kind === "resolved" ? resolution.window : await selectSystemEventsTargetWindow(windows, pid);
+}
+
+const UNSHOWN_WINDOW_DETAIL =
+	"the observed window is still open but no display shows it and its minimized state cannot be read (minimized, a tab behind another tab of its window, or out of reach on another Space), so input cannot be sent to it; bring it into view or observe another window of the app";
+
+/** Whether the WindowServer still lists `windowId` for `pid`, on any Space; false when the listing cannot be read. */
+async function windowStillOpen(pid: number, windowId: number): Promise<boolean> {
+	try {
+		const windows = await openWindowsForTargeting(undefined, { includeOffscreen: true });
+		return windows.some((window) => window.id === windowId && window.owner?.processId === pid);
+	} catch {
+		return false;
+	}
 }
 
 async function queryVisibleWindowsForPid(pid: number, includeOffscreen = false) {

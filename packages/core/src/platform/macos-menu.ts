@@ -6,11 +6,14 @@ import {
 	createApplicationElement,
 	performAction,
 	releaseAXElement,
+	setAttributeValue,
+	windowIdOf,
 } from "./macos-ffi/accessibility.js";
 import {
 	type CFArrayRef,
 	cfArrayLength,
 	cfArrayValueAt,
+	cfBooleanTrue,
 	cfRelease,
 	cfRetain,
 	fromCFBoolean,
@@ -21,12 +24,16 @@ import {
 	isCFString,
 } from "./macos-ffi/corefoundation.js";
 import { koffi } from "./macos-ffi/koffi.js";
+import type { WindowEditReport } from "./window-edit.js";
 
 const MENU_SETTLE_MILLISECONDS = 80;
 const ACTION_PRIORITY = ["AXPress", "AXPick", "AXShowMenu", "AXOpen"] as const;
 /** How long, at most, an item may take to become enabled after its app is told it is active (~1.5 s). */
 const MENU_ENABLE_POLLS = 60;
 const MENU_ENABLE_POLL_MILLISECONDS = 25;
+/** How long, at most, an app may take to report a window main after AXMain is set on it (~0.5 s). */
+const MAIN_WINDOW_POLLS = 20;
+const MAIN_WINDOW_POLL_MILLISECONDS = 25;
 
 const applicationServices = koffi.load("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices");
 const AX_UI_ELEMENT_REF = koffi.pointer("AXUIElementRefForMenu", koffi.opaque());
@@ -43,6 +50,11 @@ export interface MenuAccessibility {
 	booleanAttribute(element: AXUIElementRef, attribute: string): boolean | null;
 	numberAttribute(element: AXUIElementRef, attribute: string): number | null;
 	actionNames(element: AXUIElementRef): string[];
+	/** The app's windows (AXWindows). */
+	windows(application: AXUIElementRef): AXUIElementRef[];
+	windowId(element: AXUIElementRef): number | undefined;
+	/** Set AXMain on a window; false when the app refused the write. */
+	makeMain(window: AXUIElementRef): boolean;
 	perform(element: AXUIElementRef, action: string): void;
 	release(element: AXUIElementRef): void;
 	delay(milliseconds: number): Promise<void>;
@@ -51,12 +63,20 @@ export interface MenuAccessibility {
 export interface InvokeMenuResult {
 	readonly resolvedPath: readonly string[];
 	readonly action: string;
+	/** An Edit command run on a bound window's own text field through accessibility, with what was read back. */
+	readonly edit?: WindowEditReport;
+}
+
+/** `index` picks one of several items sharing the last segment's title, counted from 0 in menu order. */
+export interface InvokeMenuOptions {
+	readonly index?: number;
 }
 
 export async function invokeMenu(
 	pid: number,
 	path: readonly string[],
 	accessibility: MenuAccessibility = nativeMenuAccessibility,
+	options: InvokeMenuOptions = {},
 ): Promise<InvokeMenuResult> {
 	const normalizedPath = normalizeMenuPath(path);
 	const application = accessibility.createApplication(pid);
@@ -65,7 +85,7 @@ export async function invokeMenu(
 	// menus hop by hop is what a menu-bar item or a submenu that must be shown first still needs.
 	if (normalizedPath.length > 1) {
 		try {
-			if (pressLeafDirectly(application, normalizedPath, accessibility)) {
+			if (pressLeafDirectly(application, normalizedPath, accessibility, options)) {
 				accessibility.release(application);
 				return { resolvedPath: normalizedPath, action: "AXPress" };
 			}
@@ -81,8 +101,17 @@ export async function invokeMenu(
 	let openedMenu = false;
 	try {
 		for (let depth = 0; depth < normalizedPath.length; depth += 1) {
-			const target = resolvePrefix(application, normalizedPath.slice(0, depth + 1), accessibility);
+			const leaf = depth + 1 === normalizedPath.length;
+			const target = resolvePrefix(
+				application,
+				normalizedPath.slice(0, depth + 1),
+				accessibility,
+				leaf ? options : undefined,
+			);
 			try {
+				if (leaf) {
+					assertLeafRunsCommand(target, normalizedPath, accessibility);
+				}
 				if (accessibility.booleanAttribute(target, "AXEnabled") === false) {
 					throw menuFailure(depth, normalizedPath, disabledReason(application, accessibility));
 				}
@@ -128,14 +157,20 @@ function pressLeafDirectly(
 	application: AXUIElementRef,
 	path: readonly string[],
 	accessibility: MenuAccessibility,
+	options: InvokeMenuOptions,
 ): boolean {
 	let item: AXUIElementRef;
 	try {
-		item = resolvePrefix(application, path, accessibility);
-	} catch {
+		item = resolvePrefix(application, path, accessibility, options);
+	} catch (error: unknown) {
+		// Duplicate titles are what the menu holds, not something opening it changes: no menu is opened for them.
+		if (isAmbiguity(error)) {
+			throw error;
+		}
 		return false;
 	}
 	try {
+		assertLeafRunsCommand(item, path, accessibility);
 		if (accessibility.booleanAttribute(item, "AXEnabled") === false) {
 			throw menuFailure(path.length - 1, path, disabledReason(application, accessibility));
 		}
@@ -146,6 +181,37 @@ function pressLeafDirectly(
 		return true;
 	} finally {
 		accessibility.release(item);
+	}
+}
+
+/**
+ * Refuse a path that ends on an item with a submenu (Safari's File > New Window with profiles): pressing it reports
+ * success while nothing runs, so the agent is told the submenu's items to choose from instead.
+ */
+function assertLeafRunsCommand(item: AXUIElementRef, path: readonly string[], accessibility: MenuAccessibility): void {
+	if (path.length < 2) {
+		return;
+	}
+	let titles: string[] | undefined;
+	for (const child of accessibility.copyChildren(item)) {
+		if (titles === undefined && accessibility.stringAttribute(child, "AXRole") === "AXMenu") {
+			titles = [];
+			for (const entry of accessibility.copyChildren(child)) {
+				const title = accessibility.stringAttribute(entry, "AXTitle");
+				if (title !== null && title.length > 0) {
+					titles.push(title);
+				}
+				accessibility.release(entry);
+			}
+		}
+		accessibility.release(child);
+	}
+	if (titles !== undefined) {
+		const items =
+			titles.length > 0
+				? `opens a submenu (${titles.join(", ")})`
+				: "opens a submenu whose items load only while it is shown";
+		throw menuFailure(path.length - 1, path, `${items}; add one of its items to the path`);
 	}
 }
 
@@ -334,13 +400,17 @@ function menuItemEnabled(
 	pid: number,
 	path: readonly string[],
 	accessibility: MenuAccessibility = nativeMenuAccessibility,
+	options?: InvokeMenuOptions,
 ): boolean | undefined {
 	const application = accessibility.createApplication(pid);
 	try {
 		let item: AXUIElementRef;
 		try {
-			item = resolvePrefix(application, path, accessibility);
-		} catch {
+			item = resolvePrefix(application, path, accessibility, options);
+		} catch (error: unknown) {
+			if (isAmbiguity(error)) {
+				throw error;
+			}
 			return undefined;
 		}
 		try {
@@ -363,10 +433,11 @@ function menuItemEnabled(
 async function waitForMenuItemEnabled(
 	pid: number,
 	path: readonly string[],
-	accessibility: MenuAccessibility = nativeMenuAccessibility,
+	accessibility: MenuAccessibility,
+	options: InvokeMenuOptions,
 ): Promise<boolean> {
 	for (let poll = 0; ; poll += 1) {
-		if (menuItemEnabled(pid, path, accessibility) === true) {
+		if (menuItemEnabled(pid, path, accessibility, options) === true) {
 			return true;
 		}
 		if (poll >= MENU_ENABLE_POLLS) {
@@ -423,17 +494,124 @@ export async function invokeWindowMenu(
 	path: readonly string[],
 	runWindowCommand: WindowMenuRunner,
 	accessibility: MenuAccessibility = nativeMenuAccessibility,
+	options: InvokeMenuOptions = {},
 ): Promise<InvokeMenuResult> {
 	const normalizedPath = normalizeMenuPath(path);
 	return await runWindowCommand(
 		() => menuItemEnabled(pid, normalizedPath.slice(0, 1), accessibility) !== undefined,
 		async (held) => {
 			if (held) {
-				await waitForMenuItemEnabled(pid, normalizedPath, accessibility);
+				await waitForMenuItemEnabled(pid, normalizedPath, accessibility, options);
 			}
-			return await invokeMenu(pid, normalizedPath, accessibility);
+			return await invokeMenu(pid, normalizedPath, accessibility, options);
 		},
 	);
+}
+
+/** File commands the app's document controller carries out itself, under either spelling of the ellipsis. */
+const DOCUMENT_CONTROLLER_COMMANDS: ReadonlySet<string> = new Set(["New", "New…", "New...", "Open…", "Open..."]);
+
+/**
+ * Whether a menu path runs the same whichever window of its app is key or main, so it needs no window made key first:
+ * the Apple menu and the app's own menu (the first two menu-bar items: About, Settings, Services, Hide, Quit), and
+ * File > New, Open… and Open Recent, which go to the document controller. Every other path is taken to act on the
+ * key window, including a File > New that only opens a submenu (Xcode's adds a file to the key workspace).
+ */
+export function menuCommandIsWindowIndependent(
+	pid: number,
+	path: readonly string[],
+	accessibility: MenuAccessibility = nativeMenuAccessibility,
+): boolean {
+	const [menu, item] = path;
+	if (menu === "File") {
+		return path.length === 2
+			? item !== undefined && DOCUMENT_CONTROLLER_COMMANDS.has(item)
+			: path.length === 3 && item === "Open Recent";
+	}
+	const application = accessibility.createApplication(pid);
+	try {
+		const menuBar = accessibility.elementAttribute(application, "AXMenuBar");
+		if (menuBar === null) {
+			return false;
+		}
+		const items = accessibility.copyChildren(menuBar);
+		try {
+			return items.slice(0, 2).some((own) => accessibility.stringAttribute(own, "AXTitle") === menu);
+		} finally {
+			for (const own of items) {
+				accessibility.release(own);
+			}
+			accessibility.release(menuBar);
+		}
+	} finally {
+		accessibility.release(application);
+	}
+}
+
+/**
+ * Make `windowId` its app's main window before a menu command or its key equivalent runs for it. AppKit sends a menu
+ * action to the key window and then to the main window, and document commands (Save, Close, Duplicate) act on the
+ * main window's document: with two documents of one app driven by different agents, one agent's File > Save landed on
+ * the other's document, which was main. Setting AXMain asks AppKit to make the window main; it is not activation (the
+ * front app does not change, and callers keep the focus-steal guard armed for an app that activates itself anyway)
+ * and not AXRaise. When `mayChange` is false (the app is the person's own front app, whose main window is theirs) the
+ * window is only checked. Resolves whether the main window was changed; rejects, with nothing sent, while another
+ * window stays main. An app that reports no main window has no other window for the command to land on.
+ */
+export async function ensureMainWindow(
+	pid: number,
+	windowId: number,
+	mayChange: boolean,
+	accessibility: MenuAccessibility = nativeMenuAccessibility,
+): Promise<boolean> {
+	const application = accessibility.createApplication(pid);
+	try {
+		const main = mainWindowId(application, accessibility);
+		if (main === undefined || main === windowId) {
+			return false;
+		}
+		if (mayChange && setWindowMain(application, windowId, accessibility)) {
+			for (let poll = 0; poll < MAIN_WINDOW_POLLS; poll += 1) {
+				if (mainWindowId(application, accessibility) === windowId) {
+					return true;
+				}
+				await accessibility.delay(MAIN_WINDOW_POLL_MILLISECONDS);
+			}
+		}
+		const current = mainWindowId(application, accessibility) ?? main;
+		throw new Error(
+			`Menu command refused: window ${windowId} is not the app's main window (window ${current} is), and macOS runs menu commands and their shortcuts on the main window, so it would act on that window instead. Nothing was sent. ${
+				mayChange
+					? "The app did not make the bound window main."
+					: "The app is the person's front app, so its main window is left as they have it."
+			} Use the window's own controls, or call ask_user.`,
+		);
+	} finally {
+		accessibility.release(application);
+	}
+}
+
+function mainWindowId(application: AXUIElementRef, accessibility: MenuAccessibility): number | undefined {
+	const window = accessibility.elementAttribute(application, "AXMainWindow");
+	if (window === null) {
+		return undefined;
+	}
+	try {
+		return accessibility.windowId(window);
+	} finally {
+		accessibility.release(window);
+	}
+}
+
+function setWindowMain(application: AXUIElementRef, windowId: number, accessibility: MenuAccessibility): boolean {
+	let set = false;
+	for (const window of accessibility.windows(application)) {
+		if (!set && accessibility.windowId(window) === windowId) {
+			set = accessibility.makeMain(window);
+		}
+		accessibility.release(window);
+	}
+	return set;
 }
 
 export type BackgroundKeyPlan =
@@ -509,10 +687,15 @@ export function chooseMenuAction(actions: readonly string[]): string | undefined
 	return ACTION_PRIORITY.find((action) => actions.includes(action));
 }
 
+/**
+ * The item `prefix` names. `leaf` is given when the prefix ends at the path's own last item: its `index` then picks one
+ * of several items sharing that title, and an ambiguity names how to pick.
+ */
 function resolvePrefix(
 	application: AXUIElementRef,
 	prefix: readonly string[],
 	accessibility: MenuAccessibility,
+	leaf?: InvokeMenuOptions,
 ): AXUIElementRef {
 	const menuBar = accessibility.elementAttribute(application, "AXMenuBar");
 	if (menuBar === null) {
@@ -522,24 +705,34 @@ function resolvePrefix(
 	try {
 		for (let depth = 0; depth < prefix.length; depth += 1) {
 			const children = semanticChildren(current, accessibility);
-			const segment = prefix[depth];
-			const matches: AXUIElementRef[] = [];
-			for (const child of children) {
-				if (accessibility.stringAttribute(child, "AXTitle") === segment) {
-					matches.push(child);
-				} else {
+			const segment = prefix[depth] ?? "";
+			const alternate = segment.length > OPTION_ALTERNATE_MARK.length && segment.startsWith(OPTION_ALTERNATE_MARK);
+			const title = alternate ? segment.slice(OPTION_ALTERNATE_MARK.length) : segment;
+			const matches = children.filter((child) => accessibility.stringAttribute(child, "AXTitle") === title);
+			const atLeaf = leaf !== undefined && depth + 1 === prefix.length;
+			const index = atLeaf ? leaf.index : undefined;
+			const base = index === undefined ? (matches.length === 1 ? matches[0] : undefined) : matches[index];
+			const next = alternate && base !== undefined ? optionAlternateOf(children, base, accessibility) : base;
+			if (next === undefined) {
+				let reason = "has no Option alternate (no item right after it with its shortcut plus Option)";
+				if (base === undefined) {
+					reason =
+						matches.length > 0
+							? ambiguityReason(matches, index, atLeaf, accessibility)
+							: depth + 1 === prefix.length && !alternate
+								? `was not found (for an item shown only while Option is held, prefix its base item with "${OPTION_ALTERNATE_MARK}", e.g. "${OPTION_ALTERNATE_MARK}Paste Item")`
+								: "was not found";
+				}
+				for (const child of children) {
 					accessibility.release(child);
 				}
+				const kind = base !== undefined ? "other" : matches.length === 0 ? "not-found" : "ambiguous";
+				throw menuFailure(depth, prefix, reason, kind);
 			}
-			if (matches.length !== 1) {
-				for (const match of matches) {
-					accessibility.release(match);
+			for (const child of children) {
+				if (child !== next) {
+					accessibility.release(child);
 				}
-				throw menuFailure(depth, prefix, matches.length === 0 ? "was not found" : "is ambiguous");
-			}
-			const next = matches[0];
-			if (next === undefined) {
-				throw new Error("invoke_menu: internal menu match disappeared");
 			}
 			accessibility.release(current);
 			current = next;
@@ -549,6 +742,33 @@ function resolvePrefix(
 		accessibility.release(current);
 		throw error;
 	}
+}
+
+/**
+ * Marks a path segment as the Option alternate of the item it names ("⌥Paste Item" is Finder's Move Item Here): AppKit
+ * shows an alternate only while Option is held and retitles it as it is shown ("Move 3 Items Here"), so it is reached
+ * through the item it stands in for.
+ */
+const OPTION_ALTERNATE_MARK = "⌥";
+
+/** AppKit pairs an alternate with the item right before it: the same key equivalent, with Option added. */
+function optionAlternateOf(
+	siblings: readonly AXUIElementRef[],
+	base: AXUIElementRef,
+	accessibility: MenuAccessibility,
+): AXUIElementRef | undefined {
+	const following = siblings[siblings.indexOf(base) + 1];
+	if (following === undefined) {
+		return undefined;
+	}
+	const key = (item: AXUIElementRef) => accessibility.stringAttribute(item, "AXMenuItemCmdChar")?.toLowerCase() ?? "";
+	const modifiers = (item: AXUIElementRef) => accessibility.numberAttribute(item, "AXMenuItemCmdModifiers") ?? 0;
+	const baseModifiers = modifiers(base);
+	return key(following) === key(base) &&
+		(baseModifiers & MENU_MODIFIER_OPTION) === 0 &&
+		modifiers(following) === (baseModifiers | MENU_MODIFIER_OPTION)
+		? following
+		: undefined;
 }
 
 function semanticChildren(parent: AXUIElementRef, accessibility: MenuAccessibility): AXUIElementRef[] {
@@ -564,8 +784,64 @@ function semanticChildren(parent: AXUIElementRef, accessibility: MenuAccessibili
 	return result;
 }
 
-function menuFailure(depth: number, path: readonly string[], reason: string): Error {
-	return new Error(`invoke_menu: path segment ${depth} ("${path[depth] ?? ""}") ${reason}; failed at hop ${depth}`);
+class MenuPathError extends Error {
+	constructor(
+		message: string,
+		readonly kind: "not-found" | "ambiguous" | "other",
+	) {
+		super(message);
+	}
+}
+
+function isAmbiguity(error: unknown): boolean {
+	return error instanceof MenuPathError && error.kind === "ambiguous";
+}
+
+function menuFailure(
+	depth: number,
+	path: readonly string[],
+	reason: string,
+	kind: MenuPathError["kind"] = "other",
+): Error {
+	return new MenuPathError(
+		`invoke_menu: path segment ${depth} ("${path[depth] ?? ""}") ${reason}; failed at hop ${depth}`,
+		kind,
+	);
+}
+
+/** Why several same-titled items stopped the path, listing each with the index that picks it. */
+function ambiguityReason(
+	matches: readonly AXUIElementRef[],
+	index: number | undefined,
+	atLeaf: boolean,
+	accessibility: MenuAccessibility,
+): string {
+	const candidates = matches.map((match, position) => `[${position}] ${describeMenuItem(match, accessibility)}`);
+	const shared = `${matches.length} items share this title (${candidates.join(", ")})`;
+	if (index !== undefined) {
+		return `has no occurrence at index ${index}: ${shared}`;
+	}
+	return atLeaf ? `is ambiguous: ${shared}; pass index to choose one` : `is ambiguous: ${shared}`;
+}
+
+/** An item's shortcut and state, which is what tells same-titled items apart. */
+function describeMenuItem(item: AXUIElementRef, accessibility: MenuAccessibility): string {
+	const parts: string[] = [];
+	const character = accessibility.stringAttribute(item, "AXMenuItemCmdChar");
+	if (character !== null && character.length > 0) {
+		const modifiers = accessibility.numberAttribute(item, "AXMenuItemCmdModifiers") ?? 0;
+		const names = [
+			...((modifiers & MENU_MODIFIER_CONTROL) === 0 ? [] : ["ctrl"]),
+			...((modifiers & MENU_MODIFIER_OPTION) === 0 ? [] : ["option"]),
+			...((modifiers & MENU_MODIFIER_SHIFT) === 0 ? [] : ["shift"]),
+			...((modifiers & MENU_MODIFIER_NO_COMMAND) === 0 ? ["cmd"] : []),
+		];
+		parts.push([...names, character].join("+"));
+	}
+	if (accessibility.booleanAttribute(item, "AXEnabled") === false) {
+		parts.push("disabled");
+	}
+	return parts.length === 0 ? "no shortcut" : parts.join(" ");
 }
 
 function copyElementAttribute(element: AXUIElementRef, attribute: string): AXUIElementRef | null {
@@ -631,6 +907,34 @@ function nativeNumberAttribute(element: AXUIElementRef, attribute: string): numb
 	}
 }
 
+function nativeWindows(application: AXUIElementRef): AXUIElementRef[] {
+	const value = copyElementAttribute(application, "AXWindows");
+	if (value === null) {
+		return [];
+	}
+	try {
+		const windows: AXUIElementRef[] = [];
+		for (let index = 0; index < cfArrayLength(value); index += 1) {
+			const window = cfArrayValueAt(value, index);
+			if (window !== null) {
+				windows.push(cfRetain(window));
+			}
+		}
+		return windows;
+	} finally {
+		cfRelease(value);
+	}
+}
+
+function nativeMakeMain(window: AXUIElementRef): boolean {
+	try {
+		setAttributeValue(window, "AXMain", cfBooleanTrue());
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 function nativeActionNames(element: AXUIElementRef): string[] {
 	const out: Array<CFArrayRef | null> = [null];
 	if (AXUIElementCopyActionNames(element, out) !== 0) {
@@ -664,6 +968,9 @@ const nativeMenuAccessibility: MenuAccessibility = {
 	booleanAttribute: nativeBooleanAttribute,
 	numberAttribute: nativeNumberAttribute,
 	actionNames: nativeActionNames,
+	windows: nativeWindows,
+	windowId: (element) => windowIdOf(element),
+	makeMain: nativeMakeMain,
 	perform: (element, action) => performAction(element, action),
 	release: (element) => releaseAXElement(element),
 	delay: async (milliseconds) => await sleep(milliseconds),

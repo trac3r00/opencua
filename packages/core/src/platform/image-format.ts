@@ -3,7 +3,7 @@ const PNG_IHDR_WIDTH_OFFSET = 16;
 const PNG_IHDR_HEIGHT_OFFSET = 20;
 const PNG_MINIMUM_IHDR_LENGTH = 24;
 
-export function parsePngDimensions(data: Buffer): { width: number; height: number } {
+function parsePngDimensions(data: Buffer): { width: number; height: number } {
 	if (data.byteLength < PNG_MINIMUM_IHDR_LENGTH || data.subarray(0, 8).toString("hex") !== PNG_SIGNATURE) {
 		throw new Error("Failed to parse PNG dimensions");
 	}

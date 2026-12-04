@@ -59,7 +59,3 @@ export function pcmWav(samples: Float32Array, rate: number): Buffer {
 	header.writeUInt32LE(data.length, 40);
 	return Buffer.concat([header, data]);
 }
-
-export function speakScript(audio: Buffer): string {
-	return `window.__opencuaSpeak(${JSON.stringify(audio.toString("base64"))})`;
-}

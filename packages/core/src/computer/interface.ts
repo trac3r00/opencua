@@ -93,6 +93,11 @@ export interface ComputerInterface {
 	/** Whether this current observed element belongs to a live web accessibility subtree. */
 	isWebElement?(targetPid: number, elementIndex: number): Promise<boolean>;
 	/**
+	 * Whether this current observed element is a row of an Open or Save panel's file list, or sits in one: only
+	 * accessibility sets that list's selection (`select`, `select_add`), a pointer click sent to the app does not.
+	 */
+	filePanelRow?(targetPid: number, elementIndex: number): Promise<boolean>;
+	/**
 	 * What the app's own hit test finds at a screen point (global logical points), relative to an observed element:
 	 * the element or part of it, something of the app covering it (a sheet, popover or overlay), or unknown.
 	 */
@@ -122,6 +127,8 @@ export interface ComputerInterface {
 	recognizeWindowText?(targetPid: number, options?: { readonly region?: Rect }): Promise<WindowTextRead>;
 	/** Show the drawn agent cursor at a point (it glides there); never moves the real pointer. */
 	showPointerAt?(position: Point, press: boolean): void;
+	/** The task ended: release what it held on the apps it drove (activation, window marks, the idle-sleep hold). */
+	endTask?(): void;
 	typeIntoFocused(targetPid: number, text: string, options?: { readonly settleWrite?: boolean }): Promise<boolean>;
 	close(): Promise<void>;
 }

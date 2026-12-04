@@ -36,6 +36,18 @@ describe("setWindowFrame #given a window that ignores accessibility writes #when
 	});
 });
 
+describe("setWindowFrame #given a requested y under the menu bar #when macOS clamps the window and it settles there #then the clamped frame is the result", () => {
+	it("reports the frame the system allowed after it holds still, instead of retrying until the deadline", async () => {
+		const clamped = { x: 10, y: 25, width: 800, height: 600 };
+		const fake = fakeDependencies([{ x: 0, y: 300, width: 400, height: 300 }, clamped]);
+
+		const result = await setWindowFrame(42, 71, { ...requested, y: 0 }, fake.dependencies);
+
+		expect(result).toMatchObject({ applied: clamped, verified: true, clamped: true });
+		expect(result.attempts).toBeLessThanOrEqual(3);
+	});
+});
+
 describe("setWindowFrame #given an observed window that is not on screen #when the native lookup runs #then WindowServer still knows it", () => {
 	afterEach(() => {
 		setOpenWindowsSourceForTesting(undefined);

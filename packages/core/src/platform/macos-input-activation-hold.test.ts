@@ -5,7 +5,11 @@ const WINDOW = { id: 99, bounds: { x: 10, y: 20, width: 300, height: 200 } };
 const MAIN_DISPLAY = { x: 0, y: 0, width: 1920, height: 1080 };
 const EVENT_LATENCY_MILLISECONDS = 300;
 
-const log = vi.hoisted(() => ({ events: [] as string[], latency: 0, failOn: undefined as string | undefined }));
+const log = vi.hoisted(() => ({
+	events: [] as string[],
+	latency: 0,
+	failOn: undefined as string | undefined,
+}));
 
 /** Every posted event is logged and advances fake time by the current latency, as a slow app would. */
 function posted(event: string): void {
@@ -65,13 +69,17 @@ const savedEnvironment = {
 	rhythm: process.env["OPENCUA_TYPE_RHYTHM"],
 };
 
-function backgroundController() {
+function backgroundController(
+	locked = false,
+	sleep = { acquire: vi.fn(), release: vi.fn() },
+	delivery: "background" | "attended" = "background",
+) {
 	return new input.MacOSInputController(
 		1234,
 		{ set: vi.fn(), highlight: vi.fn(), setMode: vi.fn(), hide: vi.fn(), close: vi.fn() },
-		() => false,
-		{ acquire: vi.fn(), release: vi.fn() },
-		"background",
+		() => locked,
+		sleep,
+		delivery,
 		true,
 	);
 }
@@ -126,6 +134,95 @@ afterEach(() => {
 			process.env[name] = value;
 		}
 	}
+});
+
+describe("#given a task driving a background app #when the agent thinks between calls #then nothing detaches until the task ends", () => {
+	it("#when calls keep coming with gaps longer than seconds #then the app is told it is active once and never released between them", async () => {
+		const controller = backgroundController();
+		try {
+			await controller.click({ x: 50, y: 70 });
+			for (let step = 0; step < 5; step += 1) {
+				vi.advanceTimersByTime(15_000);
+				controller.touchTask();
+			}
+			await controller.click({ x: 60, y: 80 });
+
+			expect(log.events.filter((event) => event.startsWith("active:"))).toEqual([
+				`active:true:${String(WINDOW.id)}`,
+			]);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when an observation touches the task late in the hold #then the hold runs a full period from that observation", async () => {
+		const controller = backgroundController();
+		try {
+			await controller.click({ x: 50, y: 70 });
+			vi.advanceTimersByTime(input.BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 10);
+			controller.touchTask();
+			vi.advanceTimersByTime(input.BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 1);
+			expect(log.events).not.toContain(RELEASED);
+			vi.advanceTimersByTime(1);
+			expect(log.events.filter((event) => event === RELEASED)).toEqual([RELEASED]);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when the task ends #then the app is released at once, its window mark is hidden and idle sleep is allowed again", async () => {
+		const sleep = { acquire: vi.fn(), release: vi.fn() };
+		const controller = backgroundController(false, sleep);
+		try {
+			await controller.click({ x: 50, y: 70 });
+			expect(sleep.acquire).toHaveBeenCalled();
+			expect(sleep.release).not.toHaveBeenCalled();
+
+			controller.endTask();
+
+			expect(log.events.filter((event) => event === RELEASED)).toEqual([RELEASED]);
+			expect(sleep.release).toHaveBeenCalledTimes(1);
+			vi.advanceTimersByTime(input.BACKGROUND_ACTIVATION_IDLE_MILLISECONDS * 2);
+			expect(log.events.filter((event) => event === RELEASED)).toEqual([RELEASED]);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when no call comes for a whole hold #then the task ends by itself and idle sleep is allowed again", async () => {
+		const sleep = { acquire: vi.fn(), release: vi.fn() };
+		const controller = backgroundController(false, sleep);
+		try {
+			await controller.click({ x: 50, y: 70 });
+			vi.advanceTimersByTime(input.BACKGROUND_ACTIVATION_IDLE_MILLISECONDS);
+			expect(sleep.release).toHaveBeenCalledTimes(1);
+			expect(log.events.at(-1)).toBe(RELEASED);
+		} finally {
+			controller.close();
+		}
+	});
+});
+
+describe("#given the session locked", () => {
+	it("#when background input would go to the target app #then it is refused: macOS drops it behind the lock screen", async () => {
+		const controller = backgroundController(true);
+		try {
+			await expect(controller.click({ x: 50, y: 70 })).rejects.toThrow("locked");
+			expect(log.events.filter((event) => event.startsWith("mouse:"))).toEqual([]);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when attended input would go through the HID tap #then it is refused: the lock screen would receive it", async () => {
+		const controller = backgroundController(true, { acquire: vi.fn(), release: vi.fn() }, "attended");
+		try {
+			await expect(controller.click({ x: 50, y: 70 })).rejects.toThrow("locked");
+			expect(log.events.filter((event) => event.startsWith("mouse:"))).toEqual([]);
+		} finally {
+			controller.close();
+		}
+	});
 });
 
 describe("#given a background app the controller tells it is active", () => {

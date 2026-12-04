@@ -18,6 +18,7 @@ const CGEventSourceSecondsSinceLastEventType = coreGraphics.func("CGEventSourceS
 export const K_CG_EVENT_LEFT_MOUSE_DOWN = 1;
 export const K_CG_EVENT_RIGHT_MOUSE_DOWN = 3;
 export const K_CG_EVENT_OTHER_MOUSE_DOWN = 25;
+export const K_CG_EVENT_KEY_DOWN = 10;
 
 /** Modifier flags of the physical keyboard (HID system state), as a CGEventFlags bitmask. */
 export function readHidModifierFlags(): number {

@@ -21,10 +21,6 @@
 			"types": "./dist/platform/stop-switch.d.ts",
 			"import": "./dist/platform/stop-switch.js"
 		},
-		"./isolated": {
-			"types": "./dist/platform/isolated.d.ts",
-			"import": "./dist/platform/isolated.js"
-		},
 		"./light": {
 			"types": "./dist/light.d.ts",
 			"import": "./dist/light.js"
@@ -46,12 +42,12 @@
 		"native/libsckit.dylib",
 		"native/cursor-overlay.m",
 		"native/cursor-overlay",
-		"native/history-recorder.m",
-		"native/history-recorder",
 		"native/opencua-surface.m",
 		"native/opencua-surface",
-		"native/guest-axdump.m",
-		"native/guest-axdump",
+		"native/buddy-hud.m",
+		"native/buddy-hud",
+		"native/permission-drag.m",
+		"native/permission-drag",
 		"native/surface-pages"
 	],
 	"dependencies": {

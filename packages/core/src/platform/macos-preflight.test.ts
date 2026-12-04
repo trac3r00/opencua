@@ -314,17 +314,46 @@ describe("MacOSHostComputer input observations", () => {
 		expect(screenshotMock.captureDisplayImage).toHaveBeenCalledOnce();
 	});
 
-	it("requires a visible window before guarded capture and invalidates the prior observation", async () => {
+	it("#given an app with no window #when a guarded read requires one #then it answers the app's menu bar as a windowless observation", async () => {
 		const computer = approvedComputer();
-		await observe(computer);
+		const prior = await observe(computer);
 		windowMock.openWindows.mockResolvedValue([]);
 		const screenshotReads = childProcessMock.execFile.mock.calls.filter(([file]) => file === "sh").length;
-		const axReads = accessibilityMock.extractAccessibilityTree.mock.calls.length;
+		const windowCaptures = screenshotMock.captureWindowImage.mock.calls.length;
 
-		// getAppState waits a bounded real time for the window to appear; fake the clock so that wait is not real.
+		// getAppState waits a bounded real time for a window to appear; fake the clock so that wait is not real.
+		vi.useFakeTimers();
+		let pending: ReturnType<typeof computer.getAppState> | undefined;
+		try {
+			pending = computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+			await vi.advanceTimersByTimeAsync(WINDOW_APPEAR_WAIT_MILLISECONDS);
+		} finally {
+			vi.useRealTimers();
+		}
+		const state = await pending;
+
+		expect(state?.windowless).toBe(true);
+		expect(state?.windowId).toBeUndefined();
+		expect(state?.windowBounds).toBeUndefined();
+		expect(state?.elements.map((element) => element.id)).toEqual([5, 9]);
+		const walk = accessibilityMock.extractAccessibilityTree.mock.calls.at(-1)?.[1];
+		expect(walk).toMatchObject({ includeMenuBar: true });
+		expect(walk?.windowId).toBeUndefined();
+		expect(childProcessMock.execFile.mock.calls.filter(([file]) => file === "sh")).toHaveLength(screenshotReads);
+		expect(screenshotMock.captureDisplayImage).not.toHaveBeenCalled();
+		expect(screenshotMock.captureWindowImage).toHaveBeenCalledTimes(windowCaptures);
+		const observation = computer.getInputObservation(TARGET_PID);
+		expect(observation).toMatchObject({ windowless: true, windowId: 0, observedElementIds: new Set([5, 9]) });
+		expect(observation?.generation).toBeGreaterThan(prior.generation);
+	});
+
+	it("#given a read that names a window id #when that window is gone #then it still fails instead of going windowless", async () => {
+		const computer = approvedComputer();
+		windowMock.openWindows.mockResolvedValue([]);
+
 		vi.useFakeTimers();
 		try {
-			const pending = computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+			const pending = computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true, windowId: 99 });
 			const refusal = whenSettled(pending, (settled) => expect(settled).rejects.toThrow(/visible target window/i));
 			await vi.advanceTimersByTimeAsync(WINDOW_APPEAR_WAIT_MILLISECONDS);
 			await refusal;
@@ -332,9 +361,6 @@ describe("MacOSHostComputer input observations", () => {
 			vi.useRealTimers();
 		}
 
-		expect(childProcessMock.execFile.mock.calls.filter(([file]) => file === "sh")).toHaveLength(screenshotReads);
-		expect(screenshotMock.captureDisplayImage).not.toHaveBeenCalled();
-		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledTimes(axReads);
 		expect(computer.getInputObservation(TARGET_PID)).toBeUndefined();
 	});
 
@@ -382,6 +408,30 @@ describe("MacOSHostComputer input observations", () => {
 });
 
 describe("MacOSHostComputer preflightInput", () => {
+	it("#given a windowless observation #when menu input or window input is preflighted #then only the app-level menu input passes", async () => {
+		const computer = approvedComputer();
+		windowMock.openWindows.mockResolvedValue([]);
+		vi.useFakeTimers();
+		let pending: Promise<InputObservation> | undefined;
+		try {
+			pending = observe(computer);
+			await vi.advanceTimersByTimeAsync(WINDOW_APPEAR_WAIT_MILLISECONDS);
+		} finally {
+			vi.useRealTimers();
+		}
+		const expected = await pending;
+		if (expected === undefined) {
+			throw new Error("expected a windowless observation");
+		}
+
+		expect(await computer.preflightInput(expected, { appLevel: true })).toEqual({ ok: true });
+		expect(await computer.preflightInput(expected)).toMatchObject({
+			ok: false,
+			reason: "window-missing",
+			detail: expect.stringContaining("menu"),
+		});
+	});
+
 	it("#given no app restriction #when observing a named app #then preflight authorizes its observed context", async () => {
 		const computer = new MacOSHostComputer({
 			appApproval: new AppApprovalStore(),
@@ -565,6 +615,32 @@ describe("MacOSHostComputer preflightInput", () => {
 			ok: false,
 			reason: "window-changed",
 		});
+	});
+
+	it("#given the observed window still open but drawn on no display, its minimized state unreadable #when another window of the app is shown #then the refusal says the window is out of reach, not that it changed", async () => {
+		const { setWindowPlacementSourcesForTesting } = await import("./window-minimized.js");
+		const computer = approvedComputer({ delivery: "background" });
+		const expected = await observe(computer);
+		windowMock.openWindows.mockResolvedValue([
+			{ id: 99, owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+			{ id: 100, owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+		]);
+		windowListMock.listWindows.mockImplementation(() => [
+			{ id: 99, ownerPid: TARGET_PID, layer: 0, bounds: WINDOW_BOUNDS },
+			{ id: 100, ownerPid: TARGET_PID, layer: 0, bounds: WINDOW_BOUNDS },
+		]);
+		setOnscreenWindowIdsSourceForTesting(() => [100]);
+		setWindowPlacementSourcesForTesting({ minimized: () => undefined, placement: () => ({ onShownSpace: true }) });
+
+		try {
+			expect(await computer.preflightInput(expected, { requireSameBounds: false })).toEqual({
+				ok: false,
+				reason: "window-missing",
+				detail: expect.any(String),
+			});
+		} finally {
+			setWindowPlacementSourcesForTesting();
+		}
 	});
 
 	it.each([

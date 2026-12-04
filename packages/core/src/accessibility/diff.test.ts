@@ -103,3 +103,15 @@ describe("#given identical snapshots #when diffed #then nothing changed", () => 
 		expect(diffAxTrees(tree, tree)).toEqual({ added: 0, removed: 0, changed: 0 });
 	});
 });
+
+describe("#given a file list row that an action selected, with nothing else about it different", () => {
+	const frame = { x: 155, y: 158, width: 708, height: 20 };
+	const unselected = el({ id: 106, role: "AXRow", frame });
+	const selected = el({ id: 106, role: "AXRow", frame, selected: true });
+
+	it("#when the reads are diffed #then the row counts as changed in every diff", () => {
+		expect(diffAxTrees([unselected], [selected])).toEqual({ added: 0, removed: 0, changed: 1 });
+		expect(diffAxTreesByKey([unselected], [selected])).toEqual({ added: 0, removed: 0, changed: 1 });
+		expect(diffAxTreeChanges([unselected], [selected]).changed).toEqual([{ before: unselected, after: selected }]);
+	});
+});

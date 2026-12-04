@@ -41,3 +41,20 @@ export function windowOnHiddenSpace(windowId: number): boolean | undefined {
 	const placement = placementSource(windowId);
 	return placement === undefined ? undefined : !placement.onShownSpace;
 }
+
+export interface OffscreenWindowState {
+	/** Accessibility reaches the window itself (it answered AXMinimized), so its own tree can be walked. */
+	readonly accessible: boolean;
+	readonly minimized: boolean;
+	readonly onHiddenSpace: boolean;
+}
+
+/** What can be known of a window no display shows, from one accessibility lookup and the WindowServer's Spaces. */
+export function offscreenWindowState(pid: number, windowId: number): OffscreenWindowState {
+	const minimized = minimizedSource(pid, windowId);
+	return {
+		accessible: minimized !== undefined,
+		minimized: minimized === true,
+		onHiddenSpace: minimized !== true && windowOnHiddenSpace(windowId) === true,
+	};
+}

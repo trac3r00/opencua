@@ -81,10 +81,6 @@ describe("#given SkyLight focus primitives #when a host window is targeted #then
 
 	it.each([
 		[
-			"postMouseEventRecordToWindow",
-			(skyLight: typeof import("./skylight.js")) => skyLight.postMouseEventRecordToWindow(window, 1, { x: 1, y: 1 }),
-		],
-		[
 			"activateWindowWithoutRaise",
 			(skyLight: typeof import("./skylight.js")) => skyLight.activateWindowWithoutRaise(window),
 		],

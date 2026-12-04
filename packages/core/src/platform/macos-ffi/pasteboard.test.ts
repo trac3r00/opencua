@@ -65,19 +65,17 @@ function fakePasteboard(initialTypes: readonly string[]): {
 				effects.push("clear");
 				types = [];
 			},
-			setString: (type, value) => {
-				effects.push(`text:${type}:${value}`);
-				types = [type];
-				return true;
-			},
-			writeImage: (path) => {
-				effects.push(`image:${path}`);
-				types = ["public.tiff"];
-				return true;
-			},
-			writeFileUrls: (paths) => {
-				effects.push(`files:${paths.join(",")}`);
-				types = ["public.file-url"];
+			prepare: (input) => () => {
+				if (input.type === "text") {
+					effects.push(`text:public.utf8-plain-text:${input.text}`);
+					types = ["public.utf8-plain-text"];
+				} else if (input.type === "image") {
+					effects.push(`image:${input.path}`);
+					types = ["public.tiff"];
+				} else {
+					effects.push(`files:${input.paths.join(",")}`);
+					types = ["public.file-url"];
+				}
 				return true;
 			},
 		},

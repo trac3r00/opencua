@@ -104,8 +104,7 @@ const { setAttendedHostDelivery } = await import("../computer/host-interaction-p
 const { runInInputScope } = await import("../computer/input-scope.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
-const { setFocusedFrameSourceForTesting, setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } =
-	await import("./macos-input.js");
+const { setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 const { MacOSHostComputer } = await import("./macos.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
@@ -129,7 +128,6 @@ beforeEach(() => {
 	});
 	setOnscreenWindowIdsSourceForTesting(() => (desktop.activated ? [99] : []));
 	setKeyboardWindowFocuserForTesting(async () => undefined);
-	setFocusedFrameSourceForTesting(() => undefined);
 });
 
 afterEach(() => {

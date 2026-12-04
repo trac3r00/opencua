@@ -1,18 +1,10 @@
 import { describe, expect, it } from "bun:test";
+import { mulberry32 } from "@opencua/test-support";
 import { type MotionSample, RETARGET_LOOK_AHEAD_SECONDS, closedLoopCorrection, retargetSamples } from "./retarget.js";
 
 const SEED = Number(process.env["RETARGET_SEED"] ?? 20261107);
 
-function random(seed: number): () => number {
-	let state = seed >>> 0;
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0;
-		let value = state;
-		value = Math.imul(value ^ (value >>> 15), value | 1);
-		value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-		return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-	};
-}
+const random = (seed: number): (() => number) => mulberry32(seed).next;
 
 function curve(next: () => number, count: number): MotionSample[] {
 	const [x0, y0, x1, y1] = [next() * 800, next() * 600, next() * 800, next() * 600];

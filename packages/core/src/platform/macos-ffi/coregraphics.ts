@@ -1,4 +1,9 @@
-import { currentCursorIdentity, currentCursorOwner, inContextClick } from "../../computer/cursor-scope.js";
+import {
+	currentCursorIdentity,
+	currentCursorOwner,
+	currentCursorPurpose,
+	inContextClick,
+} from "../../computer/cursor-scope.js";
 import {
 	isOwnedSurfacePid,
 	nameSurfaceCursor,
@@ -275,7 +280,7 @@ function sendToOwnedSurface(options: MouseEventOptions): boolean {
 	if (targetPid === undefined || targetWindow === undefined || options.button !== "left") return false;
 	if ((options.flags ?? 0) !== 0) return false;
 	if (!isOwnedSurfacePid(targetPid)) return false;
-	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner());
+	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner(), currentCursorPurpose());
 	const sent = sendSurfacePointer(targetPid, {
 		tag,
 		context: inContextClick(),
@@ -293,7 +298,7 @@ const K_CG_EVENT_SOURCE_USER_DATA = 42;
 function stampSurfaceCursor(event: CGEventRef, targetPid: number): void {
 	if (!isOwnedSurfacePid(targetPid)) return;
 	// Every agent event carries a nonzero tag, so the surface can tell it from the person's own clicks.
-	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner());
+	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner(), currentCursorPurpose());
 	setIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, surfaceCursorUserData(tag, inContextClick()));
 	nameSurfaceCursor(tag, name);
 }

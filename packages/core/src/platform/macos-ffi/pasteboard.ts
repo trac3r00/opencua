@@ -66,9 +66,11 @@ export interface PasteboardAccess {
 	stringForType(type: string): string | null;
 	dataForType(type: string): Buffer | null;
 	clear(): void;
-	setString(type: string, value: string): boolean;
-	writeImage(path: string): boolean;
-	writeFileUrls(paths: readonly string[]): boolean;
+	/**
+	 * Build what a write will put on the pasteboard without touching it; undefined when it cannot be built (the file
+	 * is not an image). The returned function writes it and answers whether the pasteboard took it.
+	 */
+	prepare(input: ClipboardWriteInput): (() => boolean) | undefined;
 }
 
 export function readClipboard(access: PasteboardAccess = nativePasteboard): ClipboardReadResult {
@@ -103,20 +105,13 @@ export function writeClipboard(
 	access: PasteboardAccess = nativePasteboard,
 ): ClipboardWriteResult {
 	const prepared = prepareClipboardInput(input);
-	access.clear();
-	let succeeded: boolean;
-	switch (prepared.type) {
-		case "text":
-			succeeded = access.setString(TEXT_TYPE, prepared.text);
-			break;
-		case "image":
-			succeeded = access.writeImage(prepared.path);
-			break;
-		case "file-url":
-			succeeded = access.writeFileUrls(prepared.paths);
-			break;
+	// Built before the pasteboard is cleared: content that cannot be written leaves what the person copied in place.
+	const write = access.prepare(prepared);
+	if (write === undefined) {
+		throw new Error(`clipboard_write: the ${prepared.type} content could not be read; the clipboard is unchanged`);
 	}
-	if (!succeeded) {
+	access.clear();
+	if (!write()) {
 		throw new Error(`clipboard_write: NSPasteboard refused ${prepared.type} content`);
 	}
 	return { overwritten: true, writtenType: prepared.type, types: access.types() };
@@ -159,6 +154,11 @@ function generalPasteboard(): object {
 		throw new Error("NSPasteboard.generalPasteboard returned null");
 	}
 	return pasteboard;
+}
+
+/** NSPasteboard.generalPasteboard.changeCount: every write, by any process, raises it. Read-only. */
+export function pasteboardChangeCount(): number {
+	return msgInteger(generalPasteboard(), requireSelector("changeCount"));
 }
 
 function nativeTypes(): string[] {
@@ -225,28 +225,45 @@ function nativeSetString(type: string, value: string): boolean {
 	}
 }
 
-function nativeWriteImage(path: string): boolean {
-	const imageClass = requireClass("NSImage");
-	const allocated = msgPointer(imageClass, requireSelector("alloc"));
-	if (allocated === null) {
-		return false;
-	}
-	const pathReference = toCFString(path);
-	let image: object | null = null;
-	try {
-		image = msgPointerObject(allocated, requireSelector("initWithContentsOfFile:"), pathReference);
-		return image !== null && nativeWriteObjects([image]);
-	} finally {
-		cfRelease(pathReference);
-		if (image !== null) {
-			msgPointer(image, requireSelector("release"));
-		} else {
-			msgPointer(allocated, requireSelector("release"));
-		}
+function nativePrepare(input: ClipboardWriteInput): (() => boolean) | undefined {
+	switch (input.type) {
+		case "text":
+			return () => nativeSetString(TEXT_TYPE, input.text);
+		case "image":
+			return nativePrepareImage(input.path);
+		case "file-url":
+			return nativePrepareFileUrls(input.paths);
 	}
 }
 
-function nativeWriteFileUrls(paths: readonly string[]): boolean {
+function nativePrepareImage(path: string): (() => boolean) | undefined {
+	const imageClass = requireClass("NSImage");
+	const allocated = msgPointer(imageClass, requireSelector("alloc"));
+	if (allocated === null) {
+		return undefined;
+	}
+	const pathReference = toCFString(path);
+	let image: object | null;
+	try {
+		// A failed init has already released the allocation, so nothing is left to release when this is null.
+		image = msgPointerObject(allocated, requireSelector("initWithContentsOfFile:"), pathReference);
+	} finally {
+		cfRelease(pathReference);
+	}
+	if (image === null) {
+		return undefined;
+	}
+	const loaded = image;
+	return () => {
+		try {
+			return nativeWriteObjects([loaded]);
+		} finally {
+			msgPointer(loaded, requireSelector("release"));
+		}
+	};
+}
+
+function nativePrepareFileUrls(paths: readonly string[]): (() => boolean) | undefined {
 	const urlClass = requireClass("NSURL");
 	const urls: object[] = [];
 	for (const path of paths) {
@@ -254,14 +271,14 @@ function nativeWriteFileUrls(paths: readonly string[]): boolean {
 		try {
 			const url = msgPointerObject(urlClass, requireSelector("fileURLWithPath:"), pathReference);
 			if (url === null) {
-				return false;
+				return undefined;
 			}
 			urls.push(url);
 		} finally {
 			cfRelease(pathReference);
 		}
 	}
-	return nativeWriteObjects(urls);
+	return () => nativeWriteObjects(urls);
 }
 
 function nativeWriteObjects(objects: readonly object[]): boolean {
@@ -309,7 +326,5 @@ const nativePasteboard: PasteboardAccess = {
 	clear: () => {
 		msgInteger(generalPasteboard(), requireSelector("clearContents"));
 	},
-	setString: nativeSetString,
-	writeImage: nativeWriteImage,
-	writeFileUrls: nativeWriteFileUrls,
+	prepare: nativePrepare,
 };

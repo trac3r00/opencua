@@ -1,4 +1,3 @@
-import { openWindows } from "get-windows";
 import { isSystemCallHost } from "./macos-call-helpers.js";
 import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
 import type { ListedWindow } from "./macos-ffi/window-list.js";
@@ -43,19 +42,11 @@ export function targetableWindows(
 			if (window.layer !== 21 && !ownedSurface) {
 				continue;
 			}
-			if (ownedSurface) {
-				windows.push({
-					id: window.id,
-					bounds: window.bounds,
-					owner: { processId: window.ownerPid, name: window.ownerName },
-					title: window.title,
-					layer: window.layer,
-				});
-				continue;
-			}
-			const application = applicationForPid(window.ownerPid);
-			if (application === undefined || !isSystemCallHost(application.bundleId, application.path)) {
-				continue;
+			if (!ownedSurface) {
+				const application = applicationForPid(window.ownerPid);
+				if (application === undefined || !isSystemCallHost(application.bundleId, application.path)) {
+					continue;
+				}
 			}
 		}
 		windows.push({
@@ -64,6 +55,7 @@ export function targetableWindows(
 			owner: { processId: window.ownerPid, name: window.ownerName },
 			title: window.title,
 			layer: window.layer,
+			...(window.onScreen === undefined ? {} : { onScreen: window.onScreen }),
 		});
 	}
 	return windows;
@@ -175,6 +167,9 @@ async function openWindowsWithRetry(): Promise<readonly MacOSWindowInfo[]> {
 	let lastError: Error | undefined;
 	for (let attempt = 1; attempt <= OPEN_WINDOWS_ATTEMPTS; attempt += 1) {
 		try {
+			// Loaded on first use: it is the fallback for the in-process listing and pulls in a native module and its
+			// installer stack, which every server start would otherwise pay for.
+			const { openWindows } = await import("get-windows");
 			return await openWindows();
 		} catch (error) {
 			if (!(error instanceof Error)) {

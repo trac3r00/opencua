@@ -53,7 +53,7 @@ const ownedSurfaces = await import("./owned-surfaces.js");
 
 import type { InputScope } from "../computer/input-scope.js";
 
-const NO_SLEEP = { acquire: () => undefined, release: () => undefined };
+const { NOOP_DISPLAY_SLEEP: NO_SLEEP } = await import("./macos-ffi/power.js");
 
 /** Two documents of app 42, window 11 in front and overlapping window 12; app 77 has window 21. */
 const FRONT = { id: 11, bounds: { x: 0, y: 0, width: 400, height: 300 }, owner: { processId: 42 } };

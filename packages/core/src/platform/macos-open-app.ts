@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
+import { stat } from "node:fs/promises";
+import { isAbsolute } from "node:path";
 import type { AppInfo } from "../accessibility/types.js";
 import { findMatchingApp } from "../computer/actions.js";
-import { unhideApplication } from "./macos-ffi/workspace.js";
 
-/** Launches or activates an application by name or bundle id. */
+/** Launches or activates an application by name or bundle id, optionally opening a document in it. */
 export interface AppOpenLauncher {
-	launch(target: string): Promise<void>;
+	launch(target: string, file?: string): Promise<void>;
 	/** True when launching leaves the app in the background instead of bringing it forward. */
 	readonly background?: boolean;
 	/**
@@ -13,11 +14,6 @@ export interface AppOpenLauncher {
 	 * activate themselves on launch despite open -g). Answers whether the app is in front again.
 	 */
 	restoreFrontmost?(pid: number): boolean;
-	/**
-	 * Make an app this background launch started visible without activating it. open -j launches hidden so nothing
-	 * flashes over the person, but a hidden app never loads or draws its content (a hidden Safari loads no page).
-	 */
-	reveal?(pid: number): boolean;
 	/** Whether the app has a window on screen. A background open of a running app with none reopens it. */
 	hasWindows?(pid: number): boolean;
 	/**
@@ -39,13 +35,13 @@ export interface OpenApplicationOptions {
 	readonly timeoutMs?: number;
 	readonly pollIntervalMs?: number;
 	readonly launcher?: AppOpenLauncher;
+	/** An absolute path of an existing file to open in the app, through the same launch path. */
+	readonly file?: string;
 }
 
 export interface OpenApplicationResult {
 	/** True when a running app with no window was reopened in the background to give it one. */
 	readonly reopened?: boolean;
-	/** True when a background launch made the launched app visible behind the person's app. */
-	readonly revealed?: boolean;
 	/**
 	 * Whether the launched app showed a window before the call returned. False means it is still starting (or opens
 	 * no window by itself, as a browser restoring no session may not): observing it now finds nothing to act on.
@@ -90,17 +86,39 @@ const CHROMIUM_BACKGROUND_SWITCHES = [
 ];
 
 /**
- * A bundle id goes to open -b, an app name to open -a. In the background, -g launches the app
- * without bringing it forward and -j keeps its initial windows hidden.
+ * A bundle id goes to open -b, an app name to open -a. In the background, -g launches the app without bringing it
+ * forward: its windows open behind the person's app. It is never launched hidden (-j): a hidden app loads and draws
+ * nothing (a hidden Safari loads no page), its menu commands open no visible window and keys are refused for it, and
+ * unhiding it after the launch races the launch's own hide.
  */
-export function openArguments(target: string, background = true): readonly string[] {
+export function openArguments(target: string, background = true, file?: string): readonly string[] {
 	const switches =
 		background && CHROMIUM_BROWSERS.has(target.toLowerCase()) ? ["--args", ...CHROMIUM_BACKGROUND_SWITCHES] : [];
 	return [
-		...(background ? ["-g", "-j"] : []),
+		...(background ? ["-g"] : []),
 		...(BUNDLE_ID_SHAPE.test(target) ? ["-b", target] : ["-a", target]),
+		...(file === undefined ? [] : [file]),
 		...switches,
 	];
+}
+
+const FINDER_NAMES: ReadonlySet<string> = new Set(["finder", "com.apple.finder"]);
+
+/**
+ * Refuse a document path open cannot be trusted with: relative (to what?), missing, or not a regular file. Finder opens
+ * a folder in a new window of its own, so a directory is a document for Finder only.
+ */
+async function assertOpenableFile(app: string, file: string): Promise<void> {
+	if (!isAbsolute(file)) {
+		throw new Error(`file must be an absolute path: ${file}`);
+	}
+	const found = await stat(file).catch(() => undefined);
+	if (found === undefined) {
+		throw new Error(`no file at ${file}`);
+	}
+	if (!found.isFile() && !(found.isDirectory() && FINDER_NAMES.has(app.toLowerCase()))) {
+		throw new Error(`${file} is not a file (only Finder opens a folder)`);
+	}
 }
 
 /**
@@ -111,17 +129,21 @@ export function spawnOpenLauncher(
 	options: {
 		readonly background?: boolean;
 		readonly restoreFrontmost?: (pid: number) => boolean;
-		readonly reveal?: (pid: number) => boolean;
 		readonly hasWindows?: (pid: number) => boolean;
 		readonly opened?: (pid: number, frontBefore: number | undefined) => void;
+		/** Waits for a pause in the person's typing before anything that can take the front is started. */
+		readonly typingPause?: () => Promise<unknown>;
 	} = {},
 ): AppOpenLauncher {
 	const background = options.background !== false;
 	const restoreFrontmost = options.restoreFrontmost;
-	const reveal = options.reveal;
 	const hasWindows = options.hasWindows;
 	const opened = options.opened;
-	const run = (args: readonly string[]): Promise<void> =>
+	const run = async (args: readonly string[]): Promise<void> => {
+		await options.typingPause?.();
+		await runOpen(args);
+	};
+	const runOpen = (args: readonly string[]): Promise<void> =>
 		new Promise<void>((resolve, reject) => {
 			const child = spawn("open", [...args], { stdio: ["ignore", "ignore", "pipe"] });
 			let stderr = "";
@@ -140,17 +162,16 @@ export function spawnOpenLauncher(
 	return {
 		background,
 		...(background && restoreFrontmost !== undefined ? { restoreFrontmost } : {}),
-		...(background && reveal !== undefined ? { reveal } : {}),
 		...(background && opened !== undefined ? { opened } : {}),
 		...(background && hasWindows !== undefined
 			? {
 					hasWindows,
-					// -g without -j: the reopen event makes the app show a window, and nothing comes forward.
+					// The reopen event makes the app show a window, and -g keeps it from coming forward.
 					reopen: (target: string) => run(["-g", ...openArguments(target, false)]),
 				}
 			: {}),
-		async launch(target: string): Promise<void> {
-			await run(openArguments(target, background));
+		async launch(target: string, file?: string): Promise<void> {
+			await run(openArguments(target, background, file));
 		},
 	};
 }
@@ -172,7 +193,11 @@ export async function openApplication(
 	name: string,
 	options: OpenApplicationOptions = {},
 ): Promise<OpenApplicationResult> {
-	const launcher = options.launcher ?? spawnOpenLauncher({ reveal: unhideApplication });
+	const file = options.file;
+	if (file !== undefined) {
+		await assertOpenableFile(name, file);
+	}
+	const launcher = options.launcher ?? spawnOpenLauncher();
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MILLISECONDS;
 	const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MILLISECONDS;
 	const listApps = lister.listAppIdentities?.bind(lister) ?? lister.listApps.bind(lister);
@@ -193,20 +218,29 @@ export async function openApplication(
 	};
 	if (running !== undefined) {
 		// Reopening a running app can create or unminimize windows even with open -g.
-		// Only an explicitly foreground launcher may request that side effect.
+		// Only an explicitly foreground launcher, or a document the caller asked for, may request that side effect.
 		if (launcher.background !== true) {
-			await launcher.launch(running.bundleId);
+			await launcher.launch(running.bundleId, file);
+		} else if (file !== undefined) {
+			launcher.opened?.(running.pid, frontBefore);
+			await launcher.launch(running.bundleId, file);
 		}
 		// Except a windowless one: with no window there is nothing to observe, so it is reopened for one.
 		const reopen =
-			launcher.background === true && launcher.reopen !== undefined && launcher.hasWindows?.(running.pid) === false
+			launcher.background === true &&
+			file === undefined &&
+			launcher.reopen !== undefined &&
+			launcher.hasWindows?.(running.pid) === false
 				? launcher.reopen
 				: undefined;
 		if (reopen !== undefined) {
 			launcher.opened?.(running.pid, frontBefore);
 			await reopen(running.bundleId);
 		}
-		const restored = reopen === undefined ? undefined : await restoreIfStolen(running.pid);
+		const restored =
+			reopen === undefined && (file === undefined || launcher.background !== true)
+				? undefined
+				: await restoreIfStolen(running.pid);
 		// Otherwise nothing was opened in the background, so a front app seen now is the person's own choice.
 		return {
 			name: running.name,
@@ -218,7 +252,7 @@ export async function openApplication(
 			...(restored === undefined ? {} : { frontmostRestored: restored }),
 		};
 	}
-	await launcher.launch(name);
+	await launcher.launch(name, file);
 	const deadline = Date.now() + timeoutMs;
 	while (true) {
 		const appeared = findMatchingApp(await listApps(), name);
@@ -227,8 +261,6 @@ export async function openApplication(
 				launcher.opened?.(appeared.pid, frontBefore);
 			}
 			const restored = await restoreIfStolen(appeared.pid);
-			// Only an app this call launched is revealed: one the person hid themselves stays hidden.
-			const revealed = launcher.background === true ? launcher.reveal?.(appeared.pid) : undefined;
 			// A process appears well before its first window (Chrome took seconds on a busy Mac), and an observation in
 			// between fails, so the launch waits for a window within the same deadline.
 			let windowReady = launcher.hasWindows?.(appeared.pid);
@@ -243,7 +275,6 @@ export async function openApplication(
 				launched: true,
 				activated: false,
 				...(restored === undefined ? {} : { frontmostRestored: restored }),
-				...(revealed === undefined ? {} : { revealed }),
 				...(windowReady === undefined ? {} : { windowReady }),
 			};
 		}

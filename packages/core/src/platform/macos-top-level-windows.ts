@@ -1,8 +1,11 @@
 import { maskedCaptureWindows } from "./capture-mask.js";
 import { windowTitlesForPid } from "./macos-ffi/accessibility.js";
+import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
 import { type ManagedDisplaySpaces, managedDisplaySpaces, spacesForWindows } from "./macos-ffi/sls-spaces.js";
-import { findRunningApplication } from "./macos-ffi/workspace.js";
+import { listWindows } from "./macos-ffi/window-list.js";
+import { applicationIsHidden, findRunningApplication, getRunningApplications } from "./macos-ffi/workspace.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
+import { type DrawnWindow, type StackingBounds, type WindowStacking, stackWindows } from "./window-stacking.js";
 
 export interface TopLevelWindow {
 	readonly id: number;
@@ -16,6 +19,10 @@ export interface TopLevelWindow {
 	readonly private?: true;
 	/** A password manager's or authentication prompt's window: there, but every capture masks it. */
 	readonly masked?: true;
+	/** Its app is hidden (the person hid it): drawn on no display, though its Space may be the one shown. */
+	readonly hidden?: true;
+	/** Its place among the app windows drawn now; absent for a window not drawn (another Space, minimized, hidden). */
+	readonly stacking?: WindowStacking;
 }
 
 /** Mark the windows whose captures are masked, so a listing says they are there. */
@@ -25,6 +32,22 @@ export function markMaskedWindows(
 ): readonly TopLevelWindow[] {
 	const masked = new Set(maskedCaptureWindows(windows, bundleIdOf));
 	return windows.map((window) => (masked.has(window) ? { ...window, masked: true } : window));
+}
+
+/** Mark the windows of the apps the person hid, asking each app once. */
+export function markHiddenAppWindows(
+	windows: readonly TopLevelWindow[],
+	isHidden: (pid: number) => boolean,
+): readonly TopLevelWindow[] {
+	const answers = new Map<number, boolean>();
+	return windows.map((window) => {
+		let hidden = answers.get(window.ownerPid);
+		if (hidden === undefined) {
+			hidden = isHidden(window.ownerPid);
+			answers.set(window.ownerPid, hidden);
+		}
+		return hidden ? { ...window, hidden: true } : window;
+	});
 }
 
 /**
@@ -78,10 +101,15 @@ export interface TopLevelWindowOptions {
 	 * caller that only compares window ids leaves it out.
 	 */
 	readonly titlesFor?: "all" | readonly number[];
-	/** Say which Space and display each window is on, and whether that Space is the one shown now. */
+	/** Say which Space and display each window is on, whether that Space is the one shown now, and whether its app is hidden. */
 	readonly withSpaces?: boolean;
 	/** Apps (by pid) whose private browser windows are marked; one accessibility request per app. */
 	readonly privacyFor?: readonly number[];
+	/**
+	 * Say where each drawn window stands front to back, what covers it (windows above the app layer included), how much of
+	 * it is on a display and uncovered, and which is the frontmost app's front window.
+	 */
+	readonly withStacking?: boolean;
 }
 
 /** A source of on-screen top-level windows, as the MCP session consumes it. */
@@ -90,6 +118,7 @@ export type WindowProbe = (options?: TopLevelWindowOptions) => Promise<readonly 
 /** On-screen top-level windows, for detecting side effects an action caused outside the observed window. */
 export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): Promise<readonly TopLevelWindow[]> {
 	const windows = await openWindowsForTargeting(undefined, { includeOffscreen: options.includeOffscreen === true });
+	const drawnFrontToBack = options.withStacking === true ? (listWindows({ onScreenOnly: true }) ?? []) : [];
 	const summaries: TopLevelWindow[] = [];
 	for (const window of windows) {
 		const ownerPid = window.owner?.processId;
@@ -115,9 +144,39 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 		options.privacyFor === undefined ? filled : markPrivateWindows(filled, options.privacyFor, windowTitlesForPid),
 		(pid) => findRunningApplication(pid)?.bundleId,
 	);
-	return options.withSpaces === true
-		? placeOnSpaces(titled, spacesForWindows(titled.map((window) => window.id)), managedDisplaySpaces())
-		: titled;
+	const placed =
+		options.withSpaces === true
+			? markHiddenAppWindows(
+					placeOnSpaces(titled, spacesForWindows(titled.map((window) => window.id)), managedDisplaySpaces()),
+					applicationIsHidden,
+				)
+			: titled;
+	return options.withStacking === true
+		? markStacking(
+				placed,
+				drawnFrontToBack,
+				getRunningApplications().find((app) => app.isActive)?.pid,
+				onlineDisplayBounds() ?? [],
+			)
+		: placed;
+}
+
+/**
+ * Give each listed window that is drawn its stacking. Order and covers come from `drawnFrontToBack`, the on-screen
+ * listing with every layer: only that listing is in drawing order (the all-windows one a caller with off-Space windows
+ * reads is not), and only it holds the menu bar, Dock and floating panels that cover app windows.
+ */
+export function markStacking(
+	windows: readonly TopLevelWindow[],
+	drawnFrontToBack: readonly DrawnWindow[],
+	frontmostPid: number | undefined,
+	displays: readonly StackingBounds[],
+): readonly TopLevelWindow[] {
+	const stacking = stackWindows(drawnFrontToBack, new Set(windows.map((window) => window.id)), frontmostPid, displays);
+	return windows.map((window) => {
+		const place = stacking.get(window.id);
+		return place === undefined ? window : { ...window, stacking: place };
+	});
 }
 
 /** Give each window its Spaces, their display, and whether one of them is the Space its display shows now. */

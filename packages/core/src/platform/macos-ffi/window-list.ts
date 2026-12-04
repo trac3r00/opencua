@@ -68,6 +68,7 @@ const WINDOW_OWNER_NAME_KEY = "kCGWindowOwnerName";
 const WINDOW_NAME_KEY = "kCGWindowName";
 const WINDOW_BOUNDS_KEY = "kCGWindowBounds";
 const WINDOW_IS_ONSCREEN_KEY = "kCGWindowIsOnscreen";
+const WINDOW_ALPHA_KEY = "kCGWindowAlpha";
 const ALL_WINDOWS = 0;
 
 export interface ListedWindow {
@@ -85,6 +86,8 @@ export interface ListedWindow {
 	};
 	/** Whether the WindowServer draws it now; absent when the listing did not say. */
 	readonly onScreen?: boolean;
+	/** 0 is fully transparent, 1 opaque; absent when the listing did not say. */
+	readonly alpha?: number;
 }
 
 /**
@@ -114,6 +117,7 @@ export function listWindows(options: { readonly onScreenOnly?: boolean } = {}): 
 				if (id === undefined || ownerPid === undefined) {
 					continue;
 				}
+				const alpha = readInteger(info, WINDOW_ALPHA_KEY);
 				windows.push({
 					id,
 					ownerPid,
@@ -122,6 +126,7 @@ export function listWindows(options: { readonly onScreenOnly?: boolean } = {}): 
 					title: readString(info, WINDOW_NAME_KEY) ?? "",
 					bounds: readBounds(info) ?? { x: 0, y: 0, width: 0, height: 0 },
 					onScreen: readBoolean(info, WINDOW_IS_ONSCREEN_KEY) ?? false,
+					...(alpha === undefined ? {} : { alpha }),
 				});
 			}
 			return windows;

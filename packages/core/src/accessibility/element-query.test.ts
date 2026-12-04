@@ -170,3 +170,61 @@ describe("#given a query with no constraints #when it is matched #then nothing m
 		expect(suggestNearMisses(elements, {}, 3)).toEqual([]);
 	});
 });
+
+describe("#given Safari's address field and a web form's Email address field #when label_contains is Address", () => {
+	it("#then the label that starts with the needle, outside the web page, outranks the pressable web field", () => {
+		const elements = [
+			el({ id: 1, role: "AXWebArea", label: "Sign up", children: [2] }),
+			el({
+				id: 2,
+				role: "AXTextField",
+				label: "Email address",
+				actions: ["AXPress"],
+				frame: { x: 0, y: 10, width: 200, height: 20 },
+			}),
+			el({
+				id: 3,
+				role: "AXTextField",
+				label: "Address and search",
+				actions: ["AXConfirm"],
+				frame: { x: 0, y: 40, width: 300, height: 20 },
+			}),
+		];
+
+		expect(matchElements(elements, { labelContains: "Address" })[0]?.element.id).toBe(3);
+	});
+
+	it("#then an exact label outranks every substring match", () => {
+		const elements = [
+			el({ id: 1, role: "AXButton", label: "Address book", actions: ["AXPress"] }),
+			el({ id: 2, role: "AXTextField", label: "Address" }),
+		];
+
+		expect(matchElements(elements, { labelContains: "address" })[0]?.element.id).toBe(2);
+	});
+
+	it("#then among equal substring matches the shorter label wins", () => {
+		const elements = [
+			el({
+				id: 1,
+				role: "AXTextField",
+				label: "Your home postal address",
+				frame: { x: 0, y: 0, width: 9, height: 9 },
+			}),
+			el({ id: 2, role: "AXTextField", label: "Work address", frame: { x: 0, y: 50, width: 9, height: 9 } }),
+		];
+
+		expect(matchElements(elements, { labelContains: "address" })[0]?.element.id).toBe(2);
+	});
+});
+
+describe("#given TextEdit's smart quotes, dashes and no-break spaces #when a contains needle uses plain ones", () => {
+	it("#then the needle matches on both sides after normalization", () => {
+		const elements = [
+			el({ id: 1, role: "AXTextArea", value: "It\u2019s a \u201Cgood\u201D day \u2014 really\u00A0so" }),
+		];
+
+		expect(matchElements(elements, { valueContains: 'It\'s a "good" day - really so' })).toHaveLength(1);
+		expect(matchElements(elements, { valueContains: "it\u2018s" })).toHaveLength(1);
+	});
+});

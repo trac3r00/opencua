@@ -7,20 +7,12 @@ export function diffAxTreesByKey(
 	previous: readonly AXTreeElement[],
 	current: readonly AXTreeElement[],
 ): AxTreeChangeSummary {
-	const before = groupByKey(previous);
-	const after = groupByKey(current);
-	let added = 0;
-	let changed = 0;
-	for (const [key, group] of after) {
-		const prior = before.get(key) ?? [];
-		added += Math.max(0, group.length - prior.length);
-		changed += countValueChanges(prior, group);
-	}
-	let removed = 0;
-	for (const [key, group] of before) {
-		removed += Math.max(0, group.length - (after.get(key)?.length ?? 0));
-	}
-	return { added, removed, changed };
+	return summarizeAxTreeChanges(diffAxTreeChanges(previous, current));
+}
+
+/** The counts of an element-level diff: what {@link diffAxTreesByKey} reports for the same two trees. */
+export function summarizeAxTreeChanges(changes: AxTreeChanges): AxTreeChangeSummary {
+	return { added: changes.added.length, removed: changes.removed.length, changed: changes.changed.length };
 }
 
 /**
@@ -42,14 +34,9 @@ function groupByKey(elements: readonly AXTreeElement[]): Map<string, AXTreeEleme
 	return groups;
 }
 
-function countValueChanges(prior: readonly AXTreeElement[], current: readonly AXTreeElement[]): number {
-	let changed = 0;
-	for (let index = 0; index < Math.min(prior.length, current.length); index += 1) {
-		if ((prior[index]?.value ?? "") !== (current[index]?.value ?? "")) {
-			changed += 1;
-		}
-	}
-	return changed;
+/** What an action changes about an element that stays the same element: its value, and whether it is selected. */
+function elementState(element: AXTreeElement | undefined): string {
+	return `${element?.value ?? ""}${element?.selected === true ? "\u0000selected" : ""}`;
 }
 
 /**
@@ -69,23 +56,30 @@ export function diffAxTreeChanges(
 	const added: AXTreeElement[] = [];
 	const changed: Array<{ before: AXTreeElement; after: AXTreeElement }> = [];
 	for (const [key, group] of after) {
-		const prior = before.get(key) ?? [];
-		added.push(...group.slice(prior.length));
-		for (let index = 0; index < Math.min(prior.length, group.length); index += 1) {
-			const beforeElement = prior[index];
+		const prior = before.get(key);
+		const paired = Math.min(prior?.length ?? 0, group.length);
+		for (let index = 0; index < paired; index += 1) {
+			const beforeElement = prior?.[index];
 			const afterElement = group[index];
 			if (
 				beforeElement !== undefined &&
 				afterElement !== undefined &&
-				(beforeElement.value ?? "") !== (afterElement.value ?? "")
+				elementState(beforeElement) !== elementState(afterElement)
 			) {
 				changed.push({ before: beforeElement, after: afterElement });
 			}
 		}
+		for (let index = paired; index < group.length; index += 1) {
+			const element = group[index];
+			if (element !== undefined) added.push(element);
+		}
 	}
 	const removed: AXTreeElement[] = [];
 	for (const [key, group] of before) {
-		removed.push(...group.slice(after.get(key)?.length ?? 0));
+		for (let index = after.get(key)?.length ?? 0; index < group.length; index += 1) {
+			const element = group[index];
+			if (element !== undefined) removed.push(element);
+		}
 	}
 
 	return { added, removed, changed };
@@ -118,5 +112,5 @@ export function diffAxTrees(
 
 function elementSignature(element: AXTreeElement): string {
 	const frame = `${element.frame.x},${element.frame.y},${element.frame.width},${element.frame.height}`;
-	return [element.role, element.label ?? "", element.value ?? "", frame].join("|");
+	return [element.role, element.label ?? "", elementState(element), frame].join("|");
 }

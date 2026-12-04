@@ -1,5 +1,6 @@
 import { K_CG_EVENT_FLAG_MASK_COMMAND } from "./macos-ffi/coregraphics-types.js";
 import {
+	K_CG_EVENT_KEY_DOWN,
 	K_CG_EVENT_LEFT_MOUSE_DOWN,
 	K_CG_EVENT_OTHER_MOUSE_DOWN,
 	K_CG_EVENT_RIGHT_MOUSE_DOWN,
@@ -31,6 +32,36 @@ export const hidPhysicalInputProbe: PhysicalInputProbe = {
 		),
 	commandHeld: () => (readHidModifierFlags() & K_CG_EVENT_FLAG_MASK_COMMAND) !== 0,
 };
+
+/** Seconds since the person last pressed a key on the physical keyboard; Infinity when unknown. */
+export function secondsSinceKeyDown(): number {
+	return sanitizeSeconds(readSecondsSinceHidEvent(K_CG_EVENT_KEY_DOWN));
+}
+
+/** A pause this long in the person's typing is a gap a launch can use without landing in the middle of a word. */
+export const TYPING_PAUSE_SECONDS = 0.8;
+/** The longest a launch waits for that pause: someone typing without a break still gets the app, just later. */
+export const TYPING_PAUSE_WAIT_MILLISECONDS = 3_000;
+const TYPING_PAUSE_POLL_MILLISECONDS = 50;
+
+/**
+ * Wait, bounded, until the person is not typing. Something that can take the front (an app launch: some apps activate
+ * themselves despite open -g) would otherwise catch keystrokes meant for the person's own app, and handing the front
+ * back afterwards is still a steal they notice. Resolves true when a pause was found, false when the bound ran out.
+ */
+export async function waitForTypingPause(
+	sinceKeyDown: () => number = secondsSinceKeyDown,
+	options: { readonly maxWaitMs?: number; readonly pollMs?: number; readonly now?: () => number } = {},
+): Promise<boolean> {
+	const now = options.now ?? Date.now;
+	const deadline = now() + (options.maxWaitMs ?? TYPING_PAUSE_WAIT_MILLISECONDS);
+	const poll = options.pollMs ?? TYPING_PAUSE_POLL_MILLISECONDS;
+	while (sinceKeyDown() < TYPING_PAUSE_SECONDS) {
+		if (now() >= deadline) return false;
+		await new Promise((resolve) => setTimeout(resolve, poll));
+	}
+	return true;
+}
 
 function sanitizeSeconds(seconds: number): number {
 	return Number.isFinite(seconds) && seconds >= 0 ? seconds : Number.POSITIVE_INFINITY;

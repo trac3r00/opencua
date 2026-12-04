@@ -82,7 +82,6 @@ const nativeWrappers = [
 		operation: "physical-pointer",
 		input: { x: 1, y: 2 },
 	},
-	{ module: "skylight", name: "postMouseEventRecordToWindow", operation: "host-focus", input: window },
 	{ module: "skylight", name: "activateWindowWithoutRaise", operation: "host-focus", input: window },
 	{ module: "skylight", name: "beginFocusWithoutRaise", operation: "host-focus", input: window },
 	{ module: "workspace", name: "activateApplication", operation: "host-focus", input: 1234 },
@@ -113,7 +112,6 @@ function fakeNativeWrapper(
 			_SLPSGetFrontProcess: () => 0,
 			frontProcessSerialNumber: () => Buffer.alloc(8),
 			processSerialNumberForWindow: () => Buffer.alloc(8),
-			buildMouseEventRecord: () => Buffer.alloc(248),
 			SLPSSetFrontProcessWithOptions: effect,
 			SLPSPostEventRecordTo: effect,
 			withAutoreleasePool: (operation: () => unknown) => operation(),
@@ -244,7 +242,8 @@ describe("#given host app resources #when their native default is used #then it 
 			prepareClipboardInput: (input: unknown) => input,
 			nativePasteboard: {
 				clear: () => writes.push("clear"),
-				setString: (type: string, value: string) => writes.push(`${type}=${value}`) > 0,
+				prepare: (input: { readonly type: string; readonly text: string }) => () =>
+					writes.push(`${input.type}=${input.text}`) > 0,
 				types: () => ["public.utf8-plain-text"],
 			},
 		});
@@ -254,7 +253,7 @@ describe("#given host app resources #when their native default is used #then it 
 			writtenType: "text",
 			types: ["public.utf8-plain-text"],
 		});
-		expect(writes).toEqual(["clear", "public.utf8-plain-text=synthetic"]);
+		expect(writes).toEqual(["clear", "text=synthetic"]);
 	});
 
 	it("resolves a host window frame through WindowServer instead of refusing", async () => {

@@ -49,6 +49,12 @@ describe("#given a WindowServer listing with app windows and chrome #when it is 
 			},
 		]);
 	});
+
+	it("keeps whether the WindowServer draws each window now, which decides what can cover another window", () => {
+		const windows = targetableWindows([listed({ id: 1, onScreen: true }), listed({ id: 2, onScreen: false })]);
+
+		expect(windows.map((entry) => entry.onScreen)).toEqual([true, false]);
+	});
 });
 
 describe("#given a Phone call banner #when it is mapped for targeting #then its verified helper window survives", () => {

@@ -1,5 +1,6 @@
 import type { KoffiFunc } from "koffi";
 import { koffi } from "./koffi.js";
+import { listOnscreenWindows } from "./window-list.js";
 
 /**
  * AppKit's Save and Open panels draw inside the app's window but run in a separate XPC service,
@@ -40,4 +41,24 @@ export function filePanelServicePid(appPid: number): number | undefined {
 		}
 	}
 	return undefined;
+}
+
+/** Window levels up to AppKit's modal panel level: a panel the service draws sits at one of these, never above. */
+const MAX_PANEL_WINDOW_LAYER = 8;
+
+/**
+ * Where the panel service's on-screen window stands: `front` when it lies in front of every ordinary window of
+ * `appPid` (the panel is that app's frontmost UI), `behind` when the app has a window in front of it, `none` when the
+ * service shows no window (its panel is drawn inside the app's own window, or none is open).
+ */
+export function filePanelServiceWindowOrder(appPid: number, servicePid: number): "front" | "behind" | "none" {
+	const windows = listOnscreenWindows() ?? [];
+	const panel = windows.findIndex(
+		(window) => window.ownerPid === servicePid && window.layer <= MAX_PANEL_WINDOW_LAYER,
+	);
+	if (panel === -1) {
+		return "none";
+	}
+	const app = windows.findIndex((window) => window.ownerPid === appPid && window.layer === 0);
+	return app === -1 || panel < app ? "front" : "behind";
 }

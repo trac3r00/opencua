@@ -33,7 +33,7 @@ vi.mock("./macos-ffi/screenshot.js", () => ({
 }));
 
 const { parseRunningApps } = await import("./app-list.js");
-const { parseImageDimensions, parsePngDimensions } = await import("./image-format.js");
+const { parseImageDimensions } = await import("./image-format.js");
 const { captureMacOSScreenshot, getMacOSLogicalScreenSize, parseSystemProfilerLogicalScreenSize } = await import(
 	"./macos.js"
 );
@@ -82,7 +82,7 @@ describe("#given macos screenshot capture returns a png buffer", () => {
 		it("#then parses dimensions from the png IHDR chunk", async () => {
 			const fakePng = createFakePng();
 
-			const result = parsePngDimensions(fakePng);
+			const result = parseImageDimensions(fakePng);
 
 			expect(result.width).toBe(1920);
 			expect(result.height).toBe(1080);

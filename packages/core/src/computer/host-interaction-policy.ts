@@ -12,7 +12,7 @@ export class HostInteractionDenied extends Error {
 
 	constructor(readonly operation: HostInteraction) {
 		super(
-			`${operation} cannot operate on the human desktop: opencua drives host apps only in the background, per process, and never takes focus, posts global HID input or moves the physical pointer; use background delivery, or an agent-owned isolated session where host input is unavailable.`,
+			`${operation} cannot operate on the human desktop: opencua drives host apps only in the background, per process, and never takes focus, posts global HID input or moves the physical pointer; use background delivery.`,
 		);
 		this.name = "HostInteractionDenied";
 	}

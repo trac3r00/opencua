@@ -31,10 +31,26 @@ const SCORE_ROLE = 6;
 const SCORE_PRESSABLE = 8;
 const SCORE_ACTIONS = 2;
 const SCORE_VISIBLE = 1;
+/** A substring needle that is the whole label, or that the label starts with, is closer to what was named. */
+const SCORE_EXACT_LABEL = 25;
+const SCORE_LABEL_PREFIX = 10;
+/** The app's own control over one in a web page it shows (Safari's address field over a form's "Email address"). */
+const SCORE_NATIVE = 6;
 const MIN_TOKEN_LENGTH = 3;
+const WEB_AREA_ROLE = "AXWebArea";
 
-function normalizeText(value: string | null | undefined): string {
-	return (value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+/**
+ * Text as it is compared: typographic quotes, dashes and no-break spaces as their plain forms (TextEdit's smart
+ * quotes), whitespace collapsed, letter case dropped.
+ */
+export function normalizeText(value: string | null | undefined): string {
+	return (value ?? "")
+		.replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+		.replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+		.replace(/[\u2010-\u2015\u2212]/g, "-")
+		.replace(/\s+/g, " ")
+		.trim()
+		.toLowerCase();
 }
 
 function normalizeRole(role: string): string {
@@ -42,8 +58,44 @@ function normalizeRole(role: string): string {
 	return normalized.startsWith(ROLE_PREFIX) ? normalized.slice(ROLE_PREFIX.length) : normalized;
 }
 
-function roleMatches(elementRole: string, queryRole: string): boolean {
-	return normalizeRole(elementRole) === normalizeRole(queryRole);
+/**
+ * Whether an element's role is the wanted one. A tree repeats a handful of roles, so each distinct role is
+ * normalized once per call instead of once per element.
+ */
+function roleMatcher(queryRole: string): (elementRole: string) => boolean {
+	const wanted = normalizeRole(queryRole);
+	const verdicts = new Map<string, boolean>();
+	return (elementRole) => {
+		let verdict = verdicts.get(elementRole);
+		if (verdict === undefined) {
+			verdict = normalizeRole(elementRole) === wanted;
+			verdicts.set(elementRole, verdict);
+		}
+		return verdict;
+	};
+}
+
+/** A query with every needle normalized once, so matching an element never re-normalizes the query. */
+interface CompiledQuery {
+	readonly role: ((elementRole: string) => boolean) | undefined;
+	readonly label: string | undefined;
+	readonly labelContains: string | undefined;
+	readonly valueContains: string | undefined;
+	readonly text: string | undefined;
+}
+
+function normalizedNeedle(value: string | undefined): string | undefined {
+	return value === undefined ? undefined : normalizeText(value);
+}
+
+function compileQuery(query: ElementQuery): CompiledQuery {
+	return {
+		role: query.role === undefined ? undefined : roleMatcher(query.role),
+		label: normalizedNeedle(query.label),
+		labelContains: normalizedNeedle(query.labelContains),
+		valueContains: normalizedNeedle(query.valueContains),
+		text: normalizedNeedle(query.text),
+	};
 }
 
 function hasConstraint(query: ElementQuery): boolean {
@@ -55,45 +107,42 @@ function hasConstraint(query: ElementQuery): boolean {
 	return false;
 }
 
-function matchOne(element: AXTreeElement, query: ElementQuery): ElementMatch | undefined {
-	const label = normalizeText(element.label);
-	const value = normalizeText(element.value);
+function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boolean): ElementMatch | undefined {
 	const matchedBy: string[] = [];
 	let score = 0;
 
 	if (query.role !== undefined) {
-		if (!roleMatches(element.role, query.role)) {
+		if (!query.role(element.role)) {
 			return undefined;
 		}
 		matchedBy.push("role");
 		score += SCORE_ROLE;
 	}
+	const label = normalizeText(element.label);
 	if (query.label !== undefined) {
-		const wanted = normalizeText(query.label);
-		if (wanted.length === 0 || label !== wanted) {
+		if (query.label.length === 0 || label !== query.label) {
 			return undefined;
 		}
 		matchedBy.push("label");
 		score = Math.max(score, SCORE_LABEL);
 	}
 	if (query.labelContains !== undefined) {
-		const wanted = normalizeText(query.labelContains);
-		if (wanted.length === 0 || !label.includes(wanted)) {
+		if (query.labelContains.length === 0 || !label.includes(query.labelContains)) {
 			return undefined;
 		}
 		matchedBy.push("label_contains");
 		score = Math.max(score, SCORE_LABEL_CONTAINS);
 	}
+	const value = normalizeText(element.value);
 	if (query.valueContains !== undefined) {
-		const wanted = normalizeText(query.valueContains);
-		if (wanted.length === 0 || !value.includes(wanted)) {
+		if (query.valueContains.length === 0 || !value.includes(query.valueContains)) {
 			return undefined;
 		}
 		matchedBy.push("value_contains");
 		score = Math.max(score, SCORE_VALUE_CONTAINS);
 	}
 	if (query.text !== undefined) {
-		const wanted = normalizeText(query.text);
+		const wanted = query.text;
 		if (wanted.length === 0) {
 			return undefined;
 		}
@@ -105,6 +154,13 @@ function matchOne(element: AXTreeElement, query: ElementQuery): ElementMatch | u
 		score = Math.max(score, onLabel ? SCORE_TEXT_ON_LABEL : SCORE_TEXT_ON_VALUE);
 	}
 
+	const needle = query.labelContains ?? query.text ?? "";
+	if (needle.length > 0 && query.label === undefined && label.includes(needle)) {
+		score += label === needle ? SCORE_EXACT_LABEL : label.startsWith(needle) ? SCORE_LABEL_PREFIX : 0;
+		if (!inWebPage) {
+			score += SCORE_NATIVE;
+		}
+	}
 	if (element.actions.includes(AX_PRESS_ACTION)) {
 		matchedBy.push("pressable");
 		score += SCORE_PRESSABLE;
@@ -139,14 +195,67 @@ export function matchElements(elements: readonly AXTreeElement[], query: Element
 	if (!hasConstraint(query)) {
 		return [];
 	}
+	const compiled = compileQuery(query);
+	const webPage = webPageElementIds(elements);
 	const matches: ElementMatch[] = [];
 	for (const element of elements) {
-		const match = matchOne(element, query);
+		const match = matchOne(element, compiled, webPage.has(element.id));
 		if (match !== undefined) {
 			matches.push(match);
 		}
 	}
-	return matches.sort((left, right) => right.score - left.score || readingOrder(left.element, right.element));
+	// Among equally good substring matches the shorter label is the closer one.
+	const bySubstring = query.label === undefined && (query.labelContains ?? query.text) !== undefined;
+	const labelLength = (match: ElementMatch) => (bySubstring ? normalizeText(match.element.label).length : 0);
+	return matches.sort(
+		(left, right) =>
+			right.score - left.score ||
+			labelLength(left) - labelLength(right) ||
+			readingOrder(left.element, right.element),
+	);
+}
+
+/** Every element inside a web page (below an AXWebArea) of the read. */
+function webPageElementIds(elements: readonly AXTreeElement[]): ReadonlySet<number> {
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const inside = new Set<number>();
+	const pending = elements.filter((element) => element.role === WEB_AREA_ROLE).flatMap((area) => area.children);
+	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+		if (!inside.has(id)) {
+			inside.add(id);
+			pending.push(...(byId.get(id)?.children ?? []));
+		}
+	}
+	return inside;
+}
+
+/** Past this many, bounded selection loses to a full sort: each insertion may shift every kept item. */
+const BOUNDED_SELECTION_MAX = 32;
+
+/**
+ * The first `limit` items in stable `compare` order: what sorting a copy and slicing returns, without sorting the
+ * rest. A near-miss answer names a handful of controls out of a whole tree.
+ */
+function firstInOrder<T>(items: readonly T[], compare: (left: T, right: T) => number, limit: number): T[] {
+	if (limit > BOUNDED_SELECTION_MAX) {
+		return [...items].sort(compare).slice(0, limit);
+	}
+	const kept: T[] = [];
+	for (const item of items) {
+		// After every kept item it does not precede, so equal items keep their input order.
+		let at = kept.length;
+		for (
+			let previous = kept[at - 1];
+			previous !== undefined && compare(item, previous) < 0;
+			previous = kept[at - 1]
+		) {
+			at -= 1;
+		}
+		if (at >= limit) continue;
+		kept.splice(at, 0, item);
+		if (kept.length > limit) kept.pop();
+	}
+	return kept;
 }
 
 function queryTokens(query: ElementQuery): readonly string[] {
@@ -172,23 +281,27 @@ export function suggestNearMisses(
 	if (limit <= 0 || !hasConstraint(query)) {
 		return [];
 	}
-	const candidates =
-		query.role === undefined
-			? [...elements]
-			: elements.filter((element) => roleMatches(element.role, query.role ?? ""));
+	const roleMatches = query.role === undefined ? undefined : roleMatcher(query.role);
+	const candidates = roleMatches === undefined ? elements : elements.filter((element) => roleMatches(element.role));
 	const tokens = queryTokens(query);
-	const overlapping = candidates
-		.map((element) => {
-			const haystack = `${normalizeText(element.label)} ${normalizeText(element.value)}`;
-			return { element, overlap: tokens.filter((token) => haystack.includes(token)).length };
-		})
-		.filter((candidate) => candidate.overlap > 0)
-		.sort((left, right) => right.overlap - left.overlap || readingOrder(left.element, right.element));
+	const overlapping =
+		tokens.length === 0
+			? []
+			: candidates
+					.map((element) => {
+						const haystack = `${normalizeText(element.label)} ${normalizeText(element.value)}`;
+						return { element, overlap: tokens.filter((token) => haystack.includes(token)).length };
+					})
+					.filter((candidate) => candidate.overlap > 0);
 	if (overlapping.length > 0) {
-		return overlapping.slice(0, limit).map((candidate) => candidate.element);
+		return firstInOrder(
+			overlapping,
+			(left, right) => right.overlap - left.overlap || readingOrder(left.element, right.element),
+			limit,
+		).map((candidate) => candidate.element);
 	}
 	if (query.role !== undefined) {
-		return candidates.sort(readingOrder).slice(0, limit);
+		return firstInOrder(candidates, readingOrder, limit);
 	}
 	return [];
 }

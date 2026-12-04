@@ -11,12 +11,12 @@ function entry(fields: Partial<ActivityEntry> & Pick<ActivityEntry, "source" | "
 	return { agent: fields.source, updatedAt: NOW, ...fields };
 }
 
-describe("composeActivity #given entries from buddy and agents", () => {
+describe("composeActivity #given entries from agents", () => {
 	it("#when nothing is live #then the pill is idle", () => {
 		expect(
 			composeActivity(
 				[
-					entry({ source: "buddy", state: "idle" }),
+					entry({ source: "mcp-0", state: "idle" }),
 					entry({ source: "mcp-1", state: "working", ttl: 5, updatedAt: NOW - 6_000 }),
 					entry({ source: "job-a", state: "working", pid: 42 }),
 				],
@@ -24,26 +24,6 @@ describe("composeActivity #given entries from buddy and agents", () => {
 				(pid) => pid !== 42,
 			),
 		).toEqual({ state: "idle" });
-	});
-
-	it("#when buddy is busy and an agent works #then buddy leads and the agent is on the second line", () => {
-		expect(
-			composeActivity(
-				[
-					entry({
-						source: "mcp-1",
-						agent: "Claude Code",
-						state: "working",
-						text: "clicking Export",
-						ttl: 20,
-						updatedAt: NOW,
-					}),
-					entry({ source: "buddy", state: "thinking", text: "where is export", updatedAt: NOW - 1_000 }),
-				],
-				NOW,
-				alive,
-			),
-		).toEqual({ state: "thinking", text: "where is export", detail: "Claude Code · clicking Export" });
 	});
 
 	it("#when only agents work #then the newest leads with its name and the rest are counted", () => {
@@ -79,7 +59,7 @@ describe("composeActivity #given entries from buddy and agents", () => {
 			[
 				entry({
 					source: "job-a",
-					agent: "Buddy agent",
+					agent: "OmO",
 					state: "working",
 					text: "desks",
 					pid: 7,
@@ -92,7 +72,7 @@ describe("composeActivity #given entries from buddy and agents", () => {
 		);
 		expect(composed.ttl).toBeUndefined();
 		expect(composed.text).toBe("Codex · x");
-		expect(composed.detail).toBe("Buddy agent · desks");
+		expect(composed.detail).toBe("OmO · desks");
 	});
 });
 
@@ -110,12 +90,12 @@ describe("ActivityFeed #given a feed folder", () => {
 			isAlive: alive,
 			startHud: (folder) => started.push(folder),
 		});
-		feed.write({ source: "buddy", agent: "buddy", state: "listening", text: "Listening" });
+		feed.write({ source: "mcp-1", agent: "Codex", state: "thinking", text: "planning" });
 		expect(JSON.parse(readFileSync(join(dir, "current.json"), "utf8"))).toEqual({
-			state: "listening",
-			text: "Listening",
+			state: "thinking",
+			text: "Codex · planning",
 		});
-		feed.clear("buddy");
+		feed.clear("mcp-1");
 		expect(JSON.parse(readFileSync(join(dir, "current.json"), "utf8"))).toEqual({ state: "idle" });
 		expect(started).toEqual([dir]);
 	});

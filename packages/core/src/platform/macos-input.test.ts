@@ -382,7 +382,7 @@ describe("#given MacOSInputController target routing", () => {
 		expect(displaySleep.release).toHaveBeenCalledOnce();
 	});
 
-	it("#when the screen is locked #then input is refused and no event is posted", async () => {
+	it("#when the screen is locked under attended delivery #then input is refused and no event is posted", async () => {
 		// given
 		windowMock.openWindows.mockResolvedValue([
 			{ id: 99, owner: { processId: 1234 }, bounds: { x: 10, y: 20, width: 300, height: 200 } },
@@ -392,6 +392,8 @@ describe("#given MacOSInputController target routing", () => {
 			1234,
 			{ set: vi.fn(), highlight: vi.fn(), setMode: vi.fn(), hide: vi.fn(), close: vi.fn() },
 			() => true,
+			undefined,
+			"attended",
 		);
 
 		// when/then

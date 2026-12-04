@@ -13,6 +13,22 @@ export interface AXTreeElement {
 	frame: { x: number; y: number; width: number; height: number };
 	actions: string[];
 	children: number[];
+	/** A table or outline row that is part of the selection (a file picked in an Open panel); absent otherwise. */
+	selected?: true;
+}
+
+/**
+ * A sheet, popover, dialog or modal window the accessibility walk found over the app's content. Input to the
+ * content under it is blocked until it is answered, so it is acted on first.
+ */
+export interface AXOverlay {
+	/** Element id of the overlay in the same walk. */
+	readonly elementId: number;
+	/** AXSheet, AXPopover, the dialog subrole (AXDialog, AXSystemDialog), or AXWindow for a modal window. */
+	readonly role: string;
+	readonly title: string | null;
+	/** Same space as {@link AXTreeElement.frame}. */
+	readonly frame: AXTreeElement["frame"];
 }
 
 export interface DisplayInfo {
@@ -56,6 +72,14 @@ export interface WindowInventoryEntry {
 	readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 	readonly displayIds?: readonly number[];
 	readonly displayId?: number;
+}
+
+export interface FocusedDialog {
+	readonly windowId: number;
+	/** AXSheet, the dialog subrole (AXDialog, AXSystemDialog), or AXWindow for an app-modal window. */
+	readonly role: string;
+	readonly title?: string;
+	readonly ownerWindowId?: number;
 }
 
 export interface AppState {
@@ -124,6 +148,13 @@ export interface AppState {
 	 */
 	elementsTruncated?: boolean;
 	/**
+	 * True when the app answered too slowly and the read stopped at its time budget: `elements` holds what was read
+	 * by then (also `elementsTruncated`), and those ids are valid. Observe a subtree or use a query for the rest.
+	 */
+	readTimedOut?: boolean;
+	/** Sheets, popovers, dialogs and modal windows over the content, in walk order; absent when none. */
+	overlays?: readonly AXOverlay[];
+	/**
 	 * The element-level diff from the previous `get_app_state` call for this app,
 	 * present when a prior snapshot exists. Prefer this over re-reading the full
 	 * `elements` tree when you only need to know what changed.
@@ -145,6 +176,11 @@ export interface AppState {
 	/** Title of that window, when the window server reports one. */
 	windowTitle?: string;
 	/**
+	 * The app's focused window when it is a sheet, a dialog or an app-modal window (a Save or Open panel, an alert),
+	 * whether or not it is the observed window; `ownerWindowId` is the window a sheet is attached to.
+	 */
+	focusedDialog?: FocusedDialog;
+	/**
 	 * Every window of this app that input could target, present when there is more than one,
 	 * so a caller can pick explicitly instead of relying on the driver's default choice.
 	 */
@@ -160,13 +196,29 @@ export interface AppState {
 	 * observation is its pixels and {@link ocrText}, read where it is without switching the person's Space.
 	 */
 	windowOnHiddenSpace?: boolean;
+	/**
+	 * The observed window is not on screen: on a Space no display shows, minimized into the Dock, or hidden with its
+	 * app. Background delivery reads it where it is, through its own accessibility window when the app exposes it;
+	 * nothing raised, restored or moved it, and the person's Space did not change.
+	 */
+	windowOffscreen?: "other-space" | "minimized" | "hidden";
+	/**
+	 * The app has no window (launched hidden, or every window closed): the observation is the app's own elements, its
+	 * menu bar, with no image. Menu commands work on it; input that needs a window is refused.
+	 */
+	windowless?: true;
 	/** Text recognized in the window image with its screen frame, present when window content is unavailable. */
 	ocrText?: readonly OcrTextEntry[];
 	/**
 	 * Why an observation that asked for an image carries none: this process lacks the Screen Recording
 	 * permission and capturing anyway would raise macOS's permission prompt over the person's work.
 	 */
-	screenshotUnavailable?: "screen-recording-permission" | "window-capture-failed" | "capture-masked";
+	screenshotUnavailable?:
+		| "screen-recording-permission"
+		| "window-capture-failed"
+		| "capture-masked"
+		| "window-minimized"
+		| "screen-locked";
 	/**
 	 * The window belongs to a password manager or an authentication prompt: captures mask it (no image), while its
 	 * elements and input work as usual. See MASKED_CAPTURE_BUNDLE_IDS.

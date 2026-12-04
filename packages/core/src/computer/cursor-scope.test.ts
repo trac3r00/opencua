@@ -1,6 +1,12 @@
 import { describe, expect, it } from "bun:test";
 
-import { currentCursorIdentity, currentCursorOwner, withCursorIdentity } from "./cursor-scope.js";
+import {
+	currentCursorIdentity,
+	currentCursorOwner,
+	currentCursorPurpose,
+	withCursorIdentity,
+	withCursorPurpose,
+} from "./cursor-scope.js";
 
 function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
 	let resolvePromise: (() => void) | undefined;
@@ -106,5 +112,41 @@ describe("#given a worker's purpose #when its cursor owner is set #then the purp
 		expect(Array.from(long).length).toBe(48);
 		expect(long.endsWith("\u2026")).toBe(true);
 		expect(owner("   ")?.purpose).toBeUndefined();
+	});
+});
+
+describe("#given a hand's intent #when it runs inside a cursor scope #then the same cursor carries the intent as its purpose", () => {
+	it("keeps a worker's identity and owner and replaces only the purpose", () => {
+		const owner = { agentName: "painter", sessionId: "s", purpose: "draw row 7" };
+
+		const seen = withCursorIdentity(
+			"worker",
+			() =>
+				withCursorPurpose("fill the title", () => ({
+					identity: currentCursorIdentity(),
+					owner: currentCursorOwner(),
+					purpose: currentCursorPurpose(),
+				})),
+			owner,
+		);
+
+		expect(seen).toEqual({
+			identity: "worker",
+			owner: { agentName: "painter", sessionId: "s", purpose: "fill the title" },
+			purpose: "fill the title",
+		});
+	});
+
+	it("labels the session's own cursor without giving it an identity or an owner", () => {
+		const seen = withCursorPurpose("fill\nthe title", () => ({
+			identity: currentCursorIdentity(),
+			owner: currentCursorOwner(),
+			purpose: currentCursorPurpose(),
+		}));
+
+		expect(seen).toEqual({ identity: undefined, owner: undefined, purpose: "fill the title" });
+		expect(currentCursorPurpose()).toBeUndefined();
+		expect(withCursorIdentity("batch", () => withCursorPurpose("scroll", currentCursorIdentity))).toBe("batch");
+		expect(withCursorPurpose("   ", currentCursorPurpose)).toBeUndefined();
 	});
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { ClipboardOwnership } from "../platform/clipboard-ownership.js";
 import { CursorKeyedObservations } from "../platform/cursor-observations.js";
 
 // Evaluate the actual class, but not its imports or module initializers. Every dependency
@@ -36,6 +37,8 @@ function fixture() {
 		compiled,
 		{
 			exports,
+			ClipboardOwnership,
+			pasteboardChangeCount: () => 0,
 			CursorKeyedObservations,
 			HostComputer: Object,
 			InputLock: class {
@@ -58,6 +61,7 @@ function fixture() {
 			},
 			setAttendedHostDelivery: (enabled: boolean) => attendedGrants.push(enabled),
 			isOwnedSurfacePid: () => false,
+			hasCursorLanes: () => false,
 			cursorMotionFromEnvironment: () => undefined,
 			cursorBackgroundCuesEnabled: () => false,
 			agentCursorEnabled: () => false,
@@ -66,6 +70,8 @@ function fixture() {
 			},
 			NOOP_POINTER_OVERLAY: { highlight: () => undefined, set: () => undefined },
 			NOOP_DISPLAY_SLEEP: {},
+			createDisplaySleepAssertion: () => ({ acquire: () => undefined, release: () => undefined }),
+			processStartTime: () => undefined,
 			isScreenLocked: () => false,
 		},
 		{ timeout: 5_000 },

@@ -5,15 +5,23 @@ import {
 	type AXUIElementRef,
 	copyOptionalAttributeValue,
 	createApplicationElement,
+	elementFrame,
 	refetchElement,
 	releaseAXElement,
+	windowIdOf,
 } from "./accessibility.js";
 import { type CFTypeRef, cfRelease, cfRetain, fromCFString, isCFString } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
+import { applicationIsHidden } from "./workspace.js";
 
 const MAX_ANCESTORS = 64;
 const AX_SUCCESS = 0;
 const COVERING_ROLES = new Set(["AXSheet", "AXPopover", "AXDrawer"]);
+/**
+ * An app answers a point no window of its own is drawn at with its menu bar, which is never drawn over its windows
+ * while it is behind the person's app.
+ */
+const MENU_BAR_ROLES = new Set(["AXMenuBar", "AXMenuBarItem"]);
 
 interface HitTestBindings {
 	readonly copyElementAtPosition: (
@@ -47,20 +55,70 @@ function hitTestBindings(): HitTestBindings {
  * Whether the element an app hit-tests at a point is the intended element or part of the same control. `hitChain`
  * is the hit element followed by its ancestors, `targetChain` the target followed by its ancestors. The hit counts as
  * the target when it is the target or lies inside it (a button's own label or icon), or when it is one of the
- * target's ancestors (the control's container answered for it). Anything else, a sheet, popover or overlay in
- * another branch of the tree, covers the target.
+ * target's ancestors (the control's container answered for it). Where the two chains first meet, a hit with no sheet
+ * or popover of its own below that point, while the target has one, is content `beneath` the target's own overlay:
+ * the hit test looked under the overlay (a Save panel's content under its Go to Folder sheet), so it does not say
+ * what is on top. Anything else, a sheet, popover or overlay in another branch of the tree, covers the target.
  */
 function hitRelation<T>(
 	hitChain: readonly T[],
 	targetChain: readonly T[],
 	same: (left: T, right: T) => boolean,
-): "target" | "covered" {
-	const [hit] = hitChain;
-	const [target] = targetChain;
-	if (hit === undefined || target === undefined) return "target";
-	if (hitChain.some((element) => same(element, target))) return "target";
-	if (targetChain.some((element) => same(element, hit))) return "target";
+	covering: (element: T) => boolean,
+): "target" | "covered" | "beneath" {
+	if (hitChain.length === 0 || targetChain.length === 0) return "target";
+	for (const [hitIndex, hit] of hitChain.entries()) {
+		const targetIndex = targetChain.findIndex((element) => same(hit, element));
+		if (targetIndex === -1) continue;
+		if (hitIndex === 0 || targetIndex === 0) return "target";
+		const hitOverlay = hitChain.slice(0, hitIndex).some(covering);
+		const targetOverlay = targetChain.slice(0, targetIndex).some(covering);
+		return !hitOverlay && targetOverlay ? "beneath" : "covered";
+	}
 	return "covered";
+}
+
+const SURFACE_ROLES = new Set(["AXSheet", "AXWindow"]);
+/** The subrole of the window the panel service draws a Save or Open panel in. */
+const SERVICE_PANEL_SUBROLE = "AXSystemDialog";
+
+interface Surface {
+	readonly role: string;
+	readonly subrole: string | undefined;
+	readonly windowId: number;
+	readonly frame: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+}
+
+function surfaceOf(element: AXUIElementRef): Surface | undefined {
+	const role = stringAttribute(element, "AXRole");
+	if (role === undefined || !SURFACE_ROLES.has(role)) return undefined;
+	const windowId = windowIdOf(element);
+	const frame = elementFrame(element);
+	if (windowId === undefined || frame === undefined) return undefined;
+	return { role, subrole: stringAttribute(element, "AXSubrole"), windowId, frame };
+}
+
+/**
+ * A Save or Open panel is two accessibility trees over one picture: the app's own sheet or panel window, and the
+ * panel service's window drawn exactly over it (the service's Go to Folder sheet over the app's). An app's hit test
+ * answers from either, and their ancestors never meet. Two different windows with one frame are that pair when one of
+ * them is a sheet or the service's panel window; two documents of one size are not.
+ */
+function sameSurface(left: AXUIElementRef, right: AXUIElementRef): boolean {
+	const first = surfaceOf(left);
+	if (first === undefined) return false;
+	const second = surfaceOf(right);
+	if (second === undefined || first.windowId === second.windowId) return false;
+	const paired = [first, second].some(
+		(surface) => surface.role === "AXSheet" || surface.subrole === SERVICE_PANEL_SUBROLE,
+	);
+	return (
+		paired &&
+		first.frame.x === second.frame.x &&
+		first.frame.y === second.frame.y &&
+		first.frame.width === second.frame.width &&
+		first.frame.height === second.frame.height
+	);
 }
 
 /** The element followed by up to MAX_ANCESTORS ancestors, each retained; release with releaseChain. */
@@ -96,9 +154,11 @@ function stringAttribute(element: AXUIElementRef, attribute: string): string | u
  * Hit-test `pid`'s own windows at `point` (global logical points) and say whether the observed element `elementIndex`
  * is what a click there would reach. The hit test is the app's, over its windows only, so another app's window in
  * front does not answer: only something of this app that covers the element does. `unknown` when accessibility
- * cannot answer at that point.
+ * cannot answer at that point, when the app is hidden (none of its windows is drawn, so none covers another), when
+ * only the app's menu bar answers there, and when the answer lies beneath the element's own sheet or popover.
  */
 export function elementHitAtPoint(pid: number, elementIndex: number, point: Point): ElementHit {
+	if (applicationIsHidden(pid)) return { hit: "unknown" };
 	const { copyElementAtPosition, equal } = hitTestBindings();
 	const target = refetchElement(pid, elementIndex);
 	const app = createApplicationElement(pid);
@@ -109,12 +169,20 @@ export function elementHitAtPoint(pid: number, elementIndex: number, point: Poin
 		const hitChain = ancestorChain(hit);
 		const targetChain = ancestorChain(target);
 		try {
-			if (hitRelation(hitChain, targetChain, equal) === "target") return { hit: "target" };
-			const role = stringAttribute(hit, "AXRole") ?? "an element";
+			const roles = hitChain.map((element) => stringAttribute(element, "AXRole"));
+			const relation = hitRelation(
+				hitChain,
+				targetChain,
+				(left, right) => equal(left, right) || sameSurface(left, right),
+				(element) => COVERING_ROLES.has(stringAttribute(element, "AXRole") ?? ""),
+			);
+			if (relation === "target") return { hit: "target" };
+			if (relation === "beneath") return { hit: "unknown" };
+			if (roles.some((candidate) => candidate !== undefined && MENU_BAR_ROLES.has(candidate)))
+				return { hit: "unknown" };
+			const role = roles[0] ?? "an element";
 			const label = stringAttribute(hit, "AXTitle") ?? stringAttribute(hit, "AXDescription");
-			const within = hitChain
-				.map((element) => stringAttribute(element, "AXRole"))
-				.find((candidate) => candidate !== undefined && COVERING_ROLES.has(candidate));
+			const within = roles.find((candidate) => candidate !== undefined && COVERING_ROLES.has(candidate));
 			return {
 				hit: "covered",
 				role,

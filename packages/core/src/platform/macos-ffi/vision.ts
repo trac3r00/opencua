@@ -116,7 +116,7 @@ export function isVisionOcrAvailable(): boolean {
 /**
  * Recognised text for an encoded image (PNG or JPEG), one observation per recognised line.
  * Coordinates are image pixels with a top-left origin, so a caller maps them onto whatever
- * the image was captured from — a window rect, a display, or an iPhone Mirroring window.
+ * the image was captured from — a window rect or a display.
  */
 export function recognizeTextInImage(
 	imageBytes: Buffer,
