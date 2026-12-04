@@ -97,7 +97,7 @@ function fakeMac(answers: readonly boolean[] = []) {
 		},
 		grantPermissions: async () => {
 			calls.push("grant permissions");
-			return { missing: [] };
+			return { missing: [], optionalMissing: [] };
 		},
 		ask: async (question) => {
 			calls.push(`ask ${question}`);
@@ -188,6 +188,21 @@ describe("#given an agent running --fix with no terminal #when a person is at th
 		expect(mac.calls).toEqual(["rebuild native", "reapply registrations", "grant permissions"]);
 		expect(mac.calls.some((call) => call.startsWith("ask "))).toBe(false);
 		expect(outcome.fixed).toContain(`grant the missing permissions to "${HELPER_DISPLAY_NAME}"`);
+	});
+});
+
+describe("#given the guide leaves Automation off #when --fix reports #then the optional grant is left for the person, not called fixed", () => {
+	it("lists the Automation grant among what is left", async () => {
+		const mac = fakeMac();
+		const deps: FixDependencies = {
+			...mac.deps,
+			grantPermissions: async () => ({ missing: [], optionalMissing: ["Automation of Finder"] }),
+		};
+
+		const outcome = await runDoctorFix({ ...UNATTENDED, guidePermissions: true }, deps);
+
+		expect(outcome.fixed).not.toContain(`grant the missing permissions to "${HELPER_DISPLAY_NAME}"`);
+		expect(outcome.skipped.some((item) => item.includes("Automation of Finder"))).toBe(true);
 	});
 });
 

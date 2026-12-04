@@ -6,8 +6,6 @@ import { type DragPanel, type DragPanelLauncher, nativeDragPanel } from "./permi
 export interface HelperPermissions {
 	readonly accessibility: boolean;
 	readonly screenRecording: boolean;
-	/** Undefined from a helper that predates the Input Monitoring check. */
-	readonly inputMonitoring?: boolean | undefined;
 	readonly automation: Readonly<Record<string, AutomationStatus>>;
 }
 
@@ -15,12 +13,11 @@ export interface HelperPermissions {
 export interface PermissionRequestAnswer {
 	readonly accessibility?: boolean;
 	readonly screenRecording?: boolean;
-	readonly inputMonitoring?: boolean;
 	readonly automation?: Readonly<Record<string, AutomationStatus>>;
 }
 
 /** The `tccutil` service names of the permissions the guide walks through. */
-export type TccService = "Accessibility" | "ScreenCapture" | "ListenEvent";
+export type TccService = "Accessibility" | "ScreenCapture";
 
 export interface GrantDependencies {
 	readonly read: () => HelperPermissions | undefined;
@@ -58,13 +55,14 @@ export interface GrantOptions {
 	readonly extraAutomationTargets: readonly string[];
 	/** The helper app's path, for adding it by hand when macOS leaves it out of a privacy list. */
 	readonly helperApp?: string;
-	/** Also walk through Input Monitoring, which only the cua-history watcher needs. */
-	readonly inputMonitoring?: boolean;
 }
 
 export interface GrantOutcome {
 	readonly granted: readonly string[];
+	/** Grants opencua cannot work without (Accessibility, Screen Recording). */
 	readonly missing: readonly string[];
+	/** Automation still off: opencua falls back to slower ways, as the doctor's warning says, so it blocks nothing. */
+	readonly optionalMissing: readonly string[];
 	readonly notAsked: readonly string[];
 }
 
@@ -82,16 +80,14 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 	const state = deps.read();
 	const granted: string[] = [];
 	const missing: string[] = [];
+	const optionalMissing: string[] = [];
 	const notAsked: string[] = [];
 	if (state === undefined) {
 		deps.print(`Cannot read the permissions of ${NAME}: the helper app did not answer. Run opencua doctor.`);
 		return {
 			granted,
-			missing: [
-				"Accessibility",
-				"Screen Recording",
-				...(options.inputMonitoring === true ? ["Input Monitoring"] : []),
-			],
+			missing: ["Accessibility", "Screen Recording"],
+			optionalMissing,
 			notAsked,
 		};
 	}
@@ -171,17 +167,6 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			has: (current: HelperPermissions | undefined) => current?.screenRecording === true,
 		},
 	);
-	if (options.inputMonitoring === true) {
-		grants.push({
-			label: "Input Monitoring",
-			pane: "Input Monitoring",
-			url: PRIVACY_PANES.inputMonitoring,
-			kind: "input-monitoring",
-			tccService: "ListenEvent",
-			why: "record the keystrokes and clicks cua-history keeps",
-			has: (current: HelperPermissions | undefined) => current?.inputMonitoring === true,
-		});
-	}
 
 	for (const grant of grants) {
 		// Permissions can change while the guide is open. Never use the initial report to decide whether a later
@@ -207,6 +192,11 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		}
 		deps.request([grant.kind]);
 		await open(grant.url, grant.pane);
+		if (grant.kind === "screen-recording") {
+			deps.print(
+				`  If macOS then offers to Quit & Reopen ${NAME}, choose Later: this guide checks with a fresh process, and agents that are already running get Screen Recording once you restart your MCP clients.`,
+			);
+		}
 		const panel = offerHelperApp();
 		deps.print(waiting);
 		try {
@@ -245,8 +235,8 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			continue;
 		}
 		if (options.mode === "report") {
-			deps.print(`missing  ${label} for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
-			missing.push(label);
+			deps.print(`optional  ${label} for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
+			optionalMissing.push(label);
 			continue;
 		}
 		deps.print(`\n${NAME} sends Apple Events to ${app}; macOS asks once whether it may.`);
@@ -260,7 +250,7 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			notAsked.push(label);
 		} else if (status === "not-determined") {
 			deps.print(`  macOS recorded no answer (the dialog was closed); run ${GRANT_COMMAND} to be asked again.`);
-			missing.push(label);
+			optionalMissing.push(label);
 		} else {
 			deps.print(`  ${NAME} is not allowed to control ${app}; switch ${app} on under ${NAME}.`);
 			await open(PRIVACY_PANES.automation, "Automation");
@@ -270,7 +260,7 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 				granted.push(label);
 			} else {
 				deps.print(`${notInTime}: switch it on later in System Settings > Privacy & Security > Automation`);
-				missing.push(label);
+				optionalMissing.push(label);
 			}
 		}
 	}
@@ -278,5 +268,5 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 	if (granted.length > 0) {
 		deps.print("\nRestart your MCP clients so running opencua servers pick up the new permissions.");
 	}
-	return { granted, missing, notAsked };
+	return { granted, missing, optionalMissing, notAsked };
 }

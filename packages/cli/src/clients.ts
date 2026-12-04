@@ -24,7 +24,6 @@ import {
 import { delimiter, dirname, join } from "node:path";
 import {
 	hermesHomeOf,
-	isOriginalPi,
 	openClawConfigPathOf,
 	planGeminiInstall,
 	planGeminiRemove,
@@ -32,13 +31,10 @@ import {
 	planHermesRemove,
 	planOpenClawInstall,
 	planOpenClawRemove,
-	planPiInstall,
-	planPiRemove,
 	readGeminiState,
 	readHermesEntry,
 	readHermesState,
 	readOpenClawState,
-	readPiState,
 } from "./agent-clients.js";
 import { editJsonProperty } from "./json-config-edit.js";
 import { canonicalPath, isInside } from "./layout.js";
@@ -60,7 +56,7 @@ import {
 
 const SERVER_NAME = "opencua";
 const LEGACY_SERVER_NAME = "apple-cua";
-export const CLIENT_NAMES = ["omo", "claude", "codex", "gemini", "cursor", "hermes", "openclaw", "pi", "json"] as const;
+export const CLIENT_NAMES = ["omo", "claude", "codex", "gemini", "cursor", "hermes", "openclaw", "json"] as const;
 export type ClientName = (typeof CLIENT_NAMES)[number];
 
 /** How each client is named to a person. */
@@ -72,7 +68,6 @@ export const CLIENT_LABELS: Readonly<Record<ClientName, string>> = {
 	cursor: "Cursor",
 	hermes: "Hermes Agent",
 	openclaw: "OpenClaw",
-	pi: "pi",
 	json: "any other MCP client (a printed JSON block)",
 };
 
@@ -113,10 +108,6 @@ export function detectClients(context: ClientContext): DetectedClient[] {
 		found.push({ client: "openclaw", how: `openclaw CLI (${openclaw})` });
 	} else if (existsSync(openClawConfigPathOf(context.home, context.env))) {
 		found.push({ client: "openclaw", how: "its settings (its CLI is not installed yet)" });
-	}
-	const pi = agentCli("pi", context);
-	if (pi !== undefined) {
-		found.push({ client: "pi", how: `pi on PATH (${pi})` });
 	}
 	return found;
 }
@@ -743,7 +734,6 @@ function clientConfigPath(client: ClientName, context: ClientContext): string | 
 			return join(hermesHomeOf(context.home, context.env), "config.yaml");
 		case "openclaw":
 			return openClawConfigPathOf(context.home, context.env);
-		case "pi":
 		case "json":
 			return undefined;
 	}
@@ -1093,19 +1083,18 @@ function inspectPlugin(client: "codex" | "claude", target: PluginTarget, context
 	return { client, state: "current", detail: `plugin ${target.version}, up to date` };
 }
 
-// --- Agent CLI clients (Gemini CLI, Hermes Agent, OpenClaw, pi) -----------------------------------------------------
+// --- Agent CLI clients (Gemini CLI, Hermes Agent, OpenClaw) ---------------------------------------------------------
 
-type AgentClient = "gemini" | "hermes" | "openclaw" | "pi";
+type AgentClient = "gemini" | "hermes" | "openclaw";
 
 function isAgentClient(client: ClientName): client is AgentClient {
-	return client === "gemini" || client === "hermes" || client === "openclaw" || client === "pi";
+	return client === "gemini" || client === "hermes" || client === "openclaw";
 }
 
 const AGENT_RESTART: Readonly<Record<AgentClient, string>> = {
 	gemini: "start a new Gemini CLI session to pick it up",
 	hermes: "start a new Hermes session or run /reload-mcp (a running gateway picks it up within a minute)",
 	openclaw: "running OpenClaw agents use it from their next turn; restart the gateway if one does not",
-	pi: "start a new pi session to pick it up",
 };
 
 const AGENT_INSTALL_HINT: Readonly<Record<AgentClient, string>> = {
@@ -1115,7 +1104,6 @@ const AGENT_INSTALL_HINT: Readonly<Record<AgentClient, string>> = {
 		"the hermes CLI is not installed (the Hermes app only sets it up); finish Hermes' setup (curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash), then run: opencua config --register hermes",
 	openclaw:
 		"the openclaw CLI is not installed; install it from the OpenClaw app (its command-line tool installer), then run: opencua config --register openclaw",
-	pi: "the original pi (npm install -g @mariozechner/pi-coding-agent) is not on PATH; a `pi` that is senpi or OmO is registered as the omo client instead",
 };
 
 function existingFile(path: string): string | undefined {
@@ -1137,10 +1125,6 @@ export function agentCli(client: AgentClient, context: ClientContext): string | 
 					join(nonEmpty(context.env["OPENCLAW_PREFIX"]) ?? join(context.home, ".openclaw"), "bin/openclaw"),
 				)
 			);
-		case "pi": {
-			const pi = findExecutable("pi", path);
-			return pi !== undefined && isOriginalPi(pi) ? pi : undefined;
-		}
 	}
 }
 
@@ -1159,8 +1143,6 @@ function planAgent(
 			return planHermesInstall(readHermesState(context.home, context.env), desired, checkout);
 		case "openclaw":
 			return planOpenClawInstall(readOpenClawState(context.home, context.env), desired, checkout);
-		case "pi":
-			return planPiInstall(readPiState(context.home, context.env), checkout);
 	}
 }
 
@@ -1172,8 +1154,6 @@ function planAgentRemove(client: AgentClient, context: ClientContext, checkout: 
 			return planHermesRemove(readHermesState(context.home, context.env), checkout);
 		case "openclaw":
 			return planOpenClawRemove(readOpenClawState(context.home, context.env), checkout);
-		case "pi":
-			return planPiRemove(readPiState(context.home, context.env), checkout);
 	}
 }
 
@@ -1319,7 +1299,6 @@ export function registerClient(client: ClientName, desired: DesiredRegistration,
 		case "gemini":
 		case "hermes":
 		case "openclaw":
-		case "pi":
 			return registerAgent(client, desired, context);
 		case "claude":
 		case "codex": {

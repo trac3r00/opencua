@@ -26,7 +26,7 @@ function makeCheckout(path: string, parts: { readonly modules: boolean; readonly
 }
 
 function layout() {
-	return resolveLayout({ HOME: root, OPENCUA_HOME: join(root, "home") }, installed, "darwin");
+	return resolveLayout({ HOME: root, OPENCUA_HOME: join(root, "home") }, installed);
 }
 
 describe("#given a built developer checkout #when it is linked #then registrations run its server through the installed helper", () => {

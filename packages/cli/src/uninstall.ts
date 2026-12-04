@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync, rmdirSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { StopSwitch } from "@opencua/core/light";
-import { z } from "zod/v4";
 import { syncSkillLinks } from "./client-skills.js";
 import {
 	type ClientContext,
@@ -15,7 +14,6 @@ import {
 	unregisterClient,
 	writeConfigFile,
 } from "./clients.js";
-import { HISTORY_SERVICE_LABEL, type HistoryServiceOptions, historyLaunchAgentPath } from "./history-service.js";
 import {
 	type Environment,
 	type InstallMarker,
@@ -24,13 +22,14 @@ import {
 	displayPath,
 	readInstallMarker,
 } from "./layout.js";
+import { RETIRED_HISTORY_LABELS, type RetiredHistoryOptions, retiredHistoryAgentPath } from "./retired-history.js";
 import { loadSettings } from "./settings.js";
 
 /** Second line of every launcher scripts/setup.sh writes, followed by the checkout it runs. */
 export const LAUNCHER_MARKER = "# opencua-launcher checkout=";
 /** Ends the one line `setup.sh --add-to-path` appends to a shell startup file. */
 export const PATH_LINE_MARKER = "# added by opencua";
-const ADAPTER_CLIENTS: readonly ClientName[] = ["claude", "codex", "gemini", "hermes", "openclaw", "pi"];
+const ADAPTER_CLIENTS: readonly ClientName[] = ["claude", "codex", "gemini", "hermes", "openclaw"];
 const TCC_SERVICES = ["Accessibility", "ScreenCapture", "AppleEvents"] as const;
 const HELPER_EXECUTABLE = "/Contents/MacOS/opencua-mcp";
 const LSREGISTER =
@@ -325,7 +324,7 @@ export interface UninstallDependencies {
 	/** `tccutil reset <service> <bundle id>`. */
 	readonly resetPermission: (service: string, bundleId: string) => PermissionReset;
 	readonly print: (text: string) => void;
-	readonly stopHistory: (options: HistoryServiceOptions) => Promise<void>;
+	readonly stopHistory: (options: RetiredHistoryOptions) => Promise<void>;
 }
 
 export interface UninstallOutcome {
@@ -367,11 +366,7 @@ export async function executeUninstall(plan: UninstallPlan, deps: UninstallDepen
 			if (current?.binary !== expected.binary || current.stateDirectory !== expected.stateDirectory) {
 				throw new Error("The history registration changed after planning; run uninstall again.");
 			}
-			await deps.stopHistory({
-				homeDirectory: layout.home,
-				binary: expected.binary,
-				stateDirectory: expected.stateDirectory,
-			});
+			await deps.stopHistory({ homeDirectory: layout.home });
 			done("removed", `history login service ${show(expected.launchAgent)}`);
 		} catch (error) {
 			const message = `stop history: ${error instanceof Error ? error.message : String(error)}`;
@@ -492,25 +487,24 @@ export async function executeUninstall(plan: UninstallPlan, deps: UninstallDepen
 // --- Reading the Mac -----------------------------------------------------------------------------------------------
 
 function readHistoryRegistration(home: string): HistoryRegistration | undefined {
-	const launchAgent = historyLaunchAgentPath(home);
+	const launchAgent = retiredHistoryAgentPath(home);
 	if (!existsSync(launchAgent)) return undefined;
 	const result = spawnSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", launchAgent], { encoding: "utf8" });
 	const unknown = { launchAgent, binary: undefined, stateDirectory: undefined };
 	if (result.status !== 0) return unknown;
 	try {
-		const parsed = z
-			.object({
-				Label: z.literal(HISTORY_SERVICE_LABEL),
-				ProgramArguments: z.array(z.string()).min(1),
-				EnvironmentVariables: z.record(z.string(), z.string()).optional(),
-			})
-			.safeParse(JSON.parse(result.stdout));
-		if (!parsed.success) return unknown;
-		return {
-			launchAgent,
-			binary: parsed.data.ProgramArguments[0],
-			stateDirectory: parsed.data.EnvironmentVariables?.["OPENCUA_STATE_DIR"],
-		};
+		const parsed: unknown = JSON.parse(result.stdout);
+		if (typeof parsed !== "object" || parsed === null) return unknown;
+		const fields = new Map<string, unknown>(Object.entries(parsed));
+		const program = fields.get("ProgramArguments");
+		const binary: unknown = Array.isArray(program) ? program[0] : undefined;
+		if (fields.get("Label") !== RETIRED_HISTORY_LABELS[0] || typeof binary !== "string") return unknown;
+		const environment = fields.get("EnvironmentVariables");
+		const stateDirectory: unknown =
+			typeof environment === "object" && environment !== null
+				? new Map<string, unknown>(Object.entries(environment)).get("OPENCUA_STATE_DIR")
+				: undefined;
+		return { launchAgent, binary, stateDirectory: typeof stateDirectory === "string" ? stateDirectory : undefined };
 	} catch {
 		return unknown;
 	}
@@ -528,22 +522,18 @@ function bundleIdOf(app: string): string | undefined {
 
 /** The checkout a launcher written by setup runs; undefined for any other file. */
 function launcherCheckout(text: string): string | undefined {
-	const match = /^(?:#|rem) (?:opencua|apple-cua)-launcher checkout=(.+)$/m.exec(text);
+	const match = /^# (?:opencua|apple-cua)-launcher checkout=(.+)$/m.exec(text);
 	return match?.[1] === undefined ? undefined : canonicalPath(match[1].trim());
 }
 
 function readLaunchers(layout: Layout, env: Environment): UninstallFacts["launchers"] {
 	const candidates = [
 		layout.launcherPath,
-		join(layout.binDir, process.platform === "win32" ? "apple-cua.cmd" : "apple-cua"),
+		join(layout.binDir, "apple-cua"),
 		...(env["PATH"] ?? "")
 			.split(delimiter)
 			.filter((directory) => directory !== "")
-			.flatMap((directory) =>
-				["opencua", "apple-cua"].map((name) =>
-					join(directory, process.platform === "win32" ? `${name}.cmd` : name),
-				),
-			),
+			.flatMap((directory) => ["opencua", "apple-cua"].map((name) => join(directory, name))),
 	];
 	const launchers: { path: string; checkout: string | undefined }[] = [];
 	for (const candidate of new Set(candidates)) {

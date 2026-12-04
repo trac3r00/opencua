@@ -35,7 +35,7 @@ function scripted(answers: readonly string[]) {
 
 describe("#given a person at the terminal #when opencua config asks #then Enter keeps a value and each answer becomes the change", () => {
 	it("turns answers into a change and asks again after an answer it cannot use", async () => {
-		const session = scripted(["TextEdit, com.apple.finder", "", "lean", "maybe", "on", "omo,windsurf", "omo,codex"]);
+		const session = scripted(["TextEdit, com.apple.finder", "", "maybe", "lean", "omo,windsurf", "omo,codex"]);
 
 		const change = await askForChanges(DEFAULT_SETTINGS, session.ask, session.say);
 
@@ -44,18 +44,17 @@ describe("#given a person at the terminal #when opencua config asks #then Enter 
 			disallow: [],
 			delivery: "background",
 			toolset: "lean",
-			iphone: true,
 			register: ["omo", "codex"],
 			unregister: [],
 		});
-		expect(session.said).toContain("  please answer on or off");
+		expect(session.said).toContain("  please answer full or lean");
 		expect(session.said.some((line) => line.includes("unknown MCP client windsurf"))).toBe(true);
 		expect(session.questions.some((question) => question.startsWith("  Remove apps"))).toBe(false);
 	});
 
 	it("on a first run, registers with the installed clients on Enter and with none on 'none'", async () => {
-		const enter = scripted(["", "", "", "", ""]);
-		const none = scripted(["", "", "", "", "none"]);
+		const enter = scripted(["", "", "", ""]);
+		const none = scripted(["", "", "", "none"]);
 
 		const accepted = await askForChanges(DEFAULT_SETTINGS, enter.ask, enter.say, ["omo", "claude"]);
 		const declined = await askForChanges(DEFAULT_SETTINGS, none.ask, none.say, ["omo", "claude"]);
@@ -67,7 +66,7 @@ describe("#given a person at the terminal #when opencua config asks #then Enter 
 
 	it("offers removal and unregistering once there is something to remove", async () => {
 		const settings = { ...DEFAULT_SETTINGS, allowedApps: ["com.apple.TextEdit"], clients: ["omo"] as const };
-		const session = scripted(["", "all", "attended", "", "", "", "omo"]);
+		const session = scripted(["", "all", "attended", "", "", "omo"]);
 
 		const change = await askForChanges(settings, session.ask, session.say);
 

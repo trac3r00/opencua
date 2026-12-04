@@ -73,7 +73,10 @@ export interface FixDependencies {
 	readonly resume: () => void;
 	readonly openUrl: (url: string) => boolean;
 	/** Walks a person through macOS's permission dialogs (opencua permissions grant); called when guidePermissions. */
-	readonly grantPermissions: () => Promise<{ readonly missing: readonly string[] }>;
+	readonly grantPermissions: () => Promise<{
+		readonly missing: readonly string[];
+		readonly optionalMissing: readonly string[];
+	}>;
 	/** Asks a yes/no question; called only when interactive. Defaults to no. */
 	readonly ask: (question: string) => Promise<boolean>;
 	readonly print: (text: string) => void;
@@ -110,7 +113,6 @@ export function grantsLostOnRebuild(facts: DoctorFacts): string[] {
 	return [
 		permissions.accessibility ? "Accessibility" : undefined,
 		permissions.screenRecording ? "Screen Recording" : undefined,
-		permissions.inputMonitoring === true ? "Input Monitoring" : undefined,
 	].filter((label) => label !== undefined);
 }
 
@@ -185,10 +187,11 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 			case "permissions": {
 				if (options.guidePermissions) {
 					const outcome = await deps.grantPermissions();
-					if (outcome.missing.length === 0) {
+					const left = [...outcome.missing, ...outcome.optionalMissing];
+					if (left.length === 0) {
 						fixed.push(repair.title);
 					} else {
-						skipped.push(`grant ${outcome.missing.join(", ")} (${GRANT_COMMAND})`);
+						skipped.push(`grant ${left.join(", ")} (${GRANT_COMMAND})`);
 					}
 					break;
 				}
@@ -207,7 +210,9 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 						deps.print(`  ${opened ? "then " : ""}open ${pane.pane} with: open "${pane.url}"`);
 					}
 				}
-				skipped.push(`grant ${missing.map((pane) => pane.pane).join(" and ")} to "opencua-mcp" (only you can)`);
+				skipped.push(
+					`grant ${missing.map((pane) => pane.pane).join(" and ")} to "${HELPER_DISPLAY_NAME}" (only you can)`,
+				);
 				break;
 			}
 		}

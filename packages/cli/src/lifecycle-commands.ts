@@ -34,13 +34,13 @@ import {
 import { linkDevCheckout, unlinkDevCheckout } from "./dev-link.js";
 import { runDoctorFix } from "./doctor-fix.js";
 import {
+	HELPER_DISPLAY_NAME,
 	evaluateDoctor,
 	formatDoctorReport,
 	gatherDoctorFacts,
 	requestHelperPermissions,
 	runSelfCheck,
 } from "./doctor.js";
-import { historyLaunchAgentPath, uninstallHistoryService } from "./history-service.js";
 import { type Layout, displayPath, readInstallMarker, resolveLayout } from "./layout.js";
 import {
 	type GrantDependencies,
@@ -49,7 +49,7 @@ import {
 	type PermissionRequestAnswer,
 	grantPermissions,
 } from "./permission-guide.js";
-import { portableDoctor, runPlatformSetup } from "./platform-onboarding.js";
+import { removeRetiredHistoryService } from "./retired-history.js";
 import {
 	type Delivery,
 	type Settings,
@@ -80,7 +80,6 @@ type Say = (text: string) => void;
 
 export interface LifecycleCommandOptions {
 	readonly isJsonOutput: () => boolean;
-	readonly platform?: NodeJS.Platform;
 }
 
 const print: Say = (text) => {
@@ -259,7 +258,6 @@ export interface ConfigCommandOptions {
 	readonly disallow?: string[];
 	readonly delivery?: Delivery;
 	readonly toolset?: Toolset;
-	readonly iphone?: boolean;
 	readonly cursorMotion?: CursorMotionConfig | "off" | null;
 	readonly cursorMotionTiming?: NonNullable<CursorMotionConfig["timing"]>;
 	readonly cursorMotionDuration?: number;
@@ -301,7 +299,6 @@ export function requestedChange(options: ConfigCommandOptions, current: Settings
 		disallow: options.disallow ?? [],
 		delivery: options.delivery,
 		toolset: options.toolset,
-		iphone: options.iphone,
 		cursorMotion: requestedMotion(options, current),
 		register: options.register ?? [],
 		unregister: options.unregister ?? [],
@@ -311,7 +308,6 @@ export function requestedChange(options: ConfigCommandOptions, current: Settings
 		(change.disallow ?? []).length > 0 ||
 		change.delivery !== undefined ||
 		change.toolset !== undefined ||
-		change.iphone !== undefined ||
 		change.cursorMotion !== undefined ||
 		(change.register ?? []).length > 0 ||
 		(change.unregister ?? []).length > 0;
@@ -372,8 +368,6 @@ export async function askForChanges(
 			: (await ask('  Remove apps (comma-separated, "all" empties the list; Enter skips): ')).trim();
 	const delivery = await askChoice(ask, say, "Delivery", ["background", "attended"] as const, settings.delivery);
 	const toolset = await askChoice(ask, say, "Toolset", ["full", "lean"] as const, settings.toolset);
-	const iphoneChoice = settings.iphone ? "on" : "off";
-	const iphone = (await askChoice(ask, say, "iPhone Mirroring tools", ["on", "off"] as const, iphoneChoice)) === "on";
 	say(`MCP clients: ${CLIENT_NAMES.join(", ")}; registered with: ${settings.clients.join(", ") || "none yet"}`);
 	const suggested = settings.clients.length === 0 ? installed : [];
 	const register = await askClients(
@@ -393,7 +387,6 @@ export async function askForChanges(
 		disallow: disallow === "" ? [] : [disallow],
 		delivery,
 		toolset,
-		iphone,
 		register,
 		unregister,
 	};
@@ -416,7 +409,6 @@ function formatSettings(
 		`  apps       ${settings.allowedApps.join(", ") || "any explicitly named app (no restriction)"}`,
 		`  delivery   ${settings.delivery}`,
 		`  toolset    ${settings.toolset}`,
-		`  iphone     ${settings.iphone ? "on" : "off"}`,
 		`  motion     ${settings.cursorMotion === undefined ? "off" : JSON.stringify(settings.cursorMotion)}`,
 		`  clients    ${settings.clients.join(", ") || "none"}`,
 		`Registrations of ${show(layout.checkout)}:`,
@@ -449,7 +441,7 @@ async function runDetect(json: boolean): Promise<number> {
 	}
 	if (detected.length === 0) {
 		print(
-			"No agent client found on this Mac (Codex, Claude Code, OmO, Gemini CLI, Cursor, Hermes Agent, OpenClaw, pi). Register one by hand: opencua config --register json",
+			"No agent client found on this Mac (Codex, Claude Code, OmO, Gemini CLI, Cursor, Hermes Agent, OpenClaw). Register one by hand: opencua config --register json",
 		);
 		return 0;
 	}
@@ -756,12 +748,10 @@ function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantM
 			}
 			const accessibility = answer["accessibility"];
 			const screenRecording = answer["screenRecording"];
-			const inputMonitoring = answer["inputMonitoring"];
 			const automation = automationAnswer(answer["automation"]);
 			return {
 				...(typeof accessibility === "boolean" ? { accessibility } : {}),
 				...(typeof screenRecording === "boolean" ? { screenRecording } : {}),
-				...(typeof inputMonitoring === "boolean" ? { inputMonitoring } : {}),
 				...(automation === undefined ? {} : { automation }),
 			};
 		},
@@ -820,7 +810,6 @@ function runGrant(layout: Layout, say: Say, open: boolean, mode: GrantMode): Pro
 			openPanes: open,
 			helperApp: layout.helperApp,
 			extraAutomationTargets: approvedBrowsers(layout),
-			inputMonitoring: existsSync(historyLaunchAgentPath(layout.home)),
 		},
 		grantDependencies(layout, say, open, mode),
 	);
@@ -835,7 +824,11 @@ async function runPermissionsGrantCommand(
 	if (json) {
 		print(JSON.stringify(outcome));
 	} else if (outcome.missing.length === 0) {
-		print(`\nAll set: "opencua-mcp" holds every permission it needs.`);
+		print(
+			outcome.optionalMissing.length === 0
+				? `\nAll set: "${HELPER_DISPLAY_NAME}" holds every permission it needs.`
+				: `\nAll set: "${HELPER_DISPLAY_NAME}" holds the permissions it needs. Still off and optional: ${outcome.optionalMissing.join(", ")}; opencua uses slower ways there until you allow it.`,
+		);
 	}
 	return outcome.missing.length === 0 ? 0 : 1;
 }
@@ -885,18 +878,8 @@ interface DoctorCommandOptions {
 	readonly wait: boolean;
 }
 
-async function runDoctorCommand(
-	options: DoctorCommandOptions,
-	json: boolean,
-	platform: NodeJS.Platform = process.platform,
-): Promise<number> {
-	const layout = resolveLayout(process.env, undefined, platform);
-	if (platform !== "darwin") {
-		if (options.fix === true) reapplyRegistrations(layout, json ? quiet : print);
-		const report = portableDoctor(layout, platform);
-		print(json ? JSON.stringify(report) : formatDoctorReport(report));
-		return report.ready ? 0 : 1;
-	}
+async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): Promise<number> {
+	const layout = resolveLayout();
 	if (options.fix !== true) {
 		const report = evaluateDoctor(gatherDoctorFacts(layout));
 		print(json ? JSON.stringify(report) : formatDoctorReport(report));
@@ -960,12 +943,17 @@ function rebuildKeepsGrants(layout: Layout): boolean {
 	return signed && current !== undefined && current !== "dev.applecua.mcp" && wanted === current;
 }
 
+/** scripts/setup.sh, which refuses every OS but macOS. */
+function runSetupScript(layout: Layout): number {
+	return spawnSync("bash", [layout.setupScript, "--yes"], { stdio: "inherit" }).status ?? 1;
+}
+
 function runUpdateCommand(): number {
 	const layout = resolveLayout();
 	return runUpdate(layout, {
 		git: gitIn(layout.checkout, process.env),
 		marker: readInstallMarker(layout.installMarkerPath),
-		runSetup: () => runPlatformSetup(layout),
+		runSetup: () => runSetupScript(layout),
 		helperDigest: () => {
 			const result = spawnSync("/bin/bash", [layout.helperBuildScript, "--inputs-digest"], { encoding: "utf8" });
 			return result.status === 0 ? result.stdout.trim() || undefined : undefined;
@@ -1003,9 +991,7 @@ async function runUninstallCommand(options: UninstallCommandOptions): Promise<nu
 	print("\nUninstalling:");
 	const outcome = await executeUninstall(plan, {
 		context: clientContext(layout),
-		stopHistory: async (historyOptions) => {
-			await uninstallHistoryService(historyOptions);
-		},
+		stopHistory: removeRetiredHistoryService,
 		signal: (pid, signal) => {
 			process.kill(pid, signal);
 		},
@@ -1048,10 +1034,9 @@ async function runUninstallCommand(options: UninstallCommandOptions): Promise<nu
 export function registerLifecycleCommands(program: Command, options: LifecycleCommandOptions): void {
 	program
 		.command("setup")
-		.description("Install dependencies, build TypeScript and configure this checkout for the current platform")
+		.description("Install dependencies, build TypeScript and configure this checkout on this Mac")
 		.action(() => {
-			const platform = options.platform ?? process.platform;
-			process.exitCode = runPlatformSetup(resolveLayout(process.env, undefined, platform), platform);
+			process.exitCode = runSetupScript(resolveLayout());
 		});
 	const dev = program
 		.command("dev")
@@ -1127,8 +1112,6 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 		.option("--disallow <apps>", 'remove apps from the restriction; "all" clears the restriction', collect)
 		.option("--delivery <mode>", "background (default) or attended", parseDelivery)
 		.option("--toolset <profile>", "full (default) or lean", parseToolset)
-		.option("--iphone", "register the iPhone Mirroring tools")
-		.option("--no-iphone", "do not register the iPhone Mirroring tools")
 		.option(
 			"--cursor-motion <style|off|json>",
 			"Cua Cursor Motion style, off, or a JSON object",
@@ -1166,7 +1149,7 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 	permissions
 		.command("grant")
 		.description(
-			'Walk through granting "opencua-mcp" Accessibility, Screen Recording and Automation: shows macOS\'s dialogs, opens System Settings and moves on as soon as each is on (also without a terminal, as when an agent runs it); exits 0 when everything is granted',
+			'Walk through granting "opencua-mcp" Accessibility, Screen Recording and Automation: shows macOS\'s dialogs, opens System Settings and moves on as soon as each is on (also without a terminal, as when an agent runs it); exits 0 when everything opencua needs is granted (Automation is optional)',
 		)
 		.option("--no-open", "print how to open System Settings instead of opening it")
 		.option(
@@ -1175,46 +1158,6 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 		)
 		.action(async (commandOptions: { readonly open: boolean; readonly wait: boolean }) => {
 			process.exitCode = await runPermissionsGrantCommand(commandOptions, options.isJsonOutput());
-		});
-
-	program
-		.command("onboard")
-		.description(
-			"First-run setup in one command: grant opencua-mcp its macOS permissions, then build and connect OpenCUA Browser and register it with your agent clients",
-		)
-		.option("--no-open", "print how to open System Settings and the extensions page instead of opening them")
-		.option("--browser <name>", "Brave, Google Chrome, Microsoft Edge, Arc, Vivaldi, Chromium, or Aside")
-		.action(async (commandOptions: { readonly open: boolean; readonly browser?: string }) => {
-			const json = options.isJsonOutput();
-			const permissions = await runPermissionsGrantCommand({ open: commandOptions.open, wait: true }, json);
-			if (permissions !== 0) {
-				print("Permissions are not all granted yet; run opencua onboard again once they are.");
-				process.exitCode = permissions;
-				return;
-			}
-			const { setupForkBrowser } = await import("./browser-commands.js");
-			const { locateFork } = await import("./browser-fork.js");
-			if (locateFork() === undefined) {
-				print(
-					"macOS permissions are granted. OpenCUA Browser is not installed; run opencua browser setup for the built-in browser bridge.",
-				);
-				return;
-			}
-			const browser = await setupForkBrowser(
-				{
-					wait: true,
-					open: commandOptions.open,
-					register: true,
-					...(commandOptions.browser === undefined ? {} : { browser: commandOptions.browser }),
-				},
-				print,
-			);
-			print(
-				browser.connected
-					? "Done: permissions granted, OpenCUA Browser connected, and its skill registered with your agents."
-					: "Permissions are granted. Load the extension as shown above, then run opencua onboard again.",
-			);
-			process.exitCode = browser.connected ? 0 : 1;
 		});
 
 	program
@@ -1236,11 +1179,7 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 			"with --fix and no terminal: open a missing permission's pane without watching for the switch",
 		)
 		.action(async (commandOptions: DoctorCommandOptions) => {
-			process.exitCode = await runDoctorCommand(
-				commandOptions,
-				options.isJsonOutput(),
-				options.platform ?? process.platform,
-			);
+			process.exitCode = await runDoctorCommand(commandOptions, options.isJsonOutput());
 		});
 
 	program

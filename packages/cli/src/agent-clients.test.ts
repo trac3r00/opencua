@@ -1,23 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	geminiPluginDir,
-	isOriginalPi,
 	planGeminiInstall,
 	planGeminiRemove,
 	planHermesInstall,
 	planHermesRemove,
 	planOpenClawInstall,
 	planOpenClawRemove,
-	planPiInstall,
-	planPiRemove,
 	readGeminiState,
 	readHermesEntry,
 	readHermesState,
 	readOpenClawState,
-	readPiState,
 } from "./agent-clients.js";
 import type { DesiredRegistration } from "./clients.js";
 
@@ -38,7 +34,7 @@ beforeEach(() => {
 			command: join(checkout, "packages/mcp/dist/opencua-mcp"),
 			args: [join(checkout, "packages/mcp/dist/server.js")],
 		},
-		env: { OPENCUA_TOOLSET: "full", OPENCUA_DELIVERY: "background", OPENCUA_IPHONE: undefined },
+		env: { OPENCUA_TOOLSET: "full", OPENCUA_DELIVERY: "background" },
 		envSatisfied: (env) => env["OPENCUA_TOOLSET"] === "full" && env["OPENCUA_DELIVERY"] === "background",
 		bundle: { bundleDir, version: "0.1.0+codex.aaaaaaaaaaaa", checkout },
 	};
@@ -211,34 +207,5 @@ describe("#given OpenClaw #when opencua is set up #then mcp set writes the serve
 		);
 		const roomy = planOpenClawRemove(readOpenClawState(home, { OPENCLAW_STATE_DIR: stateDir }), checkout);
 		expect(commands(roomy)).toEqual(["mcp unset opencua", "mcp reload"]);
-	});
-});
-
-describe("#given the original pi #when the opencua package is installed #then pi's own settings decide", () => {
-	it("installs once, reads the relative paths pi stores, and removes it again", () => {
-		expect(commands(planPiInstall(readPiState(home, {}), checkout))).toEqual([
-			`install ${join(checkout, "packages/pi-extension")}`,
-		]);
-
-		const agentDir = join(home, "pi-agent");
-		write(
-			join(agentDir, "settings.json"),
-			JSON.stringify({ packages: ["../opencua/packages/pi-extension", "npm:other"] }),
-		);
-		const state = readPiState(home, { PI_CODING_AGENT_DIR: agentDir });
-		expect(planPiInstall(state, checkout).outcome).toBe("unchanged");
-		expect(commands(planPiRemove(state, checkout))).toEqual([`remove ${join(checkout, "packages/pi-extension")}`]);
-	});
-
-	it("tells the original pi from senpi by the package its binary lives in", () => {
-		const original = join(home, "node_modules/@mariozechner/pi-coding-agent/dist/cli.js");
-		const senpi = join(home, "node_modules/@code-yeongyu/senpi/dist/cli.js");
-		write(original, "");
-		write(senpi, "");
-		symlinkSync(original, join(home, "pi-original"));
-		symlinkSync(senpi, join(home, "pi-senpi"));
-
-		expect(isOriginalPi(join(home, "pi-original"))).toBe(true);
-		expect(isOriginalPi(join(home, "pi-senpi"))).toBe(false);
 	});
 });

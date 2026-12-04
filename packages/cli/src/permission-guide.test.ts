@@ -8,7 +8,6 @@ interface FakeMac {
 	state: {
 		accessibility: boolean;
 		screenRecording: boolean;
-		inputMonitoring?: boolean;
 		automation: Record<string, AutomationStatus>;
 	};
 	/** What the person does when a dialog or pane shows up for a kind. */
@@ -130,6 +129,7 @@ describe("#given a fresh helper with nothing granted #when a person runs the gui
 		expect(outcome).toEqual({
 			granted: ["Accessibility", "Screen Recording", "Automation of System Events", "Automation of Finder"],
 			missing: [],
+			optionalMissing: [],
 			notAsked: ["Automation of Safari"],
 		});
 		expect(printed()).toContain("Restart your MCP clients");
@@ -153,7 +153,7 @@ describe("#given a fresh helper with nothing granted #when a person runs the gui
 });
 
 describe("#given an Automation dialog closed without an answer #when the guide asks #then it neither waits nor asks again", () => {
-	it("reports the app as missing and points at the command that asks again", async () => {
+	it("reports the app as an optional grant still off and points at the command that asks again", async () => {
 		const mac: FakeMac = {
 			state: {
 				accessibility: true,
@@ -168,7 +168,12 @@ describe("#given an Automation dialog closed without an answer #when the guide a
 		const outcome = await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
 
 		expect(calls).toEqual(["request automation:com.apple.systemevents"]);
-		expect(outcome.missing).toEqual(["Automation of System Events"]);
+		expect(outcome).toEqual({
+			granted: [],
+			missing: [],
+			optionalMissing: ["Automation of System Events"],
+			notAsked: [],
+		});
 		expect(printed()).toContain("macOS recorded no answer");
 	});
 });
@@ -189,7 +194,8 @@ describe("#given nobody who can switch anything on #when the guide reports #then
 		const outcome = await grantPermissions({ mode: "report", openPanes: true, extraAutomationTargets: [] }, deps);
 
 		expect(calls).toEqual([]);
-		expect(outcome.missing).toEqual(["Accessibility", "Automation of System Events"]);
+		expect(outcome.missing).toEqual(["Accessibility"]);
+		expect(outcome.optionalMissing).toEqual(["Automation of System Events"]);
 	});
 });
 
@@ -233,43 +239,10 @@ describe("#given an agent running the guide with no terminal #when a person is a
 	});
 });
 
-describe("#given the cua-history watcher is installed #when a person runs the guide #then Input Monitoring is walked through too", () => {
-	it("asks Input Monitoring and opens its pane only when the option is on", async () => {
-		const mac: FakeMac = {
-			state: { accessibility: true, screenRecording: true, inputMonitoring: false, automation: {} },
-			onRequest: {
-				"switch-on": () => {
-					mac.state.inputMonitoring = true;
-				},
-			},
-			switchesOn: [true],
-		};
-		const withHistory = fake(mac);
-		const outcome = await grantPermissions(
-			{ mode: "terminal", openPanes: true, extraAutomationTargets: [], inputMonitoring: true },
-			withHistory.deps,
-		);
-		expect(outcome).toEqual({ granted: ["Input Monitoring"], missing: [], notAsked: [] });
-		expect(withHistory.calls).toEqual(["request input-monitoring", `open ${PRIVACY_PANES.inputMonitoring}`, "wait"]);
-
-		const without = fake({
-			state: { accessibility: true, screenRecording: true, inputMonitoring: false, automation: {} },
-			onRequest: {},
-			switchesOn: [],
-		});
-		const skipped = await grantPermissions(
-			{ mode: "terminal", openPanes: true, extraAutomationTargets: [] },
-			without.deps,
-		);
-		expect(skipped).toEqual({ granted: [], missing: [], notAsked: [] });
-		expect(without.calls).toEqual([]);
-	});
-});
-
 describe("#given a permission changes while the guide is open #when the next pane is considered #then it uses a fresh helper report", () => {
 	it("does not prompt for Screen Recording after a fresh report says it was granted during Accessibility", async () => {
 		const mac: FakeMac = {
-			state: { accessibility: false, screenRecording: false, inputMonitoring: false, automation: {} },
+			state: { accessibility: false, screenRecording: false, automation: {} },
 			onRequest: {
 				accessibility: () => {
 					mac.state.accessibility = true;
@@ -283,7 +256,7 @@ describe("#given a permission changes while the guide is open #when the next pan
 		const outcome = await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
 
 		expect(calls).toEqual(["request accessibility", `open ${PRIVACY_PANES.accessibility}`, "wait"]);
-		expect(outcome).toEqual({ granted: ["Accessibility"], missing: [], notAsked: [] });
+		expect(outcome).toEqual({ granted: ["Accessibility"], missing: [], optionalMissing: [], notAsked: [] });
 	});
 
 	it("reports an unreadable final check separately from a permission still reported off", async () => {
@@ -328,7 +301,33 @@ describe("#given a permission changes while the guide is open #when the next pan
 		};
 		const outcome = await grantPermissions({ mode: "terminal", openPanes: false, extraAutomationTargets: [] }, deps);
 
-		expect(outcome).toEqual({ granted: ["Accessibility"], missing: [], notAsked: [] });
+		expect(outcome).toEqual({ granted: ["Accessibility"], missing: [], optionalMissing: [], notAsked: [] });
+	});
+});
+
+describe("#given Accessibility and Screen Recording on and Automation of Finder refused #when the person leaves it off #then only the optional list holds it", () => {
+	it("opens the Automation pane, waits once, and reports no required grant as missing", async () => {
+		const mac: FakeMac = {
+			state: { accessibility: true, screenRecording: true, automation: { "com.apple.finder": "denied" } },
+			onRequest: {},
+			switchesOn: [false],
+		};
+		const { deps, calls } = fake(mac);
+
+		const outcome = await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
+
+		expect(calls).toEqual([
+			"request automation:com.apple.finder",
+			`open ${PRIVACY_PANES.automation}`,
+			"wait",
+			"request automation-status:com.apple.finder",
+		]);
+		expect(outcome).toEqual({
+			granted: [],
+			missing: [],
+			optionalMissing: ["Automation of Finder"],
+			notAsked: [],
+		});
 	});
 });
 
@@ -384,22 +383,6 @@ describe("#given an Accessibility switch that shows on for an earlier build of t
 		);
 
 		expect(calls.filter((call) => call.startsWith("reset"))).toEqual([]);
-	});
-
-	it("resets Input Monitoring the same way when cua-history needs it", async () => {
-		const mac: FakeMac = {
-			state: { accessibility: true, screenRecording: true, inputMonitoring: false, automation: {} },
-			onRequest: {},
-			switchesOn: [false],
-		};
-		const { deps, calls } = fake(mac);
-
-		await grantPermissions(
-			{ mode: "terminal", openPanes: false, extraAutomationTargets: [], inputMonitoring: true },
-			{ ...deps, resetDecision: (service) => calls.push(`reset ${service}`) },
-		);
-
-		expect(calls).toContain("reset ListenEvent");
 	});
 });
 

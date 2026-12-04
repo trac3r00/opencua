@@ -370,34 +370,3 @@ describe("#given server.js --doctor output #when it is parsed #then only a capab
 		expect(parseSelfCheckOutput("")).toBeUndefined();
 	});
 });
-
-describe("#given the cua-history watcher #when the doctor reads Input Monitoring #then it is checked only once history is installed", () => {
-	const evaluate = (historyInstalled: boolean, inputMonitoring: boolean | undefined) => {
-		const facts = readyFacts();
-		if (facts.selfCheck?.ok !== true) {
-			throw new Error("readyFacts has no self-check report");
-		}
-		const report = facts.selfCheck.report;
-		return evaluateDoctor({
-			...facts,
-			historyInstalled,
-			selfCheck: { ok: true, report: { ...report, permissions: { ...report.permissions, inputMonitoring } } },
-		});
-	};
-	const row = (doctor: ReturnType<typeof evaluateDoctor>) =>
-		doctor.checks.find((item) => item.id === "permission:input-monitoring");
-
-	it("skips it without history, fails it as a manual step when missing, and passes it when granted", () => {
-		const withoutHistory = evaluate(false, false);
-		expect(row(withoutHistory)).toBeUndefined();
-		expect(withoutHistory.ready).toBe(true);
-
-		const missing = evaluate(true, false);
-		expect(row(missing)).toMatchObject({ status: "fail", manual: true });
-		expect(missing.ready).toBe(false);
-		expect(missing.onlyManualStepsRemain).toBe(true);
-
-		expect(row(evaluate(true, true))?.status).toBe("ok");
-		expect(row(evaluate(true, undefined))?.status).toBe("warn");
-	});
-});

@@ -8,7 +8,6 @@ import { type Environment, type InstallMarker, type Layout, canonicalPath } from
 const DERIVED_PATHS: readonly string[] = [
 	"packages/core/native/libsckit.dylib",
 	"packages/core/native/cursor-overlay",
-	"packages/core/native/history-recorder",
 	"packages/core/native/build-inputs.sha256",
 ];
 
@@ -200,8 +199,8 @@ export function runUpdate(layout: Pick<Layout, "checkout" | "helperApp">, deps: 
 	if (stamp !== undefined && digest !== undefined && stamp !== digest) {
 		print(
 			deps.rebuildKeepsGrants
-				? "note: this update changes the helper app's launcher, Info.plist or history recorder, so setup rebuilds it with the same signing identity and bundle id: its permission grants stay. Reconnect each MCP client once (e.g. /mcp reconnect opencua) so running servers move to the new helper."
-				: "warning: this update changes the helper app's launcher, Info.plist or history recorder, so setup rebuilds it. Without the same signing identity and bundle id the rebuild is a new code identity: macOS will ask for Screen Recording and Accessibility again.",
+				? "note: this update changes the helper app's launcher or Info.plist, so setup rebuilds it with the same signing identity and bundle id: its permission grants stay. Reconnect each MCP client once (e.g. /mcp reconnect opencua) so running servers move to the new helper."
+				: "warning: this update changes the helper app's launcher or Info.plist, so setup rebuilds it. Without the same signing identity and bundle id the rebuild is a new code identity: macOS will ask for Screen Recording and Accessibility again.",
 		);
 	}
 	const setupStatus = deps.runSetup();

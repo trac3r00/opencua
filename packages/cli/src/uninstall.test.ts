@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type ClientContext, registerClient } from "./clients.js";
-import { historyLaunchAgentPath, renderHistoryLaunchAgent, uninstallHistoryService } from "./history-service.js";
 import { type Layout, resolveLayout } from "./layout.js";
+import { removeRetiredHistoryService, retiredHistoryAgentPath } from "./retired-history.js";
 import { DEFAULT_SETTINGS, desiredRegistration, saveSettings } from "./settings.js";
 import {
 	LAUNCHER_MARKER,
@@ -34,6 +34,20 @@ beforeEach(() => {
 afterEach(() => {
 	rmSync(root, { recursive: true, force: true });
 });
+
+/** The LaunchAgent a version with cua-history wrote for its login service. */
+function historyLaunchAgent(binary: string, stateDirectory: string): string {
+	return [
+		'<?xml version="1.0" encoding="UTF-8"?>',
+		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+		'<plist version="1.0"><dict>',
+		"<key>Label</key><string>com.opencua.cua_history</string>",
+		`<key>ProgramArguments</key><array><string>${binary}</string></array>`,
+		`<key>EnvironmentVariables</key><dict><key>OPENCUA_STATE_DIR</key><string>${stateDirectory}</string></dict>`,
+		"</dict></plist>",
+		"",
+	].join("\n");
+}
 
 function facts(overrides: Partial<UninstallFacts> = {}): UninstallFacts {
 	return {
@@ -132,11 +146,11 @@ describe("#given registrations of several installations #when uninstall is plann
 
 	it("unregisters every tracked plugin, extension and agent client through its adapter, but no untracked one", () => {
 		const plan = planUninstall(
-			facts({ trackedClients: ["omo", "claude", "codex", "gemini", "hermes", "openclaw", "pi", "json"] }),
+			facts({ trackedClients: ["omo", "claude", "codex", "gemini", "hermes", "openclaw", "json"] }),
 			{ purge: false },
 		);
 
-		expect(plan.unregister).toEqual(["claude", "codex", "gemini", "hermes", "openclaw", "pi"]);
+		expect(plan.unregister).toEqual(["claude", "codex", "gemini", "hermes", "openclaw"]);
 		expect(plan.pastedJson).toBe(true);
 	});
 });
@@ -242,20 +256,10 @@ describe("#given an installation in a temporary home #when uninstall runs #then 
 
 	it.each([true, false])("shuts down owned history before teardown (success=%s)", async (succeeds) => {
 		const { context } = install();
-		const launchAgent = historyLaunchAgentPath(home);
+		const launchAgent = retiredHistoryAgentPath(home);
 		const binary = join(layout.helperApp, "Contents/MacOS/history-recorder");
 		mkdirSync(dirname(launchAgent), { recursive: true });
-		writeFileSync(
-			launchAgent,
-			renderHistoryLaunchAgent({
-				launchAgent,
-				binary,
-				stateDirectory: layout.openCuaHome,
-				logDirectory: root,
-				stdoutLog: join(root, "stdout.log"),
-				stderrLog: join(root, "stderr.log"),
-			}),
-		);
+		writeFileSync(launchAgent, historyLaunchAgent(binary, layout.openCuaHome));
 		const historyDirectory = join(layout.openCuaHome, "cua-history");
 		mkdirSync(historyDirectory);
 		writeFileSync(join(historyDirectory, "retained.jsonl"), "recorded activity\n");
@@ -271,7 +275,7 @@ describe("#given an installation in a temporary home #when uninstall runs #then 
 		const outcome = await executeUninstall(plan, {
 			context,
 			stopHistory: async (options) => {
-				await uninstallHistoryService({
+				await removeRetiredHistoryService({
 					...options,
 					uid: 501,
 					launchctl: async (args) => {
@@ -325,7 +329,7 @@ describe("#given an installation in a temporary home #when uninstall runs #then 
 	});
 
 	it("preserves another checkout's history registration and shared grants", () => {
-		const launchAgent = historyLaunchAgentPath(home);
+		const launchAgent = retiredHistoryAgentPath(home);
 		const plan = planUninstall(
 			facts({
 				historyService: {

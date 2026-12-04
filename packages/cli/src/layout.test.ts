@@ -32,12 +32,4 @@ describe("#given legacy installation data #when layout resolves #then explicit s
 		const layout = resolveLayout({ ...legacy, OPENCUA_HOME: join(home, "new") }, home);
 		expect(layout.openCuaHome).toBe(join(home, "new"));
 	});
-
-	it.each(["linux", "win32"] as const)("launches the JS server directly on %s", (platform) => {
-		const layout = resolveLayout({ HOME: home, LOCALAPPDATA: home }, home, platform);
-		expect(layout.helperExecutable).toBe(process.execPath);
-		expect(layout.launcherPath).toBe(
-			platform === "win32" ? join(home, "opencua/bin/opencua.cmd") : join(home, ".local/bin/opencua"),
-		);
-	});
 });

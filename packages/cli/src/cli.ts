@@ -16,15 +16,11 @@ import type {
 } from "@opencua/core";
 import { AppApprovalStore, StopSwitch, resolveStateDir } from "@opencua/core/light";
 import { Command } from "commander";
-import { registerBrowserCommands } from "./browser-commands.js";
-import { registerBuddyCommands } from "./buddy-commands.js";
 import { registerDaemonCommands } from "./daemon-commands.js";
 import { forwardToDaemon } from "./daemon.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
-import { registerHistoryCommands } from "./history-commands.js";
 import { deliveryFromEnv } from "./host-computer.js";
 import { registerHudCommands } from "./hud-commands.js";
-import { registerIosCommands } from "./ios.js";
 import { resolveLayout } from "./layout.js";
 import { registerLeaseCommands } from "./lease-commands.js";
 import { registerLifecycleCommands, resolveCursorMotion } from "./lifecycle-commands.js";
@@ -39,7 +35,6 @@ import {
 } from "./read-commands.js";
 import { registerSkillsCommands } from "./skills-command.js";
 import { commandPathOf, isInputCommand, stopRefusalFor } from "./stop-gate.js";
-import { registerUtmCommands } from "./utm.js";
 
 // Every CLI run is a fresh process that compiles @opencua/core again; Node's on-disk compile cache keeps that
 // compiled code between runs. Runtimes without it (older Node, Bun under test) simply compile as before; the
@@ -68,8 +63,8 @@ type KeyModifier = NonNullable<KeyOptions["modifiers"]>[number];
 type Constructor = new () => unknown;
 
 type PermissionController = {
-	check(kind: PermissionKind): PermissionStatus | Promise<PermissionStatus>;
-	request(kind: PermissionKind): undefined | Promise<undefined>;
+	check(kind: PermissionKind, bundleId?: string): PermissionStatus | Promise<PermissionStatus>;
+	request(kind: PermissionKind, bundleId?: string): undefined | Promise<undefined>;
 };
 
 type PointCommandOptions = {
@@ -368,24 +363,32 @@ const permissionsCommand = program.command("permissions").description("Manage ma
 
 permissionsCommand
 	.command("check")
-	.description("Check a macOS permission status")
+	.description('Check a macOS permission of "opencua-mcp" without raising a prompt (unknown: macOS gave no answer)')
 	.argument("<kind>", "permission kind: screen, accessibility, input-monitoring, or apple-events", parsePermissionKind)
-	.action(async (kind: PermissionKind) => {
+	.argument(
+		"[bundle-id]",
+		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
+	)
+	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
 		const permissions = await loadPermissions();
-		const status = permissions === null ? "unknown" : await permissions.check(kind);
+		const status = permissions === null ? "unknown" : await permissions.check(kind, bundleId);
 		writeOutput(status, status);
 	});
 
 permissionsCommand
 	.command("request")
-	.description("Trigger a macOS permission dialog")
+	.description('Show one macOS permission dialog for "opencua-mcp" (opencua permissions grant walks through them all)')
 	.argument("<kind>", "permission kind: screen, accessibility, input-monitoring, or apple-events", parsePermissionKind)
-	.action(async (kind: PermissionKind) => {
+	.argument(
+		"[bundle-id]",
+		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
+	)
+	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
 		const permissions = await loadPermissions();
 		if (permissions === null) {
 			throw new Error("MacOSPermissions is not available in @opencua/core yet");
 		}
-		await permissions.request(kind);
+		await permissions.request(kind, bundleId);
 		writeOutput({ ok: true, kind }, `Requested ${kind} permission`);
 	});
 
@@ -487,26 +490,10 @@ program
 		);
 	});
 
-registerIosCommands(program, { isJsonOutput });
-registerBrowserCommands(program, { isJsonOutput });
-registerHistoryCommands(program, { isJsonOutput });
 registerLifecycleCommands(program, { isJsonOutput });
-registerUtmCommands(program, { isJsonOutput });
 registerHudCommands(program, { isJsonOutput });
 registerLeaseCommands(program, { isJsonOutput });
 registerSkillsCommands(program);
-registerBuddyCommands(program, {
-	isJsonOutput,
-	stateDir: resolveStateDir(),
-	entryScript: fileURLToPath(import.meta.url),
-	withComputer: async (action) => await withComputer(action),
-	overlay: async () => {
-		const { NOOP_POINTER_OVERLAY, agentCursorEnabled, createCursorOverlay } = await import("@opencua/core");
-		return program.opts<GlobalOptions>().cursor === false || !agentCursorEnabled()
-			? NOOP_POINTER_OVERLAY
-			: createCursorOverlay(undefined, resolveCursorMotion(resolveLayout().configPath));
-	},
-});
 
 // Refuse input commands while the stop switch is on, before any command code can send input.
 program.hook("preAction", (_program, actionCommand) => {

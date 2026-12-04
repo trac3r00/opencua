@@ -20,24 +20,6 @@ const INPUT_COMMANDS = [
 	"apps set-value",
 	"apps perform-action",
 	"apps select-text",
-	"ios tap",
-	"ios tap-text",
-	"ios long-press",
-	"ios swipe",
-	"ios scroll",
-	"ios type",
-	"ios key",
-	"ios home",
-	"ios app-switcher",
-	"ios open-app",
-	"utm type",
-	"utm key",
-	"utm click",
-	"utm move",
-	"utm click-text",
-	"utm start",
-	"utm suspend",
-	"utm stop",
 ];
 const READ_ONLY_COMMANDS = [
 	"screenshot",
@@ -50,12 +32,6 @@ const READ_ONLY_COMMANDS = [
 	"stop",
 	"resume",
 	"stop-status",
-	"ios status",
-	"ios observe",
-	"ios screenshot",
-	"utm list",
-	"utm observe",
-	"utm screenshot",
 	"cursor",
 	"screen",
 	"wait",
@@ -121,12 +97,12 @@ describe("#given the CLI stop gate", () => {
 	it("#given a nested command #when its path is read #then it is the names below the program", () => {
 		// given
 		const program = new Command("opencua");
-		const ios = program.command("ios");
-		const tap = ios.command("tap");
+		const apps = program.command("apps");
+		const setValue = apps.command("set-value");
 		const click = program.command("click");
 
 		// when / then
-		expect(commandPathOf(tap)).toBe("ios tap");
+		expect(commandPathOf(setValue)).toBe("apps set-value");
 		expect(commandPathOf(click)).toBe("click");
 		expect(commandPathOf(program)).toBe("");
 	});

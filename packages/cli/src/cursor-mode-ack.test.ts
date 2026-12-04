@@ -44,8 +44,6 @@ vi.mock("commander", () => ({
 		}
 	},
 }));
-vi.mock("./browser-commands.js", () => ({ registerBrowserCommands: vi.fn() }));
-vi.mock("./ios.js", () => ({ registerIosCommands: vi.fn() }));
 vi.mock("./layout.js", () => ({
 	resolveLayout() {
 		return {};
@@ -55,7 +53,6 @@ vi.mock("./lifecycle-commands.js", () => ({
 	registerLifecycleCommands: vi.fn(),
 	resolveCursorMotion: vi.fn(),
 }));
-vi.mock("./utm.js", () => ({ registerUtmCommands: vi.fn() }));
 const { waitForCursorOverlayAck } = await import("./cli.js");
 
 interface TestOverlay {

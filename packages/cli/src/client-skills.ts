@@ -25,7 +25,6 @@ export function skillFoldersFor(client: ClientName, context: ClientContext): str
 			// OpenClaw follows a symlinked skill in its managed folder, but not in skills.load.extraDirs.
 			return [join(openClawStateDirOf(context.home, context.env), "skills")];
 		case "gemini":
-		case "pi":
 		case "json":
 			return [];
 	}
