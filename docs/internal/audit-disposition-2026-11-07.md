@@ -21,6 +21,9 @@ through virtual cursors on windows it owns (owned surfaces) and in isolated sess
 | No prompt-injection signal on observed text | True | `untrusted_content_warning` lists the matched patterns and element ids; observed text is unchanged | `untrusted-content.protocol.test.ts` |
 | No hearing ("ears") | True | Owned surfaces report `audio: {playing, changedAt}` from WebKit's playing-audio state, the WebAudio output level (RMS, peak, eight bands) measured in the page by an injected AnalyserNode tap, and their WebKit GPU process (`_gpuProcessIdentifier`). The `surface` tool's `listen` op hears the real PCM of that process, media elements included, through a CoreAudio process tap (Audio Capture permission) | Live: a 440 Hz tone at gain 0.001 read -63.0 dB RMS / -60.0 dB peak in band 3; an `<audio>` element heard through the tap read -63.9 dB RMS; silent pages report no level; listening to one hears silence, or is refused while it has reported no GPU process; a reported GPU pid is checked to still be a WebKit GPU process started after the surface |
 
+Superseded on 2026-12-04: per-worker regions were removed. A window belongs to one worker; workers split an app by
+`window_id` instead, and their keystrokes into one app take turns (`worker-windows.protocol.test.ts`).
+
 ## Rejected
 
 | Audit item | Why |

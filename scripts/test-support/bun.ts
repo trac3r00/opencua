@@ -236,3 +236,5 @@ export const vi = Object.assign(bunVi, {
 	resetModules,
 	mock: mockModule,
 });
+
+export * from "./property.js";

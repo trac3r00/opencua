@@ -12,3 +12,5 @@
 - `expectations/latency-budget-2026-10-25.md` — Interactive latency budget and follow-up results; 2026-10-25 to 2026-10-26.
 - `expectations/parallel-background-cua.md` — Parallel and background CUA expectation contract; 2026-10-22.
 - `expectations/team-cua-2026-10-26.md` — Team CUA expectation contract; 2026-10-26.
+- `feature-cut-2026-12-04.md` — What the cut to macOS core removed, measured speed before and after, and how the proof tables work; 2026-12-04.
+- `property-coverage/` — Which fix commit and which invariant has which property test, checked by `scripts/test-support/property-coverage.test.ts`; 2026-12-04.

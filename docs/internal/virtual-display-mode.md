@@ -28,8 +28,8 @@ If a mechanism can't keep it for some resource, that resource stays refused and 
   `macos-ffi/coregraphics-bindings.ts`.
 - `packages/core/src/platform/owned-surfaces.ts` keeps the registry: `registerOwnedSurface`, `isOwnedSurfacePid`
   (keyed by PID plus `processStartTime`, so a reused PID doesn't inherit ownership), `closeOwnedSurface`.
-- Region leases: `packages/core/src/computer/input-region.ts` and `manage_workers` `region`
-  (`packages/mcp/src/worker-tools.ts`, `worker-registry.ts`) confine each worker's input to a rectangle.
+- Worker ownership: `manage_workers` gives each worker one app, or one window of an app (`window_id`)
+  (`packages/mcp/src/worker-coordinator.ts`, `worker-registry.ts`); two workers never share a window.
 
 ## Mechanism options
 

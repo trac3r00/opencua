@@ -25,6 +25,7 @@
 # is left.
 #
 # OPENCUA_MACOS_VERSION pretends this Mac runs another macOS version; it exists to test the version check.
+# OPENCUA_LAUNCHCTL stands in for /bin/launchctl; it exists to test the removal of the retired cua-history service.
 set -Eeuo pipefail
 
 for legacy in ${!APPLE_CUA_@}; do
@@ -35,7 +36,7 @@ done
 readonly MIN_MACOS="15.0"
 readonly MIN_MACOS_NAME="Sequoia"
 readonly MIN_NODE_MAJOR=20
-readonly TOTAL_STEPS=13
+readonly TOTAL_STEPS=12
 readonly LAUNCHER_MARKER="# opencua-launcher checkout="
 readonly PATH_LINE_MARKER="# added by opencua"
 
@@ -86,7 +87,7 @@ Installs, builds and checks opencua in this checkout, and puts the opencua comma
 (OPENCUA_BIN_DIR). Safe to re-run.
 
   --add-to-path           append the line that puts ~/.local/bin on PATH to your shell startup file (backed up first)
-  --register <client>     add opencua to codex, claude, omo, gemini, cursor, hermes, openclaw, pi, or json (prints
+  --register <client>     add opencua to codex, claude, omo, gemini, cursor, hermes, openclaw, or json (prints
                           a block for any other client); repeatable or
                           comma-separated; shortcut for: opencua config --register <client>
   --allow <apps>          optionally restrict apps by name or bundle id (e.g. TextEdit); replaces the saved list.
@@ -119,8 +120,8 @@ add_registers() {
 	IFS=, read -r -a clients <<<"$1"
 	for client in ${clients[@]+"${clients[@]}"}; do
 		case "$client" in
-			omo | claude | codex | gemini | cursor | hermes | openclaw | pi | json) registers+=("$client") ;;
-			*) usage_error "unknown --register client '$client' (expected omo, claude, codex, gemini, cursor, hermes, openclaw, pi or json)" ;;
+			omo | claude | codex | gemini | cursor | hermes | openclaw | json) registers+=("$client") ;;
+			*) usage_error "unknown --register client '$client' (expected omo, claude, codex, gemini, cursor, hermes, openclaw or json)" ;;
 		esac
 	done
 }
@@ -302,21 +303,19 @@ ensure_managed_node() {
 		info "reusing $managed_node_dir ($("$managed_node_dir/bin/node" --version))"
 		return 0
 	fi
-	confirm "Download the official Node.js LTS for $node_os-$node_platform_arch from nodejs.org into $managed_node_dir?" y ||
+	confirm "Download the official Node.js LTS for darwin-$node_platform_arch from nodejs.org into $managed_node_dir?" y ||
 		fail "a Node.js download was declined" \
 			"install Node.js $MIN_NODE_MAJOR+ from https://nodejs.org (the macOS installer), or re-run with --yes"
 	local index version tarball base tmp expected actual
 	index="$(curl -fsSL --retry 2 https://nodejs.org/dist/index.tab)" ||
 		fail "cannot reach nodejs.org to look up the current Node.js LTS" \
 			"check the network, or install Node.js $MIN_NODE_MAJOR+ yourself and re-run"
-	local archive_platform="$node_os"
-	[[ "$node_os" != darwin ]] || archive_platform=osx
-	version="$(awk -F'\t' -v want="$archive_platform-$node_platform_arch" \
+	version="$(awk -F'\t' -v want="osx-$node_platform_arch" \
 		'NR > 1 && $10 != "-" && index($3, want) > 0 { print $1; exit }' <<<"$index")"
 	[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-		fail "nodejs.org/dist/index.tab lists no LTS release for $node_os-$node_platform_arch" \
+		fail "nodejs.org/dist/index.tab lists no LTS release for darwin-$node_platform_arch" \
 			"install Node.js $MIN_NODE_MAJOR+ yourself and re-run"
-	tarball="node-$version-$node_os-$node_platform_arch.tar.gz"
+	tarball="node-$version-darwin-$node_platform_arch.tar.gz"
 	base="https://nodejs.org/dist/$version"
 	tmp="$(mktemp -d "${TMPDIR:-/tmp}/opencua-node.XXXXXX")"
 	temp_dirs+=("$tmp")
@@ -334,7 +333,7 @@ ensure_managed_node() {
 	tar -xzf "$tmp/$tarball" -C "$tmp"
 	mkdir -p "$(dirname "$managed_node_dir")"
 	rm -rf "$managed_node_dir.partial"
-	mv "$tmp/node-$version-$node_os-$node_platform_arch" "$managed_node_dir.partial"
+	mv "$tmp/node-$version-darwin-$node_platform_arch" "$managed_node_dir.partial"
 	rm -rf "$managed_node_dir"
 	mv "$managed_node_dir.partial" "$managed_node_dir"
 	node_is_usable "$managed_node_dir/bin/node" ||
@@ -503,13 +502,7 @@ add_to_path() {
 
 step "macOS version and architecture"
 host_os="$(uname -s)"
-case "$host_os" in
-	Darwin) node_os=darwin ;;
-	Linux) node_os=linux ;;
-	*) fail "unsupported OS $host_os; on Windows use scripts/install.ps1" ;;
-esac
-macos_version=""
-if [[ "$host_os" == Darwin ]]; then
+[[ "$host_os" == Darwin ]] || fail "unsupported OS $host_os; opencua runs on macOS only"
 macos_version="${OPENCUA_MACOS_VERSION:-$(sw_vers -productVersion)}"
 version_at_least "$macos_version" "$MIN_MACOS" ||
 	fail "opencua supports macOS $MIN_MACOS ($MIN_MACOS_NAME) and later, and this Mac runs macOS $macos_version" \
@@ -528,20 +521,10 @@ if [[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" == 1 ]]; then
 	warn "this shell runs under Rosetta; setup still builds for this Mac's native $host_arch"
 fi
 ok "macOS $macos_version on $machine ($host_arch)"
-else
-	host_arch="$(uname -m)"
-	case "$host_arch" in
-		aarch64 | arm64) node_platform_arch=arm64 ;;
-		x86_64) node_platform_arch=x64 ;;
-		*) fail "unsupported Linux architecture $host_arch" ;;
-	esac
-	ok "Linux on $host_arch"
-fi
 
 # --- 2. Command Line Tools ---------------------------------------------------------------------------------------
 
 step "Xcode Command Line Tools"
-if [[ "$host_os" == Darwin ]]; then
 developer_dir="$(xcode-select -p 2>/dev/null || true)"
 [[ -n "$developer_dir" && -d "$developer_dir" ]] ||
 	fail "the Xcode Command Line Tools are not installed" "run: xcode-select --install   then re-run ./scripts/setup.sh"
@@ -553,9 +536,6 @@ done
 clang --version >/dev/null 2>&1 ||
 	fail "clang does not run, which usually means the Xcode license is not accepted yet" "run: sudo xcodebuild -license accept"
 ok "$(clang --version 2>/dev/null | sed -n 1p) in $developer_dir"
-else
-	bash "$repo/scripts/check-linux-deps.sh"
-fi
 
 # --- 3. Node.js --------------------------------------------------------------------------------------------------
 
@@ -622,12 +602,11 @@ ok "node_modules matches pnpm-lock.yaml (log: $opencua_home/logs/setup-dependenc
 # --- 6. Native binaries ------------------------------------------------------------------------------------------
 
 step "native binaries (universal arm64 + x86_64)"
-if [[ "$host_os" == Darwin ]]; then
 native_reason=""
 if ((rebuild_native)); then
 	native_reason="--rebuild-native was given"
 else
-	for binary in libsckit.dylib cursor-overlay history-recorder opencua-surface voice-input buddy-hud; do
+	for binary in libsckit.dylib cursor-overlay opencua-surface buddy-hud; do
 		if [[ ! -f "$native_dir/$binary" ]]; then
 			native_reason="$binary is missing"
 			break
@@ -637,10 +616,6 @@ else
 			break
 		fi
 	done
-	# guest-axdump runs inside the arm64 guest, so it is checked for presence, not for this Mac's slice.
-	if [[ -z "$native_reason" && ! -f "$native_dir/guest-axdump" ]]; then
-		native_reason="guest-axdump is missing"
-	fi
 	if [[ -z "$native_reason" ]] && ! (cd "$native_dir" && shasum -a 256 -c --status build-inputs.sha256 >/dev/null 2>&1); then
 		native_reason="their sources changed since they were built (build-inputs.sha256 does not match)"
 	fi
@@ -649,18 +624,14 @@ if [[ -n "$native_reason" ]]; then
 	info "building because $native_reason"
 	"$native_dir/build.sh"
 fi
-ok "libsckit.dylib ($(lipo -archs "$native_dir/libsckit.dylib")), cursor-overlay ($(lipo -archs "$native_dir/cursor-overlay")), history-recorder ($(lipo -archs "$native_dir/history-recorder")), opencua-surface, voice-input, buddy-hud, guest-axdump${native_reason:+, rebuilt}"
-else
-	ok "skipped macOS native binaries on Linux"
-fi
+ok "libsckit.dylib ($(lipo -archs "$native_dir/libsckit.dylib")), cursor-overlay ($(lipo -archs "$native_dir/cursor-overlay")), opencua-surface, buddy-hud${native_reason:+, rebuilt}"
 
 # --- 7. TypeScript -----------------------------------------------------------------------------------------------
 
 step "TypeScript build"
 run_pnpm_logged setup-build-core --filter @opencua/core run build:ts
-run_pnpm_logged setup-build --filter @opencua/mcp --filter @opencua/cli --filter @opencua/pi-extension --filter @opencua/agent \
-	--filter @opencua/browser run build
-ok "built core, mcp, cli, pi-extension, agent and browser"
+run_pnpm_logged setup-build --filter @opencua/mcp --filter @opencua/cli run build
+ok "built core, mcp and cli"
 
 # --- 8. Signed helper app ----------------------------------------------------------------------------------------
 
@@ -670,15 +641,26 @@ helper_requirement() {
 	/usr/bin/codesign -d -r- "$helper_app" 2>&1 | sed -n 's/^.*designated => //p'
 }
 
+# cua-history is no longer part of opencua. A login service an earlier version installed for this checkout would
+# keep restarting a recorder this helper no longer contains, so it is stopped and removed; what it recorded stays.
+retire_history_service() {
+	local agent="$HOME/Library/LaunchAgents/com.opencua.cua_history.plist" program state
+	[[ -f "$agent" ]] || return 0
+	program="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$agent" 2>/dev/null || true)"
+	[[ "$program" == "$repo/"* ]] || return 0
+	state="$(/usr/bin/plutil -extract EnvironmentVariables.OPENCUA_STATE_DIR raw -o - "$agent" 2>/dev/null || true)"
+	"${OPENCUA_LAUNCHCTL:-/bin/launchctl}" bootout "gui/$(id -u)/com.opencua.cua_history" >/dev/null 2>&1 || true
+	rm -f "$agent"
+	info "cua-history is no longer part of opencua: its login service was stopped and removed"
+	info "what it recorded stays in ${state:-$HOME/.opencua}/cua-history; delete that folder if you do not want it"
+}
+
 step "signed helper app (\"opencua-mcp\")"
-if [[ "$host_os" == Darwin ]]; then
 helper_reason=""
 if ((rebuild_helper)); then
 	helper_reason="--rebuild-helper was given"
 elif [[ ! -d "$helper_app" ]]; then
 	helper_reason="it does not exist yet"
-elif [[ ! -x "$helper_app/Contents/MacOS/history-recorder" ]]; then
-	helper_reason="it does not contain the cua-history watcher yet"
 elif ! helper_problem="$(helper_smoke)"; then
 	helper_reason="its smoke run failed: $helper_problem"
 elif [[ -f "$helper_stamp" && "$(<"$helper_stamp")" != "$(bash "$repo/scripts/build-tcc-helper.sh" --inputs-digest)" ]]; then
@@ -705,14 +687,14 @@ else
 	previous_bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$helper_app/Contents/Info.plist" 2>/dev/null || true)"
 	if [[ "$previous_bundle_id" == "dev.applecua.mcp" && "${OPENCUA_BUNDLE_ID:-dev.opencua.mcp}" != "dev.applecua.mcp" ]]; then
 		if /usr/bin/tccutil reset All dev.applecua.mcp >/dev/null 2>&1; then
-			info "removed the permission entries of the old dev.applecua.mcp helper; grant \"opencua-mcp\" once in step 12"
+			info "removed the permission entries of the old dev.applecua.mcp helper; grant \"opencua-mcp\" once in step 11"
 		else
 			warn "could not remove the old dev.applecua.mcp permission entries; remove the stale \"opencua-mcp\" in Privacy & Security"
 		fi
 	fi
 	# macOS keeps a permission for the code requirement it was granted to. When the rebuild changes that requirement
 	# (an ad-hoc build is pinned to its exact hash), the old entries stay switched on in System Settings while macOS
-	# refuses the new helper, so they are cleared and step 12 asks once more.
+	# refuses the new helper, so they are cleared and step 11 asks once more.
 	previous_requirement="$(helper_requirement)"
 	OPENCUA_NODE="$helper_node_source" "$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'
 	if ! helper_problem="$(helper_smoke)"; then
@@ -721,16 +703,14 @@ else
 	fi
 	if [[ -n "$previous_requirement" && "$previous_requirement" != "$(helper_requirement)" ]]; then
 		helper_bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$helper_app/Contents/Info.plist" 2>/dev/null || true)"
-		for service in Accessibility ScreenCapture ListenEvent; do
+		for service in Accessibility ScreenCapture; do
 			/usr/bin/tccutil reset "$service" "${helper_bundle_id:-dev.opencua.mcp}" >/dev/null 2>&1 || true
 		done
-		info "the rebuilt helper has a new code identity, so its old Accessibility, Screen Recording and Input Monitoring entries were cleared; grant them once in step 12"
+		info "the rebuilt helper has a new code identity, so its old Accessibility and Screen Recording entries were cleared; grant them once in step 11"
 	fi
 	ok "built $helper_app ($(helper_identity)) bundling Node $("$helper_node" --version)"
 fi
-else
-	ok "skipped macOS helper app, signing and LaunchServices on Linux"
-fi
+retire_history_service
 
 # --- 9. The opencua command ------------------------------------------------------------------------------------
 
@@ -782,20 +762,7 @@ else
 	ok "$legacy_launcher is a compatibility alias for opencua"
 fi
 
-# --- 10. Background browser bridge --------------------------------------------------------------------------------
-
-step "background browser bridge"
-if [[ "$host_os" != Darwin || "${OPENCUA_BROWSER:-on}" == "off" ]]; then
-	ok "skipped: browser service setup is macOS-only or OPENCUA_BROWSER=off"
-else
-	if node "$cli_js" browser setup --no-wait --no-open 2>&1 | sed 's/^/          /'; then
-		ok "browser service installed; load the unpacked extension once when convenient"
-	else
-		warn "browser setup did not finish; retry with: $cua browser setup"
-	fi
-fi
-
-# --- 11. MCP client registration ---------------------------------------------------------------------------------
+# --- 10. MCP client registration ---------------------------------------------------------------------------------
 
 step "MCP client registration"
 config_arguments=()
@@ -830,12 +797,10 @@ else
 	fi
 fi
 
-# --- 12. Permissions -----------------------------------------------------------------------------------------------
+# --- 11. Permissions -----------------------------------------------------------------------------------------------
 
 step "permissions of \"opencua-mcp\" (Accessibility, Screen Recording, Automation)"
-if [[ "$host_os" != Darwin ]]; then
-	ok "skipped macOS TCC permissions on Linux; use an accessible desktop session"
-elif ((assume_yes)); then
+if ((assume_yes)); then
 	ok "skipped: --yes was given"
 	info "grant them with: $cua permissions grant"
 else
@@ -850,7 +815,7 @@ else
 	fi
 fi
 
-# --- 13. Doctor --------------------------------------------------------------------------------------------------
+# --- 12. Doctor --------------------------------------------------------------------------------------------------
 
 step "doctor"
 if ((!run_doctor)); then
@@ -873,9 +838,7 @@ fi
 
 printf '\nNext:\n'
 printf '  %-28s %s\n' "$cua config" "optionally restrict apps and choose the MCP clients to register with" \
-	"$cua browser setup" "load the unpacked browser extension once and verify the connection" \
 	"$cua permissions grant" "walk through the macOS permissions of \"opencua-mcp\"" \
-	"$cua history start" "optional: record recent activity, then run permissions grant for Input Monitoring" \
 	"$cua doctor --fix" "check the installation and repair what is safe to repair" \
 	"$cua update" "update this checkout and everything setup built" \
 	"$cua uninstall" "remove opencua again"
