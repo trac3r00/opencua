@@ -119,7 +119,6 @@ async function setup(
 		undefined,
 		undefined,
 		undefined,
-		undefined,
 		{
 			status: stopStatus,
 		},

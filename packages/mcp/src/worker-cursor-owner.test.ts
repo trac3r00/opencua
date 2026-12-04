@@ -58,7 +58,7 @@ describe("#given named workers #when assigned #then virtual cursor ownership use
 				currentCursorIdentity: () => undefined,
 				WorkerLeaseRefusal: class extends Error {},
 				setTimeout,
-				isOwnedSurfacePid: () => false,
+				sameSurface: (a: { readonly appPid: number }, b: { readonly appPid: number }) => a.appPid === b.appPid,
 				resolveAppPid: async (_computer: unknown, app: string) => (app === "First" ? 101 : 202),
 				computer: { delivery: "background" },
 				session: {

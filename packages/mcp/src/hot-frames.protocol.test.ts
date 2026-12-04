@@ -113,15 +113,27 @@ describe("#given an engaged hot frame source #when a vision call needs pixels #t
 		}
 		const readsBefore = computer.stateOptions.length;
 
-		const result = await harness.client.callTool({
-			name: "run_hands",
-			arguments: {
-				app: "Finder",
-				observation_token: token,
-				vision: { include_screenshot: true },
-				outcome: "live",
-			},
-		});
+		// The refresher is still warming, so the call waits out the whole first-frame budget before it captures live;
+		// a fake clock runs that wait out instead of the wall clock.
+		vi.useFakeTimers();
+		let settled = false;
+		const call = harness.client
+			.callTool({
+				name: "run_hands",
+				arguments: {
+					app: "Finder",
+					observation_token: token,
+					vision: { include_screenshot: true },
+					outcome: "live",
+				},
+			})
+			.finally(() => {
+				settled = true;
+			});
+		for (let elapsed = 0; !settled && elapsed < 10_000; elapsed += 50) {
+			await vi.advanceTimersByTimeAsync(50);
+		}
+		const result = await call;
 		const payload = jsonPayload(result);
 		const hands =
 			payload["hands"] !== undefined && typeof payload["hands"] === "object" && payload["hands"] !== null

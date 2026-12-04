@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { AppApprovalStore } from "@opencua/core";
 import { vi } from "@opencua/test-support";
 import { toolNamesFor } from "./mcp-server.js";
@@ -26,10 +26,6 @@ const MUTATION_NAMES = [
 
 let closeHarness: (() => Promise<void>) | undefined;
 
-beforeEach(() => {
-	vi.stubEnv("OPENCUA_BROWSER", "off");
-});
-
 afterEach(async () => {
 	vi.unstubAllEnvs();
 	if (closeHarness !== undefined) {
@@ -41,7 +37,7 @@ afterEach(async () => {
 describe("MCP metadata #given a connected client #when initialized #then the context-first contract is advertised", () => {
 	it("publishes instructions, every tool, required mutation tokens, and conservative annotations", async () => {
 		const harness = await createHarness(undefined, undefined, undefined, {
-			serverOptions: { toolset: "full", iphone: false },
+			serverOptions: { toolset: "full" },
 		});
 		closeHarness = harness.close;
 
@@ -49,7 +45,7 @@ describe("MCP metadata #given a connected client #when initialized #then the con
 		const tools = new Map(result.tools.map((tool) => [tool.name, tool]));
 
 		expect(harness.client.getInstructions()).toEqual(expect.any(String));
-		expect([...tools.keys()].sort()).toEqual([...toolNamesFor("full", false)].sort());
+		expect([...tools.keys()].sort()).toEqual([...toolNamesFor("full")].sort());
 		expect(tools.get("list_apps")?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
 		expect(tools.get("get_app_state")?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
 		for (const name of MUTATION_NAMES) {

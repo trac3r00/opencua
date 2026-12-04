@@ -3,9 +3,21 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { GuardedComputerInterface } from "@opencua/core";
-import type { GuardedSession, RunControl, RunHandsChunk, RunHandsVisionOptions } from "./guarded-session.js";
+import type {
+	GuardedSession,
+	RunControl,
+	RunHandsChunk,
+	RunHandsVisionOptions,
+	VerifyRequest,
+} from "./guarded-session.js";
 import { createRunStepDriver, expectFromInput } from "./step-actions.js";
-import { type HandsSpecInput, type RunStep, parseRunSteps, runHandsSchema } from "./tool-schemas.js";
+import {
+	type HandsSpecInput,
+	type RunStep,
+	parseRunSteps,
+	runHandsSchema,
+	verifyExpectSchema,
+} from "./tool-schemas.js";
 
 const KEYBOARD_STEP_TYPES = new Set<RunStep["type"]>(["type_text", "press_keys"]);
 const POINTER_STEP_TYPES = new Set<RunStep["type"]>(["click", "drag", "scroll"]);
@@ -49,18 +61,70 @@ function laneSteps(
 	return steps;
 }
 
-/** The chunks a hands call runs: its `chunks`, or its top-level lanes as one chunk, each lane checked before any input. */
+function invalidHands(message: string): McpError {
+	return new McpError(ErrorCode.InvalidParams, `Input validation error: ${message}`);
+}
+
+function chunkExpect(input: unknown, where: string): VerifyRequest | undefined {
+	if (input === undefined) {
+		return undefined;
+	}
+	const parsed = verifyExpectSchema.safeParse(input);
+	if (!parsed.success) {
+		const issues = parsed.error.issues.map((issue) => `${[where, ...issue.path].join(".")}: ${issue.message}`);
+		throw invalidHands(issues.join("; "));
+	}
+	return expectFromInput(parsed.data);
+}
+
+/**
+ * The chunks a hands call runs: its `chunks`, or its top-level lanes as one chunk, each lane checked before any input.
+ * A chunk's expect re-reads the window, which renumbers element ids, so a later chunk must aim by x/y.
+ */
 export function handsChunksFrom(
-	input: Pick<HandsSpecInput, "keyboard" | "pointer" | "vision" | "chunks">,
+	input: Pick<HandsSpecInput, "keyboard" | "pointer" | "vision" | "intent" | "chunks">,
 	tool: string,
 ): RunHandsChunk[] {
-	const chunkInputs = input.chunks ?? [{ keyboard: input.keyboard, pointer: input.pointer, vision: input.vision }];
+	const chunkInputs: NonNullable<HandsSpecInput["chunks"]> = input.chunks ?? [
+		{ keyboard: input.keyboard, pointer: input.pointer, vision: input.vision, intent: input.intent },
+	];
+	let checkedChunk: number | undefined;
 	return chunkInputs.map((chunk, index): RunHandsChunk => {
 		const where = input.chunks === undefined ? "" : `chunks[${index}].`;
+		for (const lane of ["keyboard", "pointer", "vision"] as const) {
+			if (chunk.intent?.[lane] !== undefined && chunk[lane] === undefined) {
+				throw invalidHands(
+					`${where}intent.${lane} names a lane this ${where === "" ? "call" : "chunk"} does not run`,
+				);
+			}
+		}
+		const keyboard = laneSteps(chunk.keyboard, tool, `${where}keyboard`, KEYBOARD_STEP_TYPES);
+		const pointer = laneSteps(chunk.pointer, tool, `${where}pointer`, POINTER_STEP_TYPES);
+		if (checkedChunk !== undefined) {
+			for (const [lane, steps] of [
+				["keyboard", keyboard],
+				["pointer", pointer],
+			] as const) {
+				const step = steps.findIndex(
+					(candidate) => "element_index" in candidate && candidate.element_index !== undefined,
+				);
+				if (step !== -1) {
+					throw invalidHands(
+						`${where}${lane}[${step}] names an element id, but chunks[${checkedChunk}].expect re-reads the window and renumbers ids; aim it by x/y`,
+					);
+				}
+			}
+		}
+		const expect = chunkExpect(chunk.expect, `${where}expect`);
+		if (expect !== undefined) {
+			checkedChunk ??= index;
+		}
 		return {
-			keyboard: laneSteps(chunk.keyboard, tool, `${where}keyboard`, KEYBOARD_STEP_TYPES),
-			pointer: laneSteps(chunk.pointer, tool, `${where}pointer`, POINTER_STEP_TYPES),
+			keyboard,
+			pointer,
 			...(chunk.vision === undefined ? {} : { vision: visionOptions(chunk.vision) }),
+			...(chunk.intent === undefined ? {} : { intent: chunk.intent }),
+			...(expect === undefined ? {} : { expect }),
 		};
 	});
 }
@@ -98,7 +162,7 @@ export function registerHandsTools(
 		"run_hands",
 		{
 			description:
-				"Run keyboard and pointer lanes plus an optional vision capture against one observation in one guarded call. chunks: [{keyboard, pointer, vision}, ...] runs a longer flow in one call: each chunk's lanes overlap, chunks run in order, a failed chunk skips the rest. keyboard allows type_text/press_keys; pointer allows click/drag/scroll with explicit element_index or x/y; vision captures the window while input runs. overlap=auto (default) overlaps lanes whose resources do not conflict, never serializes, always refuses a shared resource. outcome=deferred (default for input-only calls) skips the result read; the next token's element ids predate the action. outcome=live reads the fresh state as before. Background delivery can type and point at once; attended delivery serializes focus-sensitive lanes. Returns per-lane steps, wait/duration/overlap timing, and the next observation_token.",
+				"Run keyboard and pointer lanes plus optional vision capture on one observation in one guarded call; not for a worker's app (workers use run_worker), so intent: {keyboard, pointer, vision} labels each hand's cursor and lane report of non-worker calls only. chunks: [{keyboard, pointer, vision, intent, expect}, ...] runs a longer flow: each chunk's lanes overlap, chunks run in order; a failed lane or missed chunk expect skips the rest (hands.stoppedEarly), and later chunks aim by x/y. keyboard: type_text/press_keys; pointer: click/drag/scroll by element_index or x/y; vision captures the window while input runs. overlap=auto (default) overlaps lanes that share no resource and refuses, not serializes, ones that do. outcome=deferred (default for input-only calls) skips the result read; the next token's element ids predate the action. outcome=live reads the fresh state. Background delivery can type and point at once; attended serializes focus-sensitive lanes. Returns per-lane steps, timing, and the next observation_token.",
 			inputSchema: runHandsSchema,
 			annotations: { readOnlyHint: false, destructiveHint: true },
 		},

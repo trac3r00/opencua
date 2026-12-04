@@ -1,9 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { invokeMenu, readClipboard, setWindowFrame, writeClipboard } from "@opencua/core";
-import type { GuardedComputerInterface, InputObservation, Rect } from "@opencua/core";
+import { clipboardUseOfMenuPath, invokeMenu, readClipboard, setWindowFrame, writeClipboard } from "@opencua/core";
+import type { GuardedComputerInterface, InputObservation, InvokeMenuOptions, Rect } from "@opencua/core";
 import { z } from "zod/v4";
 import { cleanupLedger } from "./cleanup-ledger.js";
+import { selectionCommandOfMenu } from "./finder-items.js";
 import type { GuardedSession } from "./guarded-session.js";
+import { clipboardNote } from "./mutation-actions.js";
 import { type StepDispatch, type ToolResult, textResult } from "./tool-result.js";
 import type { RunStep } from "./tool-schemas.js";
 
@@ -19,6 +21,7 @@ const mutationBase = {
 const invokeMenuSchema = z.object({
 	...mutationBase,
 	path: z.array(z.string()).min(1).max(16),
+	index: z.number().int().min(0).optional(),
 });
 
 const setWindowFrameSchema = z.object({
@@ -48,6 +51,7 @@ interface PowerComputerExtensions {
 	invokeMenu?(
 		pid: number,
 		path: readonly string[],
+		options?: InvokeMenuOptions,
 	): Promise<{ readonly resolvedPath: readonly string[]; readonly action: string }>;
 	setWindowFrame?(
 		pid: number,
@@ -65,6 +69,18 @@ interface PowerComputerExtensions {
 
 type PowerComputer = GuardedComputerInterface & PowerComputerExtensions;
 
+/** Invoke a menu path; `index` picks one of several items sharing the last segment's title. */
+async function runMenu(
+	computer: PowerComputer,
+	pid: number,
+	path: readonly string[],
+	index: number | undefined,
+): Promise<Awaited<ReturnType<typeof invokeMenu>> & Pick<StepDispatch, "clipboard">> {
+	const options = index === undefined ? undefined : { index };
+	const report = await (computer.invokeMenu?.(pid, path, options) ?? invokeMenu(pid, path, undefined, options));
+	return { ...report, ...clipboardNote(computer, clipboardUseOfMenuPath(path)) };
+}
+
 /** Dispatch the power-tool step types inside a run_steps batch; returns undefined for other types. */
 export async function dispatchPowerStep(
 	computer: GuardedComputerInterface,
@@ -75,8 +91,13 @@ export async function dispatchPowerStep(
 	const powerComputer: PowerComputer = computer;
 	switch (step.type) {
 		case "invoke_menu": {
-			const report = await (powerComputer.invokeMenu?.(targetPid, step.path) ?? invokeMenu(targetPid, step.path));
-			return { route: "accessibility", delivery: "background", detail: report };
+			const report = await runMenu(powerComputer, targetPid, step.path, step.target_index);
+			return {
+				route: "accessibility",
+				delivery: "background",
+				detail: report,
+				...(report.clipboard === undefined ? {} : { clipboard: report.clipboard }),
+			};
 		}
 		case "set_window_frame": {
 			const requested = { x: step.x, y: step.y, width: step.width, height: step.height };
@@ -104,23 +125,33 @@ export function registerPowerTools(
 		"invoke_menu",
 		{
 			description:
-				"Invoke an exact live native menu path; no pixel fallback. Missing, ambiguous, disabled, or unsupported hops fail closed. Requires the target app/window's one-use observation_token.",
+				"Invoke an exact menu path on the observed window, made main (app_only token: app commands). Missing, ambiguous (index picks), disabled or submenu hops fail closed.",
 			inputSchema: invokeMenuSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
 		async (input) => {
-			let report: Awaited<ReturnType<typeof invokeMenu>> | undefined;
+			let report: Awaited<ReturnType<typeof runMenu>> | undefined;
+			const selectionCommand = selectionCommandOfMenu(input.path);
 			const result = await session.mutate(
 				input.observation_token,
 				input.app,
 				() => undefined,
 				async (targetPid) => {
-					report = await (powerComputer.invokeMenu?.(targetPid, input.path) ?? invokeMenu(targetPid, input.path));
-					return { route: "accessibility", delivery: "background" } as const;
+					const ran = await runMenu(powerComputer, targetPid, input.path, input.index);
+					report = ran;
+					return {
+						route: "accessibility",
+						delivery: "background",
+						...(ran.clipboard === undefined ? {} : { clipboard: ran.clipboard }),
+					} as const;
 				},
-				{ fullState: input.full_state === true },
+				{
+					fullState: input.full_state === true,
+					appLevel: true,
+					...(selectionCommand === undefined ? {} : { selectionCommand }),
+				},
 			);
-			return appendReport(result, "invokeMenu", report);
+			return menuResult(result, report, input.full_state === true);
 		},
 	);
 
@@ -239,11 +270,59 @@ function clipboardInput(input: {
 	throw new Error("clipboard_write: provide exactly one clipboard value");
 }
 
+/** What an invoke_menu answer keeps when the command changed nothing: the action, the window news and the next token. */
+const MENU_ACTION_KEYS: ReadonlySet<string> = new Set([
+	"app",
+	"pid",
+	"windowId",
+	"windowTitle",
+	"windowless",
+	"actionDispatched",
+	"observationStatus",
+	"paused",
+	"needsExplicitObservation",
+	"effect",
+	"route",
+	"delivery",
+	"evidence",
+	"escalation",
+	"fallback",
+	"windowEvents",
+	"new_windows",
+	"followed_window",
+	"bound_window_closed",
+	"systemPrompts",
+	"answeredLate",
+	"axErrorOverruled",
+	"timing_ms",
+	"observation_token",
+]);
+
+/**
+ * invoke_menu's answer as one object, the menu report inside it. A menu press usually matters only as done, so the
+ * post-action state rides along only when it changed (or a window opened, closed or was followed) or full_state asked
+ * for it. A refusal, which carries no report, is answered as is.
+ */
+function menuResult(result: ToolResult, report: unknown, fullState: boolean): ToolResult {
+	const [first, ...rest] = result.content;
+	if (report === undefined || first?.type !== "text") {
+		return result;
+	}
+	const payload: Record<string, unknown> = JSON.parse(first.text);
+	const changed = payload["effect"] === "observed_change" || payload["effect"] === "confirmed";
+	const body =
+		fullState || changed
+			? payload
+			: Object.fromEntries(Object.entries(payload).filter(([key]) => MENU_ACTION_KEYS.has(key)));
+	return { ...result, content: [{ type: "text", text: JSON.stringify({ ...body, invokeMenu: report }) }, ...rest] };
+}
+
 function appendReport(result: ToolResult, key: string, report: unknown): ToolResult {
 	if (report === undefined) {
 		return result;
 	}
 	return {
+		...result,
 		content: [...result.content, { type: "text", text: JSON.stringify({ [key]: report }, null, 2) }],
 	};
 }

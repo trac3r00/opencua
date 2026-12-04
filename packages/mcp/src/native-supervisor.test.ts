@@ -27,7 +27,9 @@ process.stdin.on("data", (chunk) => {
 		const message = JSON.parse(buffer.slice(0, index));
 		buffer = buffer.slice(index + 1);
 		fs.appendFileSync(log, JSON.stringify({ pid: process.pid, got: message }) + "\\n");
-		if (message.method === "initialize") {
+		if (process.env.FAKE_SILENT_START && (message.method === "initialize" || message.method === "tools/list")) {
+			continue;
+		} else if (message.method === "initialize") {
 			reply({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, logging: {} }, serverInfo: { name: "fake", version: "0" } } });
 		} else if (message.method === "tools/list") {
 			reply({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "echo", inputSchema: { type: "object" } }] } });
@@ -87,7 +89,14 @@ function startLauncher(name: string, env: Record<string, string> = {}) {
 		stdout: "pipe",
 		stderr: "ignore",
 		// Supervision is on unless a case turns it off, whatever the runner's own environment says.
-		env: { ...process.env, FAKE_LOG: log, OPENCUA_NOTIFICATIONS: "off", OPENCUA_SUPERVISOR: "on", ...env },
+		env: {
+			...process.env,
+			FAKE_LOG: log,
+			OPENCUA_NOTIFICATIONS: "off",
+			OPENCUA_SUPERVISOR: "on",
+			TMPDIR: `${scratch}/`,
+			...env,
+		},
 	});
 	const received: Message[] = [];
 	const waiters: { readonly match: (message: Message) => boolean; readonly resolve: (message: Message) => void }[] =
@@ -143,6 +152,52 @@ function startLauncher(name: string, env: Record<string, string> = {}) {
 }
 
 const initialize = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } };
+
+describe("#given a session that started before #when the next session starts #then the launcher answers while its server loads", () => {
+	it("answers initialize and tools/list from the first session's answers, and the server still gets initialize", async () => {
+		const first = startLauncher("start-cache-first");
+		await first.call(1, "initialize", initialize);
+		first.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+		const listed = await first.call(2, "tools/list");
+		first.child.stdin.end();
+		expect(await first.child.exited).toBe(0);
+
+		const second = startLauncher("start-cache-second", { FAKE_SILENT_START: "1" });
+		const answered = await second.call(1, "initialize", initialize);
+		second.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+		const tools = await second.call(2, "tools/list");
+		const echoed = await second.call(3, "tools/call", { name: "echo", arguments: {} });
+
+		expect(answered["result"]).toMatchObject({ capabilities: { tools: { listChanged: true }, logging: {} } });
+		expect(tools["result"]).toEqual(listed["result"]);
+		expect(echoed["result"]).toBeDefined();
+		const got = (await second.entries()).flatMap((entry) => (entry.got === undefined ? [] : [entry.got]));
+		expect(got.map((message) => [message["method"], message["id"]])).toEqual([
+			["initialize", "opencua-supervisor-early-initialize"],
+			["notifications/initialized", undefined],
+			["tools/list", "opencua-supervisor-early-tools"],
+			["tools/call", 3],
+		]);
+		second.child.stdin.end();
+		expect(await second.child.exited).toBe(0);
+	});
+
+	it("answers nothing early for a client that starts differently", async () => {
+		const session = startLauncher("start-cache-other", { FAKE_SILENT_START: "1" });
+		session.send({
+			jsonrpc: "2.0",
+			id: 1,
+			method: "initialize",
+			params: { ...initialize, protocolVersion: "other" },
+		});
+		const pong = await session.call(2, "ping");
+
+		expect(pong).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+		expect(session.received.some((message) => message["id"] === 1)).toBe(false);
+		session.child.stdin.end();
+		await session.child.exited;
+	});
+});
 
 describe("#given the helper launcher serving server.js #when a client talks to it #then it supervises without a second Node", () => {
 	it("advertises listChanged, answers pings itself and runs the server as the only Node process", async () => {

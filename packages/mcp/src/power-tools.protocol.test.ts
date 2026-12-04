@@ -37,6 +37,38 @@ describe("invoke_menu #given an observed target app #when a native path resolves
 		expect(computer.preflightExpected).toHaveLength(1);
 	});
 
+	it("#when an index picks one of several same-titled items #then the tool and a run_steps step both pass it on", async () => {
+		const calls: unknown[] = [];
+		const computer = Object.assign(new FakeGuardedComputer(), {
+			invokeMenu: async (_pid: number, path: readonly string[], options?: { readonly index?: number }) => {
+				calls.push(options);
+				return { resolvedPath: [...path], action: "AXPress" };
+			},
+		});
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+
+		await harness.client.callTool({
+			name: "invoke_menu",
+			arguments: {
+				app: "Finder",
+				observation_token: await observe(harness),
+				path: ["File", "Close Window"],
+				index: 1,
+			},
+		});
+		await harness.client.callTool({
+			name: "run_steps",
+			arguments: {
+				app: "Finder",
+				observation_token: await observe(harness),
+				steps: [{ type: "invoke_menu", path: ["File", "Close Window"], target_index: 0 }],
+			},
+		});
+
+		expect(calls).toEqual([{ index: 1 }, { index: 0 }]);
+	});
+
 	it("surfaces an ambiguity refusal from the live resolver", async () => {
 		const computer = Object.assign(new FakeGuardedComputer(), {
 			invokeMenu: async () => {

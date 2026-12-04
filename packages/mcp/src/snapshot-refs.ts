@@ -1,5 +1,5 @@
 import { ToolFailure, type ToolFailureFields } from "@opencua/core";
-import type { ToolResult } from "./tool-result.js";
+import type { ToolContent, ToolResult } from "./tool-result.js";
 
 const STALE_REF: ToolFailureFields = {
 	code: "STALE_REF",
@@ -40,65 +40,87 @@ export function resolveSnapshotRefs(input: unknown): unknown {
 	return visit(fields, "");
 }
 
+/** The JSON object a text item holds, or undefined for any other text. */
+export function parseJsonObject(text: string): Record<string, unknown> | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	return isJsonObject(parsed) ? parsed : undefined;
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isElementId(value: unknown): boolean {
+	const id = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+	return typeof id === "number" && Number.isSafeInteger(id) && id >= 0;
+}
+
+/** Whether a value names an element: an `id` or `element_index` field anywhere in it, or a table row. */
+function namesElement(value: unknown): boolean {
+	if (Array.isArray(value)) return value.some(namesElement);
+	if (typeof value === "object" && value !== null) {
+		for (const [key, entry] of Object.entries(value)) {
+			if (key === "id" || key === "element_index" ? isElementId(entry) : namesElement(entry)) return true;
+		}
+		return false;
+	}
+	return typeof value === "string" && /^\d+\t/.test(value);
+}
+
+function namesAnyElement(payload: Record<string, unknown>): boolean {
+	if (namesElement(payload["elements"]) || namesElement(payload["matches"]) || namesElement(payload["nearMisses"])) {
+		return true;
+	}
+	const changes = payload["axChanges"];
+	if (typeof changes === "object" && changes !== null) {
+		if ("added" in changes && namesElement(changes.added)) return true;
+		if (
+			"changed" in changes &&
+			Array.isArray(changes.changed) &&
+			changes.changed.some(
+				(change) =>
+					typeof change === "object" && change !== null && "after" in change && namesElement(change.after),
+			)
+		) {
+			return true;
+		}
+	}
+	const rows = payload["element_rows"];
+	return (
+		Array.isArray(rows) &&
+		rows.some((row) => {
+			if (typeof row !== "string") return false;
+			const id = Number(row.split("\t", 1)[0]);
+			return Number.isSafeInteger(id) && id >= 0;
+		})
+	);
+}
+
 /**
- * Say how to write a ref for the ids this result names: `@<token>:e<id>`, which binds an id to this exact observation.
+ * Say how to write a ref for the ids a payload names: `@<token>:e<id>`, which binds an id to this exact observation.
  * One template instead of one ref per id: the map repeated the 36-character token for every element and was a third of
- * an observation's bytes.
+ * an observation's bytes. A payload without a token or without ids comes back as the same object.
  */
+export function withSnapshotRefFormat(payload: Record<string, unknown>): Record<string, unknown> {
+	const token = payload["observation_token"];
+	if (typeof token !== "string" || !namesAnyElement(payload)) return payload;
+	return { ...payload, element_ref_format: `@${token}:e{id}` };
+}
+
+/** {@link withSnapshotRefFormat} for one content item: JSON object text gains the template, anything else is kept. */
+export function withSnapshotRefText(item: ToolContent): ToolContent {
+	if (item.type !== "text") return item;
+	const payload = parseJsonObject(item.text);
+	if (payload === undefined) return item;
+	const projected = withSnapshotRefFormat(payload);
+	return projected === payload ? item : { ...item, text: JSON.stringify(projected) };
+}
+
 export function withSnapshotRefs(result: ToolResult): ToolResult {
-	const content = result.content.map((item) => {
-		if (item.type !== "text") return item;
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(item.text);
-		} catch {
-			return item;
-		}
-		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return item;
-		const payload = Object.fromEntries(Object.entries(parsed));
-		const token = payload["observation_token"];
-		if (typeof token !== "string") return item;
-		const ids = new Set<number>();
-		const collect = (value: unknown): void => {
-			if (Array.isArray(value)) {
-				for (const entry of value) collect(entry);
-			} else if (typeof value === "object" && value !== null) {
-				for (const [key, entry] of Object.entries(value)) {
-					if (key === "id" || key === "element_index") {
-						const id = typeof entry === "string" && /^\d+$/.test(entry) ? Number(entry) : entry;
-						if (typeof id === "number" && Number.isSafeInteger(id) && id >= 0) ids.add(id);
-					} else collect(entry);
-				}
-			} else if (typeof value === "string" && /^\d+\t/.test(value)) {
-				ids.add(Number(value.split("\t", 1)[0]));
-			}
-		};
-		for (const field of ["elements", "matches", "nearMisses"]) collect(payload[field]);
-		const changes = payload["axChanges"];
-		if (typeof changes === "object" && changes !== null) {
-			if ("added" in changes) collect(changes.added);
-			if ("changed" in changes && Array.isArray(changes.changed)) {
-				for (const change of changes.changed) {
-					if (typeof change === "object" && change !== null && "after" in change) collect(change.after);
-				}
-			}
-		}
-		const rows = payload["element_rows"];
-		if (Array.isArray(rows)) {
-			for (const row of rows) {
-				if (typeof row !== "string") continue;
-				const id = Number(row.split("\t", 1)[0]);
-				if (Number.isSafeInteger(id) && id >= 0) ids.add(id);
-			}
-		}
-		if (ids.size === 0) return item;
-		return {
-			...item,
-			text: JSON.stringify({
-				...payload,
-				element_ref_format: `@${token}:e{id}`,
-			}),
-		};
-	});
-	return { ...result, content };
+	return { ...result, content: result.content.map(withSnapshotRefText) };
 }

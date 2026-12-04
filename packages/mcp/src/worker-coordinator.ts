@@ -1,13 +1,6 @@
 import { randomUUID } from "node:crypto";
-import {
-	currentCursorIdentity,
-	isOwnedSurfacePid,
-	parseElementIndex,
-	resolveAppPid,
-	withCursorIdentity,
-	withInputRegion,
-} from "@opencua/core";
-import type { CursorOwner, GuardedComputerInterface, InputObservation, Point } from "@opencua/core";
+import { currentCursorIdentity, resolveAppPid, splitAppByWindow, withCursorIdentity } from "@opencua/core";
+import type { CursorOwner, GuardedComputerInterface } from "@opencua/core";
 import type {
 	GuardedSession,
 	MutationOptions,
@@ -24,6 +17,9 @@ import {
 	type SharedWorkerRun,
 	WorkerLeaseRefusal,
 	type WorkerRegistry,
+	type WorkerSurface,
+	sameSurface,
+	surfaceTaken,
 	workerBusy,
 	workerConflict,
 	workerNotAssigned,
@@ -35,16 +31,8 @@ export type WorkerAssignmentInput = {
 	readonly app: string;
 	readonly agent_name?: string | undefined;
 	readonly parent_agent_name?: string | undefined;
-	/** Part of a shared window this worker's pointer is confined to, in screenshot-local window pixels. */
-	readonly region?: WorkerRegion | undefined;
-};
-
-/** Same space as a step's click x/y and drag points: pixels of the observed window screenshot, origin top-left. */
-export type WorkerRegion = {
-	readonly x: number;
-	readonly y: number;
-	readonly width: number;
-	readonly height: number;
+	/** The WindowServer window (list_windows window_id) this worker alone observes and drives; absent means the whole app. */
+	readonly window_id?: number | undefined;
 };
 
 export type WorkerAssignment = WorkerAssignmentInput & {
@@ -81,6 +69,9 @@ export type WorkerObservationOptions = Omit<ObservationOptions, "includeAccessib
 
 /** Coordinators sharing one server name their workers per session; omitted means this one. */
 export const DEFAULT_WORKER_SESSION = "default";
+
+/** Run steps that send no input: a wait holds no turn, so a sibling worker's input never waits out its timeout. */
+const INPUTLESS_STEP_TYPES: ReadonlySet<string> = new Set(["wait_for"]);
 
 /** How long a closing coordinator keeps its claims while in-flight calls finish. */
 const CLOSE_DRAIN_MILLISECONDS = 30_000;
@@ -133,6 +124,8 @@ type WorkerState = {
 	readonly session: string;
 	/** The registry lease this state stands for; undefined without a registry, or for an entry an older opencua wrote. */
 	lease: string | undefined;
+	/** Ends this window worker's share of its app's per-cursor lanes; undefined for a whole-app worker. */
+	readonly unsplit: (() => void) | undefined;
 	busy: boolean;
 	control: WorkerControl;
 	activeRun: AbortController | undefined;
@@ -149,115 +142,6 @@ function payload(result: ToolResult): Record<string, unknown> {
 		throw new Error("guarded observation payload must be an object");
 	}
 	return Object.fromEntries(Object.entries(value));
-}
-
-/**
- * A target outside the worker's region stopped the run before that step's input was sent. A step resolved mid-run can
- * be refused after earlier steps of the same run went out; `actionDispatched` says so.
- */
-export class WorkerRegionRefusal extends Error {
-	readonly reason = "outside-worker-region";
-
-	constructor(
-		workerId: string,
-		step: number,
-		region: WorkerRegion,
-		detail: string,
-		readonly actionDispatched = false,
-	) {
-		super(
-			`worker "${workerId}" step ${step} ${detail}, outside its region ${describeRegion(region)}; ${
-				actionDispatched
-					? "it and the steps after it were not sent, but earlier steps of this run were: observe again"
-					: "nothing was sent"
-			}`,
-		);
-		this.name = "WorkerRegionRefusal";
-	}
-}
-
-function describeRegion({ x, y, width, height }: WorkerRegion): string {
-	return `{x: ${x}, y: ${y}, width: ${width}, height: ${height}}`;
-}
-
-function assertRegion(workerId: string, region: WorkerRegion): void {
-	const finite = [region.x, region.y, region.width, region.height].every((value) => Number.isFinite(value));
-	if (!finite || region.width <= 0 || region.height <= 0) {
-		throw new Error(`worker "${workerId}" region must have finite x, y, width, height with width and height > 0`);
-	}
-}
-
-/** A region in window screenshot pixels as global screen points, through the observed viewport. */
-function regionOnScreen(region: WorkerRegion, observation: InputObservation | undefined): WorkerRegion | undefined {
-	const viewport = observation?.screenshotViewport;
-	if (viewport === undefined || !(viewport.width > 0 && viewport.height > 0)) return undefined;
-	const { bounds } = viewport;
-	const scaleX = bounds.width / viewport.width;
-	const scaleY = bounds.height / viewport.height;
-	return {
-		x: bounds.x + region.x * scaleX,
-		y: bounds.y + region.y * scaleY,
-		width: region.width * scaleX,
-		height: region.height * scaleY,
-	};
-}
-
-/** Positive-area intersection; regions that only share an edge do not overlap. */
-function regionsOverlap(a: WorkerRegion, b: WorkerRegion): boolean {
-	return (
-		Math.min(a.x + a.width, b.x + b.width) > Math.max(a.x, b.x) &&
-		Math.min(a.y + a.height, b.y + b.height) > Math.max(a.y, b.y)
-	);
-}
-
-/** Half-open like the observed viewport: the right and bottom edges belong to the next region. */
-function regionContains(region: WorkerRegion, point: Point): boolean {
-	return (
-		point.x >= region.x &&
-		point.x < region.x + region.width &&
-		point.y >= region.y &&
-		point.y < region.y + region.height
-	);
-}
-
-type PointerTarget =
-	| { readonly point: Point; readonly what: string }
-	| { readonly element: number; readonly what: string };
-
-/**
- * Where a step's pointer would land, in screenshot-local window pixels. `undefined` means the step names its
- * element by description, which resolves only while the run executes. Keyboard and accessibility-only steps aim
- * at nothing.
- */
-function pointerTargets(step: RunStep): readonly PointerTarget[] | undefined {
-	switch (step.type) {
-		case "click":
-			if (step.target !== undefined) return undefined;
-			return step.element_index === undefined
-				? [{ point: { x: step.x ?? Number.NaN, y: step.y ?? Number.NaN }, what: "clicks" }]
-				: [{ element: parseElementIndex(step.element_index), what: "clicks element" }];
-		case "drag":
-			return [
-				{ point: { x: step.from_x, y: step.from_y }, what: "starts its drag" },
-				...(step.waypoints ?? []).map((point, index) => ({ point, what: `drags through waypoint ${index}` })),
-				{ point: { x: step.to_x, y: step.to_y }, what: "ends its drag" },
-			];
-		case "scroll":
-			if (step.target !== undefined) return undefined;
-			return step.element_index === undefined
-				? []
-				: [{ element: parseElementIndex(step.element_index), what: "scrolls element" }];
-		// Accessibility edits move no pointer, but they still change the element: it must sit in the worker's region.
-		case "set_value":
-		case "perform_secondary_action":
-		case "select_text":
-			if (step.target !== undefined) return undefined;
-			return step.element_index === undefined
-				? []
-				: [{ element: parseElementIndex(step.element_index), what: `runs ${step.type} on element` }];
-		default:
-			return [];
-	}
 }
 
 /**
@@ -302,6 +186,8 @@ export class WorkerCoordinator {
 	private readonly workers = new Map<string, WorkerState>();
 	private readonly adopted = new Set<string>();
 	private attendedTail: Promise<void> = Promise.resolve();
+	/** The last input step queued per app pid: window workers of one app send input one step at a time. */
+	private readonly inputTails = new Map<number, Promise<void>>();
 	private closed = false;
 	private closePromise: Promise<void> | undefined;
 
@@ -309,8 +195,6 @@ export class WorkerCoordinator {
 		private readonly session: GuardedSession,
 		private readonly computer: GuardedComputerInterface,
 		private readonly registry?: WorkerRegistry,
-		/** Apps several workers may share, each driving its own cursor: opencua-owned surfaces. */
-		private readonly sharedApp: (pid: number) => boolean = isOwnedSurfacePid,
 	) {
 		// The shared session owns token validation and per-app mutation queues; this coordinator tells it which apps
 		// its workers hold, so an unassigned call cannot drive a worker's app or retire the worker's token.
@@ -318,17 +202,17 @@ export class WorkerCoordinator {
 	}
 
 	/**
-	 * The refusal for a call on app `pid` that is not the owning worker's own, or undefined when the app is free, is
-	 * a shared surface, or the call runs under the owning worker's cursor. A worker another opencua process assigned
-	 * owns the app here too.
+	 * The refusal for a call on app `pid` that is not an owning worker's own, or undefined when the app is free or the
+	 * call runs under the cursor of a worker holding the app (whole, or one of its windows). A worker another opencua
+	 * process assigned owns the app here too.
 	 */
 	private ownershipRefusal(pid: number): string | undefined {
-		if (this.sharedApp(pid)) return undefined;
-		const local = this.localHolder(pid);
-		if (local !== undefined) {
-			return local.assignment.cursor_id === currentCursorIdentity()
-				? undefined
-				: `app "${local.assignment.app}" is owned by worker "${local.assignment.worker_id}"; act through run_worker or manage_workers observe for that worker, or release it first`;
+		const local = this.localHolders(pid);
+		const cursor = currentCursorIdentity();
+		if (local.some((worker) => worker.assignment.cursor_id === cursor)) return undefined;
+		const [holder] = local;
+		if (holder !== undefined) {
+			return `app "${holder.assignment.app}" is owned by worker "${holder.assignment.worker_id}"; act through run_worker or manage_workers observe for that worker, or release it first`;
 		}
 		const remote = this.registry?.holder(pid);
 		return remote === undefined
@@ -337,17 +221,17 @@ export class WorkerCoordinator {
 	}
 
 	/**
-	 * The worker in this process that holds app `pid` right now. A worker adopted from another process is only as
-	 * current as its lease, so it is looked up again first: one whose assigner released it is dropped here and holds
-	 * nothing, and a reused worker id that now names another app does not hold this one.
+	 * The workers in this process that hold app `pid` right now, whole or by window. A worker adopted from another
+	 * process is only as current as its lease, so it is looked up again first: one whose assigner released it is dropped
+	 * here and holds nothing, and a reused worker id that now names another app does not hold this one.
 	 */
-	private localHolder(pid: number): WorkerState | undefined {
-		const cached = [...this.workers.values()].find((worker) => worker.pid === pid);
-		if (cached === undefined || !this.adopted.has(workerKey(cached.session, cached.assignment.worker_id))) {
-			return cached;
-		}
-		const current = this.lookup(cached.assignment.worker_id, cached.session);
-		return current?.pid === pid ? current : undefined;
+	private localHolders(pid: number): readonly WorkerState[] {
+		return [...this.workers.values()].flatMap((cached) => {
+			if (cached.pid !== pid) return [];
+			if (!this.adopted.has(workerKey(cached.session, cached.assignment.worker_id))) return [cached];
+			const current = this.lookup(cached.assignment.worker_id, cached.session);
+			return current?.pid === pid ? [current] : [];
+		});
 	}
 
 	async assign(
@@ -357,7 +241,6 @@ export class WorkerCoordinator {
 	): Promise<readonly WorkerAssignment[]> {
 		this.assertOpen();
 		const workerIds = new Set<string>();
-		const pids = new Set<number>();
 		const resolved = await Promise.all(
 			assignments.map(async (assignment) => ({
 				assignment,
@@ -365,57 +248,21 @@ export class WorkerCoordinator {
 			})),
 		);
 		this.assertOpen();
-		const regions: { readonly worker_id: string; readonly pid: number; readonly region: WorkerRegion }[] = [
-			...this.workers.values(),
-		].flatMap(({ assignment, pid }) =>
-			assignment.region === undefined ? [] : [{ worker_id: assignment.worker_id, pid, region: assignment.region }],
-		);
-		// A whole-window worker would reach into every region, so one surface has either confined workers or unconfined ones.
-		const wholeWindow: { readonly worker_id: string; readonly pid: number }[] = [...this.workers.values()].flatMap(
-			({ assignment, pid }) => (assignment.region === undefined ? [{ worker_id: assignment.worker_id, pid }] : []),
+		// One worker per window: a worker without a window holds the whole app, so it shares the app with nobody.
+		const held: (WorkerSurface & { readonly worker_id: string })[] = [...this.workers.values()].map(
+			({ assignment, pid }) => ({ worker_id: assignment.worker_id, appPid: pid, windowId: assignment.window_id }),
 		);
 		for (const { assignment, pid } of resolved) {
 			if (workerIds.has(assignment.worker_id) || this.workers.has(workerKey(sessionId, assignment.worker_id))) {
 				throw workerConflict(`worker "${assignment.worker_id}" is already assigned in session "${sessionId}"`);
 			}
-			const region = assignment.region;
-			if (region !== undefined) {
-				assertRegion(assignment.worker_id, region);
-				if (!this.sharedApp(pid)) {
-					throw new Error(
-						`worker "${assignment.worker_id}" gives a region, but app "${assignment.app}" is not a shared opencua-owned surface; omit region to own the whole window`,
-					);
-				}
-				const clash = regions.find((other) => other.pid === pid && regionsOverlap(other.region, region));
-				if (clash !== undefined) {
-					throw new Error(
-						`worker "${assignment.worker_id}" region ${describeRegion(region)} overlaps worker "${clash.worker_id}" region ${describeRegion(clash.region)} in the same window`,
-					);
-				}
-				const unconfined = wholeWindow.find((other) => other.pid === pid);
-				if (unconfined !== undefined) {
-					throw new Error(
-						`worker "${assignment.worker_id}" gives a region, but worker "${unconfined.worker_id}" already owns the whole window; give every worker on this surface a region`,
-					);
-				}
-				regions.push({ worker_id: assignment.worker_id, pid, region });
-			} else if (this.sharedApp(pid)) {
-				const confined = regions.find((other) => other.pid === pid);
-				if (confined !== undefined) {
-					throw new Error(
-						`worker "${assignment.worker_id}" gives no region, but worker "${confined.worker_id}" is confined to ${describeRegion(confined.region)} in this window; give every worker on this surface a region`,
-					);
-				}
-				wholeWindow.push({ worker_id: assignment.worker_id, pid });
-			}
-			if (
-				!this.sharedApp(pid) &&
-				(pids.has(pid) || [...this.workers.values()].some((worker) => worker.pid === pid))
-			) {
-				throw workerConflict(`app "${assignment.app}" is already owned`);
+			const claim = { worker_id: assignment.worker_id, appPid: pid, windowId: assignment.window_id };
+			const holder = held.find((other) => sameSurface(other, claim));
+			if (holder !== undefined) {
+				throw surfaceTaken(assignment.app, assignment.window_id, holder);
 			}
 			workerIds.add(assignment.worker_id);
-			pids.add(pid);
+			held.push(claim);
 		}
 
 		const registry = this.registry;
@@ -430,8 +277,7 @@ export class WorkerCoordinator {
 						? {}
 						: { parent_agent_name: assignment.parent_agent_name }),
 					appPid: pid,
-					...(this.sharedApp(pid) ? { shared: true } : {}),
-					...(assignment.region === undefined ? {} : { region: assignment.region }),
+					...(assignment.window_id === undefined ? {} : { windowId: assignment.window_id }),
 					ownerPid: registry.ownerPid,
 				})),
 			) ?? [];
@@ -453,6 +299,8 @@ export class WorkerCoordinator {
 				pid,
 				session: sessionId,
 				lease: leased.find((entry) => entry.worker_id === workerKey(sessionId, assignment.worker_id))?.lease,
+				// Split before the first read, so this worker's observation and token are its own from the start.
+				unsplit: assignment.window_id === undefined ? undefined : splitAppByWindow(pid),
 				busy: true,
 				control: "running",
 				activeRun: undefined,
@@ -494,7 +342,7 @@ export class WorkerCoordinator {
 					observation: observed.result,
 				};
 				worker.busy = false;
-				const { worker_id, task, app, cursor_id, cursor_owner, region } = worker.assignment;
+				const { worker_id, task, app, cursor_id, cursor_owner, window_id } = worker.assignment;
 				return {
 					session_id: sessionId,
 					worker_id,
@@ -502,7 +350,7 @@ export class WorkerCoordinator {
 					app,
 					cursor_id,
 					cursor_owner,
-					...(region === undefined ? {} : { region }),
+					...(window_id === undefined ? {} : { window_id }),
 					...(observed.observation_token === undefined ? {} : { observation_token: observed.observation_token }),
 					observation: observed.result,
 				};
@@ -510,6 +358,7 @@ export class WorkerCoordinator {
 		} catch (error: unknown) {
 			for (const worker of provisional) {
 				this.workers.delete(workerKey(sessionId, worker.assignment.worker_id));
+				worker.unsplit?.();
 				this.registry?.release(workerKey(sessionId, worker.assignment.worker_id));
 			}
 			throw error;
@@ -563,7 +412,7 @@ export class WorkerCoordinator {
 					app: assignment.app,
 					cursor_id: assignment.cursor_id,
 					cursor_owner: assignment.cursor_owner,
-					...(assignment.region === undefined ? {} : { region: assignment.region }),
+					...(assignment.window_id === undefined ? {} : { window_id: assignment.window_id }),
 					...(assignment.observation_token === undefined
 						? {}
 						: { observation_token: assignment.observation_token }),
@@ -609,6 +458,7 @@ export class WorkerCoordinator {
 		if (worker.assignment.observation_token !== undefined) {
 			this.session.revokeToken(worker.assignment.observation_token);
 		}
+		worker.unsplit?.();
 		this.workers.delete(key);
 		this.adopted.delete(key);
 	}
@@ -677,42 +527,20 @@ export class WorkerCoordinator {
 			executionOptions.signal === undefined
 				? activeRun.signal
 				: AbortSignal.any([executionOptions.signal, activeRun.signal]);
-		const region = worker.assignment.region;
 		try {
 			const bare = createRunStepDriver(this.computer);
-			const driver = sharedRun === undefined ? bare : this.leasedDriver(bare, worker, sharedRun);
+			const driver = this.inputTurns(
+				sharedRun === undefined ? bare : this.leasedDriver(bare, worker, sharedRun),
+				worker.pid,
+			);
 			const dispatch = () =>
 				withCursorIdentity(
 					worker.assignment.cursor_id,
-					async () => {
-						const runAll = () =>
-							this.session.runSteps(
-								token,
-								String(worker.pid),
-								steps,
-								expect,
-								region === undefined ? driver : this.confinedDriver(driver, worker, region, steps),
-								resultOptions,
-								{ ...executionOptions, signal },
-							);
-						if (region === undefined) return await runAll();
-						// Every target known before the run is checked before any of its input goes out.
-						const observation = this.computer.getInputObservation(worker.pid);
-						for (const [index, step] of steps.entries()) {
-							await this.assertInRegion(worker, region, index, pointerTargets(step) ?? [], observation);
-						}
-						const screenRegion = regionOnScreen(region, observation);
-						if (screenRegion === undefined) {
-							throw new WorkerRegionRefusal(
-								worker.assignment.worker_id,
-								0,
-								region,
-								"has no observed window to place its region on",
-							);
-						}
-						// The input layer refuses any event or keystroke outside the region right before posting it.
-						return await withInputRegion(screenRegion, runAll);
-					},
+					() =>
+						this.session.runSteps(token, String(worker.pid), steps, expect, driver, resultOptions, {
+							...executionOptions,
+							signal,
+						}),
 					// The cursor shows what this worker is for next to its name.
 					{ ...worker.assignment.cursor_owner, purpose: worker.assignment.task },
 				);
@@ -758,10 +586,6 @@ export class WorkerCoordinator {
 				result,
 			};
 		} catch (error: unknown) {
-			if (error instanceof WorkerRegionRefusal && !error.actionDispatched) {
-				// Nothing was sent and the session never consumed the token, so the worker may fix the step and retry.
-				worker.assignment = { ...worker.assignment, observation_token: token };
-			}
 			const errorSummary = (error instanceof Error ? error.message : String(error)).slice(0, 200);
 			worker.lastRun = {
 				startedAt,
@@ -800,7 +624,7 @@ export class WorkerCoordinator {
 					if (!(error instanceof WorkerLeaseRefusal)) throw error;
 				}
 			}
-			this.workers.clear();
+			this.clearWorkers();
 			await drained;
 		})();
 		return this.closePromise;
@@ -829,85 +653,27 @@ export class WorkerCoordinator {
 	}
 
 	/**
-	 * The driver for a confined worker: a step whose target is named by description resolves mid-run, so its
-	 * resolved point is checked right before that step's input goes out.
+	 * The driver whose input steps take turns per app: background keystrokes reach the app's key window, not a chosen
+	 * one, and a click or press in another window of the app can make that window key, so workers on different windows
+	 * of one app never send input at the same time.
 	 */
-	private confinedDriver(
-		driver: RunStepDriver,
-		worker: WorkerState,
-		region: WorkerRegion,
-		steps: readonly RunStep[],
-	): RunStepDriver {
-		// A resolved step is a new object; remember which submitted step it came from so a refusal names its index.
-		const origin = new Map<RunStep, number>(steps.map((step, index) => [step, index]));
-		const remember = (step: RunStep, runnable: RunStep): RunStep => {
-			origin.set(runnable, origin.get(step) ?? -1);
-			return runnable;
-		};
-		let dispatched = false;
+	private inputTurns(driver: RunStepDriver, pid: number): RunStepDriver {
 		return {
 			...driver,
-			resolve: (step, elementIndex) => remember(step, driver.resolve(step, elementIndex)),
-			resolveAtPoint: (step, observation, point) => remember(step, driver.resolveAtPoint(step, observation, point)),
-			dispatch: async (step, targetPid, observation, actions, options) => {
-				const index = origin.get(step) ?? -1;
-				await this.assertInRegion(worker, region, index, pointerTargets(step) ?? [], observation, dispatched);
-				const result = await driver.dispatch(step, targetPid, observation, actions, options);
-				// reveal and wait_for only read the screen: their dispatch sends no input.
-				if (step.type !== "reveal" && step.type !== "wait_for") dispatched = true;
-				return result;
+			dispatch: (step, targetPid, observation, actions, options) => {
+				const send = () => driver.dispatch(step, targetPid, observation, actions, options);
+				if (INPUTLESS_STEP_TYPES.has(step.type)) return send();
+				const turn = (this.inputTails.get(pid) ?? Promise.resolve()).then(send);
+				const tail = turn.then(
+					() => undefined,
+					() => undefined,
+				);
+				this.inputTails.set(pid, tail);
+				void tail.then(() => {
+					if (this.inputTails.get(pid) === tail) this.inputTails.delete(pid);
+				});
+				return turn;
 			},
-		};
-	}
-
-	private async assertInRegion(
-		worker: WorkerState,
-		region: WorkerRegion,
-		step: number,
-		targets: readonly PointerTarget[],
-		observation: InputObservation | undefined,
-		dispatchedBefore = false,
-	): Promise<void> {
-		for (const target of targets) {
-			const point =
-				"point" in target ? target.point : await this.elementPoint(worker.pid, target.element, observation);
-			const label = "point" in target ? target.what : `${target.what} ${target.element}`;
-			if (point === undefined) {
-				throw new WorkerRegionRefusal(
-					worker.assignment.worker_id,
-					step,
-					region,
-					`${label}, which has no on-screen frame to prove it lies`,
-					dispatchedBefore,
-				);
-			}
-			if (!regionContains(region, point)) {
-				throw new WorkerRegionRefusal(
-					worker.assignment.worker_id,
-					step,
-					region,
-					`${label} at (${point.x}, ${point.y})`,
-					dispatchedBefore,
-				);
-			}
-		}
-	}
-
-	/** An element's centre in screenshot-local window pixels: its on-screen frame mapped through the observed viewport. */
-	private async elementPoint(
-		pid: number,
-		element: number,
-		observation: InputObservation | undefined,
-	): Promise<Point | undefined> {
-		const frame = await this.computer.elementFrame?.(pid, element);
-		const viewport = observation?.screenshotViewport;
-		if (frame === undefined || viewport === undefined || !(frame.width > 0 && frame.height > 0)) {
-			return undefined;
-		}
-		const { bounds } = viewport;
-		return {
-			x: ((frame.x + frame.width / 2 - bounds.x) / bounds.width) * viewport.width,
-			y: ((frame.y + frame.height / 2 - bounds.y) / bounds.height) * viewport.height,
 		};
 	}
 
@@ -922,6 +688,7 @@ export class WorkerCoordinator {
 			if (cached.assignment.observation_token !== undefined) {
 				this.session.revokeToken(cached.assignment.observation_token);
 			}
+			cached.unsplit?.();
 			this.workers.delete(key);
 			this.adopted.delete(key);
 		}
@@ -935,7 +702,7 @@ export class WorkerCoordinator {
 				app: shared.app,
 				...(shared.agent_name === undefined ? {} : { agent_name: shared.agent_name }),
 				...(shared.parent_agent_name === undefined ? {} : { parent_agent_name: shared.parent_agent_name }),
-				...(shared.region === undefined ? {} : { region: shared.region }),
+				...(shared.windowId === undefined ? {} : { window_id: shared.windowId }),
 				cursor_id: randomUUID(),
 				cursor_owner: {
 					agentName: shared.agent_name ?? workerId,
@@ -948,6 +715,7 @@ export class WorkerCoordinator {
 			pid: shared.appPid,
 			session: sessionId,
 			lease: shared.lease,
+			unsplit: shared.windowId === undefined ? undefined : splitAppByWindow(shared.appPid),
 			busy: false,
 			control: "running",
 			activeRun: undefined,
@@ -969,9 +737,14 @@ export class WorkerCoordinator {
 
 	private assertOpen(): void {
 		if (this.closed) {
-			this.workers.clear();
+			this.clearWorkers();
 			throw new Error("worker coordinator is closed");
 		}
+	}
+
+	private clearWorkers(): void {
+		for (const worker of this.workers.values()) worker.unsplit?.();
+		this.workers.clear();
 	}
 
 	private async observeState(worker: WorkerState, options: WorkerObservationOptions): Promise<WorkerObservation> {
@@ -987,6 +760,7 @@ export class WorkerCoordinator {
 				this.session.observe({
 					...options,
 					app: String(worker.pid),
+					...(worker.assignment.window_id === undefined ? {} : { windowId: worker.assignment.window_id }),
 					diffOnly: options.diffOnly ?? false,
 					includeAccessibilityTree: true,
 					includeScreenshot: options.includeScreenshot ?? false,

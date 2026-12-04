@@ -32,7 +32,6 @@ describe("get_capabilities #given a client that names itself in initialize #when
 	it.each([
 		["claude-code", "claude-code"],
 		["codex-mcp-client", "codex"],
-		["opencua-pi-extension", "pi"],
 	])("reports %s as %s", async (clientName, host) => {
 		const harness = await createHarness(undefined, undefined, undefined, {
 			clientInfo: { name: clientName, version: "9.9.9" },

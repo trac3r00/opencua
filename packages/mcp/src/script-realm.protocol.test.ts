@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
-import { restoreBrowserCallerForTesting, setBrowserCallerForTesting } from "./script-tools.js";
 
 let closeHarness: (() => Promise<void>) | undefined;
 
 afterEach(async () => {
-	restoreBrowserCallerForTesting();
 	if (closeHarness !== undefined) {
 		await closeHarness();
 		closeHarness = undefined;
@@ -94,9 +92,7 @@ describe("run_script realm #given a value the script can touch #when it climbs t
 		[
 			"the apple object, its handles and their methods",
 			`const finder = apple.app("Finder");
-			const browser = apple.browser();
-			const getter = Object.getOwnPropertyDescriptor(browser, "context").get;
-			return [apple, apple.app, apple.steps, apple.steps.click, finder, finder.click, browser, getter, apple.dock()].map(reach);`,
+			return [apple, apple.app, apple.steps, apple.steps.click, finder, finder.click, apple.dock()].map(reach);`,
 		],
 	])("%s", async (_vector, body) => {
 		const { payload } = await runScript(body);
@@ -205,7 +201,7 @@ describe("run_script realm #given a value the script can touch #when it climbs t
 			`
 			const finder = apple.app("Finder");
 			const pending = apple.apps();
-			const roots = { globalThis, pending, apps: await pending, state: await finder.observe(), finder, browser: apple.browser() };
+			const roots = { globalThis, pending, apps: await pending, state: await finder.observe(), finder };
 			try { apple.app(""); } catch (error) { roots.invalid = error; }
 			try { await finder.click(9); } catch (error) { roots.rejection = error; }
 			return foreign(roots);
@@ -263,24 +259,6 @@ describe("run_script realm #given the membrane between script and host #when val
 		expect(computer.effects.filter((effect) => effect.kind === "setValue")).toEqual([
 			{ kind: "setValue", pid: 1234, id: 20, value: "changed" },
 		]);
-	});
-
-	it("#when the browser handle opens a page #then its context getter follows the latest answer", async () => {
-		setBrowserCallerForTesting({
-			async call() {
-				return { session_id: "s1", context_id: "ctx-1", observation_id: "obs-1" };
-			},
-			async close() {},
-		});
-
-		const { payload } = await runScript(`
-			const browser = apple.browser();
-			const before = browser.context;
-			await browser.open("https://example.test/");
-			return [before === undefined, browser.context];
-		`);
-
-		expect(payload).toMatchObject({ ok: true, value: [true, "ctx-1"] });
 	});
 
 	it("#when the script logs values with their own JSON form #then the log shows that form", async () => {

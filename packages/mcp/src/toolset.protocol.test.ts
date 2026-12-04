@@ -1,14 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
-import { IPHONE_TOOL_NAMES, LEAN_TOOL_NAMES, TOOL_NAMES, toolNamesFor } from "./tool-names.js";
+import { LEAN_TOOL_NAMES, TOOL_NAMES, toolNamesFor } from "./tool-names.js";
 import type { McpServerOptions } from "./toolset.js";
 
 let closeHarness: (() => Promise<void>) | undefined;
-
-beforeEach(() => {
-	vi.stubEnv("OPENCUA_BROWSER", "off");
-});
 
 afterEach(async () => {
 	vi.unstubAllEnvs();
@@ -32,7 +28,7 @@ function mentionedTools(instructions: string): string[] {
 
 describe("lean toolset #given toolset=lean #when tools are listed #then exactly the lean tools are registered", () => {
 	it("registers the lean list, serves skills, and names only registered tools in its instructions", async () => {
-		const { harness, names } = await connect({ toolset: "lean", iphone: false });
+		const { harness, names } = await connect({ toolset: "lean" });
 
 		expect(names).toEqual([...LEAN_TOOL_NAMES].sort());
 		expect(names).toHaveLength(LEAN_TOOL_NAMES.length);
@@ -50,7 +46,7 @@ describe("lean toolset #given toolset=lean #when tools are listed #then exactly 
 	});
 
 	it("reports the toolset and the registered tool count from get_capabilities", async () => {
-		const { harness } = await connect({ toolset: "lean", iphone: false });
+		const { harness } = await connect({ toolset: "lean" });
 
 		const report = jsonPayload(await harness.client.callTool({ name: "get_capabilities", arguments: {} }));
 
@@ -58,11 +54,11 @@ describe("lean toolset #given toolset=lean #when tools are listed #then exactly 
 	});
 });
 
-describe("full toolset #given the default #when tools are listed #then desktop tools are registered without iPhone", () => {
+describe("full toolset #given the default #when tools are listed #then desktop tools are registered", () => {
 	it("names only registered tools in its instructions and reports the full count", async () => {
-		const { harness, names } = await connect({ toolset: "full", iphone: false });
+		const { harness, names } = await connect({ toolset: "full" });
 
-		expect(names).toEqual([...toolNamesFor("full", false)].sort());
+		expect(names).toEqual([...toolNamesFor("full")].sort());
 		expect(names).toContain("manage_workers");
 		expect(names).toContain("run_worker");
 		for (const name of mentionedTools(harness.client.getInstructions() ?? "")) {
@@ -73,51 +69,17 @@ describe("full toolset #given the default #when tools are listed #then desktop t
 	});
 });
 
-describe("browser bridge #given OPENCUA_BROWSER=1 #when tools are listed #then the browser surface is registered", () => {
-	it("registers the browser tools and counts them in get_capabilities", async () => {
-		vi.stubEnv("OPENCUA_BROWSER", "1");
-		const { harness, names } = await connect({ toolset: "full", iphone: false });
-
-		expect(names).toEqual([...toolNamesFor("full", false, true)].sort());
-		expect(names).toContain("browser_find");
-		expect(names).toContain("browser_screenshot");
-		const report = jsonPayload(await harness.client.callTool({ name: "get_capabilities", arguments: {} }));
-		expect(report["server"]).toMatchObject({ toolset: "full", tools: names.length });
-	});
-});
-
-describe("iPhone opt-in #given the iphone option #when tools are listed #then ios_* tools appear only when enabled", () => {
-	it("registers no ios_* tool by default", async () => {
-		vi.stubEnv("OPENCUA_IPHONE", "");
-		vi.stubEnv("OPENCUA_TOOLSET", "");
-		const { names } = await connect();
-
-		expect(names.filter((name) => name.startsWith("ios_"))).toEqual([]);
-	});
-
-	it("registers the 12 ios_* tools with the option, on the full and the lean toolset", async () => {
-		const full = await connect({ toolset: "full", iphone: true });
-		expect(full.names).toEqual([...toolNamesFor("full", true)].sort());
-		expect(full.names.filter((name) => name.startsWith("ios_"))).toHaveLength(IPHONE_TOOL_NAMES.length);
-		await closeHarness?.();
-		closeHarness = undefined;
-
-		const lean = await connect({ toolset: "lean", iphone: true });
-		expect(lean.names).toEqual([...toolNamesFor("lean", true)].sort());
-	});
-
-	it("honours OPENCUA_IPHONE=1 and OPENCUA_TOOLSET=lean from the environment", async () => {
-		vi.stubEnv("OPENCUA_IPHONE", "1");
+describe("toolset from the environment #given OPENCUA_TOOLSET=lean #when tools are listed #then the lean tools are registered", () => {
+	it("honours OPENCUA_TOOLSET=lean from the environment", async () => {
 		vi.stubEnv("OPENCUA_TOOLSET", "lean");
 		const { names } = await connect();
 
-		expect(names).toEqual([...toolNamesFor("lean", true)].sort());
+		expect(names).toEqual([...toolNamesFor("lean")].sort());
 	});
 });
 
 describe("unknown toolset #given an unrecognised OPENCUA_TOOLSET #when the server starts #then it falls back to full and says so once", () => {
 	it("serves the full toolset and warns on stderr a single time", async () => {
-		vi.stubEnv("OPENCUA_IPHONE", "");
 		vi.stubEnv("OPENCUA_TOOLSET", "tiny-unknown");
 		const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 
@@ -126,7 +88,7 @@ describe("unknown toolset #given an unrecognised OPENCUA_TOOLSET #when the serve
 		closeHarness = undefined;
 		const second = await connect();
 
-		expect(first.names).toEqual([...toolNamesFor("full", false)].sort());
+		expect(first.names).toEqual([...toolNamesFor("full")].sort());
 		expect(second.names).toEqual(first.names);
 		const warnings = write.mock.calls.filter(([chunk]) => String(chunk).includes("tiny-unknown"));
 		expect(warnings).toHaveLength(1);

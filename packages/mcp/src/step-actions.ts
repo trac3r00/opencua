@@ -1,7 +1,7 @@
 import { parseElementIndex, withContextClick } from "@opencua/core";
-import type { ElementQuery, GuardedComputerInterface, InputObservation, Point } from "@opencua/core";
+import type { GuardedComputerInterface, InputObservation, Point } from "@opencua/core";
 import type { RunStepDriver, StepDispatchOptions, StepTarget, StepWait, VerifyRequest } from "./guarded-session.js";
-import { validateElement } from "./guarded-session.js";
+import { validateElement, validateKeyboardTarget } from "./guarded-session.js";
 import {
 	click,
 	drag,
@@ -15,22 +15,10 @@ import {
 import { dispatchPowerStep } from "./power-tools.js";
 import type { StepFind } from "./scroll-find.js";
 import type { StepDispatch } from "./tool-result.js";
-import { DEFAULT_FIND_PAGES } from "./tool-schemas.js";
+import { DEFAULT_FIND_PAGES, elementQueryFromInput } from "./tool-schemas.js";
 import type { RunStep, RunStepsInput } from "./tool-schemas.js";
 
 const DEFAULT_WAIT_MILLISECONDS = 2_000;
-
-type TargetQueryInput = NonNullable<Extract<RunStep, { type: "click" }>["target"]>;
-
-function toElementQuery(input: TargetQueryInput): ElementQuery {
-	return {
-		...(input.role === undefined ? {} : { role: input.role }),
-		...(input.label === undefined ? {} : { label: input.label }),
-		...(input.label_contains === undefined ? {} : { labelContains: input.label_contains }),
-		...(input.value_contains === undefined ? {} : { valueContains: input.value_contains }),
-		...(input.text === undefined ? {} : { text: input.text }),
-	};
-}
 
 export function expectFromInput(expect: RunStepsInput["expect"]): VerifyRequest | undefined {
 	if (expect === undefined) {
@@ -60,7 +48,7 @@ function toStepFind(input: FindInput): StepFind {
 					scrollWithin:
 						typeof within === "string"
 							? { elementIndex: parseElementIndex(within) }
-							: { query: toElementQuery(within) },
+							: { query: elementQueryFromInput(within) },
 				}),
 		direction: input.direction ?? "down",
 		maxPages: input.max_pages ?? DEFAULT_FIND_PAGES,
@@ -73,7 +61,7 @@ function stepTarget(step: RunStep): StepTarget | undefined {
 		return undefined;
 	}
 	return {
-		query: toElementQuery(step.target),
+		query: elementQueryFromInput(step.target),
 		index: step.target_index ?? 0,
 		...(step.find === undefined
 			? step.type === "reveal"
@@ -88,7 +76,7 @@ function stepWait(step: RunStep): StepWait | undefined {
 		return undefined;
 	}
 	return {
-		...(step.target === undefined ? {} : { query: toElementQuery(step.target) }),
+		...(step.target === undefined ? {} : { query: elementQueryFromInput(step.target) }),
 		gone: step.gone === true,
 		...(step.window_title === undefined ? {} : { windowTitle: step.window_title }),
 		timeoutMs: step.timeout_ms ?? DEFAULT_WAIT_MILLISECONDS,
@@ -96,9 +84,14 @@ function stepWait(step: RunStep): StepWait | undefined {
 }
 
 function resolveStepElement(step: RunStep, elementIndex: number): RunStep {
-	return "target" in step && step.type !== "wait_for" && step.type !== "reveal"
-		? { ...step, element_index: String(elementIndex), target: undefined, find: undefined }
-		: step;
+	if (step.type === "wait_for" || step.type === "reveal") {
+		return step;
+	}
+	if ("target" in step) {
+		return { ...step, element_index: String(elementIndex), target: undefined, find: undefined };
+	}
+	// An observed id that a fresh read numbers differently (see findObservedElement) is moved to the new id.
+	return "element_index" in step ? { ...step, element_index: String(elementIndex) } : step;
 }
 
 /**
@@ -128,7 +121,11 @@ function resolveStepAtPoint(step: RunStep, observation: InputObservation, point:
 	};
 }
 
-function validateStep(step: RunStep, observation: InputObservation): void {
+function validateStep(
+	step: RunStep,
+	observation: InputObservation,
+	delivery: GuardedComputerInterface["delivery"],
+): void {
 	if (step.type === "wait_for") {
 		if (step.target === undefined && step.window_title === undefined) {
 			throw new Error("wait_for needs a target, a window_title, or both");
@@ -166,6 +163,10 @@ function validateStep(step: RunStep, observation: InputObservation): void {
 			if ([step.text, step.image_path, step.file_path].filter((value) => value !== undefined).length !== 1) {
 				throw new Error("clipboard_write requires exactly one of text, image_path, or file_path");
 			}
+			return;
+		case "type_text":
+		case "press_keys":
+			validateKeyboardTarget(observation, delivery);
 			return;
 		default:
 			return;
@@ -230,7 +231,7 @@ export function createRunStepDriver(computer: GuardedComputerInterface): RunStep
 		wait: stepWait,
 		resolve: resolveStepElement,
 		resolveAtPoint: resolveStepAtPoint,
-		validate: validateStep,
+		validate: (step, observation) => validateStep(step, observation, computer.delivery),
 		dispatch: async (step, targetPid, observation, actions, options) =>
 			await dispatchStep(computer, step, targetPid, observation, actions, options),
 	};

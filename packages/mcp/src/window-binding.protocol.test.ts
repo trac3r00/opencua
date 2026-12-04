@@ -164,6 +164,7 @@ describe("run_script #given an app with two documents #when a handle is bound to
 			titlesFor: [1234],
 			includeOffscreen: true,
 			withSpaces: true,
+			withStacking: true,
 			privacyFor: [1234],
 		});
 	});
@@ -176,7 +177,7 @@ describe("list_windows #given window titles the WindowServer withholds #when it 
 		const payload = jsonPayload(await harness.client.callTool({ name: "list_windows", arguments: {} }));
 
 		expect(payload["windows"]).toContainEqual(expect.objectContaining({ window_id: 72, title: "b.txt" }));
-		expect(probe.asked).toEqual([{ titlesFor: "all", includeOffscreen: true, withSpaces: true }]);
+		expect(probe.asked).toEqual([{ titlesFor: "all", includeOffscreen: true, withSpaces: true, withStacking: true }]);
 	});
 });
 

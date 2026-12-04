@@ -3,7 +3,7 @@ import type { SpawnGuidance } from "./host-detection.js";
 import { expectFromInput } from "./step-actions.js";
 import type { ToolContent, ToolResult } from "./tool-result.js";
 import { manageWorkersSchema, parseRunSteps, runWorkerSchema, workerManagementRequestSchema } from "./tool-schemas.js";
-import { WorkerControlRefusal, type WorkerCoordinator, WorkerRegionRefusal } from "./worker-coordinator.js";
+import { WorkerControlRefusal, type WorkerCoordinator } from "./worker-coordinator.js";
 import type { WorkerAssignment, WorkerObservation, WorkerRunResult } from "./worker-coordinator.js";
 import { WorkerLeaseRefusal } from "./worker-registry.js";
 
@@ -75,30 +75,19 @@ function objectResult(value: unknown): ToolResult {
 }
 
 /**
- * A user Take Over or Stop, a pointer target outside the worker's region, or a worker another opencua process owns or
- * is running, answers as a refusal that provably sent nothing, under its own reason code.
+ * A user Take Over or Stop, or a worker another opencua process owns or is running, answers as a refusal that provably
+ * sent nothing, under its own reason code.
  */
 async function refusingControl(run: () => Promise<ToolResult>): Promise<ToolResult> {
 	try {
 		return await run();
 	} catch (error: unknown) {
-		if (
-			!(
-				error instanceof WorkerControlRefusal ||
-				error instanceof WorkerRegionRefusal ||
-				error instanceof WorkerLeaseRefusal
-			)
-		)
-			throw error;
+		if (!(error instanceof WorkerControlRefusal || error instanceof WorkerLeaseRefusal)) throw error;
 		return {
 			content: [
 				{
 					type: "text",
-					text: JSON.stringify({
-						error: error.message,
-						reason: error.reason,
-						actionDispatched: error instanceof WorkerRegionRefusal ? error.actionDispatched : false,
-					}),
+					text: JSON.stringify({ error: error.message, reason: error.reason, actionDispatched: false }),
 				},
 			],
 			isError: true,
@@ -116,7 +105,7 @@ export function registerWorkerTools(
 		"manage_workers",
 		{
 			description:
-				"Assign disjoint app tasks per session_id (default: default; worker names may repeat across sessions, app PIDs cannot), observe a worker for a fresh token, inspect assignments, release an idle worker or a whole session (release_session), or control one worker: pause (user Take Over; cancels its run, refuses runs until resume), stop (cancels and refuses until release), resume. agent_name and parent_agent_name name the cursor owner (default worker_id); cursor ids are opaque server keys.",
+				"Assign one worker per window per session_id (default: default; names may repeat across sessions): window_id (from list_windows) gives a worker one window of its app, without it the whole app; even a read-only worker needs its own window_id. Observe a worker for a fresh token, inspect assignments, release an idle worker or a whole session (release_session), or control one worker: pause (user Take Over; cancels and refuses runs until resume), stop (same, until release), resume. agent_name and parent_agent_name name the cursor owner (default worker_id); cursor ids are opaque server keys.",
 			inputSchema: manageWorkersSchema,
 			annotations: { readOnlyHint: false, destructiveHint: true },
 		},
@@ -179,7 +168,7 @@ export function registerWorkerTools(
 		"run_worker",
 		{
 			description:
-				"Run ordered worker steps with session_id (default: default) and a one-use observation_token. Different apps run concurrently with isolated virtual cursors under background delivery. Text-only by default; expect verifies outcomes. Refusals set isError.",
+				"Run ordered worker steps with session_id (default: default) and a one-use observation_token. Under background delivery, workers on different apps or windows run concurrently with isolated virtual cursors; window workers of one app take turns per input step. Text-only by default; expect verifies outcomes. Refusals set isError.",
 			inputSchema: runWorkerSchema,
 			annotations: { readOnlyHint: false, destructiveHint: true },
 		},

@@ -187,7 +187,7 @@ describe("run_steps pace #given a person-like chain #when pace is fast #then no 
 		);
 
 		expect(payload["runSteps"]).toMatchObject({
-			completed: 2,
+			completed: 3,
 			stoppedEarly: false,
 			tree_reads: 1,
 			steps: [{ status: "dispatched" }, { status: "satisfied" }, { status: "dispatched" }],

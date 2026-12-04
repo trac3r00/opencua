@@ -1,11 +1,4 @@
-import {
-	InputOutsideRegion,
-	axScrollActionFor,
-	currentInputRegion,
-	describeQuery,
-	matchElements,
-	suggestNearMisses,
-} from "@opencua/core";
+import { axScrollActionFor, describeQuery, matchElements, normalizeText, suggestNearMisses } from "@opencua/core";
 import type {
 	AXTreeElement,
 	ElementQuery,
@@ -16,7 +9,7 @@ import type {
 	Rect,
 	WindowTextRead,
 } from "@opencua/core";
-import type { RunStepReport } from "./tool-result.js";
+import { type PartialRead, type RunStepReport, partialRead } from "./tool-result.js";
 
 export type FindDirection = "up" | "down" | "left" | "right";
 /** auto: accessibility first, then the pixels of the window; off: accessibility only; only: pixels only. */
@@ -41,7 +34,11 @@ export interface ScrollFindChain {
 	/** `elements` came from a read of one scroll area, so its ids are not those of the observation's tree. */
 	idsRebased: boolean;
 	readonly keep: boolean;
-	readonly read: () => Promise<{ readonly elements: ReadonlyMap<number, AXTreeElement>; readonly changed: boolean }>;
+	readonly read: () => Promise<{
+		readonly elements: ReadonlyMap<number, AXTreeElement>;
+		readonly changed: boolean;
+		readonly partial?: PartialRead;
+	}>;
 }
 
 export interface Interruption {
@@ -99,10 +96,6 @@ function delay(milliseconds: number): Promise<void> {
 	});
 }
 
-function normalizeText(value: string | null | undefined): string {
-	return (value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
-}
-
 function toScreenRect(rect: Rect, viewport: Viewport): Rect {
 	const scaleX = viewport.bounds.width / viewport.width;
 	const scaleY = viewport.bounds.height / viewport.height;
@@ -116,26 +109,6 @@ function toScreenRect(rect: Rect, viewport: Viewport): Rect {
 
 function centreOf(rect: Rect): Point {
 	return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-}
-
-/**
- * A confined worker may scroll only a container that lies wholly inside its region: scrolling one that reaches past it
- * moves content in other workers' parts of the window. Unconfined searches are not checked.
- */
-function assertScrollAreaInRegion(area: Rect, viewport: Viewport): void {
-	const region = currentInputRegion();
-	if (region === undefined) return;
-	const screen = toScreenRect(area, viewport);
-	const inside =
-		screen.x >= region.x &&
-		screen.y >= region.y &&
-		screen.x + screen.width <= region.x + region.width &&
-		screen.y + screen.height <= region.y + region.height;
-	if (!inside) {
-		throw new InputOutsideRegion(
-			`searching would scroll the area at (${Math.round(screen.x)}, ${Math.round(screen.y)}, ${Math.round(screen.width)}x${Math.round(screen.height)})`,
-		);
-	}
 }
 
 function contains(rect: Rect, point: Point): boolean {
@@ -337,20 +310,32 @@ export async function findByScrolling(
 		...(scrolledIntoView ? { scrolled_into_view: true } : {}),
 		...extra,
 	});
+	// The page the search last looked at; a miss on a partial read must not read as absence.
+	let lastPartial: PartialRead | undefined;
 	const missing = (message: string, refused?: string): ScrollFindResult => ({
-		missing: message,
+		missing:
+			lastPartial === undefined
+				? message
+				: `${message} The accessibility read was cut short (${lastPartial}), so the target may be in the part not read; narrow it with find.scroll_within or a more specific target.`,
 		...(refused === undefined ? {} : { refused }),
-		evidence: evidence(),
+		evidence: evidence(lastPartial === undefined ? {} : { partial_read: lastPartial }),
 	});
 
-	const makePage = (elements: ReadonlyMap<number, AXTreeElement>, area: AXTreeElement | undefined): Page => ({
-		elements,
-		area,
-		axSignature: area === undefined ? "" : areaSignature(elements, area.id),
-		axReadable: area !== undefined && areaHasReadableText(elements, area.id),
-		ocr: undefined,
-		parents: undefined,
-	});
+	const makePage = (
+		elements: ReadonlyMap<number, AXTreeElement>,
+		area: AXTreeElement | undefined,
+		partial: PartialRead | undefined,
+	): Page => {
+		lastPartial = partial;
+		return {
+			elements,
+			area,
+			axSignature: area === undefined ? "" : areaSignature(elements, area.id),
+			axReadable: area !== undefined && areaHasReadableText(elements, area.id),
+			ocr: undefined,
+			parents: undefined,
+		};
+	};
 
 	const readOcr = async (page: Page): Promise<NonNullable<Page["ocr"]>> => {
 		if (page.ocr === undefined) {
@@ -382,7 +367,7 @@ export async function findByScrolling(
 		chain.elements = chain.keep ? elements : undefined;
 		chain.framesStale = false;
 		chain.idsRebased = true;
-		return makePage(elements, elements.get(0));
+		return makePage(elements, elements.get(0), partialRead(state));
 	};
 
 	const scrollAreaOf = (page: Page, element: AXTreeElement): AXTreeElement | undefined => {
@@ -419,7 +404,6 @@ export async function findByScrolling(
 			return undefined;
 		}
 		const clip = toScreenRect(area.frame, viewport);
-		assertScrollAreaInRegion(area.frame, viewport);
 		let live = await refresh.call(ctx.computer, ctx.pid, element.id);
 		while (live !== undefined && live.width > 0 && live.height > 0 && !contains(clip, centreOf(live))) {
 			const step = pagesToward(centreOf(live), clip);
@@ -456,8 +440,7 @@ export async function findByScrolling(
 		if (visible && !chain.framesStale) {
 			return { kind: "ready", centre: centreOf(toScreenRect(element.frame, viewport)) };
 		}
-		// Scrolling an element into view moves whichever ancestors it must, which a region cannot bound.
-		if (ctx.computer.scrollElementIntoView !== undefined && currentInputRegion() === undefined) {
+		if (ctx.computer.scrollElementIntoView !== undefined) {
 			try {
 				const frame = await ctx.computer.scrollElementIntoView(ctx.pid, element.id);
 				if (frame !== undefined) {
@@ -501,15 +484,17 @@ export async function findByScrolling(
 	let elements = chain.elements;
 	// Ids from an earlier scroll-find in this chain belong to its one scroll area, whose root is id 0.
 	const resumed = elements !== undefined && chain.idsRebased;
+	let basePartial: PartialRead | undefined;
 	if (elements === undefined) {
 		const base = await chain.read();
 		chain.changed = chain.changed || base.changed;
 		chain.framesStale = false;
 		chain.idsRebased = false;
 		elements = base.elements;
+		basePartial = base.partial;
 		chain.elements = chain.keep ? elements : undefined;
 	}
-	let page = makePage(elements, resumed ? elements.get(0) : resolveArea(find, elements, viewport));
+	let page = makePage(elements, resumed ? elements.get(0) : resolveArea(find, elements, viewport), basePartial);
 
 	for (;;) {
 		const interruption = await ctx.interrupted(pages > 0);
@@ -583,7 +568,6 @@ export async function findByScrolling(
 			);
 		}
 
-		assertScrollAreaInRegion(page.area.frame, viewport);
 		ctx.computer.showPointerAt?.(centreOf(toScreenRect(page.area.frame, viewport)), false);
 		try {
 			await ctx.computer.performAction(ctx.pid, page.area.id, axScrollActionFor(find.direction));

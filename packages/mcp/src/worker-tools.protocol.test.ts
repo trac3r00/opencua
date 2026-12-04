@@ -168,7 +168,7 @@ function imageBlocks(value: unknown): readonly Record<string, unknown>[] {
 describe("registered worker tools #given two app assignments #when workers execute and verify #then ownership remains isolated", () => {
 	it("assigns, executes, verifies, and releases both workers", async () => {
 		const harness = await createHarness(undefined, undefined, undefined, {
-			serverOptions: { toolset: "full", iphone: false },
+			serverOptions: { toolset: "full" },
 		});
 		try {
 			const assignedResult = await harness.client.callTool({

@@ -13,7 +13,6 @@ import type {
 import type { AppOpenLauncher, StopStatusSource, SystemPrompt, TopLevelWindow } from "@opencua/core";
 import { HotFrameSource } from "@opencua/core";
 import { type McpServerOptions, createMcpServer } from "./mcp-server.js";
-import type { PhoneToolSource } from "./phone-session.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
 
 class InMemoryTransport implements Transport {
@@ -47,8 +46,7 @@ export async function createHarness(
 		readonly onSample?: (request: CreateMessageRequest) => CreateMessageResult | Promise<CreateMessageResult>;
 		readonly systemPromptProbe?: () => readonly SystemPrompt[];
 		readonly stopSwitch?: StopStatusSource;
-		readonly phoneSource?: PhoneToolSource;
-		/** Toolset profile and iPhone opt-in; omitted fields come from the environment. */
+		/** Toolset profile; omitted fields come from the environment. */
 		readonly serverOptions?: McpServerOptions;
 		/** The clientInfo the test client sends in initialize. */
 		readonly clientInfo?: { readonly name: string; readonly version: string };
@@ -57,7 +55,6 @@ export async function createHarness(
 	const server = createMcpServer(
 		computer,
 		windowProbe,
-		clientOptions?.phoneSource,
 		appLauncher,
 		clientOptions?.systemPromptProbe,
 		clientOptions?.stopSwitch,

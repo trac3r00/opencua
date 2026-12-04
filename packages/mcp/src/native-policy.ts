@@ -1,12 +1,4 @@
-import {
-	AppApprovalStore,
-	GuardedPlatformComputer,
-	MacOSHostComputer,
-	createLinuxHostComputer,
-	createWindowsHostComputer,
-	denyHostInteraction,
-	listTopLevelWindows,
-} from "@opencua/core";
+import { AppApprovalStore, MacOSHostComputer, listTopLevelWindows } from "@opencua/core";
 import type { GuardedComputerInterface, InputDelivery, WindowProbe } from "@opencua/core";
 import { windowLeasesFromEnvironment, withWindowLeases } from "./lease-gate.js";
 
@@ -42,14 +34,8 @@ export function createNativeComputer(platform: NodeJS.Platform = process.platfor
 }
 
 function hostComputer(platform: NodeJS.Platform): GuardedComputerInterface {
+	if (platform !== "darwin") throw new Error(`Not implemented: OpenCUA has no host computer for ${platform}`);
 	const appApproval = new AppApprovalStore(allowedBundleIdsFromProcessEnvironment());
-	// Windows and Linux host backends take no input, so an explicit attended request is a
-	// configuration error here too, not a per-action refusal later.
-	if (platform !== "darwin" && deliveryFromProcessEnvironment() === "attended") {
-		denyHostInteraction("global-input");
-	}
-	if (platform === "linux") return new GuardedPlatformComputer(createLinuxHostComputer(), { approval: appApproval });
-	if (platform === "win32") return new GuardedPlatformComputer(createWindowsHostComputer(), { approval: appApproval });
 	// The macOS host drives any app the allowlist permits, in the background unless attended delivery is chosen.
 	const delivery = process.env["OPENCUA_DELIVERY"] === undefined ? "background" : deliveryFromProcessEnvironment();
 	return new MacOSHostComputer({ appApproval, delivery });

@@ -1,21 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { PassThrough } from "node:stream";
+import { mulberry32 } from "@opencua/test-support";
 import { LineFramer, startSupervisor } from "./supervisor.js";
 
 // mulberry32 seed 0x5eedc0de; attempted = executed = 500 valid stream cases.
-function mulberry32(seed: number): () => number {
-	let state = seed;
-	return () => {
-		state += 0x6d2b79f5;
-		let value = Math.imul(state ^ (state >>> 15), state | 1);
-		value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-		return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-	};
-}
 
 describe("supervisor NDJSON framing FDD", () => {
 	it("#given seed 0x5eedc0de and 500 message lists #when arbitrary bytes split #then independent JSON models agree", () => {
-		const random = mulberry32(0x5eedc0de);
+		const random = mulberry32(0x5eedc0de).next;
 		const values = [{}, { nested: [null, true, { text: "한글é😀🧑‍💻" }] }, { text: "escaped\nline\r\nend" }];
 		let executed = 0;
 		for (let attempt = 0; attempt < 500; attempt++) {

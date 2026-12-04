@@ -60,10 +60,11 @@ describe("#given an app state worth checking #when verify_state runs #then it an
 		);
 
 		expect(payload["runSteps"]).toMatchObject({
-			completed: 0,
+			completed: 1,
 			stoppedEarly: false,
 			steps: [{ type: "wait_for", status: "satisfied", input_dispatched: false }],
 		});
+		expect(payload["actionDispatched"]).toBe(false);
 	});
 
 	it("reads the token's selected window even when another document becomes the default", async () => {

@@ -173,6 +173,16 @@ describe("#given a post-action state #when the tree was omitted #then the payloa
 		});
 	});
 
+	it("flags a read cut short by time so the caller knows its tree is partial", () => {
+		const payload = payloadOf(
+			stateResult({ ...state, elements: elementRange(2), elementsTruncated: true, readTimedOut: true }, "token"),
+		);
+
+		expect(payload["readTimedOut"]).toBe(true);
+		expect(payload["visual_context"]).toMatchObject({ tree_coverage: "partial" });
+		expect(payloadOf(stateResult({ ...state, elementsTruncated: true }, "token"))).not.toHaveProperty("readTimedOut");
+	});
+
 	it("keeps the full tree when the observation was not compact", () => {
 		const payload = payloadOf(
 			observedActionResult(

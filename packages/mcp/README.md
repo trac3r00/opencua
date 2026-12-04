@@ -5,14 +5,7 @@ The guarded stdio MCP server for macOS computer control, part of [OpenCUA](../..
 It exposes 33 tools over MCP: observation (`get_app_state`, `list_apps`, `list_windows`,
 `find_elements`, `verify_state`), mutation (`click`, `click_target`, `set_value`, `set_fields`,
 `run_steps`, `type_text`, `press_keys`, `scroll`, `drag`, `select_text`, `perform_secondary_action`,
-`invoke_menu`, `set_window_frame`, `clipboard_read`, `clipboard_write`), lifecycle (`open_app`) and
-the iPhone Mirroring tools (`ios_*`).
-
-On the shared host the server only observes through Accessibility. Anything that would act on or capture the
-human desktop is refused with `isolated-session-required`: input, the clipboard, window geometry
-(`set_window_frame`), app launch and activation (`open_app`), overlays, screenshots, and iPhone Mirroring input,
-because the Mirroring window is part of that desktop. Agent work runs in an agent-owned isolated desktop; see
-[docs/isolated-desktop.md](../../docs/isolated-desktop.md).
+`invoke_menu`, `set_window_frame`, `clipboard_read`, `clipboard_write`) and lifecycle (`open_app`).
 
 The three targeting tools are the ones to reach for when a caller knows *what* it wants but not
 where it is: `find_elements` resolves a description (role, label, text) to ranked element ids,
@@ -23,9 +16,11 @@ shared host the last two are refused like every other action.
 
 The full toolset supports several cooperating sessions on one server. Use `session_id` on
 `manage_workers` and `run_worker`; omitting it selects `default`. Worker names can repeat across
-sessions. App ownership is pinned to the PID and exclusive across all sessions, including app aliases,
-so two sessions cannot race the same app's keyboard focus or invalidate each other's tokens. The exception is an
-OpenCUA-owned surface, which several workers share by disjoint `region`s.
+sessions. Ownership is pinned to the PID and exclusive across all sessions, including app aliases: a window
+(`window_id` from `list_windows`) belongs to one worker, and a worker assigned without `window_id` holds the whole
+app. Workers on different windows of one app keep their own tokens and element ids, and their input steps into that
+app take turns, because keys reach the app's key window rather than a chosen one and a click can change which window
+that is.
 This is coordination between trusted clients, not authentication or a separate macOS login session.
 
 ```json
@@ -39,7 +34,7 @@ This is coordination between trusted clients, not authentication or a separate m
 ```
 
 Pass the returned token to `run_worker` with the same `session_id` and `worker_id`.
-Under background delivery, run calls for disjoint apps concurrently; attended delivery serializes them. Steps inside
+Under background delivery, run calls for different apps or windows concurrently; attended delivery serializes them. Steps inside
 each worker remain ordered.
 Every worker has a server-created virtual cursor identity and per-app position. Background cursors
 are invisible and never move the user's pointer. `observe_apps` and `run_parallel` also maintain

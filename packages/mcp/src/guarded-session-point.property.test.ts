@@ -1,20 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import type { InputObservation } from "@opencua/core";
+import { mulberry32 } from "@opencua/test-support";
 import { observedPointToScreen, validatePoint } from "./guarded-session.js";
 
 const SEED = Number(process.env["POINT_SEED"] ?? 20261108);
 const CASES = 2000;
 
-function random(seed: number): () => number {
-	let state = seed >>> 0;
-	return () => {
-		state = (state + 0x6d2b79f5) >>> 0;
-		let value = state;
-		value = Math.imul(value ^ (value >>> 15), value | 1);
-		value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-		return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-	};
-}
+const random = (seed: number): (() => number) => mulberry32(seed).next;
 
 function observation(width: number, height: number, bounds: { x: number; y: number; width: number; height: number }) {
 	const value: InputObservation = {

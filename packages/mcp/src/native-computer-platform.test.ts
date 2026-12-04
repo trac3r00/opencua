@@ -1,35 +1,17 @@
 import { describe, expect, it } from "bun:test";
-import { GuardedPlatformComputer, MacOSHostComputer } from "@opencua/core";
-import { vi } from "@opencua/test-support";
+import { MacOSHostComputer } from "@opencua/core";
 import { createNativeComputer } from "./native-policy.js";
 
-describe("#given the host OS #when the native computer is created #then the matching backend is guarded", () => {
-	it.each(["linux", "win32"] as const)(
-		"wraps the %s backend in the observation guard without spawning it",
-		async (platform) => {
-			const computer = createNativeComputer(platform);
-			expect(computer).toBeInstanceOf(GuardedPlatformComputer);
-			expect(computer.delivery).toBe("background");
-			expect(computer.getInputObservation(1)).toBeUndefined();
-			await computer.close();
-		},
-	);
+describe("#given the host OS #when the native computer is created #then only macOS gets a host computer", () => {
+	it.each(["linux", "win32"] as const)("refuses %s as not implemented", (platform) => {
+		expect(() => createNativeComputer(platform)).toThrow(
+			`Not implemented: OpenCUA has no host computer for ${platform}`,
+		);
+	});
 
 	it("keeps the macOS host computer on darwin", async () => {
 		const computer = createNativeComputer("darwin");
 		expect(computer).toBeInstanceOf(MacOSHostComputer);
 		await computer.close();
 	});
-
-	it.each(["linux", "win32"] as const)(
-		"refuses an attended request on %s instead of silently observing",
-		(platform) => {
-			vi.stubEnv("OPENCUA_DELIVERY", "attended");
-			try {
-				expect(() => createNativeComputer(platform)).toThrow("agent-owned isolated session");
-			} finally {
-				vi.unstubAllEnvs();
-			}
-		},
-	);
 });

@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import type { StopStatusSource } from "@opencua/core";
 import { describeUserStop } from "@opencua/core";
 import type { AppLeaseGate } from "./lease-gate.js";
-import type { ToolResult } from "./tool-result.js";
-import { refusalResult, textResult } from "./tool-result.js";
+import type { ToolResult, WindowEvent } from "./tool-result.js";
+import { newWindowsField, refusalResult, textResult } from "./tool-result.js";
 
 export type ScriptLanguage = "applescript" | "javascript";
 
@@ -43,6 +43,8 @@ export interface AppleScriptGuardOptions {
 	readonly runner?: OsascriptRunner;
 	/** Window leases are on: every app a script names needs the holder's `script` lease. */
 	readonly leases?: AppLeaseGate;
+	/** Started before a script runs; answers the windows the apps it names opened meanwhile, for new_windows. */
+	readonly newWindows?: () => Promise<(apps: readonly string[]) => Promise<readonly WindowEvent[]>>;
 }
 
 export const MAX_APPLESCRIPT_SOURCE = 20_000;
@@ -336,6 +338,7 @@ export class AppleScriptGuardSession {
 		}
 		const refusal = appleScriptRefusal(source, { ...this.options, language });
 		if (refusal !== undefined) return refusalResult(refusal.reason, refusal.message);
+		const opened = await this.options.newWindows?.();
 		const started = Date.now();
 		const run = await this.runner(source, language, args, Math.min(timeoutMs, MAX_APPLESCRIPT_TIMEOUT_MS));
 		const elapsedMs = Date.now() - started;
@@ -349,12 +352,15 @@ export class AppleScriptGuardSession {
 			return refusalResult("applescript-failed", describeOsascriptError(run.stderr));
 		}
 		const output = run.stdout.replace(/\n$/, "");
+		const newWindows =
+			opened === undefined ? [] : await opened(scriptTargets(source, language).map((target) => target.name));
 		return textResult(
 			JSON.stringify({
 				ok: true,
 				result: output.slice(0, MAX_OUTPUT_CHARS),
-				...(output.length > MAX_OUTPUT_CHARS ? { resultTruncated: true } : {}),
+				...(output.length > MAX_OUTPUT_CHARS ? { truncated: true, fullLength: output.length } : {}),
 				elapsedMs,
+				...newWindowsField(newWindows),
 			}),
 		);
 	}

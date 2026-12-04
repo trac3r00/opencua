@@ -67,12 +67,12 @@ function adviceFor(
 	}
 	if (!host.permissions.accessibility) {
 		advice.push(
-			"Accessibility is not granted to the process that launched this server: no observation or input will work. Ask the user to grant it in System Settings > Privacy & Security > Accessibility, then restart the server.",
+			'Accessibility is not granted to the process that launched this server ("opencua-mcp" when it runs through the helper): no observation or input will work. Ask the user to run opencua permissions grant (or switch it on in System Settings > Privacy & Security > Accessibility), then restart the MCP client.',
 		);
 	}
 	if (!host.permissions.screenRecording) {
 		advice.push(
-			"Screen Recording is not granted: screenshots are unavailable, but accessibility observation and element actions still work.",
+			"Screen Recording is not granted: screenshots are unavailable, but accessibility observation and element actions still work. If pixels are needed, ask the user to run opencua permissions grant, then restart the MCP client: a running server does not see a Screen Recording grant made after it started.",
 		);
 	}
 	if (allowed?.length === 0) {
@@ -94,7 +94,7 @@ export function capabilityReport(sources: CapabilitySources): Record<string, unk
 	const mode = sessionMode(host);
 	const stop = sources.stop?.status();
 	const delivery = sources.delivery ?? "background";
-	const toolNames = sources.toolNames ?? toolNamesFor("full", false);
+	const toolNames = sources.toolNames ?? toolNamesFor("full");
 	const agentHost = sources.host?.() ?? detectHost(undefined, process.env);
 	return {
 		server: {

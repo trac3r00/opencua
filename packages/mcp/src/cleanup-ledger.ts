@@ -40,6 +40,24 @@ interface MovedWindow {
 export class CleanupLedger {
 	private readonly launched = new Map<number, Launched>();
 	private readonly moved = new Map<string, MovedWindow>();
+	private readonly taskEndHooks = new Set<() => void>();
+
+	/** Run `hook` whenever a clean-up ends the task, before anything is restored or quit; returns its removal. */
+	onTaskEnd(hook: () => void): () => void {
+		this.taskEndHooks.add(hook);
+		return () => this.taskEndHooks.delete(hook);
+	}
+
+	/** The task is over: what it held on the apps it drove (activation, window marks, the idle-sleep hold) is let go. */
+	endTask(): void {
+		for (const hook of this.taskEndHooks) {
+			try {
+				hook();
+			} catch (error: unknown) {
+				process.stderr.write(`[opencua] ending the task failed: ${String(error)}\n`);
+			}
+		}
+	}
 
 	noteLaunched(app: Launched): void {
 		this.launched.set(app.pid, app);
@@ -58,12 +76,34 @@ export class CleanupLedger {
 	}
 
 	/**
+	 * Quit one app this server launched, gracefully and without activating it; an app it did not launch is the person's
+	 * and is refused (`refused` says why). An app already gone counts as quit.
+	 */
+	quitLaunched(
+		deps: CleanupDeps,
+		pid: number,
+	): { readonly app: string; readonly ok: boolean; readonly refused?: string } {
+		const app = this.launched.get(pid);
+		if (app === undefined) {
+			const name = deps.nameOf(pid);
+			return {
+				app: name,
+				ok: false,
+				refused: `this session did not launch ${name}; only apps it opened can be quit`,
+			};
+		}
+		this.launched.delete(pid);
+		return { app: app.name, ok: !deps.isRunning(pid) || deps.quit(pid) };
+	}
+
+	/**
 	 * Put moved windows back, then quit the launched apps, except those named in `keep` (by name, bundle id or pid)
 	 * and the app the person has in front (they are using it). Everything handled is forgotten, and so is everything
 	 * named in `keep`: the person asked for it to stay, so no later clean-up (the one on disconnect included) undoes
 	 * that. Only the app kept because it was in front stays recorded, so a later clean-up can still close it.
 	 */
 	async cleanUp(deps: CleanupDeps, keep: readonly string[] = []): Promise<CleanupReport> {
+		this.endTask();
 		const kept: { app: string; reason: string }[] = [];
 		const keeps = (app: { readonly pid: number }, name: string, bundleId?: string): boolean =>
 			keep.some((entry) => {
@@ -113,6 +153,18 @@ export class CleanupLedger {
 
 /** One ledger per server process: launches and frame changes from every tool and script land here. */
 export const cleanupLedger = new CleanupLedger();
+
+let cleanupDepsSource: () => CleanupDeps = () => nativeCleanupDeps;
+
+/** What clean-ups and quits go through: the macOS host, or a test's fake. */
+export function cleanupDeps(): CleanupDeps {
+	return cleanupDepsSource();
+}
+
+/** Test seam for what cleanUp quits and restores through; production uses the macOS host. */
+export function setCleanupDepsForTesting(deps: CleanupDeps | undefined): void {
+	cleanupDepsSource = () => deps ?? nativeCleanupDeps;
+}
 
 function isRunning(pid: number): boolean {
 	try {

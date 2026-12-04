@@ -152,7 +152,7 @@ describe("#given an action #when a window appears while it runs #then the answer
 			}),
 		);
 
-		expect(titleRequests).toEqual([undefined, undefined]);
+		expect(titleRequests).toEqual([{ withSpaces: true }, { withSpaces: true }]);
 		expect(payload["windowEvents"]).toBeUndefined();
 		expect(payload["observationStatus"]).toBe("unchanged");
 		expect(payload["effect"]).toBe("suspected_noop");

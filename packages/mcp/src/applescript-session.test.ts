@@ -237,6 +237,18 @@ describe("AppleScriptGuardSession #given a runner #when a script runs #then its 
 		expect(calls).toEqual([["count notes", "javascript", ["a"], 5_000]]);
 	});
 
+	it("#when the output is longer than the reply holds #then the reply says it was truncated and how long it was", async () => {
+		const long = new AppleScriptGuardSession({
+			...BACKGROUND,
+			runner: async () => ({ exitCode: 0, stdout: `${"a".repeat(25_000)}\n`, stderr: "", timedOut: false }),
+		});
+
+		const reply = payload(await long.run("count notes"));
+
+		expect(reply).toMatchObject({ ok: true, truncated: true, fullLength: 25_000 });
+		expect(String(reply["result"])).toHaveLength(20_000);
+	});
+
 	it("refuses without running when the person stopped agents, the session closed, or the script takes the screen", async () => {
 		calls.length = 0;
 		const stopped = new AppleScriptGuardSession({

@@ -15,6 +15,25 @@ function inputEffects(effects: readonly Effect[]): readonly Effect[] {
 	return effects.filter((effect) => effect.kind !== "close");
 }
 
+describe("drag #given a Finder item dragged onto a folder", () => {
+	it("#when the whole read after the drag shows nothing moved #then the effect is no_change, not unverifiable", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		harness.computer.postActionSummary = { added: 0, removed: 0, changed: 0 };
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "drag",
+				arguments: { app: "Finder", observation_token: token, from_x: 10, from_y: 10, to_x: 200, to_y: 150 },
+			}),
+		);
+
+		expect(harness.computer.stateOptions.at(-1)?.maxElements).toBeUndefined();
+		expect(payload["effect"]).toBe("no_change");
+	});
+});
+
 describe("drag #given a screenshot-local path #when dispatched #then every point and button reach core", () => {
 	it("converts the endpoints and waypoints to global coordinates", async () => {
 		const harness = await createHarness();
