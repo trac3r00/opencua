@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-import { execFile, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as nodeModule from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import type {
 	ComputerInterface,
 	KeyOptions,
@@ -14,17 +13,18 @@ import type {
 	PointerMode,
 	ScrollOptions,
 } from "@opencua/core";
-import { AppApprovalStore, StopSwitch, resolveStateDir } from "@opencua/core/light";
+import { StopSwitch, resolveStateDir } from "@opencua/core/light";
 import { Command } from "commander";
 import { registerDaemonCommands } from "./daemon-commands.js";
 import { forwardToDaemon } from "./daemon.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
-import { deliveryFromEnv } from "./host-computer.js";
+import { approvalFromEnv, createHostComputer, resolveTargetPid } from "./host-computer.js";
 import { registerHudCommands } from "./hud-commands.js";
 import { resolveLayout } from "./layout.js";
 import { registerLeaseCommands } from "./lease-commands.js";
 import { registerLifecycleCommands, resolveCursorMotion } from "./lifecycle-commands.js";
 import {
+	type GlobalOptions,
 	type ReadCommandHost,
 	registerAppsListCommand,
 	registerAppsStateCommand,
@@ -46,14 +46,6 @@ if (typeof enableCompileCache === "function") {
 
 type PackageJson = {
 	version: string;
-};
-
-type GlobalOptions = {
-	json?: boolean;
-	targetPid?: number;
-	targetBundleId?: string;
-	cursor?: boolean;
-	background?: boolean;
 };
 
 type MouseButton = "left" | "right" | "middle";
@@ -134,7 +126,6 @@ export async function waitForCursorOverlayAck(
 	return false;
 }
 
-const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
@@ -594,25 +585,14 @@ async function withComputer<T>(
 	action: (computer: MacOSHostComputer) => Promise<T>,
 	hostOptions: MacOSHostComputerOptions = {},
 ): Promise<T> {
-	// Commander sets `cursor` to false only when `--no-cursor` is passed; the overlay
-	// is shown by default. When hidden, inject the no-op overlay so no helper spawns.
-	const { MacOSHostComputer, NOOP_POINTER_OVERLAY, agentCursorEnabled } = await import("@opencua/core");
-	const showCursor = program.opts<GlobalOptions>().cursor !== false && agentCursorEnabled();
-	const computer = new MacOSHostComputer({
-		appApproval: new AppApprovalStore(
-			process.env["OPENCUA_ALLOWED_BUNDLE_IDS"]
-				?.split(",")
-				.map((bundleId) => bundleId.trim())
-				.filter((bundleId) => bundleId.length > 0),
-		),
-		delivery: deliveryFromEnv(process.env),
-		...(showCursor ? { cursorMotion: resolveCursorMotion(resolveLayout().configPath) } : {}),
-		...hostOptions,
-		...(showCursor ? {} : { overlay: NOOP_POINTER_OVERLAY }),
+	const options = program.opts<GlobalOptions>();
+	const computer = await createHostComputer({
+		cursorRequested: options.cursor !== false,
+		appApproval: approvalFromEnv(process.env),
+		hostOptions,
 	});
 	try {
-		const targetPid = await resolveTargetPid();
-		computer.setTarget(targetPid);
+		computer.setTarget(await resolveTargetPid(options));
 		return await action(computer);
 	} finally {
 		await computer.close();
@@ -635,30 +615,6 @@ async function clickWithButton(
 			await computer.middleClick(position);
 			return;
 	}
-}
-
-async function resolveTargetPid(): Promise<number | undefined> {
-	const options = program.opts<GlobalOptions>();
-	if (options.targetPid !== undefined && options.targetBundleId !== undefined) {
-		throw new Error("Use only one of --target-pid or --target-bundle-id");
-	}
-	if (options.targetPid !== undefined) {
-		return options.targetPid;
-	}
-	if (options.targetBundleId !== undefined) {
-		return resolvePidForBundleId(options.targetBundleId);
-	}
-	return undefined;
-}
-
-async function resolvePidForBundleId(bundleId: string): Promise<number> {
-	const script = `tell application "System Events" to get unix id of first process whose bundle identifier is ${toAppleScriptString(bundleId)}`;
-	const { stdout } = await execFileAsync("osascript", ["-e", script], { encoding: "utf8" });
-	return parsePositiveInteger(stdout.trim());
-}
-
-function toAppleScriptString(value: string): string {
-	return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
 function parseInteger(value: string, name: string): number {
