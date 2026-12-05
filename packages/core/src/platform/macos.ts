@@ -914,7 +914,8 @@ export class MacOSHostComputer extends HostComputer {
 			pressMenuItem(pid, path);
 			return;
 		}
-		const shows = this.commandShows(pid, path);
+		// What the command shows is read from the app's menu only when there is a window to aim it at.
+		const shows = window === undefined ? "command" : this.commandShows(pid, path);
 		if (window !== undefined) {
 			// Whether what it shows may come up over the person's app is decided before anything reaches the app.
 			this.input.requireAwayToShow(pid, window, shows);

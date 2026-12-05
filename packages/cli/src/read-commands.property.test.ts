@@ -199,7 +199,7 @@ describe("read-commands properties", () => {
 		},
 	);
 
-	it.failing(
+	it(
 		"#given a window controller list result #when windows list runs in JSON mode #then stdout is one line of valid JSON (invariant inv-204)",
 		async () => {
 			const cyclic: Record<string, unknown> = { a: 1 };

@@ -34,7 +34,13 @@ it("#given a background launch whose window comes after k checks #when opened #t
 				},
 			};
 			const start = Date.now();
-			const result = await openApplication(lister, "Google Chrome", { launcher, timeoutMs, pollIntervalMs: 1 });
+			// A window that comes after k checks gets a deadline it cannot reach on a slow runner; only a window that never
+			// comes runs into the generated deadline.
+			const result = await openApplication(lister, "Google Chrome", {
+				launcher,
+				timeoutMs: never ? timeoutMs : 60_000,
+				pollIntervalMs: 1,
+			});
 			if (never) {
 				expect(result.windowReady).toBe(false);
 				expect(Date.now() - start).toBeGreaterThanOrEqual(timeoutMs);
