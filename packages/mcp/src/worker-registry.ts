@@ -34,6 +34,29 @@ export function workerConflict(message: string): ToolFailure {
 	});
 }
 
+/** What a worker claims: one window of an app, or with no window the whole app. */
+export interface WorkerSurface {
+	readonly appPid: number;
+	readonly windowId?: number | undefined;
+}
+
+/** Whether two claims would drive the same window: the same app, and the same window or one of them the whole app. */
+export function sameSurface(a: WorkerSurface, b: WorkerSurface): boolean {
+	return a.appPid === b.appPid && (a.windowId === undefined || b.windowId === undefined || a.windowId === b.windowId);
+}
+
+/** The refusal for a claim on `app` (window `windowId`, or the whole app) that `holder` already holds; `where` names its session. */
+export function surfaceTaken(
+	app: string,
+	windowId: number | undefined,
+	holder: { readonly worker_id: string; readonly windowId?: number | undefined },
+	where = "",
+): ToolFailure {
+	const surface =
+		windowId !== undefined && holder.windowId === windowId ? `window ${windowId} of app "${app}"` : `app "${app}"`;
+	return workerConflict(`${surface} is already owned by worker "${holder.worker_id}"${where}`);
+}
+
 /** A call outside the owning worker on a worker's app, refused before it runs. */
 export function appOwnedByWorker(message: string): ToolFailure {
 	return new ToolFailure(message, {
@@ -52,10 +75,8 @@ export interface SharedWorkerClaim {
 	readonly agent_name?: string;
 	readonly parent_agent_name?: string;
 	readonly appPid: number;
-	/** An opencua-owned surface several workers may share, each with its own cursor. */
-	readonly shared?: boolean;
-	/** The part of a shared surface this worker is confined to, in window screenshot pixels; absent means the whole window. */
-	readonly region?: SharedRegion;
+	/** The WindowServer window this worker alone drives; absent means the whole app. */
+	readonly windowId?: number;
 	/** The opencua-mcp process that assigned it; its exit frees the claim. */
 	readonly ownerPid: number;
 }
@@ -93,17 +114,17 @@ export interface SharedWorkerRun {
 
 /**
  * Assignments shared across server processes, so a subagent whose session runs its own opencua-mcp can act for a
- * worker its coordinator assigned in another one, while an app still belongs to one worker at a time unless it is a
- * shared opencua-owned surface. A claim belongs to the process that made it, and a run marks the worker busy for
- * every process: release waits for both.
+ * worker its coordinator assigned in another one, while a window still belongs to one worker at a time and an app
+ * claimed without a window to that worker alone. A claim belongs to the process that made it, and a run marks the
+ * worker busy for every process: release waits for both.
  */
 export interface WorkerRegistry {
 	/** The process this registry acts for: the owner it compares on release, and the runner it records. */
 	readonly ownerPid: number;
-	/** Claims every entry or none, each under a fresh lease: refuses a worker id or app another live process already holds. */
+	/** Claims every entry or none, each under a fresh lease: refuses a worker id or window another live process already holds. */
 	claim(entries: readonly SharedWorkerClaim[]): readonly SharedWorkerEntry[];
 	find(workerId: string): SharedWorkerEntry | undefined;
-	/** The worker holding app `appPid` alone, in any live process; a shared surface has no single holder. */
+	/** A worker holding app `appPid`, whole or one of its windows, in any live process. */
 	holder(appPid: number): SharedWorkerEntry | undefined;
 	/**
 	 * Drops this process's claim. Refused when another live process owns the claim, or is running the worker:
@@ -129,33 +150,8 @@ export class WorkerLeaseRefusal extends Error {
 	}
 }
 
-export interface SharedRegion {
-	readonly x: number;
-	readonly y: number;
-	readonly width: number;
-	readonly height: number;
-}
-
-function isRegion(value: unknown): value is SharedRegion {
-	if (typeof value !== "object" || value === null) return false;
-	const region = value as Record<string, unknown>;
-	const numbers = [region["x"], region["y"], region["width"], region["height"]];
-	return (
-		numbers.every((number) => typeof number === "number" && Number.isFinite(number)) &&
-		(region["width"] as number) > 0 &&
-		(region["height"] as number) > 0
-	);
-}
-
-/** Why two workers cannot share one surface: a whole-window worker beside a confined one, or overlapping regions. */
-function regionConflict(a: SharedWorkerEntry, b: SharedWorkerEntry): string | undefined {
-	if (a.region === undefined && b.region === undefined) return undefined;
-	if (a.region === undefined || b.region === undefined)
-		return "one owns the whole window while the other is confined to a region";
-	const overlaps =
-		Math.min(a.region.x + a.region.width, b.region.x + b.region.width) > Math.max(a.region.x, b.region.x) &&
-		Math.min(a.region.y + a.region.height, b.region.y + b.region.height) > Math.max(a.region.y, b.region.y);
-	return overlaps ? "their regions overlap" : undefined;
+function isWindowId(value: unknown): boolean {
+	return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 const LOCK_STALE_MS = 5_000;
@@ -215,21 +211,26 @@ function isEntry(value: unknown): value is SharedWorkerEntry {
 		typeof entry["app"] === "string" &&
 		Number.isSafeInteger(entry["appPid"]) &&
 		Number.isSafeInteger(entry["ownerPid"]) &&
-		(entry["region"] === undefined || isRegion(entry["region"])) &&
+		(entry["windowId"] === undefined || isWindowId(entry["windowId"])) &&
 		(entry["lease"] === undefined || typeof entry["lease"] === "string") &&
 		(entry["ownerStartedAt"] === undefined || typeof entry["ownerStartedAt"] === "string") &&
 		(entry["busy"] === undefined || isRun(entry["busy"]))
 	);
 }
 
-/**
- * `identify` says which process holds a pid now, and `ownerPid` is the process this registry acts for; tests model
- * several opencua processes over one directory by giving each registry its own.
- */
+/** What a registry takes from its environment; tests model several opencua processes over one directory with these. */
+export interface WorkerRegistryEnvironment {
+	/** Which process holds a pid now. */
+	readonly identify?: ProcessIdentity;
+	/** The process this registry acts for. */
+	readonly ownerPid?: number;
+	/** How long an access waits for a lock a live process holds before it reports the registry busy. */
+	readonly lockWaitMs?: number;
+}
+
 export function fileWorkerRegistry(
 	directory: string,
-	identify: ProcessIdentity = runningProcess,
-	ownerPid: number = process.pid,
+	{ identify = runningProcess, ownerPid = process.pid, lockWaitMs = LOCK_WAIT_MS }: WorkerRegistryEnvironment = {},
 ): WorkerRegistry {
 	const file = join(directory, "registry.json");
 	const lock = join(directory, "registry.lock");
@@ -288,7 +289,7 @@ export function fileWorkerRegistry(
 		mkdirSync(directory, { recursive: true, mode: 0o700 });
 		const nonce = randomUUID();
 		let token = "";
-		const deadline = Date.now() + LOCK_WAIT_MS;
+		const deadline = Date.now() + lockWaitMs;
 		for (;;) {
 			try {
 				mkdirSync(lock);
@@ -383,24 +384,13 @@ export function fileWorkerRegistry(
 					const held = current.find(
 						(other) =>
 							other.ownerPid !== entry.ownerPid &&
-							(other.worker_id === entry.worker_id ||
-								(other.appPid === entry.appPid && !(other.shared === true && entry.shared === true))),
+							(other.worker_id === entry.worker_id || sameSurface(other, entry)),
 					);
-					if (held !== undefined) {
-						throw workerConflict(
-							held.worker_id === entry.worker_id
-								? `worker "${entry.worker_id}" is already assigned by another opencua session`
-								: `app "${entry.app}" is already owned by worker "${held.worker_id}" in another opencua session`,
-						);
+					if (held?.worker_id === entry.worker_id) {
+						throw workerConflict(`worker "${entry.worker_id}" is already assigned by another opencua session`);
 					}
-					for (const other of current) {
-						if (other.ownerPid === entry.ownerPid || other.appPid !== entry.appPid) continue;
-						const conflict = regionConflict(entry, other);
-						if (conflict !== undefined) {
-							throw new Error(
-								`worker "${entry.worker_id}" cannot share app "${entry.app}" with worker "${other.worker_id}" in another opencua session: ${conflict}`,
-							);
-						}
+					if (held !== undefined) {
+						throw surfaceTaken(entry.app, entry.windowId, held, " in another opencua session");
 					}
 				}
 				const claimed = new Set(entries.map((entry) => entry.worker_id));
@@ -416,7 +406,7 @@ export function fileWorkerRegistry(
 				return leased;
 			}),
 		find: (workerId) => read().find((entry) => entry.worker_id === workerId),
-		holder: (appPid) => read().find((entry) => entry.appPid === appPid && entry.shared !== true),
+		holder: (appPid) => read().find((entry) => entry.appPid === appPid),
 		release: (workerId) =>
 			locked(() => {
 				const current = read();

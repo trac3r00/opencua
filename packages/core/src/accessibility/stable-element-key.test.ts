@@ -44,3 +44,27 @@ describe("#given different identity #when keyed #then the keys differ", () => {
 		).not.toBe(stableElementKey(base));
 	});
 });
+
+describe("#given seeded generated elements #when keyed #then the key is role, label and rounded y joined by bars", () => {
+	it("matches the joined reference for 400 elements, including empty, null, barred and non-finite parts", () => {
+		let state = 20261204;
+		const next = (count: number): number => {
+			state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+			return (state >>> 16) % count;
+		};
+		const roles = ["", "AXButton", "AXRow", "a|b", "검색"];
+		const labels = [null, "", "Save", "a|b", "|", "e\u0301", "  ", "line\nbreak"];
+		const ys = [0, -0, -0.4, 0.5, -0.5, 1.5, 2.4999, 7, -7, 123.456, 1e21, Number.NaN, Number.POSITIVE_INFINITY];
+		const reference = (element: AXTreeElement): string =>
+			[element.role, element.label ?? "", Math.round(element.frame.y)].join("|");
+		for (let index = 0; index < 400; index += 1) {
+			const element = el({
+				id: index,
+				role: roles[next(roles.length)] ?? "",
+				label: labels[next(labels.length)] ?? null,
+				frame: { x: next(50), y: ys[next(ys.length)] ?? 0, width: 1, height: 1 },
+			});
+			expect(stableElementKey(element)).toBe(reference(element));
+		}
+	});
+});

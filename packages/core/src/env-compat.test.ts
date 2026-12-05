@@ -31,7 +31,7 @@ describe("#given legacy environment variables #when compatibility is applied #th
 		expect(Object.keys(env)).toEqual(["APPLE_CUA_HOME", "APPLE_CUA", "XAPPLE_CUA_HOME"]);
 	});
 
-	it.each(["./platform/stop-switch.js", "./platform/isolated.js"])(
+	it.each(["./platform/stop-switch.js"])(
 		"applies compatibility before consumers of the %s entrypoint read configuration",
 		async (entry) => {
 			vi.stubEnv("APPLE_CUA_COMPAT_PROBE", "legacy");

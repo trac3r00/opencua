@@ -1,4 +1,5 @@
 import {
+	type AXOverlay,
 	type AXTreeElement,
 	type AppState,
 	type AxTreeChanges,
@@ -35,11 +36,11 @@ const MAX_COMPACT_DIFF_ELEMENTS = 25;
 const OMITTED_ELEMENTS_NOTE =
 	"elements omitted (diff-only observation): what changed is listed above; pass full_state=true or call get_app_state for the complete tree with element ids";
 
+const NO_CHANGE_LIST_NOTE =
+	"elements omitted and no change list: this reply carries no post-action read; call get_app_state or find_elements to see the result";
+
 const WINDOW_CONTENT_UNAVAILABLE_NOTE =
 	"this session does not own the Mac's physical screen (Screen Sharing or fast user switching), so the app's window content is not reachable over accessibility: ocrText is the window read from pixels, with screen frames. Keyboard input (type_text, press_keys) still reaches the app; pointer clicks and window-level menu items such as Save do not. Use keyboard routes, and call ask_user when a step needs a click or Save.";
-
-const HIDDEN_SPACE_NOTE =
-	"this window is on another Space and its app is inactive: macOS hides its controls from accessibility, and capture of its pixels may be refused (see screenshotNote). It was read where it is; nothing switched the person's Space. ocrText, when present, is its text with screen frames; click by coordinates inside windowBounds. Keys reach it only while it is its app's focused window. To work on its controls, ask the person to bring it to their Space.";
 
 const SCREENSHOT_UNAVAILABLE_NOTE =
 	"no image: the process running opencua lacks macOS Screen Recording permission, so no capture was attempted (it would raise a permission prompt over the person's screen). Elements and ids are complete and actions work. If pixels are needed, ask the user to grant Screen Recording to the app that launches this server and restart it.";
@@ -53,10 +54,27 @@ export const CAPTURE_MASKED_NOTE =
 export const SYSTEM_PROMPT_NOTE =
 	"a macOS system dialog is on screen (see systemPrompts): it belongs to no app you are driving, only the person at the Mac can answer it, and it can block input or capture until they do. Never click or type into it; call ask_user to hand it over, naming what it asks for.";
 
-export type ActionEffect = "confirmed" | "partial" | "observed_change" | "unverifiable" | "suspected_noop" | "refused";
+const OVERLAY_NOTE =
+	"a sheet, popover, dialog or modal window sits over the app's content (see overlays): input to the content under it is blocked until the overlay is answered. Act inside the overlay first (its controls are the elements under its element_index), or dismiss it, then continue.";
+
+export type ActionEffect =
+	| "confirmed"
+	| "partial"
+	| "observed_change"
+	| "unverifiable"
+	| "suspected_noop"
+	| "no_change"
+	| "refused";
 export type ActionRoute = "accessibility" | "synthetic_events" | "unknown";
 export type ActionDelivery = "background" | "foreground" | "not_applicable" | "unknown";
-export type ActionEvidenceKind = "value_readback" | "ax_change" | "ax_events" | "window_change";
+export type ActionEvidenceKind =
+	| "value_readback"
+	| "selection_readback"
+	| "clipboard_change"
+	| "file_saved"
+	| "ax_change"
+	| "ax_events"
+	| "window_change";
 export type EscalationTarget = "pixel" | "foreground" | "page" | "session" | "human";
 export type EscalationReason =
 	| "route_unavailable"
@@ -80,6 +98,17 @@ export interface ActionDispatch {
 	readonly delivery: ActionDelivery;
 	/** Set when the first route failed and the action completed through the reported one instead. */
 	readonly fallback?: ActionFallback;
+	/**
+	 * `not_written_by_this_session`: a paste of a clipboard this session never wrote (the person's content, or another
+	 * agent's). `not_from_bound_window`: a Copy or Cut changed the clipboard, but not with what the bound window had
+	 * selected (the command reached another window), so it is not confirmed.
+	 */
+	readonly clipboard?: "not_written_by_this_session" | "not_from_bound_window";
+	/**
+	 * What the action itself read back that proves it took effect where the window's tree shows nothing: the selection
+	 * it set (select_text), the pasteboard's change count moving (Edit > Copy), the document's file written (File > Save).
+	 */
+	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved";
 }
 
 export interface ActionFallback {
@@ -98,8 +127,9 @@ interface ActionEnvelope {
 	 * evidence that the requested value holds, `partial` means some of several updates
 	 * were read back, `observed_change` means the target window changed after the
 	 * action without proving the requested outcome, `suspected_noop` means no change
-	 * was observed, `unverifiable` means input was delivered with no evidence either
-	 * way, and `refused` means nothing was dispatched.
+	 * was observed, `no_change` means a menu command the app accepted (AXPress) opened
+	 * no window and changed nothing read, `unverifiable` means input was delivered with
+	 * no evidence either way, and `refused` means nothing was dispatched.
 	 */
 	readonly effect: ActionEffect;
 	/** Which mechanism actually delivered the input. */
@@ -133,6 +163,88 @@ export interface WindowEvent {
 	readonly ownerPid: number;
 	readonly ownerName: string;
 	readonly title: string;
+	/** macOS put the window on a Space not shown now: it opened, but it may be out of reach (see list_windows). */
+	readonly space?: "other";
+}
+
+/**
+ * The window a post-action read moved to instead of the observed one, and why: a sheet or dialog the observed window
+ * opened (`dialog_opened`), the observed sheet or dialog closed and the window it came from took over
+ * (`dialog_closed`), or the observed window closed and a window this session opened took over (`window_closed`).
+ * A window the session did not open (the person's, another agent's) is never followed: see BoundWindowClosed.
+ */
+export interface FollowedWindow {
+	readonly window_id: number;
+	readonly title: string;
+	readonly role: string;
+	readonly reason: "dialog_opened" | "dialog_closed" | "window_closed";
+}
+
+/**
+ * The bound window (or sheet, or dialog) closed. It is reported whenever that happens, so the token never moves to
+ * another window silently: with a followed_window beside it, reads went on in that window of this session's;
+ * without one, the read is app-level (the menu bar, a token for menu commands only), and the agent observes a window
+ * by its id to go on.
+ */
+export interface BoundWindowClosed {
+	readonly window_id: number;
+	readonly reason: "dialog_closed" | "window_closed";
+}
+
+/**
+ * A window of the driven app that a background action left drawn over the front window of the person's front app,
+ * which it did not cover before the action. Background delivery never raises a window; this names one the app put
+ * there itself, so the agent can say so instead of leaving it over the person's work.
+ */
+export interface RaisedOverUser {
+	readonly window_id: number;
+	readonly title: string;
+	readonly app: string;
+}
+
+/** A post-action read, naming the window it followed when it left the observed one, or that the bound one closed. */
+export type OutcomeState = AppState & {
+	readonly followed_window?: FollowedWindow;
+	readonly bound_window_closed?: BoundWindowClosed;
+	readonly raised_over_user?: readonly RaisedOverUser[];
+	/**
+	 * The action told the app it is active in a way that can bring its windows over the person's front app (keys for a
+	 * native window, an inline name editor, a window a command opens in its press, a menu), allowed because the person
+	 * was away from the Mac. While they are at it, such a command is refused instead (USER_PRESENT_WOULD_RAISE) and keys
+	 * go without telling the app.
+	 */
+	readonly user_away?: true;
+};
+
+/** A window opened, closed or followed: evidence the action took effect. */
+function windowChanged(windowEvents: readonly WindowEvent[], state: OutcomeState): boolean {
+	return windowEvents.length > 0 || state.followed_window !== undefined || state.bound_window_closed !== undefined;
+}
+
+/**
+ * The action's window events, and the windows it opened that the read did not follow, for the agent to bind to:
+ * `new_windows` is always there, empty when the action opened none.
+ */
+function windowEventFields(windowEvents: readonly WindowEvent[], state: OutcomeState): Record<string, unknown> {
+	const opened = windowEvents.filter((event) => event.id !== state.followed_window?.window_id);
+	return {
+		...(windowEvents.length === 0 ? {} : { windowEvents }),
+		new_windows: newWindowsField(opened).new_windows ?? [],
+	};
+}
+
+/** The windows a call opened, for the agent to bind to; nothing when it opened none. */
+export function newWindowsField(opened: readonly WindowEvent[]): { readonly new_windows?: readonly unknown[] } {
+	return opened.length === 0
+		? {}
+		: {
+				new_windows: opened.map((event) => ({
+					window_id: event.id,
+					title: event.title,
+					app: event.ownerName,
+					...(event.space === undefined ? {} : { space: event.space }),
+				})),
+			};
 }
 
 export interface VerificationCheck {
@@ -177,6 +289,8 @@ export interface RunHandsLaneReport {
 	readonly lane: "keyboard" | "pointer" | "vision";
 	/** The chunk this lane ran in; only chunked calls carry it. */
 	readonly chunk?: number;
+	/** What this hand meant to do, as the call gave it; its cursor carried it as its purpose. */
+	readonly intent?: string;
 	readonly status: "completed" | "failed" | "aborted" | "not_started";
 	readonly resources: readonly string[];
 	readonly steps: readonly RunStepReport[];
@@ -207,6 +321,10 @@ export interface RunHandsChunkReport {
 	readonly lanes: readonly RunHandsLaneReport["lane"][];
 	readonly overlap_ms: number;
 	readonly vision?: RunHandsVisionReport;
+	/** The chunk's expect checked on the read after its input; a miss fails the chunk and sends no later one. */
+	readonly verification?: Verification;
+	/** Why the read for the chunk's expect failed, which fails the chunk the same way. */
+	readonly error?: string;
 }
 
 export interface RunHandsReport {
@@ -217,6 +335,8 @@ export interface RunHandsReport {
 	readonly lanes: readonly RunHandsLaneReport[];
 	readonly unstarted?: readonly string[];
 	readonly vision?: RunHandsVisionReport;
+	/** A chunked call: true when a chunk failed (a lane or its expect), so no later chunk was sent. */
+	readonly stoppedEarly?: boolean;
 	readonly chunks?: readonly RunHandsChunkReport[];
 }
 
@@ -230,6 +350,11 @@ export interface RunStepReport {
 	readonly route?: ActionRoute;
 	readonly delivery?: ActionDelivery;
 	readonly fallback?: ActionFallback;
+	readonly clipboard?: ActionDispatch["clipboard"];
+	/** What the step read back itself that proves it took effect (see ActionDispatch.confirmed). */
+	readonly evidence?: NonNullable<ActionDispatch["confirmed"]>;
+	/** The app answered the step with this AX error, yet the read after it shows the step took effect. */
+	readonly ax_error_overruled?: number;
 	/** The element a `target` step resolved to in the fresh read, so the caller can see what was acted on. */
 	readonly resolved_element?: { readonly id: number; readonly role: string; readonly label: string | null };
 	/** How a step with a `find` field located its target: by which channel, and how far it had to scroll. */
@@ -242,6 +367,8 @@ export interface RunStepReport {
 		/** not-needed, used, off, or skipped: <why the window could not be read from pixels>. */
 		readonly vision: string;
 		readonly matched_text?: string;
+		/** The last read was cut short, so a miss does not mean the target is absent. */
+		readonly partial_read?: PartialRead;
 	};
 	readonly detail?: unknown;
 }
@@ -253,6 +380,8 @@ export interface RunStepsReport {
 	/** The refusal reason when the batch was halted by a refusal (`user-stopped`) rather than a step failure. */
 	readonly refused?: string;
 	readonly uiChanged?: boolean;
+	/** Windows of the app the batch closed (a sheet its Return answered): evidence it took effect, as one opening is. */
+	readonly closed_windows?: readonly { readonly window_id: number; readonly title: string }[];
 	readonly steps: readonly RunStepReport[];
 }
 
@@ -295,7 +424,6 @@ const REFUSAL_ESCALATIONS: Readonly<Record<string, ActionEscalation>> = {
 	"screen-locked": { target: "human", reason: "screen_locked" },
 	"user-stopped": { target: "human", reason: "user_stopped" },
 	"url-unavailable": { target: "session", reason: "route_unavailable" },
-	"isolated-session-required": { target: "session", reason: "route_unavailable" },
 	"shell-refused": { target: "session", reason: "route_unavailable" },
 	"raw-event-refused": { target: "session", reason: "route_unavailable" },
 	"script-loading-refused": { target: "session", reason: "route_unavailable" },
@@ -325,11 +453,9 @@ export function refusalResult(reason: string, detail?: string): ToolResult {
 			? "Nothing was dispatched; call ask_user to ask the user to unlock the Mac before observing again."
 			: reason === "user-stopped"
 				? "Nothing was dispatched. Do not retry; tell the user."
-				: reason === "isolated-session-required"
-					? "Nothing was dispatched. This platform's host backend takes no input (only the macOS host acts on the person's apps, in the background), so a retry cannot succeed; act in an agent-owned isolated desktop instead."
-					: escalation.target === "human"
-						? "Nothing was dispatched; call ask_user to request human help. Host policy must still authorize the app or URL before retrying."
-						: "Nothing was dispatched; observe the app again before retrying.";
+				: escalation.target === "human"
+					? "Nothing was dispatched; call ask_user to request human help. Host policy must still authorize the app or URL before retrying."
+					: "Nothing was dispatched; observe the app again before retrying.";
 	return {
 		isError: true,
 		content: [
@@ -382,37 +508,60 @@ export type ElementFormat = "json" | "table";
 
 const ELEMENT_TABLE_COLUMNS = "id\trole\tlabel\tvalue\tframe(x,y,w,h)\tactions\tchildren";
 
+const TABLE_CELL_BREAK = /[\t\r\n]/;
+const TABLE_CELL_BREAKS = /[\t\r\n]+/g;
+
 function tableCell(value: string | null): string {
-	return (value ?? "").replace(/[\t\r\n]+/g, " ");
+	if (value === null) return "";
+	return TABLE_CELL_BREAK.test(value) ? value.replace(TABLE_CELL_BREAKS, " ") : value;
+}
+
+function withoutAxPrefix(name: string): string {
+	return name.startsWith("AX") ? name.slice(2) : name;
 }
 
 function elementRow(element: AXTreeElement): string {
-	const frame = [element.frame.x, element.frame.y, element.frame.width, element.frame.height].map(Math.round);
-	return [
-		String(element.id),
-		element.role.replace(/^AX/, ""),
-		tableCell(element.label),
-		tableCell(element.value),
-		frame.join(","),
-		element.actions.map((action) => action.replace(/^AX/, "")).join(","),
-		element.children.join(","),
-	].join("\t");
+	const { frame } = element;
+	const bounds = `${Math.round(frame.x)},${Math.round(frame.y)},${Math.round(frame.width)},${Math.round(frame.height)}`;
+	const actions = element.actions.map(withoutAxPrefix).join(",");
+	// A row carries no value of its own, so the cell says when it is part of the selection.
+	const value = tableCell(element.value ?? (element.selected === true ? "selected" : null));
+	return `${element.id}\t${withoutAxPrefix(element.role)}\t${tableCell(element.label)}\t${value}\t${bounds}\t${actions}\t${element.children.join(",")}`;
 }
 
 export function observedActionResult(
-	state: AppState,
+	state: OutcomeState,
 	contextUnchanged: boolean,
 	observationToken?: string,
 	windowEvents: readonly WindowEvent[] = [],
 	dispatch?: ActionDispatch,
 	extra: Record<string, unknown> = {},
 	timing?: Readonly<Record<string, number>>,
+	/**
+	 * The action was a menu command or a drag, read back whole: when that read shows nothing came of it, the effect says
+	 * no_change, not a weaker guess. A read that cannot be compared with the observation proves nothing either way.
+	 */
+	menuCommand = false,
 ): ToolResult {
 	const observationStatus = contextUnchanged ? axObservationStatus(state) : "context-changed";
+	const setValue = extra["setValue"];
 	const envelope = actionEnvelope({
 		dispatch,
 		observationStatus,
-		windowEvents,
+		menuCommand,
+		windowChanged:
+			windowChanged(windowEvents, state) ||
+			(Array.isArray(extra["closed_windows"]) && extra["closed_windows"].length > 0),
+		commitNeeded:
+			typeof setValue === "object" &&
+			setValue !== null &&
+			"commit_needed" in setValue &&
+			setValue.commit_needed === true,
+		itemsStayed:
+			typeof extra["dragged_items"] === "object" &&
+			extra["dragged_items"] !== null &&
+			"moved" in extra["dragged_items"] &&
+			extra["dragged_items"].moved === false,
 		readbackConfirmed:
 			typeof extra["setValue"] === "object" &&
 			extra["setValue"] !== null &&
@@ -429,7 +578,8 @@ export function observedActionResult(
 			paused: observationToken === undefined,
 			needsExplicitObservation: observationToken === undefined,
 			...envelopeFields(envelope),
-			...(windowEvents.length === 0 ? {} : { windowEvents }),
+			...(dispatch?.clipboard === undefined ? {} : { clipboard: dispatch.clipboard }),
+			...windowEventFields(windowEvents, state),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},
 		{ boundDiff: true },
@@ -439,27 +589,45 @@ export function observedActionResult(
 function actionEnvelope(input: {
 	readonly dispatch: ActionDispatch | undefined;
 	readonly observationStatus: "changed" | "unchanged" | "unavailable" | "context-changed";
-	readonly windowEvents: readonly WindowEvent[];
+	readonly windowChanged: boolean;
 	readonly readbackConfirmed?: boolean;
+	readonly menuCommand?: boolean;
+	/** A Finder drag whose files are all still listed where they were: whatever else changed, nothing moved. */
+	readonly itemsStayed?: boolean;
+	/**
+	 * The value was written into a field whose content takes effect only once confirmed (a name Finder shows, or its
+	 * inline editor before Return): the field changing on screen is no change to the file, so it is never called one.
+	 */
+	readonly commitNeeded?: boolean;
 }): ActionEnvelope {
+	const confirmedByAction = input.dispatch?.confirmed;
 	const effect: ActionEffect =
-		input.readbackConfirmed === true
-			? "confirmed"
-			: input.windowEvents.length > 0
-				? "observed_change"
-				: input.observationStatus === "unchanged"
-					? "suspected_noop"
-					: input.observationStatus === "changed"
+		input.commitNeeded === true
+			? "unverifiable"
+			: input.readbackConfirmed === true || confirmedByAction !== undefined
+				? "confirmed"
+				: input.itemsStayed === true
+					? "no_change"
+					: input.windowChanged
 						? "observed_change"
-						: "unverifiable";
+						: input.menuCommand === true && input.observationStatus === "unchanged"
+							? "no_change"
+							: input.observationStatus === "unchanged"
+								? "suspected_noop"
+								: input.observationStatus === "changed"
+									? "observed_change"
+									: "unverifiable";
 	const evidence: ActionEvidence[] = [];
-	if (input.readbackConfirmed === true) {
+	if (input.readbackConfirmed === true && input.commitNeeded !== true) {
 		evidence.push({ kind: "value_readback" });
+	}
+	if (confirmedByAction !== undefined && effect === "confirmed") {
+		evidence.push({ kind: confirmedByAction });
 	}
 	if (effect === "observed_change" && input.observationStatus === "changed") {
 		evidence.push({ kind: "ax_change" });
 	}
-	if (input.windowEvents.length > 0) {
+	if (input.windowChanged) {
 		evidence.push({ kind: "window_change" });
 	}
 	return {
@@ -473,7 +641,7 @@ function actionEnvelope(input: {
 }
 
 function escalationFor(effect: ActionEffect, dispatch: ActionDispatch | undefined): { escalation?: ActionEscalation } {
-	if (effect === "suspected_noop") {
+	if (effect === "suspected_noop" || effect === "no_change") {
 		return {
 			escalation:
 				dispatch?.route === "accessibility"
@@ -511,7 +679,7 @@ export function observedSetFieldsResult(
 	const envelope = actionEnvelope({
 		dispatch: { route: "accessibility", delivery: "background" },
 		observationStatus,
-		windowEvents: [],
+		windowChanged: false,
 		readbackConfirmed: report.outcomeVerified,
 	});
 	return stateToolResult(
@@ -536,7 +704,7 @@ export interface DeferredOutcomeSettleReport {
 }
 
 const DEFERRED_OUTCOME_NOTE =
-	"outcome deferred: the result read was skipped for speed, so no fresh tree or screenshot is attached and the token's element ids predate this action - observe again (get_app_state or find_elements) before element actions that depend on this action's result; keyboard, x/y pointer, and menu input keep the window guard";
+	"outcome deferred: the result read was skipped for speed, so no fresh tree or screenshot is attached. observation_token stays valid for the next action: keyboard, x/y pointer and menu input, and elements this action did not change. Its element ids predate this action, so observe again (get_app_state or find_elements) only before targeting an element this action may have added, moved or changed";
 
 /** The answer for a deferred outcome: identity from the observation, effect from the app's own events. */
 export function deferredHandsResult(
@@ -581,7 +749,7 @@ export function deferredHandsResult(
 }
 
 export function observedHandsResult(
-	state: AppState,
+	state: OutcomeState,
 	report: RunHandsReport,
 	verification: Verification | undefined,
 	contextUnchanged: boolean,
@@ -599,9 +767,9 @@ export function observedHandsResult(
 			? "confirmed"
 			: !anyDispatched
 				? "refused"
-				: anyFailed || report.aborted
+				: anyFailed || report.aborted || report.stoppedEarly === true
 					? "partial"
-					: windowEvents.length > 0
+					: windowChanged(windowEvents, state)
 						? "observed_change"
 						: observationStatus === "unchanged"
 							? "suspected_noop"
@@ -611,7 +779,7 @@ export function observedHandsResult(
 	const envelope = actionEnvelope({
 		dispatch: dispatch ?? { route: "unknown", delivery: "unknown" },
 		observationStatus,
-		windowEvents,
+		windowChanged: windowChanged(windowEvents, state),
 		readbackConfirmed: verification?.verified === true,
 	});
 	return stateToolResult(
@@ -625,7 +793,7 @@ export function observedHandsResult(
 			...(timing === undefined ? {} : { timing_ms: timing }),
 			...(verification === undefined ? {} : { verification }),
 			...envelopeFields({ ...envelope, effect }),
-			...(windowEvents.length === 0 ? {} : { windowEvents }),
+			...windowEventFields(windowEvents, state),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},
 		{ boundDiff: true },
@@ -634,7 +802,7 @@ export function observedHandsResult(
 }
 
 export function observedRunStepsResult(
-	state: AppState,
+	state: OutcomeState,
 	report: RunStepsReport,
 	verification: Verification | undefined,
 	contextUnchanged: boolean,
@@ -645,18 +813,29 @@ export function observedRunStepsResult(
 	const observationStatus = contextUnchanged ? axObservationStatus(state) : "context-changed";
 	// A wait dispatches no input: a run of waits that were all satisfied confirmed what it waited for.
 	const waitedOnly = report.steps.length > 0 && report.steps.every((step) => step.status === "satisfied");
+	const dispatched = report.steps.filter((step) => step.input_dispatched).length;
+	// The final read is compared with the batch's own last read (a wait, a step's read-back), so "unchanged" there only
+	// says nothing changed since: a change the batch's reads already saw (the folder its AXOpen opened) is its effect.
+	const seen = observationStatus === "unchanged" && report.uiChanged === true ? "changed" : observationStatus;
+	// What steps read back themselves (a selection set, the pasteboard changed) shows in no tree: it is evidence too.
+	const readBack = [...new Set(report.steps.flatMap((step) => (step.evidence === undefined ? [] : [step.evidence])))];
+	// A step confirmed by its own read-back is confirmed here as the same tool call alone is: a batch whose every step
+	// that sent input was is confirmed.
+	const selfConfirmed =
+		dispatched > 0 && report.steps.every((step) => !step.input_dispatched || step.evidence !== undefined);
+	const windowsChanged = windowChanged(windowEvents, state) || (report.closed_windows?.length ?? 0) > 0;
 	const effect: ActionEffect =
-		verification?.verified === true || waitedOnly
+		verification?.verified === true || waitedOnly || (selfConfirmed && !report.stoppedEarly)
 			? "confirmed"
-			: report.completed > 0 && report.stoppedEarly
+			: dispatched > 0 && report.stoppedEarly
 				? "partial"
-				: report.completed === 0
+				: dispatched === 0
 					? "refused"
-					: windowEvents.length > 0
+					: windowsChanged || readBack.length > 0
 						? "observed_change"
-						: observationStatus === "unchanged"
+						: seen === "unchanged"
 							? "suspected_noop"
-							: observationStatus === "changed"
+							: seen === "changed"
 								? "observed_change"
 								: "unverifiable";
 	const routes = new Set<ActionRoute>(
@@ -670,22 +849,33 @@ export function observedRunStepsResult(
 			route: routes.size === 1 ? ([...routes][0] ?? "unknown") : "unknown",
 			delivery: deliveries.size === 1 ? ([...deliveries][0] ?? "unknown") : "unknown",
 		},
-		observationStatus,
-		windowEvents,
+		observationStatus: seen,
+		windowChanged: windowsChanged,
 		readbackConfirmed: verification?.verified === true,
 	});
+	// With evidence of its own the batch is no suspected no-op, so the envelope's escalation for one does not apply.
+	const answered: ActionEnvelope =
+		readBack.length === 0
+			? { ...envelope, effect }
+			: {
+					effect,
+					route: envelope.route,
+					delivery: envelope.delivery,
+					evidence: [...envelope.evidence, ...readBack.map((kind) => ({ kind }))],
+					...(envelope.fallback === undefined ? {} : { fallback: envelope.fallback }),
+				};
 	return stateToolResult(
 		state,
 		{
-			actionDispatched: report.completed > 0,
+			actionDispatched: dispatched > 0,
 			observationStatus,
 			paused: observationToken === undefined,
 			needsExplicitObservation: observationToken === undefined,
 			runSteps: report,
 			...(timing === undefined ? {} : { timing_ms: timing }),
 			...(verification === undefined ? {} : { verification }),
-			...envelopeFields({ ...envelope, effect }),
-			...(windowEvents.length === 0 ? {} : { windowEvents }),
+			...envelopeFields(answered),
+			...windowEventFields(windowEvents, state),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},
 		{ boundDiff: true },
@@ -716,8 +906,61 @@ export function postActionErrorResult(error: unknown, partial?: Record<string, u
 const TRUNCATED_ELEMENTS_NOTE =
 	"the accessibility tree is partial because its element or depth budget was reached; use subtree_of with an observed parent to inspect deeper descendants, a higher max_elements for element-budget cuts, or reveal/find for off-screen controls, then inspect and verify";
 
+const READ_TIMED_OUT_NOTE =
+	"the app answered accessibility slowly, so the read stopped at its time budget and the tree is partial; the element ids returned are valid. Use find_elements with a query or subtree_of with an observed parent for the rest";
+
+/** How a read was cut short: by the app answering too slowly, or by its element or depth budget. */
+export type PartialRead = "timed-out" | "truncated";
+
+export function partialRead(state: Pick<AppState, "readTimedOut" | "elementsTruncated">): PartialRead | undefined {
+	if (state.readTimedOut === true) {
+		return "timed-out";
+	}
+	return state.elementsTruncated === true ? "truncated" : undefined;
+}
+
+const NARROW_READ_WITH = ["window_id", "subtree_of", "query"] as const;
+
+/**
+ * The fields that keep a miss in a partial read from reading as absence: the element may sit in the part that was not
+ * read, so the answer names the cut and what narrows the read. Empty for a whole read.
+ */
+export function partialReadMiss(state: AppState, query: string): Record<string, unknown> {
+	const cut = partialRead(state);
+	if (cut === undefined) {
+		return {};
+	}
+	return {
+		...(cut === "timed-out" ? { readTimedOut: true } : {}),
+		elementsTruncated: true,
+		narrowWith: NARROW_READ_WITH,
+		message: `no element matched ${query} in the part of the tree that was read, but the read was cut short (${cut === "timed-out" ? "the app answered too slowly" : "its element or depth budget was reached"}), so it may still exist. Narrow the read with window_id, subtree_of (an observed parent) or a more specific query, then look again; nothing was clicked or changed.`,
+	};
+}
+
 const TREE_SKIPPED_NOTE =
 	"the accessibility tree was skipped for this capture-only observation (include_accessibility_tree=false), so no element ids were produced and no observation_token was issued; call get_app_state with the tree before any element action";
+
+const OFFSCREEN_WINDOW_NOTES: Readonly<Record<NonNullable<AppState["windowOffscreen"]>, string>> = {
+	"other-space":
+		"this window is on a Space no display shows. Its controls were read over accessibility where it is, and background input reaches it without switching the person's Space; if its image is missing, see screenshotNote.",
+	minimized:
+		"this window is minimized into the Dock. Its controls were read over accessibility without restoring it, so reading and verifying work, but there is no image and input to it is refused: a minimized window ignores input. To act on it, ask the person to restore it.",
+	hidden:
+		"this window is not on screen because its app is hidden. Its controls were read over accessibility where it is, without unhiding the app; if its image is missing, see screenshotNote.",
+};
+
+const SCREEN_LOCKED_SCREENSHOT_NOTE =
+	"no image: the Mac is locked, and a capture behind the lock screen is blank. Elements and ids are complete; input waits until it is unlocked.";
+
+const WINDOWLESS_NOTE =
+	"this app has no window, so this is its menu bar with no image. Menu commands (invoke_menu, a script's menu()) work with this token; other input is refused until a window is open and observed. A command such as File > New Window opens one.";
+
+const APP_ONLY_NOTE =
+	"this is an app-level read (app_only): the app's menu bar, bound to none of its windows, with no image; the app does have windows (list_windows names them). Menu commands (invoke_menu, a script's menu()) work with this token; observe a window with window_id for any other input.";
+
+const WINDOW_MINIMIZED_SCREENSHOT_NOTE =
+	"no image: the window is minimized, so it has no current pixels and no capture was attempted. Elements and ids are complete.";
 
 /** The warning for element text that reads like an instruction, or undefined when none does; the text is never changed. */
 function untrustedContentWarning(
@@ -741,13 +984,33 @@ function untrustedContentWarning(
 	};
 }
 
+/** The fields of an observation that say how element frames and image pixels map to the screen. */
+const COORDINATE_SPACE_FIELDS = [
+	"display",
+	"displays",
+	"screenshotWidth",
+	"screenshotHeight",
+	"screenshotMimeType",
+	"visual_context",
+	"element_columns",
+] as const;
+
+function listsNoChange(changes: AppState["axChanges"]): boolean {
+	return changes === undefined || changes.added.length + changes.removed.length + changes.changed.length === 0;
+}
+
 function stateToolResult(
 	state: AppState,
 	extra: Record<string, unknown>,
 	options: { readonly boundDiff?: boolean; readonly elementFormat?: ElementFormat | undefined } = {},
 	extraImages: readonly ToolContent[] = [],
 ): ToolResult {
-	const payload: Record<string, unknown> = { ...state, screenshotBase64: undefined, ...windowIdentity(state) };
+	const payload: Record<string, unknown> = {
+		...state,
+		screenshotBase64: undefined,
+		focusedDialog: undefined,
+		...windowIdentity(state),
+	};
 	const imageAvailable = state.screenshotBase64.length > 0;
 	const bounds = state.windowBounds;
 	// Native window observations already map AX frames into screenshot pixels.
@@ -783,7 +1046,7 @@ function stateToolResult(
 		payload["note"] = TREE_SKIPPED_NOTE;
 	} else if (state.treeOmitted === true) {
 		payload["elements"] = undefined;
-		payload["note"] = OMITTED_ELEMENTS_NOTE;
+		payload["note"] = state.axChanges === undefined ? NO_CHANGE_LIST_NOTE : OMITTED_ELEMENTS_NOTE;
 		if (options.boundDiff === true) {
 			const bounded = boundAxChanges(state.axChanges);
 			if (bounded !== undefined) {
@@ -813,15 +1076,29 @@ function stateToolResult(
 				payload["axChangesOmitted"] = capped.omitted;
 			}
 		}
+	} else if (state.readTimedOut === true) {
+		payload["readTimedOut"] = true;
+		payload["note"] = READ_TIMED_OUT_NOTE;
 	} else if (state.elementsTruncated === true) {
 		payload["note"] = TRUNCATED_ELEMENTS_NOTE;
 	}
 	if (state.windowContentUnavailable === true) {
 		payload["windowContentNote"] = WINDOW_CONTENT_UNAVAILABLE_NOTE;
 	}
-	if (state.windowOnHiddenSpace === true) {
+	if (state.windowOffscreen !== undefined) {
+		payload["windowOffscreen"] = state.windowOffscreen;
+	}
+	if (state.windowOffscreen === "other-space") {
 		payload["windowSpace"] = "other";
-		payload["windowSpaceNote"] = HIDDEN_SPACE_NOTE;
+	}
+	if (state.windowOffscreen !== undefined) {
+		payload["windowOffscreenNote"] = OFFSCREEN_WINDOW_NOTES[state.windowOffscreen];
+	}
+	if (state.windowless === true) {
+		payload["windowlessNote"] = WINDOWLESS_NOTE;
+	}
+	if (state.appOnly === true) {
+		payload["appOnlyNote"] = APP_ONLY_NOTE;
 	}
 	if (state.axUnavailable !== undefined) {
 		payload["axNote"] = axUnavailableNote(state.axUnavailable, process.execPath);
@@ -835,8 +1112,14 @@ function stateToolResult(
 				? WINDOW_CAPTURE_FAILED_NOTE
 				: state.screenshotUnavailable === "capture-masked"
 					? CAPTURE_MASKED_NOTE
-					: SCREENSHOT_UNAVAILABLE_NOTE;
+					: state.screenshotUnavailable === "window-minimized"
+						? WINDOW_MINIMIZED_SCREENSHOT_NOTE
+						: state.screenshotUnavailable === "screen-locked"
+							? SCREEN_LOCKED_SCREENSHOT_NOTE
+							: SCREENSHOT_UNAVAILABLE_NOTE;
 	}
+	// Like the system-prompt note below, the overlay note rides on observations only.
+	Object.assign(payload, overlayFields(state, options.boundDiff !== true));
 	if (state.systemPrompts !== undefined && state.systemPrompts.length > 0) {
 		payload["systemPrompts"] = state.systemPrompts.map(describeSystemPrompt);
 		// The instruction rides on observations; an action's answer lists the prompts alone, so a prompt
@@ -853,6 +1136,16 @@ function stateToolResult(
 		...(state.axChanges?.changed.flatMap((entry) => [entry.before, entry.after]) ?? []),
 	]);
 	if (warning !== undefined) payload["untrusted_content_warning"] = warning;
+	if (options.boundDiff !== true && state.treeOmitted === true && !imageAvailable && listsNoChange(state.axChanges)) {
+		// Nothing in this answer has coordinates, so what only says how coordinates map is left out; the read the
+		// changes are measured against said it, and a later change brings it back with the rows it is about.
+		for (const field of COORDINATE_SPACE_FIELDS) {
+			payload[field] = undefined;
+		}
+		if (state.windowDisplayIds?.length === 1 && state.windowDisplayIds[0] === state.windowDisplayId) {
+			payload["windowDisplayIds"] = undefined;
+		}
+	}
 	// Unindented: an observation is read by a model, and indentation alone was about 45% of its size.
 	const text: ToolContent = { type: "text", text: JSON.stringify({ ...payload, ...extra }) };
 	const images: ToolContent[] = state.screenshotBase64.length === 0 ? [] : [stateImage(state)];
@@ -1069,6 +1362,24 @@ function observationContext(state: AppState): Record<string, unknown> {
 		...(state.windowDisplayId === undefined ? {} : { windowDisplayId: state.windowDisplayId }),
 		...(state.windowDisplayIds === undefined ? {} : { windowDisplayIds: state.windowDisplayIds }),
 		...(state.contentKind === undefined ? {} : { contentKind: state.contentKind }),
+		...overlayFields(state, true),
+	};
+}
+
+/** The overlays over the observed content by element index, and the note on what they block; empty when none. */
+function overlayFields(state: AppState, withNote: boolean): Record<string, unknown> {
+	if (state.overlays === undefined || state.overlays.length === 0) {
+		return {};
+	}
+	return { overlays: state.overlays.map(describeOverlay), ...(withNote ? { overlayNote: OVERLAY_NOTE } : {}) };
+}
+
+function describeOverlay(overlay: AXOverlay): Record<string, unknown> {
+	return {
+		element_index: overlay.elementId,
+		role: overlay.role,
+		...(overlay.title === null ? {} : { title: overlay.title }),
+		frame: overlay.frame,
 	};
 }
 

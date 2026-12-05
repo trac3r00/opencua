@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { AppApprovalStore } from "@opencua/core";
 import { vi } from "@opencua/test-support";
 import { toolNamesFor } from "./mcp-server.js";
 import { allowedBundleIdsFromEnvironment } from "./native-policy.js";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import type { FakeGuardedComputer } from "./protocol-test-harness.js";
+import { SERVER_BUNDLE, serverModuleName } from "./server.js";
 
 const MUTATION_NAMES = [
 	"click",
@@ -26,10 +27,6 @@ const MUTATION_NAMES = [
 
 let closeHarness: (() => Promise<void>) | undefined;
 
-beforeEach(() => {
-	vi.stubEnv("OPENCUA_BROWSER", "off");
-});
-
 afterEach(async () => {
 	vi.unstubAllEnvs();
 	if (closeHarness !== undefined) {
@@ -41,7 +38,7 @@ afterEach(async () => {
 describe("MCP metadata #given a connected client #when initialized #then the context-first contract is advertised", () => {
 	it("publishes instructions, every tool, required mutation tokens, and conservative annotations", async () => {
 		const harness = await createHarness(undefined, undefined, undefined, {
-			serverOptions: { toolset: "full", iphone: false },
+			serverOptions: { toolset: "full" },
 		});
 		closeHarness = harness.close;
 
@@ -49,7 +46,7 @@ describe("MCP metadata #given a connected client #when initialized #then the con
 		const tools = new Map(result.tools.map((tool) => [tool.name, tool]));
 
 		expect(harness.client.getInstructions()).toEqual(expect.any(String));
-		expect([...tools.keys()].sort()).toEqual([...toolNamesFor("full", false)].sort());
+		expect([...tools.keys()].sort()).toEqual([...toolNamesFor("full")].sort());
 		expect(tools.get("list_apps")?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
 		expect(tools.get("get_app_state")?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
 		for (const name of MUTATION_NAMES) {
@@ -133,3 +130,22 @@ describe("strict observations #given an approved app #when state is requested #t
 function inputEffects(computer: FakeGuardedComputer) {
 	return computer.effects.filter((effect) => effect.kind !== "close");
 }
+
+describe("serverModuleName #given the files beside the server entry #when it picks the module to run", () => {
+	const modules = ["server.js", "mcp-server.js", "guarded-session.js", "guarded-session.d.ts"];
+
+	it("#when no bundle was built #then it runs the compiled modules", () => {
+		expect(serverModuleName(modules, () => 1)).toBe("mcp-server.js");
+	});
+
+	it("#when the bundle is newer than every compiled module #then it runs the bundle", () => {
+		expect(serverModuleName([...modules, SERVER_BUNDLE], (name) => (name === SERVER_BUNDLE ? 20 : 10))).toBe(
+			SERVER_BUNDLE,
+		);
+	});
+
+	it("#when a module was compiled after the bundle #then it runs the compiled modules", () => {
+		const modified = (name: string) => (name === "guarded-session.js" ? 30 : name === SERVER_BUNDLE ? 20 : 10);
+		expect(serverModuleName([...modules, SERVER_BUNDLE], modified)).toBe("mcp-server.js");
+	});
+});

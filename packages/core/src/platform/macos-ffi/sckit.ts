@@ -30,6 +30,22 @@ type SckBindings = {
 	readonly measureProcessAudio: KoffiFunc<
 		(pid: number, durationMs: number, outRms: [number], outPeak: [number], outSamples: [number | bigint]) => number
 	>;
+	readonly recordWindowStart: KoffiFunc<
+		(
+			windowId: number,
+			path: string,
+			withAudio: number,
+			maxSeconds: number,
+			fps: number,
+			outHandle: [number | bigint],
+			outWidth: [number],
+			outHeight: [number],
+		) => number
+	>;
+	readonly recordWindowStop: KoffiFunc<
+		(handle: number, outSeconds: [number], outAudioBuffers: [number | bigint], outAudioPeak: [number]) => number
+	>;
+	readonly recordWindowStatus: KoffiFunc<(handle: number, outElapsedSeconds: [number]) => number>;
 	readonly freeBytes: KoffiFunc<(bytes: Buffer) => void>;
 	readonly invalidateCache: KoffiFunc<() => void>;
 	readonly serviceMainRunLoop: KoffiFunc<(milliseconds: number) => void>;
@@ -44,6 +60,9 @@ const SCK_ERR_INVALID_ARGS = -5;
 const SCK_ERR_TIMEOUT = -6;
 /** sckit_capture_window's length when it left a masked app's window uncaptured. */
 const SCK_ERR_MASKED = -7;
+const SCK_ERR_NO_RECORDING = -8;
+const SCK_ERR_NO_WINDOW = -9;
+const SCK_RECORD_STATES = ["recording", "finished", "failed"] as const;
 const SCK_WINDOW_FORMAT_PNG = 0;
 const SCK_WINDOW_FORMAT_JPEG = 1;
 /** One main-run-loop slice while an async capture is pending; see sck_service_main_run_loop in sckit.m. */
@@ -102,6 +121,26 @@ function tryLoadSckitBindings(): SckBindings | null {
 				koffi.out("double *"),
 				koffi.out("int64_t *"),
 			]) as SckBindings["measureProcessAudio"];
+			const recordWindowStart = library.func("sck_record_window_start", "int32_t", [
+				"uint32_t",
+				"const char *",
+				"int32_t",
+				"int32_t",
+				"int32_t",
+				koffi.out("int64_t *"),
+				koffi.out("int32_t *"),
+				koffi.out("int32_t *"),
+			]) as SckBindings["recordWindowStart"];
+			const recordWindowStop = library.func("sck_record_window_stop", "int32_t", [
+				"int64_t",
+				koffi.out("double *"),
+				koffi.out("int64_t *"),
+				koffi.out("double *"),
+			]) as SckBindings["recordWindowStop"];
+			const recordWindowStatus = library.func("sck_record_window_status", "int32_t", [
+				"int64_t",
+				koffi.out("double *"),
+			]) as SckBindings["recordWindowStatus"];
 			const freeBytes = library.func("sck_free", "void", ["uint8_t *"]) as SckBindings["freeBytes"];
 			const invalidateCache = library.func("sck_invalidate_cache", "void", []) as SckBindings["invalidateCache"];
 			const serviceMainRunLoop = library.func("sck_service_main_run_loop", "void", [
@@ -111,6 +150,9 @@ function tryLoadSckitBindings(): SckBindings | null {
 				capture,
 				captureWindow,
 				measureProcessAudio,
+				recordWindowStart,
+				recordWindowStop,
+				recordWindowStatus,
 				freeBytes,
 				invalidateCache,
 				serviceMainRunLoop,
@@ -309,6 +351,116 @@ export async function measureProcessAudioViaSck(pid: number, durationMs: number)
 	return { rms: rms[0], peak: peak[0], samples: Number(samples[0]) };
 }
 
+export interface NativeWindowRecording {
+	readonly handle: number;
+	readonly width: number;
+	readonly height: number;
+}
+
+export interface NativeWindowRecordingEnd {
+	readonly seconds: number;
+	readonly audioBuffers: number;
+	readonly audioPeak: number;
+}
+
+export interface NativeWindowRecordingStatus {
+	readonly state: (typeof SCK_RECORD_STATES)[number];
+	readonly elapsedSeconds: number;
+}
+
+/**
+ * Starts recording one window (by CGWindowID) into the new .mov at `path` with ScreenCaptureKit, wherever the window
+ * is: covered, or on another Space; nothing is raised or activated. Null when the native library is unavailable.
+ * Throws CaptureMaskedError for a masked app's window, and an Error naming the failure otherwise.
+ */
+export async function startWindowRecordingViaSck(
+	windowId: number,
+	path: string,
+	options: { readonly audio: boolean; readonly maxSeconds: number; readonly fps: number },
+): Promise<NativeWindowRecording | null> {
+	const bindings = tryLoadSckitBindings();
+	if (bindings === null) return null;
+	const handle: [number | bigint] = [0];
+	const width: [number] = [0];
+	const height: [number] = [0];
+	const started = new Promise<number>((resolve, reject) => {
+		bindings.recordWindowStart.async(
+			windowId,
+			path,
+			options.audio ? 1 : 0,
+			options.maxSeconds,
+			options.fps,
+			handle,
+			width,
+			height,
+			(error: unknown, result: unknown) => {
+				if (error !== null && error !== undefined)
+					reject(error instanceof Error ? error : new Error(String(error)));
+				else resolve(Number(result));
+			},
+		);
+	});
+	const code = await whileServicingMainRunLoop(bindings, started);
+	if (code === SCK_ERR_MASKED) throw new CaptureMaskedError(windowId);
+	if (code !== SCK_OK) {
+		throw new Error(`window recording did not start: ${describeSckError(code)} (code ${code})`);
+	}
+	return { handle: Number(handle[0]), width: width[0], height: height[0] };
+}
+
+/**
+ * Stops a recording and waits (bounded) until its file is finished, on koffi's worker while the main run loop is
+ * serviced. Throws when the handle is unknown, the file did not finish in time, or the recording failed.
+ */
+export async function stopWindowRecordingViaSck(handle: number): Promise<NativeWindowRecordingEnd | null> {
+	const bindings = tryLoadSckitBindings();
+	if (bindings === null) return null;
+	const seconds: [number] = [0];
+	const audioBuffers: [number | bigint] = [0];
+	const audioPeak: [number] = [0];
+	const stopped = new Promise<number>((resolve, reject) => {
+		bindings.recordWindowStop.async(handle, seconds, audioBuffers, audioPeak, (error: unknown, result: unknown) => {
+			if (error !== null && error !== undefined) reject(error instanceof Error ? error : new Error(String(error)));
+			else resolve(Number(result));
+		});
+	});
+	const code = await whileServicingMainRunLoop(bindings, stopped);
+	return recordingEnd(code, seconds[0], audioBuffers[0], audioPeak[0]);
+}
+
+/** stopWindowRecordingViaSck on the calling thread, for an exit handler that cannot await. */
+export function stopWindowRecordingViaSckSync(handle: number): NativeWindowRecordingEnd | null {
+	const bindings = tryLoadSckitBindings();
+	if (bindings === null) return null;
+	const seconds: [number] = [0];
+	const audioBuffers: [number | bigint] = [0];
+	const audioPeak: [number] = [0];
+	const code = bindings.recordWindowStop(handle, seconds, audioBuffers, audioPeak);
+	return recordingEnd(code, seconds[0], audioBuffers[0], audioPeak[0]);
+}
+
+function recordingEnd(
+	code: number,
+	seconds: number,
+	audioBuffers: number | bigint,
+	audioPeak: number,
+): NativeWindowRecordingEnd {
+	if (code !== SCK_OK) {
+		throw new Error(`window recording did not finish cleanly: ${describeSckError(code)} (code ${code})`);
+	}
+	return { seconds, audioBuffers: Number(audioBuffers), audioPeak };
+}
+
+/** Where a native recording is, or undefined once it was stopped (or never existed). Null without the library. */
+export function windowRecordingStatusViaSck(handle: number): NativeWindowRecordingStatus | undefined | null {
+	const bindings = tryLoadSckitBindings();
+	if (bindings === null) return null;
+	const elapsed: [number] = [0];
+	const code = bindings.recordWindowStatus(handle, elapsed);
+	const state = SCK_RECORD_STATES[code];
+	return state === undefined ? undefined : { state, elapsedSeconds: elapsed[0] };
+}
+
 function describeSckError(code: number): string {
 	switch (code) {
 		case SCK_ERR_NO_SHAREABLE_CONTENT:
@@ -323,6 +475,10 @@ function describeSckError(code: number): string {
 			return "invalid arguments";
 		case SCK_ERR_TIMEOUT:
 			return "ScreenCaptureKit timed out";
+		case SCK_ERR_NO_RECORDING:
+			return "no such recording";
+		case SCK_ERR_NO_WINDOW:
+			return "window not found";
 		default:
 			return "unknown SCK error";
 	}

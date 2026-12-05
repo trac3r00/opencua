@@ -36,7 +36,6 @@
 	"files": {
 		"ignore": [
 			"dist",
-			".bench",
 			".omo",
 			".gstack",
 			"node_modules",

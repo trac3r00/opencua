@@ -3,14 +3,14 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, w
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// One status pill for everything working on the person's Mac: buddy, its background jobs, and any agent driving
-// OpenCUA (Claude Code, Codex, OmO...). Each writer keeps one entry file in the feed folder and then rewrites
+// One status pill for everything working on the person's Mac: any agent driving OpenCUA (Claude Code, Codex,
+// OmO...). Each writer keeps one entry file in the feed folder and then rewrites
 // current.json, the composed state that the single `buddy-hud --status --feed <dir>` process draws.
 
 export type ActivityState = "idle" | "listening" | "hearing" | "thinking" | "working" | "speaking" | "done" | "error";
 
 export interface ActivityEntry {
-	/** Who wrote it, unique per writer: "buddy", "mcp-1234", "job-<id>", "claude-code". */
+	/** Who wrote it, unique per writer: "mcp-1234", "agent-claude-code". */
 	readonly source: string;
 	/** The name the person knows the worker by, such as "Claude Code". */
 	readonly agent: string;
@@ -33,7 +33,6 @@ export interface ComposedActivity {
 	readonly ttl?: number;
 }
 
-const BUDDY_SOURCE = "buddy";
 const CURRENT_FILE = "current.json";
 const PID_FILE = ".hud.pid";
 const MAX_TEXT = 160;
@@ -74,22 +73,17 @@ function othersLine(others: readonly ActivityEntry[]): string | undefined {
 	return `${others.length} agents working`;
 }
 
-/**
- * What the pill shows: buddy's own state when it is doing something (the person just talked to it), else the
- * most recent agent; whatever else is working goes on the second line.
- */
+/** What the pill shows: the most recent agent; whatever else is working goes on the second line. */
 export function composeActivity(
 	entries: readonly ActivityEntry[],
 	now: number,
 	isAlive: (pid: number) => boolean,
 ): ComposedActivity {
 	const live = entries.filter((entry) => counts(entry, now, isAlive)).sort((a, b) => b.updatedAt - a.updatedAt);
-	const lead = live.find((entry) => entry.source === BUDDY_SOURCE) ?? live[0];
+	const lead = live[0];
 	if (lead === undefined) return { state: "idle" };
 	const others = live.filter((entry) => entry !== lead);
-	const text = clip(
-		lead.source === BUDDY_SOURCE || lead.text === undefined ? lead.text : `${lead.agent} · ${lead.text}`,
-	);
+	const text = clip(lead.text === undefined ? lead.text : `${lead.agent} · ${lead.text}`);
 	const detail = clip(lead.detail ?? othersLine(others));
 	// The pill hides by itself only when every live entry expires; it stays until the last one does.
 	const ttls = live.map((entry) => remaining(entry, now));

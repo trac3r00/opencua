@@ -1,9 +1,13 @@
 import {
 	AX_PRESS_ACTION,
+	type ClipboardUse,
 	ToolFailure,
 	clickPoint,
+	clipboardUseOfChord,
+	isAxMessagingTimeout,
 	normalizeModifiers,
 	parseElementIndex,
+	parseKeyChord,
 	pressElement,
 	pressKeySequence,
 	scrollElement,
@@ -21,6 +25,7 @@ import type {
 	Rect,
 	ScrollOptions,
 } from "@opencua/core";
+import { FINDER_BUNDLE_ID } from "./finder-items.js";
 import { observedPointToScreen, validateElement, validatePoint } from "./guarded-session.js";
 import type { ActionDelivery, ActionDispatch } from "./tool-result.js";
 import { keySequenceEntries } from "./tool-schemas.js";
@@ -55,6 +60,18 @@ export async function click(
 			await computer.performAction(targetPid, index, "AXShowMenu");
 			return { route: "accessibility", delivery: "background" };
 		}
+		if (
+			button === "left" &&
+			pressCount === 1 &&
+			modifiers.length === 1 &&
+			modifiers[0] === "command" &&
+			(await computer.filePanelRow?.(targetPid, index)) === true
+		) {
+			// An Open or Save panel's file list is drawn by the panel service in a window of its own: a command-click sent
+			// to the app selects nothing there, so the row joins the selection through the list's own accessibility.
+			await computer.performAction(targetPid, index, "select_add");
+			return { route: "accessibility", delivery: "background" };
+		}
 		if (modifiers.length > 0 || button !== "left") {
 			// AXPress is a plain left press: it carries no modifiers and cannot be a right or middle click (pressing
 			// a Delete button instead of opening its context menu). Without AXShowMenu, aim the pointer at its centre.
@@ -74,9 +91,31 @@ export async function click(
 			await computer.focusWebPage?.(targetPid, index);
 			return await clickScreenPoint(computer, targetPid, centre, button, pressCount, modifiers, false);
 		}
+		if (
+			pressCount === 1 &&
+			(await computer.rowTextField?.(targetPid, index)) === true &&
+			(observation.bundleId === FINDER_BUNDLE_ID || (await computer.filePanelRow?.(targetPid, index)) === true)
+		) {
+			// A row's name field selects nothing when pressed (Finder's list, an Open panel's): a click on it selects the row.
+			await computer.performAction(targetPid, index, "select");
+			return { route: "accessibility", delivery: "background" };
+		}
+		if (pressCount === 1 && (await computer.filePanelDefaultButton?.(targetPid, index)) === true) {
+			// The panel service draws the button: an accessibility press can leave the app waiting on that service past the
+			// messaging timeout, while Return presses it with no reply to wait for.
+			await withTargetedApp(computer, targetPid, async () => {
+				await pressKeySequence(computer, [{ key: "return" }]);
+			});
+			return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+		}
 		try {
 			await pressElement(computer, targetPid, index);
 		} catch (error: unknown) {
+			// A control that lists AXPress and answers the press with -25205 may have been pressed all the same (a Save
+			// sheet's Save button is, read live): a pointer click after it would press twice, so the read after it decides.
+			if (actions?.includes(AX_PRESS_ACTION) === true && errorMessage(error).includes(PRESS_ANSWERED_UNSUPPORTED)) {
+				throw error;
+			}
 			const centre = await unsupportedPressFallbackPoint(computer, targetPid, index, error);
 			await assertPointReachesElement(computer, targetPid, index, centre);
 			const dispatch = await clickScreenPoint(computer, targetPid, centre, button, pressCount, modifiers);
@@ -164,6 +203,8 @@ async function assertPointReachesElement(
 
 /** Accessibility refusals of the press itself (not identity or safety refusals) can fall back to a click. */
 const AX_PRESS_FAILURE = /failed with AXError -?\d+/;
+/** kAXErrorAttributeUnsupported, as an action's answer: what a panel service's button says after it was pressed. */
+const PRESS_ANSWERED_UNSUPPORTED = "AXError -25205";
 
 /**
  * The next rung when a control rejects AXPress: its on-screen centre, so the same element is
@@ -177,7 +218,12 @@ async function unsupportedPressFallbackPoint(
 	index: number,
 	error: unknown,
 ): Promise<Point> {
-	if (!AX_PRESS_FAILURE.test(errorMessage(error)) || computer.elementFrame === undefined) {
+	// A press the app answered after the messaging timeout may have landed; a pointer click would press it twice.
+	if (
+		!AX_PRESS_FAILURE.test(errorMessage(error)) ||
+		isAxMessagingTimeout(error) ||
+		computer.elementFrame === undefined
+	) {
 		throw error;
 	}
 	const frame = await computer.elementFrame(targetPid, index);
@@ -441,13 +487,17 @@ export async function selectText(
 	elementIndex: number,
 	input: SelectTextActionInput,
 ): Promise<ActionDispatch> {
-	await computer.selectText(targetPid, elementIndex, {
+	const selected = await computer.selectText(targetPid, elementIndex, {
 		selection: input.selection ?? "text",
 		...(input.text !== undefined ? { text: input.text } : {}),
 		...(input.prefix !== undefined ? { prefix: input.prefix } : {}),
 		...(input.suffix !== undefined ? { suffix: input.suffix } : {}),
 	});
-	return { route: "accessibility", delivery: "background" };
+	return {
+		route: "accessibility",
+		delivery: "background",
+		...(selected?.verified === true ? { confirmed: "selection_readback" as const } : {}),
+	};
 }
 
 export async function pressKeys(
@@ -455,14 +505,30 @@ export async function pressKeys(
 	targetPid: number,
 	input: PressKeysActionInput,
 ): Promise<ActionDispatch> {
+	const entries = keySequenceEntries(input.keys).map(keySequenceEntryFromInput);
 	await withTargetedApp(computer, targetPid, async () => {
-		await pressKeySequence(
-			computer,
-			keySequenceEntries(input.keys).map(keySequenceEntryFromInput),
-			keySequenceOptions(input),
-		);
+		await pressKeySequence(computer, entries, keySequenceOptions(input));
 	});
-	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+	const pasted = entries.some((entry) => {
+		const chord = parseKeyChord(entry.key);
+		return clipboardUseOfChord(chord.key, chord.modifiers) === "paste";
+	});
+	return {
+		route: "synthetic_events",
+		delivery: syntheticDelivery(computer),
+		...clipboardNote(computer, pasted ? "paste" : undefined),
+	};
+}
+
+/**
+ * The host computer refuses a paste of a clipboard another process changed since this session's copy; a paste it lets
+ * through although this session never wrote the clipboard is named in the answer (the person's or another agent's).
+ */
+export function clipboardNote(computer: object, use: ClipboardUse | undefined): Pick<ActionDispatch, "clipboard"> {
+	const session: { clipboardWrittenBySession?(): boolean } = computer;
+	return use === "paste" && session.clipboardWrittenBySession?.() === false
+		? { clipboard: "not_written_by_this_session" }
+		: {};
 }
 
 /**

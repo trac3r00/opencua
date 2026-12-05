@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
-import { existsSync, watch } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, renameSync, statSync, watch, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { postNotification } from "./notify.js";
@@ -11,6 +13,8 @@ const MAX_LINE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_DRAIN_MS = 15_000;
 /** A restarted child that cannot answer its own tools/list must not hold the client queue forever. */
 const DEFAULT_TOOLS_PROBE_MS = 5_000;
+const EARLY_INITIALIZE_ID = "opencua-supervisor-early-initialize";
+const EARLY_TOOLS_ID = "opencua-supervisor-early-tools";
 const UNKNOWN_OUTCOME =
 	"opencua restarted while this call ran; its outcome is unknown. Observe again before acting and never replay it.";
 
@@ -39,6 +43,22 @@ export interface SupervisorOptions {
 	readonly now?: () => number;
 	readonly notify?: typeof postNotification;
 	readonly toolsProbeTimeoutMs?: number;
+	readonly startCache?: StartCache;
+}
+
+/** The child's last answers to initialize and tools/list for one request shape. */
+export interface StartAnswers {
+	readonly initialize?: Record<string, unknown>;
+	readonly tools?: Record<string, unknown>;
+}
+
+/**
+ * Remembers the child's answers so a new session is answered while its child is still loading the tool modules (most
+ * of a cold start). The key is the client's initialize params; the store adds the build and settings it serves.
+ */
+export interface StartCache {
+	read(key: string): StartAnswers | undefined;
+	write(key: string, answers: StartAnswers): void;
 }
 
 export interface SupervisorHandle {
@@ -137,6 +157,30 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 	let queued: Record<string, unknown>[] = [];
 	let crashes: number[] = [];
 	const send = (message: unknown) => options.output.write(`${JSON.stringify(message)}\n`);
+	let startKey: string | undefined;
+	let startAnswers: StartAnswers = {};
+	let earlyTools: Record<string, unknown> | undefined;
+	const remember = (answers: StartAnswers) => {
+		if (startKey === undefined || options.startCache === undefined) return;
+		startAnswers = { ...startAnswers, ...answers };
+		try {
+			options.startCache.write(startKey, startAnswers);
+		} catch (cause) {
+			options.log(`opencua start cache: ${cause instanceof Error ? cause.message : String(cause)}`);
+		}
+	};
+	const readStartCache = (key: string): StartAnswers | undefined => {
+		try {
+			return options.startCache?.read(key);
+		} catch {
+			return undefined;
+		}
+	};
+	const withListChanged = (result: Record<string, unknown>): Record<string, unknown> => {
+		const capabilities = record(result["capabilities"]) ? result["capabilities"] : {};
+		const tools = record(capabilities["tools"]) ? capabilities["tools"] : {};
+		return { ...result, capabilities: { ...capabilities, tools: { ...tools, listChanged: true } } };
+	};
 	const error = (id: Id, message: string, code = -32000) => {
 		send({ jsonrpc: "2.0", id, error: { code, message } });
 	};
@@ -202,6 +246,25 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 			return;
 		}
 		if (!record(message)) return;
+		if (hasId(message) && message.id === EARLY_INITIALIZE_ID) {
+			if ("error" in message || !record(message["result"])) {
+				options.log("opencua child initialization failed after an early answer");
+				failRequests("opencua initialization failed");
+				stop(1);
+				return;
+			}
+			remember({ initialize: message["result"] });
+			return;
+		}
+		if (hasId(message) && message.id === EARLY_TOOLS_ID) {
+			const fingerprint = toolsFingerprint(message);
+			if (fingerprint !== undefined && record(message["result"])) {
+				remember({ tools: message["result"] });
+				if (fingerprint !== previousTools) send({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+				previousTools = fingerprint;
+			}
+			return;
+		}
 		if (hasId(message) && typeof message["method"] !== "string") {
 			if (internalId !== undefined && message.id === internalId) {
 				clearDrainTimer();
@@ -248,16 +311,14 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 			const request = inFlight.get(responseId);
 			if (request?.["method"] === "tools/list") {
 				const fingerprint = toolsFingerprint(message);
-				if (fingerprint !== undefined) previousTools = fingerprint;
+				if (fingerprint !== undefined) {
+					previousTools = fingerprint;
+					if (record(message["result"])) remember({ tools: message["result"] });
+				}
 			}
 			if (!rewritten && request?.["method"] === "initialize" && record(message["result"])) {
-				const result = message["result"];
-				const capabilities = record(result["capabilities"]) ? result["capabilities"] : {};
-				const tools = record(capabilities["tools"]) ? capabilities["tools"] : {};
-				message = {
-					...message,
-					result: { ...result, capabilities: { ...capabilities, tools: { ...tools, listChanged: true } } },
-				};
+				remember({ initialize: message["result"] });
+				message = { ...message, result: withListChanged(message["result"]) };
 				rewritten = true;
 			}
 			// Preserve response-before-restart ordering on the client stream.
@@ -349,8 +410,29 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 			error(null, "Invalid Request", -32600);
 			return;
 		}
+		if (message["method"] === "initialize" && hasId(message) && !rewritten && !restarting && child !== undefined) {
+			initialization = message;
+			startKey = JSON.stringify(message["params"] ?? null);
+			const cached = readStartCache(startKey);
+			if (cached?.initialize !== undefined) {
+				startAnswers = cached;
+				earlyTools = cached.tools;
+				rewritten = true;
+				send({ jsonrpc: "2.0", id: message.id, result: withListChanged(cached.initialize) });
+				child.stdin.write(`${JSON.stringify({ ...message, id: EARLY_INITIALIZE_ID })}\n`);
+				return;
+			}
+		}
 		if (message["method"] === "initialize") initialization = message;
 		if (message["method"] === "notifications/initialized") initialized = true;
+		if (message["method"] === "tools/list" && hasId(message) && earlyTools !== undefined && child !== undefined) {
+			const answer = { jsonrpc: "2.0", id: message.id, result: earlyTools };
+			previousTools = toolsFingerprint(answer);
+			earlyTools = undefined;
+			send(answer);
+			child.stdin.write(`${JSON.stringify({ ...message, id: EARLY_TOOLS_ID })}\n`);
+			return;
+		}
 		// Heartbeats measure this connection, not a native call or child reload's event-loop availability.
 		if (message["method"] === "ping" && hasId(message)) {
 			send({ jsonrpc: "2.0", id: message.id, result: {} });
@@ -395,7 +477,13 @@ export function nodeSupervisorOptions(
 	selfCheckFlag: string,
 ): SupervisorOptions {
 	let probeAtStart: () => void = () => undefined;
+	/**
+	 * Settles once the running child has answered anything (it is handed initialize at once) or exited. The permission
+	 * probe is a second server process; started beside a loading child it took the CPU the child's first answer needed.
+	 */
+	let childAnswered: Promise<void> = Promise.resolve();
 	return {
+		startCache: fileStartCache(scriptPath, argv),
 		input: process.stdin,
 		output: process.stdout,
 		log: (line) => process.stderr.write(`${line}\n`),
@@ -404,7 +492,12 @@ export function nodeSupervisorOptions(
 				env: { ...process.env, OPENCUA_SUPERVISED: "1" },
 				stdio: ["pipe", "pipe", "inherit"],
 			});
-			probeAtStart();
+			childAnswered = new Promise((settle) => {
+				child.stdout.once("data", () => settle());
+				child.once("exit", () => settle());
+				child.once("error", () => settle());
+			});
+			void childAnswered.then(() => probeAtStart());
 			return {
 				stdin: child.stdin,
 				stdout: child.stdout,
@@ -477,7 +570,7 @@ export function nodeSupervisorOptions(
 					}),
 				);
 				// The first child starts before the subscription is installed.
-				probe();
+				void childAnswered.then(probe);
 				return () => {
 					disposed = true;
 					probeAtStart = () => undefined;
@@ -487,6 +580,57 @@ export function nodeSupervisorOptions(
 					probing?.kill("SIGTERM");
 				};
 			},
+		},
+	};
+}
+
+/**
+ * The start cache on disk, one file per request shape, build and setting set, in the per-user temporary directory
+ * (never beside the build, whose changes restart the child). Any rebuilt server file or changed OPENCUA_* setting
+ * is a different file, so an answer is only replayed to the build that gave it.
+ */
+function fileStartCache(scriptPath: string, argv: readonly string[]): StartCache {
+	const directory = dirname(scriptPath);
+	const build = () =>
+		[
+			scriptPath,
+			join(directory, "mcp-server.js"),
+			join(directory, "mcp-server.bundle.js"),
+			resolve(directory, "../../core/dist/index.js"),
+		]
+			.filter(existsSync)
+			.map((path) => {
+				const stat = statSync(path);
+				return `${path}:${stat.mtimeMs}:${stat.size}`;
+			});
+	const settings = Object.entries(process.env)
+		.filter(([name]) => name.startsWith("OPENCUA_") || name.startsWith("APPLE_CUA_"))
+		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+	const pathFor = (key: string) =>
+		join(
+			tmpdir(),
+			`opencua-start-${createHash("sha256")
+				.update(JSON.stringify([key, build(), settings, argv, process.version]))
+				.digest("hex")
+				.slice(0, 32)}.json`,
+		);
+	return {
+		read(key) {
+			const path = pathFor(key);
+			if (!existsSync(path)) return undefined;
+			const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+			if (!record(parsed)) return undefined;
+			const { initialize, tools } = parsed;
+			return {
+				...(record(initialize) ? { initialize } : {}),
+				...(record(tools) ? { tools } : {}),
+			};
+		},
+		write(key, answers) {
+			const path = pathFor(key);
+			const temporary = `${path}.${process.pid}.tmp`;
+			writeFileSync(temporary, JSON.stringify(answers), { mode: 0o600 });
+			renameSync(temporary, path);
 		},
 	};
 }

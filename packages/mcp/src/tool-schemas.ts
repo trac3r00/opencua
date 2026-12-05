@@ -1,9 +1,11 @@
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import type { ElementQuery } from "@opencua/core";
 import { z } from "zod/v4";
 
 const appSchema = z.string().min(1);
 const observationTokenSchema = z.string().min(1);
-const elementIndexSchema = z.string();
+// Models send the observed id as a JSON number too; it is the same id. The published schema stays {type:"string"}.
+const elementIndexSchema = z.preprocess((value) => (typeof value === "number" ? String(value) : value), z.string());
 const coordinateSchema = z.number();
 const fullStateSchema = z.boolean().optional();
 const includeScreenshotSchema = z.boolean().optional();
@@ -31,113 +33,77 @@ export const listWindowsSchema = z.object({
 	app: appSchema.optional().describe("Only this app's windows: name, bundle id or pid. Omit to list every app's."),
 });
 
-export const iosObserveSchema = z.object({});
-export const iosScreenshotSchema = z.object({ path: z.string().min(1).optional() });
-const phoneToken = { observation_token: observationTokenSchema };
-const phonePoint = { x: z.number().finite(), y: z.number().finite() };
-export const iosTapSchema = z.object({ ...phoneToken, ...phonePoint });
-export const iosTapTextSchema = z.object({
-	...phoneToken,
-	query: z.string().min(1),
-	index: z.number().int().nonnegative().optional(),
-	exact: z.boolean().optional(),
-});
-export const iosLongPressSchema = z.object({
-	...phoneToken,
-	...phonePoint,
-	duration_ms: z.number().positive().optional(),
-});
 const directions = z.enum(["up", "down", "left", "right"]);
-const at = { at: z.object(phonePoint).optional() };
-export const iosSwipeSchema = z.object({
-	...phoneToken,
-	direction: directions,
-	distance: z.number().positive().optional(),
-	kind: z.enum(["flick", "drag"]).optional(),
-	...at,
-});
-export const iosScrollSchema = z.object({
-	...phoneToken,
-	direction: directions,
-	amount: z.number().positive().optional(),
-	borrow_pointer: z
-		.boolean()
-		.optional()
-		.describe(
-			"Allow the scroll to briefly borrow the person's real pointer; background delivery refuses a phone scroll without it.",
-		),
-	...at,
-});
-export const iosTypeTextSchema = z.object({
-	...phoneToken,
-	text: z.string(),
-	mode: z.enum(["paste", "keystrokes"]).optional(),
-});
-export const iosPressKeysSchema = z.object({ ...phoneToken, combo: z.string().min(1) });
-export const iosHomeSchema = z.object({ ...phoneToken });
-export const iosAppSwitcherSchema = z.object({ ...phoneToken });
-export const iosOpenAppSchema = z.object({ ...phoneToken, name: z.string().min(1) });
-
-const iosRunStepSchema = z.discriminatedUnion("action", [
-	z.object({
-		action: z.literal("tap_text"),
-		query: z.string().min(1),
-		index: z.number().int().nonnegative().optional(),
-		exact: z.boolean().optional(),
-	}),
-	z.object({ action: z.literal("tap"), ...phonePoint }),
-	z.object({
-		action: z.literal("swipe"),
-		direction: directions,
-		distance: z.number().positive().optional(),
-		kind: z.enum(["flick", "drag"]).optional(),
-		...at,
-	}),
-	z.object({
-		action: z.literal("scroll"),
-		direction: directions,
-		amount: z.number().positive().optional(),
-		borrow_pointer: z.boolean().optional(),
-		...at,
-	}),
-	z.object({ action: z.literal("type_text"), text: z.string(), mode: z.enum(["paste", "keystrokes"]).optional() }),
-	z.object({ action: z.literal("press_keys"), combo: z.string().min(1) }),
-	z.object({ action: z.literal("home") }),
-	z.object({ action: z.literal("app_switcher") }),
-	z.object({
-		action: z.literal("wait"),
-		text: z.string().min(1),
-		timeout_ms: z.number().int().min(1).max(10_000).default(3000),
-	}),
-]);
-
-export type IosRunStep = z.infer<typeof iosRunStepSchema>;
-
-export const iosRunSchema = z.object({
-	...phoneToken,
-	steps: z.array(iosRunStepSchema).min(1).max(8),
-	expect: z.object({
-		text: z.string().min(1).max(500),
-		timeout_ms: z.number().int().min(1).max(10_000).default(3000),
-	}),
-});
 
 const MAX_VERIFY_CHECKS = 10;
 
-const verifyCheckFields = {
-	element_index: elementIndexSchema,
-	exists: z.boolean().optional(),
-	value: z.string().optional(),
-	label: z.string().optional(),
+export const QUERY_KEYS_NOTE = "a target takes role, label, label_contains, value_contains, text";
+
+/** A key a query does not have ({value: ...} for value_contains) is refused by name, never dropped to match anything. */
+const unknownQueryKeys = {
+	error: (issue: { readonly code?: string; readonly keys?: readonly string[] }) =>
+		issue.code === "unrecognized_keys"
+			? `unknown target key(s) ${(issue.keys ?? []).join(", ")}; ${QUERY_KEYS_NOTE}`
+			: undefined,
 };
+
+const compactQuerySchema = z
+	.strictObject(
+		{
+			role: z.string().optional(),
+			label: z.string().optional(),
+			label_contains: z.string().optional(),
+			value_contains: z.string().optional(),
+			text: z.string().optional(),
+		},
+		unknownQueryKeys,
+	)
+	.describe("At least one field; all fields must match.");
+
+/** A described element as the wire names it: click and step targets, wait_for, and expect checks. */
+export type ElementQueryInput = z.infer<typeof compactQuerySchema>;
+
+export function elementQueryFromInput(input: ElementQueryInput): ElementQuery {
+	return {
+		...(input.role === undefined ? {} : { role: input.role }),
+		...(input.label === undefined ? {} : { label: input.label }),
+		...(input.label_contains === undefined ? {} : { labelContains: input.label_contains }),
+		...(input.value_contains === undefined ? {} : { valueContains: input.value_contains }),
+		...(input.text === undefined ? {} : { text: input.text }),
+	};
+}
+
+/**
+ * One element a check is about, named by its id in the observation or, since ids shift when the UI inserts a row, by
+ * a description resolved against the read the check runs on.
+ */
+const verifyCheckSchema = z
+	.object({
+		element_index: elementIndexSchema.optional(),
+		target: compactQuerySchema.optional().describe("Instead of element_index; best match in the checked read."),
+		exists: z.boolean().optional(),
+		value: z.string().optional(),
+		label: z.string().optional(),
+	})
+	.refine(
+		(check) =>
+			check.target === undefined
+				? check.element_index !== undefined
+				: check.element_index === undefined &&
+					Object.values(check.target).some((field) => field !== undefined && field.trim().length > 0),
+		{
+			message:
+				"a check names its element by element_index or target (role, label, label_contains, value_contains, text), not both",
+		},
+	);
 
 /**
  * The outcome an action promises to produce, checked after it dispatched (and, with a timeout,
  * polled until it holds). One shape is shared by verify_state, run_steps, and click_target so a
  * check written for one call means the same thing in the others.
  */
-const verifyExpectSchema = z.object({
-	checks: z.array(z.object(verifyCheckFields)).max(MAX_VERIFY_CHECKS).optional(),
+export const verifyExpectSchema = z.object({
+	checks: z.array(verifyCheckSchema).max(MAX_VERIFY_CHECKS).optional(),
 	window_title: z.string().optional(),
 	timeout_ms: z.number().int().positive().max(10_000).optional(),
 });
@@ -147,13 +113,16 @@ const verifyExpectSchema = z.object({
  * case; label matching collapses whitespace; the needles are case-insensitive substrings.
  */
 export const elementQuerySchema = z
-	.object({
-		role: z.string().min(1).optional(),
-		label: z.string().min(1).optional(),
-		label_contains: z.string().min(1).optional(),
-		value_contains: z.string().min(1).optional(),
-		text: z.string().min(1).optional(),
-	})
+	.strictObject(
+		{
+			role: z.string().min(1).optional(),
+			label: z.string().min(1).optional(),
+			label_contains: z.string().min(1).optional(),
+			value_contains: z.string().min(1).optional(),
+			text: z.string().min(1).optional(),
+		},
+		unknownQueryKeys,
+	)
 	.refine(
 		(query) =>
 			[query.role, query.label, query.label_contains, query.value_contains, query.text].some(
@@ -175,6 +144,7 @@ export const getAppStateSchema = z.object({
 	include_screenshot: z.boolean().optional(),
 	include_accessibility_tree: z.boolean().optional(),
 	window_id: z.number().int().positive().optional(),
+	app_only: z.boolean().optional(),
 	settle_ms: z.number().int().nonnegative().optional(),
 	max_elements: z.number().int().positive().optional(),
 	include_menu_bar: z.boolean().optional(),
@@ -237,6 +207,8 @@ export const clickTargetSchema = z.object({
 export const openAppSchema = z.object({
 	name: z.string().min(1),
 	timeout_ms: z.number().int().positive().max(30_000).optional(),
+	file: z.string().optional(),
+	quit: z.boolean().optional(),
 });
 
 const performSecondaryActionFields = {
@@ -503,7 +475,11 @@ export const runStepSchema = z.discriminatedUnion("type", [
 	}),
 	z.object({ type: z.literal("type_text"), ...typeTextFields }),
 	z.object({ type: z.literal("press_keys"), ...pressKeysFields }),
-	z.object({ type: z.literal("invoke_menu"), path: z.array(z.string()).min(1).max(16) }),
+	z.object({
+		type: z.literal("invoke_menu"),
+		path: z.array(z.string()).min(1).max(16),
+		target_index: stepTargetFields.target_index,
+	}),
 	z.object({
 		type: z.literal("set_window_frame"),
 		x: z.number().finite(),
@@ -548,16 +524,6 @@ const compactFindSchema = z
 			),
 	})
 	.describe("Scroll until target appears; returns found_by and pages scrolled.");
-
-const compactQuerySchema = z
-	.object({
-		role: z.string().optional(),
-		label: z.string().optional(),
-		label_contains: z.string().optional(),
-		value_contains: z.string().optional(),
-		text: z.string().optional(),
-	})
-	.describe("At least one field; all fields must match.");
 
 const STEP_TYPES = [
 	"click",
@@ -616,8 +582,8 @@ export const compactStepSchema = z.object({
 	pages: z.number().positive().optional(),
 	gone: z.boolean().optional(),
 	window_title: z.string().optional(),
-	timeout_ms: z.number().int().positive().optional(),
-	keys: z.array(keySequenceEntrySchema).optional(),
+	timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),
+	keys: keySequenceSchema.optional(),
 	hold_seconds: z.number().nonnegative().optional(),
 	interval_seconds: z.number().nonnegative().optional(),
 	path: z.array(z.string()).optional().describe('Menu path, e.g. ["File","New Tab"].'),
@@ -626,8 +592,6 @@ export const compactStepSchema = z.object({
 	image_path: z.string().optional(),
 	file_path: z.string().optional(),
 });
-
-export type CompactStep = z.infer<typeof compactStepSchema>;
 
 export const compactStepsSchema = z.array(compactStepSchema).min(1).max(MAX_RUN_STEPS);
 const workerStepsSchema = z.array(z.unknown()).min(1).max(MAX_RUN_STEPS);
@@ -685,11 +649,29 @@ const handsVisionSchema = z.object({
 /** How many chunks one run_hands call may carry. */
 export const MAX_HANDS_CHUNKS = 32;
 
+/** What one hand means to do: a short single line, shown on that hand's cursor and echoed in its lane report. */
+const handIntentSchema = z
+	.string()
+	.trim()
+	.min(1)
+	.max(200)
+	.refine((value) => !hasControlCharacter(value), { message: "must not contain control characters" });
+const handsIntentSchema = z
+	.object({
+		keyboard: handIntentSchema.optional(),
+		pointer: handIntentSchema.optional(),
+		vision: handIntentSchema.optional(),
+	})
+	.strict()
+	.optional()
+	.describe("What each lane's hand is doing (1-200 chars, one line); labels its cursor.");
+
 /** The lanes of one hands call, shared by run_hands and run_script's app.hands. */
 const handsLanesShape = {
 	keyboard: handsKeyboardSchema.optional(),
 	pointer: handsPointerSchema.optional(),
 	vision: handsVisionSchema.optional(),
+	intent: handsIntentSchema,
 	chunks: z
 		.array(
 			z
@@ -697,6 +679,12 @@ const handsLanesShape = {
 					keyboard: workerStepsSchema.optional(),
 					pointer: workerStepsSchema.optional(),
 					vision: handsVisionSchema.optional(),
+					intent: handsIntentSchema,
+					// Published once, on the top-level expect; handsChunksFrom checks it strictly before any input.
+					expect: z
+						.record(z.string(), z.unknown())
+						.optional()
+						.describe("Same shape as expect; checked once this chunk's input ends."),
 				})
 				.refine(
 					(chunk) => chunk.keyboard !== undefined || chunk.pointer !== undefined || chunk.vision !== undefined,
@@ -722,7 +710,10 @@ type HandsLanesInput = z.infer<z.ZodObject<typeof handsLanesShape>>;
 const handsLanesRule = {
 	check: (input: HandsLanesInput): boolean =>
 		input.chunks !== undefined
-			? input.keyboard === undefined && input.pointer === undefined && input.vision === undefined
+			? input.keyboard === undefined &&
+				input.pointer === undefined &&
+				input.vision === undefined &&
+				input.intent === undefined
 			: input.keyboard !== undefined || input.pointer !== undefined || input.vision !== undefined,
 	message: "run_hands needs keyboard, pointer, or vision, or chunks instead of them (not both)",
 };
@@ -771,22 +762,21 @@ const agentNameSchema = z
 
 const workerAssignmentsSchema = z
 	.array(
-		z.object({
-			worker_id: workerIdSchema,
-			task: z.string().min(1),
-			app: appSchema,
-			agent_name: agentNameSchema.optional(),
-			parent_agent_name: agentNameSchema.optional(),
-			region: z
-				.object({
-					x: z.number().finite(),
-					y: z.number().finite(),
-					width: z.number().finite().positive(),
-					height: z.number().finite().positive(),
-				})
-				.optional()
-				.describe("Shared surface: disjoint pointer box, screenshot px like click x/y."),
-		}),
+		z
+			.object({
+				worker_id: workerIdSchema,
+				task: z.string().min(1),
+				app: appSchema,
+				agent_name: agentNameSchema.optional(),
+				parent_agent_name: agentNameSchema.optional(),
+				window_id: z
+					.number()
+					.int()
+					.positive()
+					.optional()
+					.describe("list_windows window_id this worker alone drives; omit for the whole app."),
+			})
+			.strict(),
 	)
 	.min(1)
 	.max(6);
@@ -890,7 +880,6 @@ export type PressKeysInput = z.infer<typeof pressKeysSchema>;
 export type SelectTextInput = z.infer<typeof selectTextSchema>;
 export type RunStep = z.infer<typeof runStepSchema>;
 export type RunStepsInput = z.infer<typeof runStepsSchema>;
-export type RunHandsInput = z.infer<typeof runHandsSchema>;
 export type HandsSpecInput = z.infer<typeof handsSpecSchema>;
 
 export type ClickActionInput = Omit<ClickInput, "app" | "observation_token" | "full_state">;

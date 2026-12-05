@@ -10,11 +10,17 @@ import {
 	spaceTypeFor,
 	visibleScreenFrames,
 } from "@opencua/core";
-import type { DockAction, DockSnapshot, ElementQuery, GuardedComputerInterface, TopLevelWindow } from "@opencua/core";
+import type {
+	DockAction,
+	DockSnapshot,
+	ElementQuery,
+	GuardedComputerInterface,
+	InputTurnKeeper,
+	TopLevelWindow,
+} from "@opencua/core";
 import { z } from "zod/v4";
 import type { AppleScriptGuardSession } from "./applescript-session.js";
-import { BROWSER_TOOLS, BrowserCallError, type BrowserCaller, bskBrowserCaller, resolveBsk } from "./browser-bridge.js";
-import { type CleanupDeps, cleanupLedger, nativeCleanupDeps } from "./cleanup-ledger.js";
+import { cleanupDeps, cleanupLedger } from "./cleanup-ledger.js";
 import type { DockGuardSession } from "./dock-session.js";
 import type { ExtrasGuardSession } from "./extras-session.js";
 import type { GuardedSession, RunPace, RunStepDriver, VerifyCheckRequest, VerifyRequest } from "./guarded-session.js";
@@ -30,8 +36,14 @@ import type {
 import { createRunStepDriver } from "./step-actions.js";
 import type { TerminalGuardSession } from "./terminal-session.js";
 import type { ToolContent, ToolResult } from "./tool-result.js";
-import { MAX_RUN_STEPS, elementQuerySchema, handsSpecSchema, runStepSchema } from "./tool-schemas.js";
-import type { RunStep } from "./tool-schemas.js";
+import {
+	MAX_RUN_STEPS,
+	elementQueryFromInput,
+	elementQuerySchema,
+	handsSpecSchema,
+	runStepSchema,
+} from "./tool-schemas.js";
+import type { ElementQueryInput, RunStep } from "./tool-schemas.js";
 import { WINDOW_REF_PATTERN, windowForRef } from "./window-refs.js";
 
 const MAX_CODE_LENGTH = 20_000;
@@ -80,34 +92,7 @@ function observeOptions(options: unknown): unknown {
 }
 
 let visibleFramesSource: () => readonly ScreenFrames[] | undefined = visibleScreenFrames;
-let cleanupDepsSource: () => CleanupDeps = () => nativeCleanupDeps;
-let browserCaller: BrowserCaller | undefined;
-let browserCallerSource: () => BrowserCaller | undefined = () => {
-	if (browserCaller === undefined) {
-		const binary = resolveBsk();
-		if (binary !== undefined) browserCaller = bskBrowserCaller(binary);
-	}
-	return browserCaller;
-};
-
-/** Test seam for where apple.browser() calls go (null: not installed); production starts `bsk mcp` on first use. */
-export function setBrowserCallerForTesting(caller: BrowserCaller | null | undefined): void {
-	const production = browserCallerSource;
-	browserCallerSource = caller === undefined ? production : () => caller ?? undefined;
-	restoreBrowserCaller = () => {
-		browserCallerSource = production;
-	};
-}
-let restoreBrowserCaller = (): void => undefined;
-
-export function restoreBrowserCallerForTesting(): void {
-	restoreBrowserCaller();
-}
-
-/** Test seam for what cleanUp quits and restores through; production uses the macOS host. */
-export function setCleanupDepsForTesting(deps: CleanupDeps | undefined): void {
-	cleanupDepsSource = () => deps ?? nativeCleanupDeps;
-}
+export { setCleanupDepsForTesting } from "./cleanup-ledger.js";
 
 /** Test seam for the screens' usable frames; production asks AppKit. */
 export function setVisibleFramesSourceForTesting(
@@ -128,11 +113,11 @@ const app=apple.app("Finder",{window:"title or id"}); await apple.apps(); await 
 app.observe(options); app.find(query); app.click(target|{x,y},options); app.setValue(target,value); app.type(text); app.press(keys); app.selectText(target,text,options); app.secondaryAction(target,action); app.menu(path); app.scroll(target,direction,pages); app.drag(from,to,options).
 Targets are observed ids or unique queries {role,label,label_contains,value_contains,text,index}. IDs/coordinates need observe/find first; queries and keyboard/menu actions observe themselves. Scroll modifiers are refused.
 app.waitFor(target|{window_title},options); app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast; batch verifies intermediate targets by default); app.reveal(query,findOptions) only scrolls.
-app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{}}...]},{expect}) runs each chunk's lanes at once, chunk after chunk; pointer steps need observed ids or x/y.
+app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{},intent:{keyboard,pointer,vision},expect}...]},{expect}) runs each chunk's lanes at once, chunk after chunk; pointer steps need observed ids or x/y. intent labels each hand's cursor; a chunk expect that misses stops the rest (hands.stoppedEarly).
 Find options: scrollWithin,maxPages,vision,direction. OCR needs Screen Recording; finds click targets only.
 const dock=apple.dock(); await dock.observe(); dock.click/showMenu/cancel(target). Dock actions need explicit approval and attended delivery.
 apple.terminal(): run/read; approval required. apple.osascript(source,{language,args,timeoutMs}): AppleScript/JXA; screen-taking statements refused.
-apple.arrange([a,b]) tiles windows; then use Promise.all. apple.cleanUp({keep}) when done. apple.browser(): open/sync/plan/act/read/tabs/help/stop (bsk; ids carried).
+apple.arrange([a,b]) tiles windows; then use Promise.all. apple.cleanUp({keep}) when done.
 apple.spaces(): active()/displays() read-only; apple.menubar(): observe(), press(observedId), guarded.
 Refusals throw ScriptActionError; read_only forbids mutations. Timeout stops input. Background apps overlap. Returns {ok,value,log,actions}.`;
 
@@ -166,6 +151,11 @@ interface RunOptions {
 	readonly parallelApps: boolean;
 	readonly readOnly: boolean;
 	readonly includeScreenshot: boolean;
+	/**
+	 * The input turns this run keeps: an app's turn is taken at the script's first input to it and kept until the run
+	 * ends, so no other agent's input cuts into the script's sequence on that app.
+	 */
+	readonly turns: InputTurnKeeper | undefined;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -294,19 +284,16 @@ function queryFields(source: unknown): Record<string, string> {
 	return fields;
 }
 
-function toElementQuery(fields: Record<string, string>): ElementQuery {
+function queryInput(fields: Record<string, string>): ElementQueryInput {
 	const parsed = elementQuerySchema.safeParse(fields);
 	if (!parsed.success) {
 		throw invalid("a query needs at least one of role, label, label_contains, value_contains, or text");
 	}
-	const query = parsed.data;
-	return {
-		...(query.role === undefined ? {} : { role: query.role }),
-		...(query.label === undefined ? {} : { label: query.label }),
-		...(query.label_contains === undefined ? {} : { labelContains: query.label_contains }),
-		...(query.value_contains === undefined ? {} : { valueContains: query.value_contains }),
-		...(query.text === undefined ? {} : { text: query.text }),
-	};
+	return parsed.data;
+}
+
+function toElementQuery(fields: Record<string, string>): ElementQuery {
+	return elementQueryFromInput(queryInput(fields));
 }
 
 function mutates(step: RunStep): boolean {
@@ -333,18 +320,20 @@ function checksFrom(checks: unknown): VerifyCheckRequest[] | undefined {
 		return undefined;
 	}
 	if (!Array.isArray(checks)) {
-		throw invalid("verify checks must be an array of {element_index, exists?, value?, label?}");
+		throw invalid("verify checks must be an array of {element_index or target, exists?, value?, label?}");
 	}
 	return checks.map((check: unknown): VerifyCheckRequest => {
 		const index = pick(check, "element_index") ?? pick(check, "elementIndex");
-		if (typeof index !== "number" && typeof index !== "string") {
-			throw invalid("each verify check needs an element_index");
+		const target = pick(check, "target");
+		const byIndex = typeof index === "number" || typeof index === "string";
+		if (byIndex === (target !== undefined)) {
+			throw invalid("each verify check names its element by element_index or target, not both");
 		}
 		const exists = pick(check, "exists");
 		const value = pick(check, "value");
 		const label = pick(check, "label");
 		return {
-			element_index: String(index),
+			...(byIndex ? { element_index: String(index) } : { target: queryInput(queryFields(target)) }),
 			...(typeof exists === "boolean" ? { exists } : {}),
 			...(typeof value === "string" ? { value } : {}),
 			...(typeof label === "string" ? { label } : {}),
@@ -501,39 +490,12 @@ class ScriptRun {
 		}
 	}
 
-	async browser(tool: unknown, args: unknown): Promise<unknown> {
-		if (typeof tool !== "string" || !BROWSER_TOOLS.has(tool)) {
-			throw invalid(`apple.browser calls one of: ${[...BROWSER_TOOLS].join(", ")}`);
-		}
-		const caller = browserCallerSource();
-		if (caller === undefined) {
-			throw new ScriptActionError("OpenCUA Browser is not installed (no bsk binary). Run: opencua browser setup", {
-				kind: "refused",
-				refused: "browser-not-installed",
-			});
-		}
-		const startedAt = Date.now();
-		const n = this.nextAction++;
-		try {
-			const value = await caller.call(tool, isRecord(args) ? args : {});
-			this.actions.push({ n, app: "browser", kind: tool, ms: Date.now() - startedAt, status: "ok" });
-			return value;
-		} catch (error: unknown) {
-			this.actions.push({ n, app: "browser", kind: tool, ms: Date.now() - startedAt, status: "failed" });
-			this.lastFailure = this.actions.at(-1);
-			throw new ScriptActionError(errorMessage(error), {
-				kind: "failed",
-				payload: error instanceof BrowserCallError ? error.payload : undefined,
-			});
-		}
-	}
-
 	async cleanUp(keep: unknown): Promise<unknown> {
 		if (this.options.readOnly) {
 			throw this.refuseDock("read-only", "run_script is read_only: cleanUp was not run");
 		}
 		const names = Array.isArray(keep) ? keep.filter((entry): entry is string => typeof entry === "string") : [];
-		return await cleanupLedger.cleanUp(cleanupDepsSource(), names);
+		return await cleanupLedger.cleanUp(cleanupDeps(), names);
 	}
 
 	visibleFrames(): readonly ScreenFrames[] {
@@ -1061,6 +1023,12 @@ class ScriptRun {
 		return this.queue("*", () => this.exec("*", "list_apps", () => this.session.listApps()));
 	}
 
+	/** What every input call of this run carries: its stop signal, and the turns it keeps. */
+	private control(): { readonly signal: AbortSignal; readonly turns?: InputTurnKeeper } {
+		const turns = this.options.turns;
+		return { signal: this.signal, ...(turns === undefined ? {} : { turns }) };
+	}
+
 	private parseStep(app: string, raw: StepObject): RunStep {
 		const parsed = runStepSchema.safeParse(raw);
 		if (!parsed.success) {
@@ -1103,7 +1071,7 @@ class ScriptRun {
 					expectation,
 					this.driver,
 					{ fullState: false, includeScreenshot: this.options.includeScreenshot, retainTree: true },
-					{ signal: this.signal, ...(pace === undefined ? {} : { pace }) },
+					{ ...this.control(), ...(pace === undefined ? {} : { pace }) },
 				),
 			{ windowId: boundId(target) },
 		);
@@ -1184,7 +1152,7 @@ class ScriptRun {
 							includeScreenshot: this.options.includeScreenshot,
 						},
 						this.driver,
-						{ signal: this.signal },
+						this.control(),
 					),
 				{ windowId: boundId(target) },
 			);
@@ -1330,8 +1298,6 @@ async function perform(
 			return run.visibleFrames();
 		case "cleanUp":
 			return await run.cleanUp(first);
-		case "browser":
-			return await run.browser(first, second);
 		case "menubarObserve":
 			return await run.menubarObserve();
 		case "menubarPress":
@@ -1447,6 +1413,7 @@ export function registerScriptTools(
 				extra.signal.addEventListener("abort", onRequestAbort, { once: true });
 			}
 			const timer = setTimeout(() => controller.abort("timeout"), timeoutMs);
+			const turns = computer.keepInputTurns?.();
 			const run = new ScriptRun(
 				session,
 				createRunStepDriver(computer),
@@ -1454,6 +1421,7 @@ export function registerScriptTools(
 					parallelApps: computer.delivery === "background",
 					readOnly: input.read_only === true,
 					includeScreenshot: input.include_screenshot === true,
+					turns,
 				},
 				controller.signal,
 				dockSession,
@@ -1499,7 +1467,14 @@ export function registerScriptTools(
 			} finally {
 				clearTimeout(timer);
 				extra.signal.removeEventListener("abort", onRequestAbort);
+				const cutShort = controller.signal.aborted;
 				controller.abort("finished");
+				// A script that ran to its end has no input in flight, so its turns are free before it answers. One cut
+				// short lets go once the input it was sending has ended, without holding its answer back for that.
+				const released = turns?.release();
+				if (!cutShort) {
+					await released;
+				}
 				warmWorker();
 			}
 		},

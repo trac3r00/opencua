@@ -10,6 +10,8 @@ export interface CursorState extends Point {
 	readonly reducedMotion: boolean;
 	/** Native-reported overlay mode; absent on daemon builds that predate mode reporting. */
 	readonly mode?: string;
+	/** The purpose label drawn beside the cursor; absent when it has none or the daemon predates labels. */
+	readonly label?: string;
 }
 
 function parseState(text: string): CursorState {
@@ -30,9 +32,19 @@ function parseState(text: string): CursorState {
 	) {
 		throw new Error("Invalid cursor overlay state");
 	}
-	const record = value as { x: number; y: number; shown: boolean; reducedMotion: boolean; mode?: unknown };
-	// "mode" is optional: daemon builds that predate mode reporting simply omit it.
-	if (record.mode !== undefined && typeof record.mode !== "string") {
+	const record = value as {
+		x: number;
+		y: number;
+		shown: boolean;
+		reducedMotion: boolean;
+		mode?: unknown;
+		label?: unknown;
+	};
+	// "mode" and "label" are optional: daemon builds that predate them simply omit them; no label is null.
+	if (
+		(record.mode !== undefined && typeof record.mode !== "string") ||
+		(record.label !== undefined && record.label !== null && typeof record.label !== "string")
+	) {
 		throw new Error("Invalid cursor overlay state");
 	}
 	return {
@@ -41,6 +53,7 @@ function parseState(text: string): CursorState {
 		shown: record.shown,
 		reducedMotion: record.reducedMotion,
 		...(typeof record.mode === "string" ? { mode: record.mode } : {}),
+		...(typeof record.label === "string" ? { label: record.label } : {}),
 	};
 }
 
@@ -74,6 +87,8 @@ export function planCursorMotion(
 	motion: CursorMotionConfig,
 	flying: FlyingMove | undefined,
 	now: number,
+	/** Where a cursor not yet shown enters from (the pointer's last place), so it glides in instead of popping up. */
+	entry?: Point,
 ): { readonly command: string; readonly move: FlyingMove } {
 	if (flying !== undefined && state.shown && !state.reducedMotion) {
 		const elapsed = (now - flying.startedAt) / 1000;
@@ -85,7 +100,7 @@ export function planCursorMotion(
 		}
 	}
 	const trajectory = planMove(motion, {
-		from: state.shown ? state : point,
+		from: state.shown ? state : (entry ?? point),
 		to: point,
 		reducedMotion: state.reducedMotion,
 	});
@@ -124,7 +139,7 @@ export async function prepareCursorMotion(
 	command: string,
 	motion: CursorMotionConfig,
 ): Promise<string> {
-	const match = /^(pid \d+ )?set (-?\d+) (-?\d+)\n$/.exec(command);
+	const match = /^(pid \d+ )?set (-?\d+) (-?\d+)(?: (-?\d+) (-?\d+))?\n$/.exec(command);
 	if (match === null) {
 		// Any other command (track, set-direct, ...) replaces native playback, so no flight is left to bend.
 		flyingMoves(socket).delete(flyingKey(/^(pid \d+ )?/.exec(command)?.[1] ?? ""));
@@ -173,6 +188,7 @@ export async function prepareCursorMotion(
 		motion,
 		flyingMoves(socket).get(flyingKey(scope)),
 		Date.now(),
+		match[4] === undefined || match[5] === undefined ? undefined : { x: Number(match[4]), y: Number(match[5]) },
 	);
 	flyingMoves(socket).set(flyingKey(scope), planned.move);
 	return `${scope}${planned.command}`;

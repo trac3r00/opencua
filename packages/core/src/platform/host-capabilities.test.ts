@@ -29,7 +29,6 @@ describe("#given a permission binding that throws #when host capabilities are pr
 		expect(permissions).toEqual({
 			accessibility: false,
 			screenRecording: true,
-			inputMonitoring: true,
 			errors: { accessibility: "AXIsProcessTrusted: symbol not found" },
 		});
 	});

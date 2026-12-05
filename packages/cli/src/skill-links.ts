@@ -1,4 +1,4 @@
-// Links the bundle's skill into the skill folders of clients that read skills from a folder (OmO, Hermes, pi, ...).
+// Links the bundle's skill into the skill folders of clients that read skills from a folder (OmO, Hermes, ...).
 // A folder can serve several clients (~/.agents/skills), so the caller passes the union of the folders its registered
 // clients need, and removal only ever deletes a link that points into this installation's bundle.
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { join } from "node:path";
 
 import type { AppInfo } from "../accessibility/types.js";
 import { type AppLister, type AppOpenLauncher, openApplication, openArguments } from "./macos-open-app.js";
@@ -84,8 +85,8 @@ describe("#given an app that is already running #when opened #then it is activat
 });
 
 describe("#given the default launcher #when launching an app #then it stays in the background", () => {
-	it("builds background open arguments by default", () => {
-		expect(openArguments("Finder")).toEqual(["-g", "-j", "-a", "Finder"]);
+	it("builds background open arguments by default, never hidden (-j), so its windows sit behind the person's app", () => {
+		expect(openArguments("Finder")).toEqual(["-g", "-a", "Finder"]);
 	});
 
 	it("#given a background launcher #when opening a running app #then leaves its windows alone", async () => {
@@ -150,10 +151,10 @@ describe("#given a launcher that refuses #when opening #then the refusal surface
 
 describe("#given a bundle id and an app name #when the open arguments are built #then a bundle id goes to -b and a name to -a", () => {
 	it("picks the flag that matches the target shape", () => {
-		expect(openArguments("com.apple.Safari")).toEqual(["-g", "-j", "-b", "com.apple.Safari"]);
-		expect(openArguments("Finder")).toEqual(["-g", "-j", "-a", "Finder"]);
-		expect(openArguments("Visual Studio Code")).toEqual(["-g", "-j", "-a", "Visual Studio Code"]);
-		expect(openArguments("Finder", true)).toEqual(["-g", "-j", "-a", "Finder"]);
+		expect(openArguments("com.apple.Safari")).toEqual(["-g", "-b", "com.apple.Safari"]);
+		expect(openArguments("Finder")).toEqual(["-g", "-a", "Finder"]);
+		expect(openArguments("Visual Studio Code")).toEqual(["-g", "-a", "Visual Studio Code"]);
+		expect(openArguments("Finder", true)).toEqual(["-g", "-a", "Finder"]);
 		expect(openArguments("Finder", false)).toEqual(["-a", "Finder"]);
 		expect(openArguments("com.apple.Safari", false)).toEqual(["-b", "com.apple.Safari"]);
 	});
@@ -268,50 +269,6 @@ describe("#given a background open #when the opened app takes the foreground any
 	});
 });
 
-describe("#given a background launch #when the launched app appears #then it is revealed without activation", () => {
-	it("reveals only the app this call launched", async () => {
-		const lister = new FakeLister();
-		lister.onCall = (call) => {
-			if (call >= 2) {
-				lister.apps = [app("Safari", "com.apple.Safari", 4321)];
-			}
-		};
-		const revealed: number[] = [];
-		const launcher: AppOpenLauncher = {
-			...recordingLauncher().launcher,
-			background: true,
-			reveal: (pid) => {
-				revealed.push(pid);
-				return true;
-			},
-		};
-
-		const result = await openApplication(lister, "Safari", { launcher, timeoutMs: 1_000, pollIntervalMs: 1 });
-
-		expect(result.revealed).toBe(true);
-		expect(revealed).toEqual([4321]);
-	});
-
-	it("leaves an already running app hidden", async () => {
-		const lister = new FakeLister();
-		lister.apps = [app("Safari", "com.apple.Safari", 4321)];
-		const revealed: number[] = [];
-		const launcher: AppOpenLauncher = {
-			...recordingLauncher().launcher,
-			background: true,
-			reveal: (pid) => {
-				revealed.push(pid);
-				return true;
-			},
-		};
-
-		const result = await openApplication(lister, "Safari", { launcher });
-
-		expect(result.revealed).toBeUndefined();
-		expect(revealed).toEqual([]);
-	});
-});
-
 describe("#given a running app with no window #when opened in the background #then it is reopened for one", () => {
 	function reopeningLauncher(windows: boolean): { readonly launcher: AppOpenLauncher; readonly reopened: string[] } {
 		const reopened: string[] = [];
@@ -358,8 +315,90 @@ describe("#given a Chromium browser #when launched in the background #then cover
 	});
 
 	it("adds nothing for other apps or foreground opens", () => {
-		expect(openArguments("Safari")).toEqual(["-g", "-j", "-a", "Safari"]);
+		expect(openArguments("Safari")).toEqual(["-g", "-a", "Safari"]);
 		expect(openArguments("Google Chrome", false)).toEqual(["-a", "Google Chrome"]);
+	});
+});
+
+describe("#given a document path #when opened in an app #then the background open carries the file", () => {
+	const DOCUMENT = import.meta.path;
+
+	function fileLauncher(): { readonly launcher: AppOpenLauncher; readonly opens: [string, string | undefined][] } {
+		const opens: [string, string | undefined][] = [];
+		return {
+			opens,
+			launcher: {
+				background: true,
+				async launch(target: string, file?: string): Promise<void> {
+					opens.push([target, file]);
+				},
+				hasWindows: () => false,
+				reopen: async () => {
+					throw new Error("a document open must not reopen");
+				},
+			},
+		};
+	}
+
+	it("puts the file after the app and before any launch switches, without hiding the window it opens", () => {
+		expect(openArguments("Preview", true, "/Users/me/a.pdf")).toEqual(["-g", "-a", "Preview", "/Users/me/a.pdf"]);
+		expect(openArguments("Google Chrome", true, "/Users/me/a.html").slice(0, 4)).toEqual([
+			"-g",
+			"-a",
+			"Google Chrome",
+			"/Users/me/a.html",
+		]);
+		expect(openArguments("Preview", false, "/Users/me/a.pdf")).toEqual(["-a", "Preview", "/Users/me/a.pdf"]);
+	});
+
+	it("launches an app that is not running with the file", async () => {
+		const lister = new FakeLister();
+		lister.onCall = (call) => {
+			if (call >= 2) {
+				lister.apps = [app("Preview", "com.apple.Preview", 77)];
+			}
+		};
+		const { launcher, opens } = fileLauncher();
+
+		const result = await openApplication(lister, "Preview", {
+			launcher,
+			file: DOCUMENT,
+			timeoutMs: 30,
+			pollIntervalMs: 1,
+		});
+
+		expect(opens).toEqual([["Preview", DOCUMENT]]);
+		expect(result).toMatchObject({ pid: 77, launched: true, activated: false });
+	});
+
+	it("opens the file in a running app in the background instead of leaving it untouched", async () => {
+		const lister = new FakeLister();
+		lister.apps = [app("Preview", "com.apple.Preview", 77)];
+		const { launcher, opens } = fileLauncher();
+		const touched: number[] = [];
+
+		const result = await openApplication(lister, "Preview", {
+			launcher: { ...launcher, opened: (pid) => touched.push(pid) },
+			file: DOCUMENT,
+		});
+
+		expect(opens).toEqual([["com.apple.Preview", DOCUMENT]]);
+		expect(touched).toEqual([77]);
+		expect(result).toMatchObject({ pid: 77, launched: false, activated: false });
+		expect(result.reopened).toBeUndefined();
+	});
+
+	it.each([
+		["a relative path", "a.pdf", /absolute/],
+		["a missing file", join(import.meta.dir, "no-such-document.pdf"), /no file/],
+		["a directory", import.meta.dir, /not a file/],
+	])("refuses %s before anything is opened", async (_case, file, message) => {
+		const lister = new FakeLister();
+		lister.apps = [app("Preview", "com.apple.Preview", 77)];
+		const { launcher, opens } = fileLauncher();
+
+		await expect(openApplication(lister, "Preview", { launcher, file })).rejects.toThrow(message);
+		expect(opens).toEqual([]);
 	});
 });
 

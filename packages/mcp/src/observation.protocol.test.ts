@@ -13,7 +13,7 @@ afterEach(async () => {
 });
 
 describe("post-action observation #given dispatched input #when capture outcome varies #then continuation pauses honestly", () => {
-	it("pauses without a token when AX status is unavailable and explicit observation recovers", async () => {
+	it("continues with a fresh token when the read cannot be compared with the observation but holds the whole window", async () => {
 		const harness = await createHarness();
 		closeHarness = harness.close;
 		harness.computer.postActionSummary = undefined;
@@ -28,16 +28,35 @@ describe("post-action observation #given dispatched input #when capture outcome 
 			name: "set_value",
 			arguments: { app: "Finder", observation_token: token, element_index: "9", value: "replay" },
 		});
-		const recoveredToken = await observe(harness);
 
 		expect(payload).toMatchObject({
 			actionDispatched: true,
 			observationStatus: "unavailable",
-			paused: true,
-			needsExplicitObservation: true,
+			paused: false,
+			needsExplicitObservation: false,
 		});
-		expect(payload).not.toHaveProperty("observation_token");
+		expect(payload["elements"]).toEqual(expect.arrayContaining([expect.objectContaining({ id: 9 })]));
+		expect(typeof payload["observation_token"]).toBe("string");
 		expect(replay.isError).toBe(true);
+	});
+
+	it("pauses without a token when the read after the action holds no tree, and explicit observation recovers", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		harness.computer.postActionSummary = undefined;
+		const token = await observe(harness);
+		harness.computer.hiddenElementIds.add(9).add(20).add(21);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "press_keys",
+				arguments: { app: "Finder", observation_token: token, keys: "tab" },
+			}),
+		);
+		const recoveredToken = await observe(harness);
+
+		expect(payload).toMatchObject({ actionDispatched: true, paused: true, needsExplicitObservation: true });
+		expect(payload).not.toHaveProperty("observation_token");
 		expect(typeof recoveredToken).toBe("string");
 	});
 

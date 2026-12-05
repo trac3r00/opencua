@@ -4,8 +4,16 @@ import { vi } from "@opencua/test-support";
 const accessibilityMock = vi.hoisted(() => ({
 	focusedElementInWebArea: vi.fn(() => false),
 	focusedWindowIdForPid: vi.fn<(pid: number) => number | undefined>(),
+	focusedWindowIdsForObservationPid: vi.fn<
+		(pid: number) => {
+			readonly focusedWindowId: number | undefined;
+			readonly sheetOwnerWindowId: number | undefined;
+			readonly focusedElementWindowId?: number;
+		}
+	>(() => ({ focusedWindowId: undefined, sheetOwnerWindowId: undefined })),
 	focusedWindowIsModal: vi.fn(() => false),
 	focusedWindowShowsFilePanel: vi.fn(() => false),
+	focusWindowInApp: vi.fn<(pid: number, windowId: number) => boolean>(() => false),
 	raiseWindowInApp: vi.fn<(pid: number, windowId: number) => boolean>(() => true),
 	windowTitlesForPid: vi.fn<(pid: number) => ReadonlyMap<number, string>>(() => new Map()),
 }));
@@ -20,6 +28,10 @@ const coreGraphicsMock = vi.hoisted(() => ({
 }));
 
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
+vi.mock("./macos-ffi/file-panel-service.js", () => ({
+	filePanelServicePid: () => undefined,
+	filePanelServiceWindowOrder: () => "none",
+}));
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 const skyLightMock = vi.hoisted(() => ({
 	focusGuardFor: vi.fn<() => { readonly previousPsn: Buffer; readonly targetPsn: Buffer } | null>(() => null),
@@ -45,12 +57,14 @@ vi.mock("./macos-ffi/coregraphics.js", () => ({
 }));
 
 const { runInInputScope } = await import("../computer/input-scope.js");
-const { setFocusStealWatcherForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
+const { setDisplayBoundsSourceForTesting, setFocusStealWatcherForTesting, setOnscreenWindowIdsSourceForTesting } =
+	await import("./macos-input.js");
 setFocusStealWatcherForTesting(() => undefined);
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 
 const A_TXT = { id: 71, bounds: { x: 100, y: 100, width: 600, height: 400 } };
 const B_TXT = { id: 72, bounds: { x: 140, y: 130, width: 600, height: 400 } };
+const SHEET_OF_B = 76;
 
 // Two documents of one app, untitled in the WindowServer listing, as a process without Screen Recording sees them.
 setOpenWindowsSourceForTesting(() =>
@@ -147,6 +161,56 @@ describe("#given keys or a window command for b.txt while the app's focused wind
 			expect(coreGraphicsMock.postKeyboardEvent).not.toHaveBeenCalled();
 		} finally {
 			accessibilityMock.focusedWindowIsModal.mockReturnValue(false);
+			controller.close();
+		}
+	});
+
+	it("#when b.txt's own sheet has focus #then bound keys reach the sheet without raising or naming a window key", async () => {
+		accessibilityMock.focusedWindowIdForPid.mockReturnValue(SHEET_OF_B);
+		accessibilityMock.focusedWindowIsModal.mockReturnValue(true);
+		accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+			focusedWindowId: SHEET_OF_B,
+			sheetOwnerWindowId: B_TXT.id,
+		});
+		const controller = await controllerOnB();
+		try {
+			await runInInputScope({ target: { pid: 1234, windowId: B_TXT.id } }, () =>
+				controller.pressKey("g", { modifiers: ["cmd", "shift"] }),
+			);
+			expect(coreGraphicsMock.postKeyboardEvent).toHaveBeenCalled();
+			expect(accessibilityMock.raiseWindowInApp).not.toHaveBeenCalled();
+			expect(skyLightMock.setProcessAppActive).not.toHaveBeenCalled();
+		} finally {
+			accessibilityMock.focusedWindowIsModal.mockReturnValue(false);
+			accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+				focusedWindowId: undefined,
+				sheetOwnerWindowId: undefined,
+			});
+			controller.close();
+		}
+	});
+
+	it("#when a bound window command meets b.txt's own sheet #then the command runs for the sheet", async () => {
+		accessibilityMock.focusedWindowIdForPid.mockReturnValue(SHEET_OF_B);
+		accessibilityMock.focusedWindowIsModal.mockReturnValue(true);
+		accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+			focusedWindowId: SHEET_OF_B,
+			sheetOwnerWindowId: B_TXT.id,
+		});
+		const controller = await controllerOnB();
+		const command = vi.fn(async () => undefined);
+		try {
+			await runInInputScope({ target: { pid: 1234, windowId: B_TXT.id } }, () =>
+				controller.withWindowCommand(1234, B_TXT, () => false, command),
+			);
+			expect(command).toHaveBeenCalledOnce();
+			expect(accessibilityMock.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			accessibilityMock.focusedWindowIsModal.mockReturnValue(false);
+			accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+				focusedWindowId: undefined,
+				sheetOwnerWindowId: undefined,
+			});
 			controller.close();
 		}
 	});
@@ -266,6 +330,68 @@ describe("#given an app behind the person's whose key window is another document
 		}
 	});
 
+	describe("#when the app reports no focused window while a name is edited in place, as Finder did live", () => {
+		const EDITOR = { id: 77, bounds: { x: 300, y: 260, width: 74, height: 23 } };
+		const listed = (editorBounds: typeof EDITOR.bounds) =>
+			[A_TXT, B_TXT, { id: EDITOR.id, bounds: editorBounds }].map((window) => ({
+				id: window.id,
+				owner: { processId: 1234, name: "Finder" },
+				title: "",
+				bounds: window.bounds,
+				layer: 0,
+			}));
+
+		// The editor is a child window of the one it edits in, stacked directly above it: `order` is front to back.
+		async function pressReturnWithEditorAt(
+			editorBounds: typeof EDITOR.bounds,
+			order: readonly number[] = [EDITOR.id, B_TXT.id, A_TXT.id],
+		) {
+			setOnscreenWindowIdsSourceForTesting(() => order);
+			setOpenWindowsSourceForTesting(() => listed(editorBounds));
+			accessibilityMock.focusedWindowIdForPid.mockReturnValue(undefined);
+			accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+				focusedWindowId: undefined,
+				sheetOwnerWindowId: undefined,
+				focusedElementWindowId: EDITOR.id,
+			});
+			skyLightMock.setProcessAppActive.mockImplementation((_psn, windowId, active) => {
+				if (active) accessibilityMock.focusedWindowIdForPid.mockReturnValue(windowId);
+				return true;
+			});
+			const controller = await controllerOnB();
+			try {
+				await runInInputScope({ target: { pid: 1234, windowId: B_TXT.id } }, () => controller.pressKey("Return"));
+			} finally {
+				controller.close();
+				setOpenWindowsSourceForTesting(() => listed(EDITOR.bounds).slice(0, 2));
+				accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+					focusedWindowId: undefined,
+					sheetOwnerWindowId: undefined,
+				});
+			}
+		}
+
+		it("#then Return reaches the editor over b.txt, and b.txt is not named key, which would end the edit", async () => {
+			await pressReturnWithEditorAt(EDITOR.bounds);
+
+			expect(skyLightMock.setProcessAppActive).not.toHaveBeenCalled();
+			expect(accessibilityMock.focusWindowInApp).not.toHaveBeenCalled();
+			expect(coreGraphicsMock.postKeyboardEvent.mock.calls.filter(([event]) => event.keyDown).length).toBe(1);
+		});
+
+		it("#then an editor that lies outside b.txt is another window's, and b.txt is named key as before", async () => {
+			await pressReturnWithEditorAt({ x: 900, y: 700, width: 74, height: 23 });
+
+			expect(skyLightMock.setProcessAppActive).toHaveBeenCalledWith(behind.targetPsn, B_TXT.id, true);
+		});
+
+		it("#then an editor stacked over a.txt is a.txt's although it lies inside b.txt's frame too, and b.txt is named key", async () => {
+			await pressReturnWithEditorAt(EDITOR.bounds, [EDITOR.id, A_TXT.id, B_TXT.id]);
+
+			expect(skyLightMock.setProcessAppActive).toHaveBeenCalledWith(behind.targetPsn, B_TXT.id, true);
+		});
+	});
+
 	it("#when the app moves its key window away after an earlier call #then the next call names b.txt again", async () => {
 		let focused = A_TXT.id;
 		accessibilityMock.focusedWindowIdForPid.mockImplementation(() => focused);
@@ -376,6 +502,23 @@ describe("#given an app behind the person's whose key window is another document
 		try {
 			await expect(controller.pressKey("a")).rejects.toThrow("refusing to raise");
 			expect(skyLightMock.setProcessAppActive).not.toHaveBeenCalled();
+		} finally {
+			controller.close();
+		}
+	});
+});
+
+describe("#given a pointer target outside every display (a hidden app's window parked at 5052,-3947)", () => {
+	it("#when a click is sent there #then it is refused before any mouse event is posted", async () => {
+		setDisplayBoundsSourceForTesting(() => [{ x: 0, y: 0, width: 1440, height: 900 }]);
+		const controller = await controllerOnB();
+		try {
+			await expect(controller.click({ x: 5052, y: -3947 })).rejects.toMatchObject({
+				message: expect.stringContaining("outside every display"),
+				delivery: "not_sent",
+				retry: "safe",
+			});
+			expect(coreGraphicsMock.postMouseEvent).not.toHaveBeenCalled();
 		} finally {
 			controller.close();
 		}

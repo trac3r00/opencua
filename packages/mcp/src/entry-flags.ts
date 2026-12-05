@@ -4,8 +4,7 @@
 export const SELF_CHECK_FLAG = "--doctor";
 /**
  * `server.js --request-permissions <kinds>` shows macOS's permission dialogs for the helper and prints what is
- * granted afterwards as JSON. Kinds, comma-separated: accessibility, screen-recording, input-monitoring,
- * automation:<bundle id>, and
+ * granted afterwards as JSON. Kinds, comma-separated: accessibility, screen-recording, automation:<bundle id>, and
  * automation-status:<bundle id>, which only reads.
  */
 export const PERMISSION_REQUEST_FLAG = "--request-permissions";

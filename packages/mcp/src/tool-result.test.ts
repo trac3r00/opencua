@@ -38,9 +38,12 @@ describe("#given image and accessibility coordinates #when observed #then their 
 		});
 	});
 
-	it.each([
+	it.each<{ readonly flags: Partial<AppState>; readonly coverage: string }>([
 		{ flags: { treeSkipped: true }, coverage: "capture-only" },
-		{ flags: { treeOmitted: true }, coverage: "diff-only" },
+		{
+			flags: { treeOmitted: true, axChanges: { added: elementRange(1), removed: [], changed: [] } },
+			coverage: "diff-only",
+		},
 		{ flags: { elementsTruncated: true }, coverage: "partial" },
 	])("reports $coverage without manufacturing element targets", ({ flags, coverage }) => {
 		const payload = payloadOf(stateResult({ ...state, ...flags }));
@@ -51,6 +54,40 @@ describe("#given image and accessibility coordinates #when observed #then their 
 			tree_coverage: coverage,
 		});
 		expect(payload["visual_context"]).not.toHaveProperty("image_to_screen");
+	});
+
+	it("#given a diff-only read that found no change #when formatted #then it leaves out what only maps coordinates and keeps the window and token", () => {
+		const payload = payloadOf(
+			stateResult(
+				{
+					...state,
+					treeOmitted: true,
+					axChangeSummary: { added: 0, removed: 0, changed: 0 },
+					axChanges: { added: [], removed: [], changed: [] },
+					windowId: 7,
+					windowBounds: { x: 300, y: 150, width: 200, height: 400 },
+				},
+				"token",
+				"table",
+			),
+		);
+
+		for (const field of [
+			"display",
+			"displays",
+			"screenshotWidth",
+			"screenshotHeight",
+			"screenshotMimeType",
+			"visual_context",
+			"element_columns",
+		]) {
+			expect(payload).not.toHaveProperty(field);
+		}
+		expect(payload).toMatchObject({
+			windowId: 7,
+			observation_token: "token",
+			axChangeSummary: { added: 0, removed: 0, changed: 0 },
+		});
 	});
 
 	it("does not offer image mapping when capture was omitted or denied", () => {
@@ -171,6 +208,16 @@ describe("#given a post-action state #when the tree was omitted #then the payloa
 			value: null,
 			actions: [],
 		});
+	});
+
+	it("flags a read cut short by time so the caller knows its tree is partial", () => {
+		const payload = payloadOf(
+			stateResult({ ...state, elements: elementRange(2), elementsTruncated: true, readTimedOut: true }, "token"),
+		);
+
+		expect(payload["readTimedOut"]).toBe(true);
+		expect(payload["visual_context"]).toMatchObject({ tree_coverage: "partial" });
+		expect(payloadOf(stateResult({ ...state, elementsTruncated: true }, "token"))).not.toHaveProperty("readTimedOut");
 	});
 
 	it("keeps the full tree when the observation was not compact", () => {

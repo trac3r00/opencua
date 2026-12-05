@@ -28,7 +28,7 @@ export const SKILL_DIRECTORY = `${PLUGIN_DIRECTORY}/skills/opencua`;
 const STAMP_FILE = "bundle.json";
 const HOMEPAGE = "https://github.com/trac3r00/opencua";
 const DESCRIPTION =
-	"Operate macOS apps you approve, and an iPhone through iPhone Mirroring, through the signed opencua-mcp helper: observe, act, verify, and stop when unsure.";
+	"Operate macOS apps you approve through the signed opencua-mcp helper: observe, act, verify, and stop when unsure.";
 
 export interface BundleFile {
 	/** Relative to the bundle root, with forward slashes. */
@@ -110,7 +110,7 @@ function manifests(inputs: BundleInputs, version: string): BundleFile[] {
 				homepage: HOMEPAGE,
 				repository: HOMEPAGE,
 				license: "MIT",
-				keywords: ["macos", "computer-use", "accessibility", "mcp", "iphone-mirroring"],
+				keywords: ["macos", "computer-use", "accessibility", "mcp"],
 			}),
 		},
 		{
@@ -133,7 +133,7 @@ function manifests(inputs: BundleInputs, version: string): BundleFile[] {
 				homepage: HOMEPAGE,
 				repository: HOMEPAGE,
 				license: "MIT",
-				keywords: ["macos", "computer-use", "accessibility", "mcp", "iphone-mirroring"],
+				keywords: ["macos", "computer-use", "accessibility", "mcp"],
 				skills: "./skills/",
 				mcpServers: "./.mcp.json",
 				interface: {

@@ -7,7 +7,6 @@ dist/
 coverage/
 *.tsbuildinfo
 .omo/
-.bench/
 .omc/
 packages/cua-helper/.build/
 packages/cua-helper/.swiftpm/

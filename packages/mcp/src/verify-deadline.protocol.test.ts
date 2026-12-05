@@ -281,3 +281,46 @@ describe("#given the observed window title matches #when a batch waits for it #t
 		expect(probeCalls).toBe(2);
 	});
 });
+
+describe("#given a wait_for window_title that names part of a title in other letter case", () => {
+	async function waitForTitle(observedTitle: string, listedTitle: string, wanted: string) {
+		class TitledComputer extends FakeGuardedComputer {
+			override async getAppState(targetPid = 1234, options?: AppStateOptions): Promise<AppState> {
+				return { ...(await super.getAppState(targetPid, options)), windowTitle: observedTitle };
+			}
+		}
+		const windowProbe = async (): Promise<readonly TopLevelWindow[]> => [
+			{
+				id: 9,
+				ownerPid: 1234,
+				ownerName: "Safari",
+				title: listedTitle,
+				bounds: { x: 0, y: 0, width: 800, height: 600 },
+			},
+		];
+		const harness = await createHarness(new TitledComputer(), windowProbe);
+		closeHarness = harness.close;
+		return jsonPayload(
+			await harness.client.callTool({
+				name: "run_steps",
+				arguments: {
+					app: "Finder",
+					observation_token: await observe(harness),
+					steps: [{ type: "wait_for", window_title: wanted, timeout_ms: 50 }],
+				},
+			}),
+		);
+	}
+
+	it("#when the observed window's title contains it #then the wait is satisfied", async () => {
+		const payload = await waitForTitle("MacBook Air - Tech Specs - Apple", "Start Page", "macbook air");
+
+		expect(payload["runSteps"]).toMatchObject({ steps: [{ type: "wait_for", status: "satisfied" }] });
+	});
+
+	it("#when another open window's title contains it #then the wait is satisfied", async () => {
+		const payload = await waitForTitle("Start Page", "MacBook Air - Tech Specs - Apple", "Tech Specs");
+
+		expect(payload["runSteps"]).toMatchObject({ steps: [{ type: "wait_for", status: "satisfied" }] });
+	});
+});

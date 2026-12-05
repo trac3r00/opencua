@@ -1,4 +1,10 @@
-import { currentCursorIdentity, currentCursorOwner, inContextClick } from "../../computer/cursor-scope.js";
+import {
+	currentCursorIdentity,
+	currentCursorOwner,
+	currentCursorPurpose,
+	inContextClick,
+} from "../../computer/cursor-scope.js";
+import { postOwnInput } from "../own-input.js";
 import {
 	isOwnedSurfacePid,
 	nameSurfaceCursor,
@@ -69,12 +75,13 @@ export function postMouseEvent(options: MouseEventOptions): void {
 		if (options.flags !== undefined) {
 			setFlags(event, options.flags);
 		}
-		if (options.targetPid === undefined) {
-			postMouse(event, undefined, options.targetWindow);
+		const targetPid = options.targetPid;
+		if (targetPid === undefined) {
+			postOwnInput(() => postMouse(event, undefined, options.targetWindow));
 			return;
 		}
-		stampTargetedMouseEvent(event, options.targetPid, options.position, options.targetWindow);
-		postMouse(event, options.targetPid, options.targetWindow);
+		stampTargetedMouseEvent(event, targetPid, options.position, options.targetWindow);
+		postMouse(event, targetPid, options.targetWindow);
 	} finally {
 		cfRelease(event);
 	}
@@ -91,7 +98,7 @@ export function postKeyboardEvent(options: KeyboardEventOptions): void {
 		if (options.text !== undefined) {
 			setUnicodeString(event, options.text);
 		}
-		postKeyboard(event, options.targetPid, options.targetWindow);
+		postThroughHidWhenGlobal(options.targetPid, () => postKeyboard(event, options.targetPid, options.targetWindow));
 	} finally {
 		cfRelease(event);
 	}
@@ -119,7 +126,7 @@ export function postScrollEvent(options: ScrollEventOptions): void {
 		if (options.position !== undefined) {
 			stampScrollLocation(event, options.position, options.targetPid, options.targetWindow);
 		}
-		postScroll(event, options.targetPid, options.targetWindow);
+		postThroughHidWhenGlobal(options.targetPid, () => postScroll(event, options.targetPid, options.targetWindow));
 	} finally {
 		cfRelease(event);
 	}
@@ -135,7 +142,21 @@ export function getCurrentCursorPosition(): CGPoint {
 }
 
 export function warpCursorPosition(position: CGPoint): void {
-	warpCursorPositionBinding(position);
+	postOwnInput(() => warpCursorPositionBinding(position));
+}
+
+/**
+ * Global input goes through the HID system, whose idle counter the person's presence is read from, so it is OpenCUA's
+ * own input there (see own-input.ts). An event posted to one process does not reach that counter: measured with keys,
+ * modifier changes, moves and clicks posted to a background TextEdit and Finder, before and while the app was told it
+ * is active, the counter never moved.
+ */
+function postThroughHidWhenGlobal(targetPid: number | undefined, post: () => void): void {
+	if (targetPid === undefined) {
+		postOwnInput(post);
+	} else {
+		post();
+	}
 }
 
 function makeMouseEvent(
@@ -275,7 +296,7 @@ function sendToOwnedSurface(options: MouseEventOptions): boolean {
 	if (targetPid === undefined || targetWindow === undefined || options.button !== "left") return false;
 	if ((options.flags ?? 0) !== 0) return false;
 	if (!isOwnedSurfacePid(targetPid)) return false;
-	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner());
+	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner(), currentCursorPurpose());
 	const sent = sendSurfacePointer(targetPid, {
 		tag,
 		context: inContextClick(),
@@ -293,7 +314,7 @@ const K_CG_EVENT_SOURCE_USER_DATA = 42;
 function stampSurfaceCursor(event: CGEventRef, targetPid: number): void {
 	if (!isOwnedSurfacePid(targetPid)) return;
 	// Every agent event carries a nonzero tag, so the surface can tell it from the person's own clicks.
-	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner());
+	const { tag, name } = surfaceCursorFor(currentCursorIdentity(), currentCursorOwner(), currentCursorPurpose());
 	setIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA, surfaceCursorUserData(tag, inContextClick()));
 	nameSurfaceCursor(tag, name);
 }

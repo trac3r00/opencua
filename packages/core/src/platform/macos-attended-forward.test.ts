@@ -69,6 +69,10 @@ vi.mock("./macos-ffi/screenshot.js", () => ({
 }));
 vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedCaretFrame: () => undefined,
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: () => ({
 		axAvailable: true,
 		truncated: false,
@@ -122,8 +126,7 @@ const { runInInputScope } = await import("../computer/input-scope.js");
 const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
-const { setFocusedFrameSourceForTesting, setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } =
-	await import("./macos-input.js");
+const { setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 const { MacOSHostComputer } = await import("./macos.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
@@ -160,7 +163,6 @@ beforeEach(() => {
 		},
 	});
 	setOnscreenWindowIdsSourceForTesting(() => (desktop.raised || desktop.listed ? [WINDOW_ID] : []));
-	setFocusedFrameSourceForTesting(() => undefined);
 	setKeyboardWindowFocuserForTesting(async () => undefined);
 });
 

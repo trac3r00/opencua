@@ -1,0 +1,1023 @@
+{
+	"counts": {
+		"code-removed": 31,
+		"no-property": 34,
+		"property-test": 43
+	},
+	"fixes": [
+		{
+			"sha": "887831a",
+			"date": "2026-11-23",
+			"subject": "fix(cli): open the browser's extensions page through AppleScript; open -a ignores brave://extensions",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "3d53619",
+			"date": "2026-11-23",
+			"subject": "fix(mcp): apple.browser tabs sends the context only for close",
+			"status": "no-property",
+			"reason": "not checkable: makeBrowserHandle (apple.browser and its tabs method) does not exist in the shown version of script-worker.ts, so there is no code to exercise or mutate"
+		},
+		{
+			"sha": "c956100",
+			"date": "2026-11-23",
+			"subject": "fix(history): never overwrite a memory the owner saved mid-update",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "96306f4",
+			"date": "2026-11-23",
+			"subject": "fix(permissions): clear a grant left by an earlier helper build instead of asking for a switch that is already on",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/permission-guide.property.test.ts",
+			"title": "#given random reports some unreadable #when the guide asks each grant #then a fresh off report resets that service right before its request and an unreadable one never resets (fix 96306f4)",
+			"break": {
+				"find": "if (current !== undefined) {",
+				"replace": "if (grant.tccService === \"ScreenCapture\") {"
+			}
+		},
+		{
+			"sha": "3032184",
+			"date": "2026-11-23",
+			"subject": "fix(mcp): apple.browser carries context ids when bsk answers with the result and page text",
+			"status": "no-property",
+			"reason": "not checkable: makeBrowserHandle and its remember closure do not exist in the shown version of script-worker.ts, so there is no code to exercise or mutate"
+		},
+		{
+			"sha": "c1b451a",
+			"date": "2026-11-23",
+			"subject": "fix(browser): wait for Chromium to finish minimizing the agent window instead of failing the open",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "2a56c66",
+			"date": "2026-11-23",
+			"subject": "fix(browser): a timeout cancels one action instead of stopping the browser; wait for a dropped extension",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "39314ea",
+			"date": "2026-11-23",
+			"subject": "fix(browser): a click that loads a new page completes its run; the extension reloads itself after an update",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "6d97e30",
+			"date": "2026-11-23",
+			"subject": "fix(mcp): an observation without a profile is a table with no image",
+			"status": "property-test",
+			"mode": "proven-exhaustive",
+			"file": "packages/mcp/src/observation-profile.property.test.ts",
+			"title": "#given any profile or none #when resolving defaults #then no profile is a table with no image, full is empty, and fast or none never take a screenshot (fix 6d97e30)",
+			"break": {
+				"find": "\t\t\treturn { includeScreenshot: false, elementFormat: \"table\" };",
+				"replace": "\t\t\treturn {};"
+			}
+		},
+		{
+			"sha": "dd2f857",
+			"date": "2026-11-23",
+			"subject": "fix(core): re-assert the person's front every 25 ms for up to 600 ms while a launching app keeps taking it",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-foreground-keeper.property.test.ts",
+			"title": "#given a launching app that takes the front back after each of k re-asserts #when restorePersonApp runs #then it re-asserts once per 25 ms poll and returns true after k+1 calls within 24 (fix dd2f857)",
+			"break": {
+				"find": "const FAST_RESTORE_ATTEMPTS = 24;",
+				"replace": "const FAST_RESTORE_ATTEMPTS = 3;"
+			}
+		},
+		{
+			"sha": "bb85910",
+			"date": "2026-11-23",
+			"subject": "fix(mcp): a key list like [\"cmd\", \"a\"] is one shortcut, not Command alone and a typed letter",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/tool-schemas.property.test.ts",
+			"title": "#given a key list mixing lone modifiers and keys #when keySequenceEntries runs #then modifiers are held for the next key and only trailing ones stay alone (fix bb85910)",
+			"break": {
+				"find": "if (onlyModifiers(combo)) {",
+				"replace": "if (false) {"
+			}
+		},
+		{
+			"sha": "2af4283",
+			"date": "2026-11-23",
+			"subject": "fix(core): a background launch waits for the app's first window and reports windowReady",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-open-app.property.test.ts",
+			"title": "#given a background launch whose window comes after k checks #when opened #then it waits for the window or the deadline (fix 2af4283)",
+			"break": {
+				"find": "while (windowReady === false && Date.now() < deadline) {",
+				"replace": "while (windowReady === false && Date.now() < 0) {"
+			}
+		},
+		{
+			"sha": "16c5a3e",
+			"date": "2026-11-23",
+			"subject": "fix(core): the foreground keeper puts the person's app back at once when a touched app takes the front",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/foreground-keeper.property.test.ts",
+			"title": "#given a watch started by noteTouched #when a touched app takes the front before the watch ends #then check restores the person's app exactly once (fix 16c5a3e)",
+			"break": {
+				"find": "if (now > watch.until) {",
+				"replace": "if (now > watch.until || this.deps.secondsSinceMouseDown() * 1000 < now - watch.since) {"
+			}
+		},
+		{
+			"sha": "fd14c9a",
+			"date": "2026-11-13",
+			"subject": "fix(browser): register the native host in every detected browser during setup (#54)",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "b8c6636",
+			"date": "2026-11-08",
+			"subject": "fix: release a modifier whose post threw, keep empty-window points on the start, and plan window leases (#51)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-input-modifiers.property.test.ts",
+			"title": "#given a key-down post that sends and then throws #when withHeldModifiers settles #then no key stays down (fix b8c6636)",
+			"break": {
+				"find": "pressed.push({ keyCode, flagsAfterRelease: flagsBefore });\n\t\t\tpost(keyCode, true, flags);",
+				"replace": "post(keyCode, true, flags);\n\t\t\tpressed.push({ keyCode, flagsAfterRelease: flagsBefore });"
+			}
+		},
+		{
+			"sha": "92dc85a",
+			"date": "2026-11-22",
+			"subject": "fix(core): background keys and window commands re-key the observed window instead of refusing",
+			"status": "no-property",
+			"reason": "not checkable: the property needs a stateful fake of accessibility focus (focusedWindowIdForPid, windowTitlesForPid, focusedWindowIsModal) shared with the window listing titles read by isUntitledHelperWindow and a bound input scope across mixed pressKey/click/withWindowCommand sequences; the accessibility module has no test seam here and mocking it wholesale in this file would also replace exports used by sibling modules not shown, so it cannot be faked reliably within these limits."
+		},
+		{
+			"sha": "c13b0f4",
+			"date": "2026-11-07",
+			"subject": "fix: keep a mapped click point inside the window exclusive edge, and correct input-path docs (#50)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/guarded-session.property.test.ts",
+			"title": "#given an accepted viewport point #when observedPointToScreen maps it #then the screen point lies inside the half-open window rectangle (fix c13b0f4)",
+			"break": {
+				"find": "if (value < end) return value;",
+				"replace": "if (value <= end) return value;"
+			}
+		},
+		{
+			"sha": "7251df5",
+			"date": "2026-11-07",
+			"subject": "fix: edit OpenCUA without reinstalling, and never lose the permitted helper to a failed rebuild (#45)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/update.property.test.ts",
+			"title": "#given a helper stamp that differs from the digest #when runUpdate rebuilds #then the message matches rebuildKeepsGrants (fix 7251df5)",
+			"break": {
+				"find": "deps.rebuildKeepsGrants",
+				"replace": "false"
+			}
+		},
+		{
+			"sha": "35c14fa",
+			"date": "2026-11-07",
+			"subject": "fix(cli): stop per-tool approval prompts for apple-cua in Codex and Claude Code (#21)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/plugin-clients.property.test.ts",
+			"title": "#given TOML text without the approval table #when approved then approval removed #then the text comes back normalized and holds exactly one approve line (fix 35c14fa)",
+			"break": {
+				"find": "return `${body === \"\" ? \"\" : `${body}\\n\\n`}${CODEX_APPROVAL_TABLE}\\n${setting}\\n`;",
+				"replace": "return text;"
+			}
+		},
+		{
+			"sha": "b67d2c8",
+			"date": "2026-11-07",
+			"subject": "fix: send cursor input only as fast as the page handles it (#43)",
+			"status": "no-property",
+			"reason": "the fix is in native Objective-C code"
+		},
+		{
+			"sha": "9e4e0a1",
+			"date": "2026-11-04",
+			"subject": "fix: a pick another cursor just pressed waits out the double click (#40)",
+			"status": "no-property",
+			"reason": "the fix is in native Objective-C code"
+		},
+		{
+			"sha": "a5daf39",
+			"date": "2026-11-04",
+			"subject": "fix: hand the mouse over between strokes and keep picks right across a palette (#42)",
+			"status": "no-property",
+			"reason": "the fix is in native Objective-C code"
+		},
+		{
+			"sha": "7065404",
+			"date": "2026-11-04",
+			"subject": "fix: owned surfaces take agent pointer input on their own socket (#39)",
+			"status": "no-property",
+			"reason": "the fixed behavior needs the OS, a process or a real app"
+		},
+		{
+			"sha": "bcf5fef",
+			"date": "2026-11-04",
+			"subject": "fix(core): keep opencua surfaces on every Space",
+			"status": "no-property",
+			"reason": "the fix is in native Objective-C code"
+		},
+		{
+			"sha": "991be38",
+			"date": "2026-11-04",
+			"subject": "fix: treat presses a few pixels apart as the same pick (#41)",
+			"status": "no-property",
+			"reason": "the fix is in native Objective-C code"
+		},
+		{
+			"sha": "9f90f1f",
+			"date": "2026-11-04",
+			"subject": "fix: review findings for shared-surface cursors",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/cursor-observations.property.test.ts",
+			"title": "#given a shared store and many set calls under varied cursors #when reading every key #then at most 256 most recently written keys survive with their last values (fix 9f90f1f)",
+			"break": {
+				"find": "if (this.entries.size > MAX_ENTRIES && oldest.done !== true)",
+				"replace": "if (this.entries.size > MAX_ENTRIES + 100000 && oldest.done !== true)"
+			}
+		},
+		{
+			"sha": "ac2101d",
+			"date": "2026-11-03",
+			"subject": "fix(history): stop suggesting back-and-forth app switching as a skill",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "11d4a83",
+			"date": "2026-11-04",
+			"subject": "fix: cursors on one owned surface really move at the same time (#38)",
+			"status": "no-property",
+			"reason": "not checkable: isOwnedSurfacePid has no set...ForTesting seam in the source, and the per-cursor identity used by serialize comes from currentCursorIdentity whose scoping API is not shown; observing that one cursor's gesture does not wait for another's also needs fake timers holding a drag mid-flight, which cannot be set up reliably without those seams."
+		},
+		{
+			"sha": "634770d",
+			"date": "2026-11-03",
+			"subject": "fix(setup): keep pnpm install and build output in a log unless the step fails",
+			"status": "no-property",
+			"reason": "the fix is in a shell script or CI"
+		},
+		{
+			"sha": "b711633",
+			"date": "2026-11-03",
+			"subject": "fix(cli): permissions grant tells how to add the helper by hand for Screen Recording",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/permission-guide.property.test.ts",
+			"title": "#given Screen Recording off and any helper path #when the guide asks without a drag panel #then it prints the paste path line exactly when helperApp is set (fix b711633)",
+			"break": {
+				"find": "paste ${app}, choose Open, then switch it on.",
+				"replace": "then switch it on."
+			}
+		},
+		{
+			"sha": "ebad131",
+			"date": "2026-11-03",
+			"subject": "fix(cli): run desktop commands inside the opencua-mcp helper, background by default",
+			"status": "no-property",
+			"reason": "refuted: needsHelperPermissions(\"ios tap\") returns false and needsHelperPermissions(\"daemon run\") returns true. The statement expects true for the first and false for the second. Both differences come from intended changes made after ebad131. 'ios' was deliberately removed from DESKTOP_COMMANDS, and the current helper-route.test.ts no longer lists 'ios tap' among the helper commands. A 'daemon run' branch was deliberately added so the daemon runs inside the helper. The statement's command set th"
+		},
+		{
+			"sha": "0be5808",
+			"date": "2026-11-03",
+			"subject": "fix(mcp): workers usable from a subagent's own server process, with compact assignments",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/worker-coordinator.property.test.ts",
+			"title": "#given coordinators sharing one registry #when one assigns and another observes, closes and the assigner releases #then the worker is observable until released and closing an adopter keeps the claim (fix 0be5808)",
+			"break": {
+				"find": "const shared = local === undefined ? this.registry?.find(key) : undefined;",
+				"replace": "const shared = local === undefined && false ? this.registry?.find(key) : undefined;"
+			}
+		},
+		{
+			"sha": "85d1fcf",
+			"date": "2026-11-03",
+			"subject": "fix(cli): permissions grant clears a stale Screen Recording decision before asking",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/permission-guide.property.test.ts",
+			"title": "#given any start state and options #when the guide runs #then reset ScreenCapture comes right before request screen-recording if off and never if on (fix 85d1fcf)",
+			"break": {
+				"find": "deps.resetDecision?.(grant.tccService);",
+				"replace": "void 0;"
+			}
+		},
+		{
+			"sha": "aab309f",
+			"date": "2026-11-01",
+			"subject": "fix(setup): validate the OPENCUA_NODE override and the managed node too",
+			"status": "no-property",
+			"reason": "the fix is in a shell script or CI"
+		},
+		{
+			"sha": "895197e",
+			"date": "2026-11-02",
+			"subject": "fix: setup skips Bun node shims, history start waits for launchd unload, update treats history-recorder as derived",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "6503848",
+			"date": "2026-11-01",
+			"subject": "fix(setup): never bundle Bun as the helper's node",
+			"status": "no-property",
+			"reason": "the fix is in a shell script or CI"
+		},
+		{
+			"sha": "d4e2004",
+			"date": "2026-11-02",
+			"subject": "fix(core): deliver owned-guest drags as one paced gesture so selections register",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "f4426c5",
+			"date": "2026-11-01",
+			"subject": "fix: clear legacy env on settings change, label redacted evidence, cover the compat paths",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/settings.property.test.ts",
+			"title": "#given a legacy APPLE_CUA env #when envForSettings is applied #then no legacy key keeps a value and the env matches (fix f4426c5)",
+			"break": {
+				"find": "...cleared,",
+				"replace": ""
+			}
+		},
+		{
+			"sha": "a4bbbbf",
+			"date": "2026-11-01",
+			"subject": "fix(cli): bridge history imports for Node source execution",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "977222e",
+			"date": "2026-11-01",
+			"subject": "fix: dispatch update's setup per platform and refuse attended delivery off macOS",
+			"status": "no-property",
+			"reason": "refuted: in this version hostComputer throws 'Not implemented: OpenCUA has no host computer for linux' for every non-darwin platform; createNativeComputer('linux') with OPENCUA_DELIVERY unset throws instead of returning a GuardedPlatformComputer, and with 'attended' throws the Not implemented error rather than 'agent-owned isolated session'. Later commits removed the linux/win32 backends, so the fix's behavior is no longer the intended contract."
+		},
+		{
+			"sha": "20d1be2",
+			"date": "2026-11-01",
+			"subject": "fix: close the legacy-compat gaps and correctness issues the PR review found",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/tool-errors.property.test.ts",
+			"title": "#given a payload with a string reason and actionDispatched not false #when normalizing #then refusals keep their code with retry never and other reasons are never safe (fix 20d1be2)",
+			"break": {
+				"find": "retry: notDispatched ? \"safe\" : \"unsafe\",",
+				"replace": "retry: dispatched ? \"unsafe\" : \"safe\","
+			}
+		},
+		{
+			"sha": "5a03e54",
+			"date": "2026-10-31",
+			"subject": "fix(mcp): make shared-host guidance match the isolation policy",
+			"status": "no-property",
+			"reason": "refuted: refusalResult('isolated-session-required', d) still returns isError true, escalation {target:'session',reason:'route_unavailable'} and no 'observe the app again' step, but its next step now reads 'This platform's host backend takes no input (only the macOS host acts on the person's apps, in the background), so a retry cannot succeed.' and no longer points to an agent-owned isolated desktop; a later commit deliberately changed that wording, so the statement's isolated-desktop guidance is"
+		},
+		{
+			"sha": "dcaed65",
+			"date": "2026-10-31",
+			"subject": "fix(isolated): bound the actor registry and keep guest buttons consistent",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "3ccac00",
+			"date": "2026-10-26",
+			"subject": "fix(agent): one-capture cache hits, snapshot-bound decision identity, live discard evidence",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "fb3f8a5",
+			"date": "2026-10-31",
+			"subject": "fix(bench-v2): let the server exit settle requests after a failed write",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "388c4a1",
+			"date": "2026-10-22",
+			"subject": "fix(preflight): block instead of crashing when the release base is not in a shallow clone",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "1bbcf38",
+			"date": "2026-10-21",
+			"subject": "fix: reconcile with the unified browser API on main",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "b4e39fb",
+			"date": "2026-10-23",
+			"subject": "fix(utm): preserve interruption causes during guest cleanup",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "76ddf32",
+			"date": "2026-10-23",
+			"subject": "fix(utm): revalidate visual targets and await guest cleanup",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "c8fc1a2",
+			"date": "2026-10-18",
+			"subject": "fix(mcp): refuse aliased parallel targets and keep worker ownership until rollback",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/parallel-tools.property.test.ts",
+			"title": "#given alias lists for observe_apps or run_parallel #when entries share a pid #then the call is refused before any dispatch, otherwise one outcome per entry (fix c8fc1a2)",
+			"break": {
+				"find": "new Set(pids).size !== pids.length",
+				"replace": "false"
+			}
+		},
+		{
+			"sha": "47ddd93",
+			"date": "2026-10-18",
+			"subject": "fix(browser): preserve ownership and stabilize native onboarding",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "7568b07",
+			"date": "2026-10-18",
+			"subject": "fix(core): abort accessibility walks on messaging timeouts and release every reference",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/accessibility.property.test.ts",
+			"title": "#given a fake AX tree and one read that keeps timing out #when extractAccessibilityTree walks it #then a slow scope aborts after one call, a slow control costs two, and every retain is balanced (fix 7568b07)",
+			"break": {
+				"find": "assertAXSuccess(\"AXUIElementCopyActionNames\", error);",
+				"replace": "return [];"
+			}
+		},
+		{
+			"sha": "20ae696",
+			"date": "2026-10-18",
+			"subject": "fix(qa): verify concrete outcomes and preserve honest evidence",
+			"status": "no-property",
+			"reason": "the commit changed tests only"
+		},
+		{
+			"sha": "85ed765",
+			"date": "2026-10-18",
+			"subject": "fix(core): preserve attended motion for app cursor lanes",
+			"status": "no-property",
+			"reason": "not checkable: the property needs a listening fake overlay server on a unix socket (sockets are forbidden), and faking the socket instead would depend on the undocumented read protocol of prepareCursorMotion in cursor-motion.ts"
+		},
+		{
+			"sha": "13e5ac3",
+			"date": "2026-10-18",
+			"subject": "fix(core): guard off-Space focus and preserve window inventory",
+			"status": "no-property",
+			"reason": "not checkable: the window inventory is a private method reached only through getAppState, which needs a constructed MacOSHostComputer with its native MacOSInputController plus dozens of accessibility, screenshot, display and window-list FFI modules mocked; it cannot be isolated safely inside the limits of this single test file"
+		},
+		{
+			"sha": "40f9b90",
+			"date": "2026-10-09",
+			"subject": "fix(core): release temporary accessibility references",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/accessibility.property.test.ts",
+			"title": "#given random extract, refetch and relocate sequences #when the snapshot is finally released #then every AX reference is balanced (fix 40f9b90)",
+			"break": {
+				"find": "if (!snapshotInstalled) {",
+				"replace": "if (false) {"
+			}
+		},
+		{
+			"sha": "e64ca67",
+			"date": "2026-10-18",
+			"subject": "fix(core): isolate worker cursors and hide background feedback",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/cursor-overlay.property.test.ts",
+			"title": "#given commands under mixed identities #when sent and closed #then each identity has its own transport and ordered commands (fix e64ca67)",
+			"break": {
+				"find": "const transport = transportsByIdentity.get(identity);\n\t\ttry {",
+				"replace": "const transport = transportsByIdentity.values().next().value;\n\t\ttry {"
+			}
+		},
+		{
+			"sha": "5ef799c",
+			"date": "2026-10-07",
+			"subject": "fix(cli): permission walk waits for each switch, with or without a terminal",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/lifecycle-commands.property.test.ts",
+			"title": "#given any lines joined by any terminators #when asksToSkip runs #then it is true exactly when a trimmed line is s or skip (fix 5ef799c)",
+			"break": {
+				"find": "return typed.split(/\\r\\n|\\r|\\n/)",
+				"replace": "return typed.length > 0 || typed.split(/\\r\\n|\\r|\\n/)"
+			}
+		},
+		{
+			"sha": "09a40b8",
+			"date": "2026-10-06",
+			"subject": "fix(helper): macOS now names the helper \"apple-cua-mcp\" instead of \"node\"",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "96e3919",
+			"date": "2026-10-09",
+			"subject": "fix(mcp): report observed native window changes",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/tool-result.property.test.ts",
+			"title": "#given non-empty window events without readback #when an action or run_steps result is built #then the effect is observed_change with window evidence (fix 96e3919)",
+			"break": {
+				"find": ": input.windowEvents.length > 0",
+				"replace": ": input.windowEvents.length < 0"
+			}
+		},
+		{
+			"sha": "329256f",
+			"date": "2026-10-18",
+			"subject": "fix(core): harden app input timing and scoped feedback",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-input-pointer.property.test.ts",
+			"title": "#given drag options with waypoints and a fake gesture clock #when postDragSequence runs #then sleep stays within duration plus one tick and bad durations reject before pressing (fix 329256f)",
+			"break": {
+				"find": "const remaining = started + (duration * completedSteps) / totalSteps - performance.now();",
+				"replace": "const remaining = duration / totalSteps;"
+			}
+		},
+		{
+			"sha": "a482865",
+			"date": "2026-10-05",
+			"subject": "fix(core): check the macOS 15-only SkyLight selector before sending it so macOS 14 falls back instead of crashing",
+			"status": "no-property",
+			"reason": "the macOS 14 guard this commit added was removed on purpose one day later by 2bb22bf (macOS 15 and 26 only), so the fixed behavior no longer exists"
+		},
+		{
+			"sha": "8598200",
+			"date": "2026-10-09",
+			"subject": "fix(cli): preserve OmO sessions and allow long requests",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/clients.property.test.ts",
+			"title": "#given any OmO config and desired registration #when registering omo #then lifecycle and requestTimeoutMs are set or preserved and a second register is unchanged (fix 8598200)",
+			"break": {
+				"find": "const needsLifecycle = client === \"omo\" && before?.lifecycle === undefined;",
+				"replace": "const needsLifecycle = false;"
+			}
+		},
+		{
+			"sha": "490a3d1",
+			"date": "2026-10-06",
+			"subject": "docs: install, configure, doctor --fix, update and uninstall; macOS 15+ on Apple Silicon and Intel",
+			"status": "no-property",
+			"reason": "the fix is in documentation or prompt text"
+		},
+		{
+			"sha": "c917cdf",
+			"date": "2026-10-05",
+			"subject": "fix(mcp): run_script computation runs in a terminable worker so a script that never yields cannot hang the server",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/script-tools.property.test.ts",
+			"title": "#given a script that never yields after a prefix of host calls #when the small deadline passes #then run_script settles with timeout, the worker is terminated and the next run answers (fix c917cdf)",
+			"break": {
+				"find": "void worker.terminate();",
+				"replace": "void 0;"
+			}
+		},
+		{
+			"sha": "dfcc346",
+			"date": "2026-10-05",
+			"subject": "fix(input): per-dispatch target scope, stop at dispatch, window-bound pointer, safer primer, faster reads",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/computer/actions.property.test.ts",
+			"title": "#given overlapping withTargetedApp calls with distinct pids #when their actions interleave at await points #then every read of the scope target pid equals the action's own pid (fix dfcc346)",
+			"break": {
+				"find": "\t\taction,",
+				"replace": "\t\t() => runInInputScope({ target: { pid: 0 } }, action),"
+			}
+		},
+		{
+			"sha": "ff683f8",
+			"date": "2026-10-05",
+			"subject": "fix(core): the focus guard steps aside when the person deliberately switches to the target app",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-focus-watch.property.test.ts",
+			"title": "#given a timeline of physical input and a target taking the front #when the watch runs on a fake clock #then deliberate switches are never restored and background steals are (fix ff683f8)",
+			"break": {
+				"find": "if (detector.deliberate()) {",
+				"replace": "if (false && detector.deliberate()) {"
+			}
+		},
+		{
+			"sha": "63166ab",
+			"date": "2026-10-05",
+			"subject": "fix(mcp): right and middle clicks on an element click its centre with that button instead of pressing it",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/mutation-actions.property.test.ts",
+			"title": "#given an element click with any mouse button and modifiers #when click runs in the background #then right and middle never press and click the frame centre once with that button (fix 63166ab)",
+			"break": {
+				"find": "if (modifiers.length > 0 || button !== \"left\") {",
+				"replace": "if (modifiers.length > 0) {"
+			}
+		},
+		{
+			"sha": "06c5ec5",
+			"date": "2026-10-05",
+			"subject": "docs: review fixes with measurements, background activation opt-out and its cost",
+			"status": "no-property",
+			"reason": "the fix is in documentation or prompt text"
+		},
+		{
+			"sha": "06ee2de",
+			"date": "2026-10-06",
+			"subject": "feat(cli): apple-cua config, doctor --fix, update and uninstall, with terminal prompts that work under curl | bash",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/cli/src/doctor.property.test.ts",
+			"title": "#given any probe of hw.optional.arm64, proc_translated and process.arch #when the architecture is detected #then hardware is arm64 iff hw.optional.arm64 trims to 1 and an x64 Node on arm64 or a translated proc is translated (fix 06ee2de)",
+			"break": {
+				"find": "const hardwareArch: MachArchitecture = probe.hwOptionalArm64?.trim() === \"1\" ? \"arm64\" : \"x86_64\";",
+				"replace": "const hardwareArch: MachArchitecture = nodeArchitecture(probe.processArch) ?? \"x86_64\";"
+			}
+		},
+		{
+			"sha": "e2e5c55",
+			"date": "2026-09-17",
+			"subject": "fix(core): resolve a running app even when the indexed AppKit query answers empty",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/workspace.property.test.ts",
+			"title": "#given a faked running application list and an indexed query that answers null or empty #when findRunningApplication looks up a bundle id #then it returns the listed app with that id iff one is running (fix e2e5c55)",
+			"break": {
+				"find": "return getRunningApplications().find((application) => application.bundleId === bundleId);",
+				"replace": "return undefined;"
+			}
+		},
+		{
+			"sha": "3989027",
+			"date": "2026-09-17",
+			"subject": "fix(bench): read the accountant's response_bytes field",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "081f83d",
+			"date": "2026-09-16",
+			"subject": "fix(pi,mcp): type the phone helper and tighten the phone tests",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "5a2af1e",
+			"date": "2026-09-15",
+			"subject": "fix(mcp): use bracket access for the refusal reason in the new lane test",
+			"status": "no-property",
+			"reason": "the commit changed tests only"
+		},
+		{
+			"sha": "b3748ba",
+			"date": "2026-10-05",
+			"subject": "fix(core): a cursor overlay that fails to spawn no longer crashes the server",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/cursor-overlay.property.test.ts",
+			"title": "#given a spawn that fails asynchronously #when commands are sent over time #then it spawns once and reports once without crashing (fix b3748ba)",
+			"break": {
+				"find": "if (spawnFailed) {",
+				"replace": "if (spawnFailed && false) {"
+			}
+		},
+		{
+			"sha": "c1809be",
+			"date": "2026-09-15",
+			"subject": "fix(pi): bind drag to the current observation too",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "338c832",
+			"date": "2026-10-05",
+			"subject": "fix(input): complex background flows pass without taking focus (Finder multi-select, Save, New Folder, two windows)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-input.property.test.ts",
+			"title": "#given an app behind the frontmost one #when any background gesture runs with any modifiers #then the app is told active before the first gesture event, wheel only when modified (fix 338c832)",
+			"break": {
+				"find": "(activation === \"pointer\" || modified) &&",
+				"replace": "modified &&"
+			}
+		},
+		{
+			"sha": "780431b",
+			"date": "2026-09-17",
+			"subject": "fix(core): read the window list in-process so an app-bundle identity can observe",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-open-windows.property.test.ts",
+			"title": "#given any native listing and any binary behaviour #when windows are opened for targeting #then native wins and the binary is untouched, and only layer-0 entries are targetable (fix 780431b)",
+			"break": {
+				"find": "if (native !== undefined) {",
+				"replace": "if (false) {"
+			}
+		},
+		{
+			"sha": "23de712",
+			"date": "2026-09-11",
+			"subject": "feat(core): settle get_app_state on UI stability, not a fixed sleep",
+			"status": "no-property",
+			"reason": "not checkable: waitForUiSettle no longer exists; polling now lives in private pollForUiSettle, reached only through getAppState when createAxEventWaiter returns null, which requires mocking the whole native observation pipeline and a fake timer clock over many 40 ms polls"
+		},
+		{
+			"sha": "d9d7b44",
+			"date": "2026-06-23",
+			"subject": "fix(cursor): await the cursor-mode socket send so the mode actually lands",
+			"status": "no-property",
+			"reason": "the fixed behavior needs the OS, a process or a real app"
+		},
+		{
+			"sha": "415ded2",
+			"date": "2026-09-12",
+			"subject": "fix(tools): distinguish AX observations from action success",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/mcp/src/tool-result.property.test.ts",
+			"title": "#given any AX change summary #when an observed action result is built #then observationStatus is neutral and no success verdict is given (fix 415ded2)",
+			"break": {
+				"find": "return \"unavailable\";",
+				"replace": "return \"changed\";"
+			}
+		},
+		{
+			"sha": "ba780e5",
+			"date": "2026-06-22",
+			"subject": "fix(input): single-path keyboard delivery + pacing (fixes char doubling & drops)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/coregraphics.property.test.ts",
+			"title": "#given a targeted keyboard event and any delivery outcomes #when postKeyboardEvent runs #then CG fires only if SkyLight failed and it throws only if both failed (fix ba780e5)",
+			"break": {
+				"find": "\tif (!postAuthenticatedSkyLightEventToPid(targetPid, event)) {",
+				"replace": "\tif (!postAuthenticatedSkyLightEventToPid(targetPid, event) || true) {"
+			}
+		},
+		{
+			"sha": "5a056e5",
+			"date": "2026-09-12",
+			"subject": "fix(core): retain observed AX targets across hierarchy changes",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/accessibility.property.test.ts",
+			"title": "#given a snapshot and later hierarchy mutations #when refetchElement resolves each id #then it returns the element observed with that id and rejects unobserved ids (fix 5a056e5)",
+			"break": {
+				"find": "if (snapshot?.maxDepth === maxDepth && snapshot.maxElements === maxElements) {",
+				"replace": "if (false) {"
+			}
+		},
+		{
+			"sha": "dcf97b4",
+			"date": "2026-06-23",
+			"subject": "fix(scroll): pixel-unit + continuous scroll events so Chrome actually scrolls",
+			"status": "no-property",
+			"reason": "the fixed behavior needs the OS, a process or a real app"
+		},
+		{
+			"sha": "9ad7ca3",
+			"date": "2026-06-22",
+			"subject": "fix(input): set unicode string on keyDown only, not keyUp (fixes char doubling)",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-ffi/coregraphics.property.test.ts",
+			"title": "#given any unicode text #when postUnicodeText runs #then each code point is one keyDown with that text and one keyUp without text (fix 9ad7ca3)",
+			"break": {
+				"find": "keyDown: false, flags: 0, text: undefined",
+				"replace": "keyDown: false, flags: 0, text: segment"
+			}
+		},
+		{
+			"sha": "46b16f1",
+			"date": "2026-06-15",
+			"subject": "fix(core): skip empty window fallback lookup",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-window-target-fallback.property.test.ts",
+			"title": "#given no candidate windows #when selecting for any pid and position #then it resolves undefined without a System Events lookup (fix 46b16f1)",
+			"break": {
+				"find": "\tif (windows.length === 0) {\n\t\treturn undefined;\n\t}\n",
+				"replace": ""
+			}
+		},
+		{
+			"sha": "889446a",
+			"date": "2026-06-15",
+			"subject": "fix(core): harden targeted input window lookup",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-window-target.property.test.ts",
+			"title": "#given windows where some have null or missing owner #when resolving a target for a pid #then it never throws and matches the result with ownerless entries removed (fix 889446a)",
+			"break": {
+				"find": "window.owner?.processId === pid",
+				"replace": "(window.owner as { processId?: number }).processId === pid"
+			}
+		},
+		{
+			"sha": "0fe1825",
+			"date": "2026-06-15",
+			"subject": "fix(core): route targeted keyboard to window owner",
+			"status": "no-property",
+			"reason": "refuted: with targetPid 4321, targetWindow {id:99,...} and postAuthenticatedSkyLightEventToPid returning true, current code does not call postCoreGraphicsEventToWindowOwner; later commit ba780e5 deliberately made CG delivery a fallback only, and the event source release is not handled in this file"
+		},
+		{
+			"sha": "36d2169",
+			"date": "2026-06-15",
+			"subject": "fix(pi-extension): add targeted scroll fallback",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "0932ab4",
+			"date": "2026-09-12",
+			"subject": "fix(pi-extension): preserve scroll index narrowing across observation",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "cc4d5b4",
+			"date": "2026-06-15",
+			"subject": "fix(core): lower the cursor overlay from screen-saver to floating level",
+			"status": "no-property",
+			"reason": "the fix is in native Objective-C code"
+		},
+		{
+			"sha": "7cfddd4",
+			"date": "2026-06-10",
+			"subject": "fix(core): use printable separators in AX signature and refresh overlay binary",
+			"status": "no-property",
+			"reason": "no property over generated inputs can be checked in process"
+		},
+		{
+			"sha": "51df21c",
+			"date": "2026-06-09",
+			"subject": "fix(core,pi-extension,mcp): map model screenshot coordinates onto the target window",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/computer/coordinate.property.test.ts",
+			"title": "#given a window screenshot viewport or none #when resolving model points #then they land inside the window with corners mapped and monotonic order kept, or pass through unchanged (fix 51df21c)",
+			"break": {
+				"find": "return screenshotPointToScreen(point, viewport);",
+				"replace": "return point;"
+			}
+		},
+		{
+			"sha": "e604e8c",
+			"date": "2026-06-09",
+			"subject": "fix(pi-extension): allowlist native computer_20250124 injection instead of blocklist",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "53aea48",
+			"date": "2026-06-15",
+			"subject": "fix(core): land Safari web-content clicks via a focus lease that restores the prior front app",
+			"status": "no-property",
+			"reason": "refuted: for any targeted click (e.g. pid 1234, window 99, click at (50,70)) the current code takes no focus lease: it no longer imports beginFocusWithoutRaise/restoreFrontProcessNoWindows or warps the cursor; later commits (1734fc0, 338c832, 92dc85a) replaced the lease with per-process background activation, so the bracketed lease trace is not a promise of this code."
+		},
+		{
+			"sha": "1734fc0",
+			"date": "2026-06-15",
+			"subject": "Revert \"fix(core): key the target window and pre-hover before targeted clicks\"",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-input.property.test.ts",
+			"title": "#given targeted gestures #when run against faked modules #then no window is keyed and each starts with down carrying the pid and its window (fix 1734fc0)",
+			"break": {
+				"find": "await this.glidePointer(position, call.pid);\n\t\t\t\t\t\tawait postDoubleClick(",
+				"replace": "await this.glidePointer(position, call.pid);\n\t\t\t\t\t\tawait post(\"move\", position, \"left\", undefined, targetWindow);\n\t\t\t\t\t\tawait postDoubleClick("
+			}
+		},
+		{
+			"sha": "425d444",
+			"date": "2026-06-15",
+			"subject": "fix(core): key the target window and pre-hover before targeted clicks",
+			"status": "no-property",
+			"reason": "refuted: this commit was reverted by 1734fc0; for a click at (450,340) on window 20 of pid 1234 the current code posts down/up with no activateWindowWithoutRaise and no pre-hover move, which is the intended no-focus-steal behavior."
+		},
+		{
+			"sha": "7d05440",
+			"date": "2026-05-21",
+			"subject": "fix(core): mktemp template must end in XXXXXX on BSD/macOS",
+			"status": "no-property",
+			"reason": "the fixed behavior needs the OS, a process or a real app"
+		},
+		{
+			"sha": "52bdbc1",
+			"date": "2026-05-21",
+			"subject": "Revert \"feat(core): add MacOSCuaHelper wrappers for new commands\"",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "b764068",
+			"date": "2026-06-08",
+			"subject": "fix(core): preserve focus for targeted pointer input",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos-input.property.test.ts",
+			"title": "#given targeted pointer operations #when run on a pid controller #then nothing activates and only the operation's own events are posted (fix b764068)",
+			"break": {
+				"find": "await this.glidePointer(position, call.pid);\n\t\t\t\t\t\tawait postClick(",
+				"replace": "await this.glidePointer(position, call.pid);\n\t\t\t\t\t\tawait post(\"move\", position, \"left\", undefined, targetWindow);\n\t\t\t\t\t\tawait postClick("
+			}
+		},
+		{
+			"sha": "02bb555",
+			"date": "2026-05-19",
+			"subject": "fix(pi-extension): guard computer tool activation",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "9296daf",
+			"date": "2026-05-15",
+			"subject": "fix(core): capture target Safari window via screencapture -l even when occluded",
+			"status": "no-property",
+			"reason": "the fixed behavior needs the OS, a process or a real app"
+		},
+		{
+			"sha": "4355d4a",
+			"date": "2026-05-15",
+			"subject": "fix(tools): use AX press and AX scroll-by-page for indexed actions",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "88101ba",
+			"date": "2026-05-14",
+			"subject": "fix(pi-extension): sanitize OpenAI computer tools",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "1b575e6",
+			"date": "2026-05-14",
+			"subject": "fix(pi-extension): aspect-preserving long-edge downscale + drop OpenAI system prompt",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "a81131b",
+			"date": "2026-05-14",
+			"subject": "fix(pi-extension): Anthropic computer-use downscales screenshots + unscales returned coordinates",
+			"status": "code-removed",
+			"reason": "the fixed code was removed in the 2026-12 feature cut"
+		},
+		{
+			"sha": "8591c7d",
+			"date": "2026-05-14",
+			"subject": "feat(core): native screenshot fix, macOS permissions, window awareness",
+			"status": "no-property",
+			"reason": "refuted: parsePngDimensions is no longer defined in macos.ts; later commits moved dimension parsing to image-format.js parseImageDimensions, so the statement about this file's parsePngDimensions is not a promise of the current code"
+		},
+		{
+			"sha": "bfa3508",
+			"date": "2026-05-14",
+			"subject": "fix(core): getScreenSize returns logical points, not Retina physical pixels",
+			"status": "property-test",
+			"mode": "holds-sampled",
+			"file": "packages/core/src/platform/macos.property.test.ts",
+			"title": "#given synthetic system_profiler output #when parsing the logical screen size #then logical points are returned for Retina and plain displays (fix bfa3508)",
+			"break": {
+				"find": "return sizes.length > 1 ? smallestSize : retinaLogicalFallback(smallestSize);",
+				"replace": "return smallestSize;"
+			}
+		}
+	]
+}

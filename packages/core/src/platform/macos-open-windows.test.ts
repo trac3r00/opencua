@@ -49,6 +49,12 @@ describe("#given a WindowServer listing with app windows and chrome #when it is 
 			},
 		]);
 	});
+
+	it("keeps whether the WindowServer draws each window now, which decides what can cover another window", () => {
+		const windows = targetableWindows([listed({ id: 1, onScreen: true }), listed({ id: 2, onScreen: false })]);
+
+		expect(windows.map((entry) => entry.onScreen)).toEqual([true, false]);
+	});
 });
 
 describe("#given a Phone call banner #when it is mapped for targeting #then its verified helper window survives", () => {
@@ -127,6 +133,28 @@ describe("#given all-Spaces enumeration #when explicitly requested #then the nat
 
 		expect(windows.map((entry) => entry.id)).toEqual([1, 2]);
 		expect(listBinary).not.toHaveBeenCalled();
+	});
+
+	it("#when one app is asked for #then the source is told its pid and only that app's windows are answered, even by a source that ignores the pid", async () => {
+		const asked: (number | undefined)[] = [];
+		const windows = await openWindowsForTargeting(
+			{
+				listNative: () => [],
+				listNativeAllSpaces: (ownerPid) => {
+					asked.push(ownerPid);
+					return [
+						{ ...window(1), owner: { processId: 100 } },
+						{ ...window(2), owner: { processId: 200 } },
+						{ ...window(3), owner: { processId: 100 } },
+					];
+				},
+				listBinary: async () => [],
+			},
+			{ includeOffscreen: true, ownerPid: 100 },
+		);
+
+		expect(asked).toEqual([100]);
+		expect(windows.map((entry) => entry.id)).toEqual([1, 3]);
 	});
 
 	it("uses a separate all-Spaces fixture through the default source path", async () => {

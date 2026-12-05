@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 import { createHarness, observe } from "./protocol-client-harness.js";
 import type { Effect } from "./protocol-test-harness.js";
@@ -13,14 +13,14 @@ const LEAN_BUDGET_BYTES = 10_500;
 // surface `listen` op (37,459 bytes on 2026-11-07), `surface` pointers and the built-in opencua:board (37,617 bytes
 // on 2026-11-08), then worker `session_id` and `release_session` (38,145 bytes on 2026-11-08), then run_applescript
 // and press_keys taking one combo string (38,719 bytes on 2026-11-17), then run_hands `chunks` (39,728 bytes on
-// 2026-11-20). The full list still omits the repeated per-type step schema.
-const FULL_BUDGET_BYTES = 39_800;
+// 2026-11-20), then expect checks naming their element by `target`, published on all six tools that take an expect
+// block (41,196 bytes on 2026-12-03), then run_hands per-lane `intent` and per-chunk `expect` (42,429 bytes on
+// 2026-12-04; the chunk expect is published loosely and checked strictly, like steps), then record_window, a new tool
+// for window video and audio (43,320 bytes on 2026-12-04). The full list still omits the repeated per-type step
+// schema.
+const FULL_BUDGET_BYTES = 43_400;
 
 let closeHarness: (() => Promise<void>) | undefined;
-
-beforeEach(() => {
-	vi.stubEnv("OPENCUA_BROWSER", "off");
-});
 
 afterEach(async () => {
 	vi.unstubAllEnvs();
@@ -45,10 +45,25 @@ function errorText(result: unknown): string {
 		.join("\n");
 }
 
+describe("tools/list #given run_steps' published step schema #when a client reads wait_for's timeout_ms #then it states the limit the server enforces", () => {
+	it("publishes a 10000 ms maximum", async () => {
+		const harness = await createHarness(undefined, undefined, undefined, {
+			serverOptions: { toolset: "full" },
+		});
+		closeHarness = harness.close;
+
+		const runSteps = (await harness.client.listTools()).tools.find((tool) => tool.name === "run_steps");
+
+		expect(runSteps?.inputSchema.properties?.["steps"]).toMatchObject({
+			items: { properties: { timeout_ms: { maximum: 10_000 } } },
+		});
+	});
+});
+
 describe("tools/list #given each toolset profile #when serialized #then it stays within its byte budget", () => {
 	it("keeps the lean list within budget", async () => {
 		const harness = await createHarness(undefined, undefined, undefined, {
-			serverOptions: { toolset: "lean", iphone: false },
+			serverOptions: { toolset: "lean" },
 		});
 		closeHarness = harness.close;
 
@@ -59,7 +74,7 @@ describe("tools/list #given each toolset profile #when serialized #then it stays
 
 	it("keeps the full list within budget", async () => {
 		const harness = await createHarness(undefined, undefined, undefined, {
-			serverOptions: { toolset: "full", iphone: false },
+			serverOptions: { toolset: "full" },
 		});
 		closeHarness = harness.close;
 
@@ -72,7 +87,7 @@ describe("tools/list #given each toolset profile #when serialized #then it stays
 describe("compact step schema #given the published run_steps and run_parallel schemas #when listed #then one flat step covers every step type", () => {
 	it("lists every strict step type once and does not repeat fields per type", async () => {
 		const harness = await createHarness(undefined, undefined, undefined, {
-			serverOptions: { toolset: "full", iphone: false },
+			serverOptions: { toolset: "full" },
 		});
 		closeHarness = harness.close;
 		const tools = new Map((await harness.client.listTools()).tools.map((tool) => [tool.name, tool]));
@@ -119,8 +134,8 @@ describe("run_steps #given a step the strict schema refuses #when the call arriv
 		});
 
 		expect(result.isError).toBe(true);
-		expect(errorText(result)).toContain("steps[1] (wait_for)");
-		expect(errorText(result)).toContain("timeout_ms");
+		expect(errorText(result)).toMatch(/"steps",\s*1,\s*"timeout_ms"/);
+		expect(errorText(result)).toContain("10000");
 		expect(inputEffects(harness.computer.effects)).toEqual([]);
 	});
 

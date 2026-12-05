@@ -14,7 +14,7 @@ OpenClaw / Hermes / another MCP client
         -> @opencua/core / MacOSHostComputer
 ```
 
-The CLI and Pi extension are separate low-level entry points into core. They do not
+The CLI is a separate low-level entry point into core. It does not
 implicitly pass through the MCP gate. A caller that bypasses MCP must supply equivalent
 orchestration itself; it must not use that route to evade a denied MCP action.
 
@@ -62,8 +62,7 @@ screenshot returned with the observation. The guard validates against its report
 and maps through its captured viewport. The current screenshot/model cap is 2560 on the long
 edge, but small windows and explicit sizes differ: never hardcode 2560 or a Retina factor.
 
-The Pi extension's `resolveDisplayConfig` and `unscaleCoord` provide its separate provider
-image-to-logical mapping. Raw CLI callers must make their own conversion; the MCP token guard
+Raw CLI callers must make their own image-to-logical conversion; the MCP token guard
 is not present there.
 
 ## Limits

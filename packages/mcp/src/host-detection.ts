@@ -1,4 +1,4 @@
-export type HostName = "omo" | "claude-code" | "codex" | "pi" | "openclaw" | "hermes" | "gemini" | "cursor" | "unknown";
+export type HostName = "omo" | "claude-code" | "codex" | "openclaw" | "hermes" | "gemini" | "cursor" | "unknown";
 
 export interface HostInfo {
 	readonly name: HostName;
@@ -17,13 +17,6 @@ export function detectHost(
 	if (name !== undefined) {
 		if (name.includes("claude")) detected = "claude-code";
 		else if (name.startsWith("codex")) detected = "codex";
-		else if (
-			name === "opencua-pi-extension" ||
-			name === "apple-cua-pi-extension" ||
-			name.startsWith("pi-") ||
-			name === "pi"
-		)
-			detected = "pi";
 		else if (name.includes("omo") || name.includes("senpi")) detected = "omo";
 		else if (name.includes("openclaw")) detected = "openclaw";
 		else if (name.includes("hermes")) detected = "hermes";
@@ -55,8 +48,6 @@ export function detectHost(
 		)
 	) {
 		environmentHost = "codex";
-	} else if (nonEmpty("PI_CODING_AGENT")) {
-		environmentHost = "pi";
 	} else if (nonEmpty("HERMES_SESSION_ID") || nonEmpty("HERMES_HOME")) {
 		environmentHost = "hermes";
 	} else if (nonEmpty("OPENCLAW_STATE_DIR")) {

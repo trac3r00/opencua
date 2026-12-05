@@ -35,8 +35,7 @@ Versions read:
 cursor its own page pointer. That feature exists only in OpenCUA; the other tools drive a window through OS
 mouse events, and a macOS window has one mouse. So "5 vs 1 pointers at once" was decided by the venue, not
 measured. Each tool also ran once, on straight lines, not on a task. Cua Driver was driven as 5 sessions on one
-window, which is not how it is meant to be used, and its 168 pt offset may come from this harness. A fair
-comparison is designed in `docs/benchmark-multi-agent-vm-2026-11-06.md`.
+window, which is not how it is meant to be used, and its 168 pt offset may come from this harness.
 
 One fresh OpenCUA board window, 640 x 480, kept behind the person's windows. Each tool got 5 MCP sessions (5
 agents), and each agent dragged its own horizontal row at the same time, in background delivery. The page

@@ -80,8 +80,21 @@ export interface ComputerInterface {
 	 * {@link ComputerInterface.listApps} when an implementation does not provide it.
 	 */
 	listAppIdentities?(): Promise<AppInfo[]>;
+	/**
+	 * The running app under this pid, identity only, or undefined when none runs under it. It asks about one
+	 * process, so confirming a pid resolved earlier costs a fraction of enumerating every app again.
+	 */
+	appWithPid?(pid: number): Promise<AppInfo | undefined>;
 	setValue(targetPid: number, elementIndex: number, value: string): Promise<void>;
-	selectText(targetPid: number, elementIndex: number, options: SelectTextOptions): Promise<void>;
+	/**
+	 * Resolves to whether the element reported the requested range as its selection afterwards, when the driver read
+	 * that back; a driver that does not resolves to undefined.
+	 */
+	selectText(
+		targetPid: number,
+		elementIndex: number,
+		options: SelectTextOptions,
+	): Promise<{ readonly verified: boolean } | undefined>;
 	performAction(targetPid: number, elementIndex: number, action: string): Promise<void>;
 	pressAtPosition(targetPid: number, position: Point): Promise<boolean>;
 	/**
@@ -92,6 +105,31 @@ export interface ComputerInterface {
 	elementFrame?(targetPid: number, elementIndex: number): Promise<Rect | undefined>;
 	/** Whether this current observed element belongs to a live web accessibility subtree. */
 	isWebElement?(targetPid: number, elementIndex: number): Promise<boolean>;
+	/**
+	 * Whether this current observed element is a row of an Open or Save panel's file list, or sits in one: only
+	 * accessibility sets that list's selection (`select`, `select_add`), a pointer click sent to the app does not.
+	 */
+	filePanelRow?(targetPid: number, elementIndex: number): Promise<boolean>;
+	/**
+	 * Whether this current observed element is the default button of an Open or Save panel: a click on it is the panel's
+	 * Return, since an accessibility press of a button the panel service draws can leave the app waiting on that service.
+	 */
+	filePanelDefaultButton?(targetPid: number, elementIndex: number): Promise<boolean>;
+	/**
+	 * Whether this current observed element is the text a list row shows its name in, not the row: a press of it selects
+	 * nothing, the row's selection (`select`) is what a click on it means.
+	 */
+	rowTextField?(targetPid: number, elementIndex: number): Promise<boolean>;
+	/**
+	 * The app a UI service process (the file panel service, a share sheet's service) draws its windows for, by that
+	 * process's pid; undefined for any other process. A window such a service opens is its client app's.
+	 */
+	serviceClientPid?(pid: number): number | undefined;
+	/**
+	 * The window each of the app's sheets is attached to, by window id: a Save sheet to its document, a Go to Folder
+	 * sheet to the Save sheet under it. Undefined when it cannot be read.
+	 */
+	sheetOwners?(pid: number): ReadonlyMap<number, number> | undefined;
 	/**
 	 * What the app's own hit test finds at a screen point (global logical points), relative to an observed element:
 	 * the element or part of it, something of the app covering it (a sheet, popover or overlay), or unknown.
@@ -122,6 +160,8 @@ export interface ComputerInterface {
 	recognizeWindowText?(targetPid: number, options?: { readonly region?: Rect }): Promise<WindowTextRead>;
 	/** Show the drawn agent cursor at a point (it glides there); never moves the real pointer. */
 	showPointerAt?(position: Point, press: boolean): void;
+	/** The task ended: release what it held on the apps it drove (activation, window marks, the idle-sleep hold). */
+	endTask?(): void;
 	typeIntoFocused(targetPid: number, text: string, options?: { readonly settleWrite?: boolean }): Promise<boolean>;
 	close(): Promise<void>;
 }

@@ -1,19 +1,21 @@
 import { execFileSync } from "node:child_process";
 import { currentCursorIdentity } from "../computer/cursor-scope.js";
 import {
-	assertFocusInInputRegion,
-	assertPointInInputRegion,
-	clampToInputRegion,
-	currentInputRegion,
-} from "../computer/input-region.js";
-import {
 	InputInterrupted,
 	type InputScope,
 	assertInputMayContinue,
 	currentInputScope,
 } from "../computer/input-scope.js";
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
+import { taskHoldMilliseconds } from "../computer/task-hold.js";
+import { ToolFailure } from "../computer/tool-failure.js";
 import { type VirtualPointer, VirtualPointerSet } from "../computer/virtual-pointer.js";
+import {
+	LEASE_HOLDER_ENV,
+	leaseHolderFromEnvironment,
+	parseLeaseHolder,
+	readLeases,
+} from "../computer/window-lease.js";
 import type {
 	DragOptions,
 	InputDelivery,
@@ -23,14 +25,18 @@ import type {
 	Rect,
 	ScrollOptions,
 } from "../types/index.js";
+import { type AppTurnOptions, AppTurns, type InputTurnKeeper } from "./app-turn.js";
+import { hostOfHelperWindow } from "./field-editor-host.js";
 import { readRealCursorPosition } from "./macos-cursor.js";
 import {
+	focusWindowInApp,
 	focusedCaretFrame,
-	focusedElementFrame,
 	focusedElementInWebArea,
 	focusedWindowIdForPid,
+	focusedWindowIdsForObservationPid,
 	focusedWindowIsModal,
 	focusedWindowShowsFilePanel,
+	panelWindowsForPid,
 	raiseWindowInApp,
 	windowIdsAtScreenPoint,
 	windowTitlesForPid,
@@ -45,17 +51,20 @@ import {
 import { cursorBackgroundCuesEnabled } from "./macos-ffi/cursor-background-cues.js";
 import { NOOP_POINTER_OVERLAY, type PointerOverlay, type ScrollDirection } from "./macos-ffi/cursor-overlay.js";
 import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
-import { filePanelServicePid } from "./macos-ffi/file-panel-service.js";
+import { filePanelServicePid, filePanelServiceWindowOrder, serviceClientPid } from "./macos-ffi/file-panel-service.js";
 import { isScreenLocked } from "./macos-ffi/lock-screen.js";
 import { type DisplaySleepAssertion, NOOP_DISPLAY_SLEEP } from "./macos-ffi/power.js";
+import { processStartTime } from "./macos-ffi/process-info.js";
 import {
 	type SkyLightTargetWindow,
 	focusGuardFor,
 	frontProcessSerialNumber,
 	setProcessAppActive,
+	windowAtScreenPoint,
 } from "./macos-ffi/skylight.js";
 import { listOnscreenWindows, listWindows } from "./macos-ffi/window-list.js";
-import { activateApplication } from "./macos-ffi/workspace.js";
+import { selectedListItemNames } from "./macos-ffi/window-text-field.js";
+import { activateApplication, applicationIsHidden } from "./macos-ffi/workspace.js";
 import { startFocusStealWatch } from "./macos-focus-watch.js";
 import { dragSteps, interpolatePointEased, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
 import { pointerModifierFlags, withHeldModifiers } from "./macos-input-modifiers.js";
@@ -75,7 +84,9 @@ import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.j
 import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import { isOwnedSurfacePid } from "./owned-surfaces.js";
+import { resolveStateDir } from "./stop-switch.js";
 import { humanBaseForText, humanCharacterDelay, typingRhythm } from "./typing-rhythm.js";
+import { type RaisedSurface, editorClosedForPerson, readUserPresence, userPresentWouldRaise } from "./user-presence.js";
 import { windowMinimizedState } from "./window-minimized.js";
 
 /**
@@ -90,7 +101,6 @@ export function currentOnscreenWindowIds(): readonly number[] | undefined {
 	return onscreenWindowIdsSource();
 }
 
-let focusedFrameSource: (pid: number) => Rect | undefined = focusedElementFrame;
 let caretFrameSource: (pid: number) => Rect | undefined = focusedCaretFrame;
 
 /** Test seam for where the text caret is; production asks the app over accessibility. */
@@ -98,13 +108,27 @@ export function setCaretFrameSourceForTesting(source: ((pid: number) => Rect | u
 	caretFrameSource = source ?? focusedCaretFrame;
 }
 
-/** Replaces the focused-element frame reader the region check uses; pass undefined to restore the native one. */
-export function setFocusedFrameSourceForTesting(source: ((pid: number) => Rect | undefined) | undefined): void {
-	focusedFrameSource = source ?? focusedElementFrame;
-}
-
 export function setOnscreenWindowIdsSourceForTesting(source: () => readonly number[] | undefined): void {
 	onscreenWindowIdsSource = source;
+}
+
+let appHiddenSource: (pid: number) => boolean = applicationIsHidden;
+
+/** Test seam for whether the person hid an app; production asks AppKit. */
+export function setAppHiddenSourceForTesting(source: (pid: number) => boolean): void {
+	appHiddenSource = source;
+}
+
+/**
+ * A window of an app the person hid is on no display although its Space is the current one, so it is refused as
+ * what it is, with the way out, instead of as a window on another Space.
+ */
+function refuseIfAppHidden(pid: number, action: string): void {
+	if (appHiddenSource(pid)) {
+		throw new Error(
+			`${action} input refused: app hidden (the person hid it, Cmd-H), so none of its windows is drawn and it takes no keys or window commands. Ask the person to show it (click its Dock icon), then observe it again.`,
+		);
+	}
 }
 
 /**
@@ -123,6 +147,147 @@ let keyboardWindowFocuser: (pid: number, windowId: number) => Promise<void> = as
 };
 
 /**
+ * Whether the app's focused window takes the keys of `windowId`: it is that window, or a sheet attached to it (a Save
+ * sheet, an alert), which is part of the window the caller observed.
+ */
+function focusTakesKeysFor(pid: number, windowId: number): boolean {
+	if (focusedWindowIdForPid(pid) === windowId) {
+		return true;
+	}
+	const focus = focusedWindowIdsForObservationPid(pid);
+	return (focus.sheetRootWindowId ?? focus.sheetOwnerWindowId) === windowId;
+}
+
+/**
+ * A field editor holding an app's keys while the app reports no focused window at all. Finder edits a file name in a
+ * text field that is an untitled window over the row, with no window of the app above it in accessibility (no
+ * AXWindow, its parent is the app), and has no focused window meanwhile: every key posted to the app goes into it,
+ * whichever window the caller observed.
+ */
+interface FieldEditor {
+	readonly editorId: number;
+	/** The app window it is drawn over (see hostOfHelperWindow); undefined when the stacking does not tell. */
+	readonly hostId: number | undefined;
+}
+
+/** The field editor holding the keys of `pid` now, if one does. */
+async function fieldEditorOf(pid: number): Promise<FieldEditor | undefined> {
+	if (focusedWindowIdForPid(pid) !== undefined) {
+		return undefined;
+	}
+	const editorId = focusedWindowIdsForObservationPid(pid).focusedElementWindowId;
+	if (editorId === undefined) {
+		return undefined;
+	}
+	const windows = await openWindowsForTargeting();
+	const editor = windows.find((window) => window.id === editorId);
+	// A titled window is a window of the app, not an editor over one; a window no longer listed has closed.
+	if (editor === undefined || editor.title || windowTitlesForPid(pid).get(editorId)) {
+		return undefined;
+	}
+	return { editorId, hostId: hostOfHelperWindow(pid, editor, windows, currentOnscreenWindowIds()) };
+}
+
+/**
+ * Keys refused before any was posted because the app's keyboard focus is not the observed window's to type into;
+ * `evidence` names the window holding the focus and, when known, the session it belongs to.
+ */
+function keysNotSent(message: string, evidence?: Readonly<Record<string, unknown>>): ToolFailure {
+	return new ToolFailure(message, {
+		code: "KEY_FOCUS_NOT_OWNED",
+		delivery: "not_sent",
+		retry: "safe",
+		hint: "Nothing was sent: keys posted to the app would not have gone to the observed window. Observe the app again, then retry.",
+		...(evidence === undefined ? {} : { evidence }),
+	});
+}
+
+const FOREIGN_EDITOR_REFUSAL =
+	"keyboard input refused: an inline editor is open in this window that this session did not open (the person or another session started that edit), so keys would go into their edit. Nothing was sent. Click a row of this window to end that edit, observe, then start your own (select the row and press Return, or File > Rename)";
+const CLOSED_EDITOR_REFUSAL =
+	"keyboard input refused: the inline editor this session opened in this window is no longer open. Another window of the app took the keys since (another session's input or the person's), which ended the edit and kept what was typed until then. Nothing was sent; observe the window again before typing";
+
+/** The window of an app holding its keyboard focus instead of another: the window itself, or the one its focused sheet is on. */
+export interface KeyFocusHolder {
+	readonly windowId: number;
+	/** Present when the focus is in a sheet, a dialog or an app-modal window: its role and title, and whether it is modal for the whole app. */
+	readonly dialog?: { readonly role: string; readonly title?: string; readonly appModal?: true };
+}
+
+/**
+ * A dialog or file panel of `pid` open as a window of its own, other than `windowId`, as a refusal names it first:
+ * while one is open an app can keep the commands of its other windows disabled, which is then the cause, not the
+ * app being in the background. Undefined when the app has none open.
+ */
+export function describePanelInTheWay(pid: number, windowId: number): string | undefined {
+	const panel = panelWindowsForPid(pid).find((open) => open.windowId !== windowId);
+	if (panel === undefined) {
+		return undefined;
+	}
+	const owner = windowSessionOwner(pid, panel.windowId);
+	return `window ${panel.windowId}${panel.title ? ` ("${panel.title}")` : ""} is open in this app${
+		owner === undefined ? "" : ` and belongs to another session ("${owner}")`
+	}: ${
+		panel.appModal
+			? "a dialog that is modal for the whole app, so no window command runs until it closes"
+			: "a panel that can keep the commands of the app's other windows disabled while it is open"
+	}`;
+}
+
+/** Whether window `windowId` of `pid` is a Save or Open panel standing as a window of its own. */
+export function isFilePanelWindow(pid: number, windowId: number): boolean {
+	return panelWindowsForPid(pid).some((panel) => panel.windowId === windowId && panel.filePanel === true);
+}
+
+/**
+ * Whether an inline name editor holds the keys of `pid` now: the app names no focused window while its focused element
+ * lies in a window (Finder's rename field is an untitled window of its own over the row).
+ */
+function nameEditorHoldsKeys(pid: number): boolean {
+	const focus = focusedWindowIdsForObservationPid(pid);
+	return focus.focusedWindowId === undefined && focus.focusedElementWindowId !== undefined;
+}
+
+let nameEditorOpen: (pid: number) => boolean = nameEditorHoldsKeys;
+
+export function setNameEditorOpenSourceForTesting(source: ((pid: number) => boolean) | undefined): void {
+	nameEditorOpen = source ?? nameEditorHoldsKeys;
+}
+
+/** A panel standing alone that is not modal for its app: other windows of the app take keys while it is open. */
+function isNonModalPanel(dialog: KeyFocusHolder["dialog"]): boolean {
+	return dialog?.role === "AXWindow" && dialog.appModal !== true;
+}
+
+/**
+ * Which other window of `pid` holds the keyboard focus that `windowId` would need; undefined when `windowId` (or a sheet
+ * of it) has the focus, or the focus cannot be read.
+ */
+export function keyFocusElsewhere(pid: number, windowId: number): KeyFocusHolder | undefined {
+	const focus = focusedWindowIdsForObservationPid(pid);
+	const holder = focus.sheetRootWindowId ?? focus.sheetOwnerWindowId ?? focus.focusedWindowId;
+	if (holder === undefined || holder === windowId || focus.focusedWindowId === windowId) {
+		return undefined;
+	}
+	return focus.dialog === undefined ? { windowId: holder } : { windowId: holder, dialog: focus.dialog };
+}
+
+/**
+ * Whether the keys of `pid` are provably not `windowId`'s: another window (or a sheet of one) holds the focus, or, while
+ * the app names no focused window, its focused element lies in a window of its own that is not `windowId` (an inline
+ * name editor, Finder's, over a row of any window; it may be this caller's own, see holdsKeysFor). False when the app
+ * names no focus at all: an app behind the person's often has none until it is told it is active.
+ */
+export function keysHeldElsewhere(pid: number, windowId: number): boolean {
+	const focus = focusedWindowIdsForObservationPid(pid);
+	const holder = focus.sheetRootWindowId ?? focus.sheetOwnerWindowId ?? focus.focusedWindowId;
+	if (holder !== undefined) {
+		return holder !== windowId && focus.focusedWindowId !== windowId;
+	}
+	return focus.focusedElementWindowId !== undefined && focus.focusedElementWindowId !== windowId;
+}
+
+/**
  * An untitled focused window is a helper of the target's own interaction (Finder's rename field editor, a popover);
  * raising the target over it, or naming the target key, would end that interaction. Only another document window
  * takes the keys away from the target. The WindowServer hides every title from a process without Screen Recording,
@@ -137,6 +302,14 @@ async function isUntitledHelperWindow(pid: number, windowId: number, of?: SkyLig
 	// popover does; an untitled popup over another of the app's windows (a browser extension's) is not its own.
 	// A focused window that is no longer listed has closed: it holds nothing of the target's.
 	return of === undefined || (listed !== undefined && containsRect(of.bounds, listed.bounds));
+}
+
+function rectContains(rect: Rect, point: Point): boolean {
+	return point.x >= rect.x && point.y >= rect.y && point.x < rect.x + rect.width && point.y < rect.y + rect.height;
+}
+
+function sameRect(left: Rect, right: Rect): boolean {
+	return left.x === right.x && left.y === right.y && left.width === right.width && left.height === right.height;
 }
 
 function containsRect(outer: Rect, inner: Rect): boolean {
@@ -171,11 +344,197 @@ export function setFocusStealWatcherForTesting(watcher: (window: SkyLightTargetW
 }
 
 /**
- * Keys for an open Save or Open panel go to the panel's service process, the only place they are
- * received; everything else goes to the app itself.
+ * Whether the app's focused window is AppKit's Save or Open panel. Accessibility names it (a sheet or panel window
+ * labelled so, or a window hosting the panel service's view), or the service's own panel window lies in front of every
+ * window of the app, or the app's focused window is modal while that service window shows behind it.
  */
-let keyboardPidResolver: (pid: number) => number = (pid) =>
-	focusedWindowShowsFilePanel(pid) ? (filePanelServicePid(pid) ?? pid) : pid;
+export function filePanelFocused(pid: number): boolean {
+	const service = filePanelServicePid(pid);
+	if (focusedWindowShowsFilePanel(pid, service)) {
+		return true;
+	}
+	if (service === undefined) {
+		return false;
+	}
+	const order = filePanelServiceWindowOrder(pid, service);
+	return order === "front" || (order === "behind" && focusedWindowIsModal(pid));
+}
+
+/** Polls (each one focus-settle period) for the panel service to make the panel in the app's focus its key window. */
+const PANEL_SERVICE_KEY_POLLS = 12;
+/** Reads in a row, one focus-settle period apart, that must find the service's key window on the observed panel. */
+const PANEL_SERVICE_KEY_READS = 2;
+
+/**
+ * Which panel the service of `pid` would hand keys to. One service process draws every Save and Open panel of its app,
+ * each in a window of the service's lying exactly over the app's panel window, and keys posted to the service go to
+ * the service's key window. `own` when the app's focus is the observed window `windowId` or a sheet on it (any window
+ * when the call observed none), the service's key window lies over exactly that focused window, and no other window
+ * of the app lies at that very place (`ambiguous` names one that does: the service's key window could be its panel).
+ * `other` when the service's key window lies elsewhere or the app's focus is not the observed window's, `none` when the
+ * app's focus is no panel (the keys are the app's), and `unknown` when the app or the service names no focused window
+ * or the listing does not hold them.
+ */
+type PanelServiceKeys =
+	| { readonly kind: "own" | "other" | "none" | "unknown" }
+	| { readonly kind: "ambiguous"; readonly windowId: number };
+
+function panelServiceKeyWindow(pid: number, service: number, windowId: number | undefined): PanelServiceKeys {
+	const focus = focusedWindowIdsForObservationPid(pid);
+	const appFocus = focus.focusedWindowId;
+	if (appFocus === undefined) {
+		return { kind: "unknown" };
+	}
+	if (
+		windowId !== undefined &&
+		appFocus !== windowId &&
+		(focus.sheetRootWindowId ?? focus.sheetOwnerWindowId) !== windowId
+	) {
+		return { kind: "other" };
+	}
+	if (!focusedWindowShowsFilePanel(pid, service)) {
+		return { kind: "none" };
+	}
+	const serviceFocus = focusedWindowIdForPid(service);
+	if (serviceFocus === undefined) {
+		return { kind: "unknown" };
+	}
+	const listed = listWindows({ onScreenOnly: false });
+	const panel = listed?.find((window) => window.id === serviceFocus)?.bounds;
+	const focused = listed?.find((window) => window.id === appFocus)?.bounds;
+	if (panel === undefined || focused === undefined) {
+		return { kind: "unknown" };
+	}
+	if (!sameRect(panel, focused)) {
+		return { kind: "other" };
+	}
+	const twin = listed?.find(
+		(window) =>
+			window.ownerPid === pid &&
+			window.id !== appFocus &&
+			window.onScreen !== false &&
+			sameRect(window.bounds, panel),
+	);
+	return twin === undefined ? { kind: "own" } : { kind: "ambiguous", windowId: twin.id };
+}
+
+/** Why keys for a panel were refused, by what the service's key window was found to be at the last read. */
+function panelKeysRefusal(keys: PanelServiceKeys): string {
+	switch (keys.kind) {
+		case "ambiguous":
+			return `keyboard input refused: the app's Save and Open panels share one service process, and window ${keys.windowId} of the app lies at the very place of the observed panel, so the service's key window could be that one's (another session's, or the person's). Keys posted now could go into it, so nothing was sent; retry when it is closed or moved, or call ask_user.`;
+		case "unknown":
+			return "keyboard input refused: the app's Save and Open panels share one service process, and which panel it would hand keys to cannot be read now (the app or the service names no key window), so nothing proves they would reach the observed panel; nothing was sent. Observe the app again, then retry, or call ask_user.";
+		default:
+			return "keyboard input refused: the app's Save and Open panels share one service process, and its key window is another panel than the one on the observed window (another session's, or the person's). Keys posted now would go into that panel, so nothing was sent. set_value still fills a field of the observed panel (it writes that field, not the service's key window); for Return, Escape or a shortcut, retry when that panel is closed, or call ask_user.";
+	}
+}
+
+/**
+ * Keys for an open Save or Open panel go to the panel's service process, the only place they are received; everything
+ * else goes to the app itself. The caller has made the observed window `windowId` key and let go of any claim that the
+ * app is active first (telling the app it is not active can move the service's key window), so the keys go to the
+ * service only once it has been read, PANEL_SERVICE_KEY_READS times in a row, to hand them to the panel on that window
+ * (see panelServiceKeyWindow); it follows the app's focus a moment after the app (polled, bounded). Where the app or the
+ * service names no key window, the observed panel is named key (see namePanelKey) and read again. Anything else is
+ * refused, never posted to: keys sent to the service land in whichever panel is its key window, and keys for a window
+ * sent to an app that names no key window land nowhere anyone can tell. `background` is background delivery, and
+ * `activation` whether it may tell an app behind the person's it is active (see backgroundActivationEnabled).
+ */
+let keyboardPidResolver: (
+	pid: number,
+	windowId: number | undefined,
+	background: boolean,
+	activation: boolean,
+) => number | Promise<number> = async (pid, windowId, background, activation) => {
+	const panel = filePanelFocused(pid) || (background && (await namedFocusAfterNamingKey(pid, windowId)));
+	if (!panel) {
+		return pid;
+	}
+	const service = filePanelServicePid(pid);
+	if (service === undefined) {
+		return pid;
+	}
+	const poll = Math.max(1, gestureFocusSettleMilliseconds());
+	let keys: PanelServiceKeys = { kind: "unknown" };
+	let ownReads = 0;
+	let named = false;
+	for (let attempt = 0; attempt <= PANEL_SERVICE_KEY_POLLS; attempt += 1) {
+		keys = panelServiceKeyWindow(pid, service, windowId);
+		if (keys.kind === "none") {
+			return pid;
+		}
+		ownReads = keys.kind === "own" ? ownReads + 1 : 0;
+		if (ownReads >= PANEL_SERVICE_KEY_READS) {
+			return service;
+		}
+		if (keys.kind === "unknown" && !named && background) {
+			named = namePanelKey(pid, service, windowId, activation);
+		}
+		await delayMilliseconds(poll);
+	}
+	throw keysNotSent(panelKeysRefusal(keys));
+};
+
+/**
+ * Where the app names no focus at all while a call is bound to window `windowId`, keys posted to the app would go
+ * nowhere anyone can tell: the window is named key through accessibility (AXMain and AXFocused: no activation, no
+ * raise) and the focus read again. True when a file panel holds the app's focus afterwards (its service takes the keys);
+ * false when the app names a focus that is no file panel (the keys are the app's, as they were before), or when the call
+ * observed no window. Refused, with nothing sent, when the app names no focus even then.
+ */
+async function namedFocusAfterNamingKey(pid: number, windowId: number | undefined): Promise<boolean> {
+	if (
+		windowId === undefined ||
+		focusedWindowIdForPid(pid) !== undefined ||
+		focusedWindowIdsForObservationPid(pid).focusedElementWindowId !== undefined
+	) {
+		return false;
+	}
+	focusWindowInApp(pid, windowId);
+	const poll = Math.max(1, gestureFocusSettleMilliseconds());
+	for (let attempt = 0; attempt <= PANEL_SERVICE_KEY_POLLS; attempt += 1) {
+		if (filePanelFocused(pid)) {
+			return true;
+		}
+		if (focusedWindowIdForPid(pid) !== undefined) {
+			return false;
+		}
+		await delayMilliseconds(poll);
+	}
+	throw keysNotSent(
+		`keyboard input refused: the app names no key window, not even after window ${windowId} was named key through accessibility, so nothing shows where keys posted to it would go; nothing was sent. Observe the window again, then retry, or call ask_user.`,
+	);
+}
+
+/**
+ * Name the observed panel key where the app or its panel service names no key window. In the app, the window the call
+ * observed is made main and key through accessibility (AXMain and AXFocused: no activation, no raise). The service has
+ * no window accessibility can name, and names a key window only once its app has been active: measured with a TextEdit
+ * Open panel behind the person's app, it named none until TextEdit was told it is active with the panel key, named the
+ * panel's own service window at once, and kept it after TextEdit was told otherwise. So, when `activation` allows, the
+ * app is told it is active for the panel and at once told otherwise, with nothing sent between: nothing can open or
+ * close meanwhile, so nothing comes up over the person's front app. True when anything was named.
+ */
+function namePanelKey(pid: number, service: number, windowId: number | undefined, activation: boolean): boolean {
+	let named = false;
+	if (windowId !== undefined && focusedWindowIdForPid(pid) === undefined) {
+		named = focusWindowInApp(pid, windowId);
+	}
+	const panel = focusedWindowIdForPid(pid);
+	if (!activation || panel === undefined || focusedWindowIdForPid(service) !== undefined) {
+		return named;
+	}
+	const bounds = listWindows({ onScreenOnly: false })?.find((window) => window.id === panel)?.bounds;
+	const guard = bounds === undefined ? null : focusGuardFor({ id: panel, bounds });
+	if (guard === null || !setProcessAppActive(guard.targetPsn, panel, true)) {
+		return named;
+	}
+	if (frontProcessSerialNumber()?.equals(guard.targetPsn) !== true) {
+		setProcessAppActive(guard.targetPsn, panel, false);
+	}
+	return true;
+}
 
 /** The target app is not frontmost (so WebKit refuses the paste) and its focused element is in a web page. */
 let backgroundPasteTarget: (pid: number, window: SkyLightTargetWindow) => boolean = (pid, window) =>
@@ -196,12 +555,64 @@ export function setBackgroundPasteForTesting(
 	clipboardText = text;
 }
 
-export function setKeyboardPidResolverForTesting(resolver: (pid: number) => number): void {
+export function setKeyboardPidResolverForTesting(
+	resolver: (pid: number, windowId: number | undefined) => number | Promise<number>,
+): void {
 	keyboardPidResolver = resolver;
 }
 
 export function setKeyboardWindowFocuserForTesting(focuser: (pid: number, windowId: number) => Promise<void>): void {
 	keyboardWindowFocuser = focuser;
+}
+
+/** The name this process's input turns carry: its lease holder, else its cursor id, when the environment names one. */
+function turnSession(): string | undefined {
+	return parseLeaseHolder(process.env[LEASE_HOLDER_ENV]?.trim() || process.env["OPENCUA_CURSOR_ID"] || "");
+}
+
+/** The window holding an app's keyboard focus, for a refusal of input that waited for the app's turn. */
+function describeAppFocus(pid: number): string | undefined {
+	// Window id 0 is no window (kCGNullWindowID), so whichever window holds the focus is "elsewhere".
+	const holder = keyFocusElsewhere(pid, 0);
+	return holder === undefined ? undefined : describeFocusHolder(pid, holder);
+}
+
+function hostAppTurns(options: AppTurnOptions = {}): AppTurns {
+	return new AppTurns({
+		identify: processStartTime,
+		session: turnSession,
+		describeFocus: describeAppFocus,
+		...options,
+	});
+}
+
+/** The input turns every opencua process on this Mac takes on the apps it drives behind the person's (see AppTurns). */
+let appTurns = hostAppTurns();
+
+/** Test seam: where the turn queues live, their clock and which processes run; undefined restores the host's own. */
+export function setAppTurnsForTesting(options: AppTurnOptions | undefined): void {
+	appTurns = hostAppTurns(options);
+}
+
+/** The session holding window `windowId` of `pid` under a live window lease other than this process's own, if any. */
+function leasedWindowHolder(pid: number, windowId: number): string | undefined {
+	const own = leaseHolderFromEnvironment();
+	const now = Date.now();
+	return readLeases(resolveStateDir()).find(
+		(lease) =>
+			lease.target.pid === pid &&
+			lease.target.windowId === windowId &&
+			lease.holder !== own &&
+			Date.parse(lease.expiresAt) > now,
+	)?.holder;
+}
+
+let windowSessionOwner: (pid: number, windowId: number) => string | undefined = leasedWindowHolder;
+
+export function setWindowSessionOwnerForTesting(
+	source: ((pid: number, windowId: number) => string | undefined) | undefined,
+): void {
+	windowSessionOwner = source ?? leasedWindowHolder;
 }
 
 /**
@@ -215,6 +626,73 @@ export function setPointWindowIdsForTesting(
 	source: (pid: number, position: Point) => readonly number[] | undefined,
 ): void {
 	pointWindowIds = source;
+}
+
+/** A window on screen as the WindowServer lists it, of any app. */
+export interface ScreenWindow {
+	readonly id: number;
+	readonly ownerPid: number;
+	readonly ownerName: string;
+	readonly title: string;
+	readonly bounds: Rect;
+}
+
+/**
+ * The window a drop at `point` lands on, as the WindowServer hit-tests it: the front window there that takes events,
+ * of any app (windows that let clicks through, as overlays and the Dock's full-screen layers do, are passed over). A
+ * drag goes down in the window it is sent to, but drag and drop hands the drop to whatever window is on top at its
+ * screen point (another session's Finder window of the same place and size took a drop meant for the window behind
+ * it). Undefined when the WindowServer does not answer.
+ */
+const windowServerDropWindow = (point: Point): ScreenWindow | undefined => {
+	const id = windowAtScreenPoint(point);
+	return id === undefined ? undefined : listWindows({ onScreenOnly: true })?.find((window) => window.id === id);
+};
+let dropWindowAt: (point: Point) => ScreenWindow | undefined = windowServerDropWindow;
+
+/** Test seam for the WindowServer's hit test of a drop point; undefined restores the WindowServer's own. */
+export function setDropWindowAtForTesting(source: ((point: Point) => ScreenWindow | undefined) | undefined): void {
+	dropWindowAt = source ?? windowServerDropWindow;
+}
+
+/**
+ * Refuse, before anything is sent, a drag whose `end` (its start or its drop) would land on a window other than
+ * `window` (the observed window, or the sheet of it at that point): another app's or another window of this app on top
+ * there. The panel service's own window, drawn exactly over the app's panel, is that panel. A window not on the current
+ * Space cannot be dropped on at all: the drop lands at the screen point where the person is.
+ */
+function assertDragEndReaches(pid: number, window: SkyLightTargetWindow, point: Point, end: "start" | "drop"): void {
+	const where = `(${Math.round(point.x)}, ${Math.round(point.y)})`;
+	const onscreen = currentOnscreenWindowIds();
+	if (onscreen !== undefined && !onscreen.includes(window.id)) {
+		throw new ToolFailure(
+			`drag refused: the observed window ${window.id} is not on the screen shown now (another Space, or ordered out), and drag and drop lands at the ${end} point ${where} on the screen shown now; nothing was sent`,
+			{
+				code: "TARGET_COVERED",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Nothing was sent. Use the app's own commands to move items, or ask the person to bring the window to their Space.",
+			},
+		);
+	}
+	const on = dropWindowAt(point);
+	if (on === undefined || on.id === window.id) {
+		return;
+	}
+	if (sameRect(on.bounds, window.bounds) && serviceClientPid(on.ownerPid) === pid) {
+		return;
+	}
+	const title = on.title === "" ? "" : ` ("${on.title}")`;
+	throw new ToolFailure(
+		`drag refused: its ${end} point ${where} lies under window ${on.id} of ${on.ownerName}${title}, in front of the observed window ${window.id} there. Drag and drop hands the ${end === "drop" ? "drop" : "drag"} to the window on top at that point, not to the window the drag is sent to, so nothing was sent`,
+		{
+			code: "TARGET_COVERED",
+			delivery: "not_sent",
+			retry: "safe",
+			hint: "Nothing was sent. Another window covers that point of the observed window (another session's, or the person's): drag only between points where the observed window is on top, or move the items with the app's own commands (Finder: Edit > Copy, then Edit > Move Item Here in the destination), then observe again.",
+			evidence: { point, end, covering: { window_id: on.id, app: on.ownerName, pid: on.ownerPid } },
+		},
+	);
 }
 
 /**
@@ -232,12 +710,21 @@ export function setScreenLayoutSourceForTesting(source: () => ScreenLayout | und
 	screenLayoutSource = source;
 }
 
+/** The displays' bounds in screen points; undefined when they cannot be read. */
+let displayBoundsSource: () => readonly Rect[] | undefined = onlineDisplayBounds;
+
+export function setDisplayBoundsSourceForTesting(source: () => readonly Rect[] | undefined): void {
+	displayBoundsSource = source;
+}
+
 /** How many focus-settle intervals attended delivery waits for a raised window to become key: 40 x 25 ms by default. */
 const ATTENDED_FOREGROUND_POLLS = 40;
 /** Polls (each one focus-settle period) for an app behind the person's to report a window it was told is key. */
 const KEY_WINDOW_BEHIND_POLLS = 40;
 /** Polls between repeated namings of the window, while the app has not reported it key. */
 const KEY_WINDOW_RENAME_POLLS = 4;
+/** Polls an app is given to follow the naming before accessibility also makes the window main and key. */
+const KEY_WINDOW_ACCESSIBILITY_POLLS = 12;
 
 /** Logged when an app was told it is active but no point is provably clear for its primer click. */
 const PRIMER_SKIPPED_MESSAGE =
@@ -276,6 +763,11 @@ export function typeCharacterDelayMilliseconds(environment: NodeJS.ProcessEnv = 
 const TYPE_CHARACTER_DELAY_MS_DEFAULT = 4;
 /** While typing, the drawn cursor re-reads the caret after a newline and every this many characters. */
 const CARET_FOLLOW_INTERVAL = 24;
+/** While typing for an observed window, the app's keyboard focus is read again every this many characters. */
+const KEY_FOCUS_RECHECK_INTERVAL = 8;
+/** How long after a turn a field editor may still appear as that turn's own: 15 polls, 100 ms apart. */
+const LATE_FIELD_EDITOR_POLLS = 15;
+const LATE_FIELD_EDITOR_POLL_MILLISECONDS = 100;
 
 /** How often a held key checks whether its call was stopped, so a long hold is released soon after a stop. */
 const HOLD_CHECK_MILLISECONDS = 50;
@@ -292,8 +784,22 @@ interface InputCall {
 	readonly scope: InputScope | undefined;
 }
 
-/** How long an app behind the person's that background input told it is active stays so without another action. */
-export const BACKGROUND_ACTIVATION_IDLE_MILLISECONDS = 2_000;
+/**
+ * The task's hold (see task-hold.ts): how long the task's marks and idle-sleep hold last without another call, and
+ * the bound on an app kept told it is active for a menu the session opened (see MacOSInputController.menuHolds). No
+ * other call leaves an app told it is active once it has ended.
+ */
+export const BACKGROUND_ACTIVATION_IDLE_MILLISECONDS = taskHoldMilliseconds();
+
+/**
+ * What a window command shows over the person's front app while its app is told it is active (see withWindowCommand):
+ * nothing that outlasts its press ("command"), else a window it opens in its press, a menu kept open for the call that
+ * picks from it, or an inline name editor kept open until it commits.
+ */
+export type WindowCommandShows = "command" | RaisedSurface;
+
+/** How often the person's presence is read while an app is kept told active between calls (see watchPresence). */
+export const USER_PRESENCE_WATCH_MILLISECONDS = 250;
 
 export class MacOSInputController {
 	private closed = false;
@@ -303,20 +809,64 @@ export class MacOSInputController {
 	private readonly targetWindowsByPid = new Map<number, SkyLightTargetWindow>();
 	private readonly keyboardInputAt = new Map<number, number>();
 	/**
-	 * Apps behind the person's that this controller told they are active, by pid, to be told otherwise once idle.
+	 * Apps behind the person's that this controller told they are active, by pid, to be told otherwise when the last
+	 * input call on them ends. An app that believes it is active orders every window it opens to the very front and,
+	 * when one closes, makes its next window key and front: over the person's app, which really is in front. So the
+	 * belief lasts only while the input that needs it goes out.
 	 *
 	 * Known limitation: the hold is per process. Another OpenCUA process driving the same app keeps its own map, so its
-	 * idle release can tell the app it is inactive while this one still counts it held; this controller then does not
-	 * tell it again, and its next click may be spent on activating the window. No per-event re-assertion fixes that: the
-	 * first click after an activation is spent on it whatever told the app, so it needs a cross-process hold.
+	 * release can tell the app it is inactive while a call of this one is still in flight.
 	 */
 	private readonly activations = new Map<number, { readonly window: SkyLightTargetWindow; readonly psn: Buffer }>();
+	/** The field editor of each app that one of this controller's own input turns opened (see FieldEditor). */
+	private readonly ownFieldEditors = new Map<number, FieldEditor>();
+	/** The field editor each app showed when the turn this controller holds on it began; null when it showed none. */
+	private readonly turnFieldEditors = new Map<number, FieldEditor | null>();
+	/** An own field editor found closed when a turn began: something outside this controller's turns ended that edit. */
+	private readonly closedFieldEditors = new Map<number, FieldEditor>();
 	/**
-	 * Input calls in flight on each pid. While any runs, the app's idle release waits: it is scheduled only when the last
-	 * one ends, so neither a long call nor an overlapping call on the same app has the app told inactive under it.
+	 * Apps whose last turn ended a moment ago with no field editor showing: an app opens one a moment after the input
+	 * that asks for it (Finder's File > New Folder makes the folder first), so one appearing within this short watch is
+	 * still that turn's doing.
+	 */
+	private readonly lateFieldEditorWatches = new Map<number, NodeJS.Timeout>();
+	/**
+	 * Input calls in flight on each pid. While any runs, the app's release waits: it comes when the last one ends, so
+	 * neither a long call nor an overlapping call on the same app has the app told inactive under it.
 	 */
 	private readonly activationHolders = new Map<number, number>();
+	/**
+	 * Apps whose last window command opened a menu through accessibility. A menu exists only while its app is active,
+	 * so that one command leaves the app told so until the next call on it ends (picking the item), bounded by the
+	 * task's hold.
+	 */
+	private readonly menuHolds = new Set<number>();
+	/**
+	 * Apps whose last window command asked for an inline name editor (Finder's File > Rename, New Folder). The editor
+	 * opens a moment after the command and ends, committing the name it holds, as soon as its app stops being active, so the app
+	 * stays told active past the command, and past each later call that leaves the editor open (typing the name), until
+	 * a call ends with no editor open (Return committed it) or the task's hold runs out.
+	 */
+	private readonly editorHolds = new Set<number>();
+	/**
+	 * Apps on which a call took a path that can bring a window over the person's front app, allowed because they were
+	 * away (see user-presence.ts); the reply of the action says so (see takeUserAway).
+	 */
+	private readonly awayRaises = new Set<number>();
+	/**
+	 * Apps whose editor hold was let go because the person came back, with the window the editor was drawn over when
+	 * known: the next keys for that window are refused once, since the editor they were meant for has closed.
+	 */
+	private readonly editorsClosedForPerson = new Map<number, number | undefined>();
+	/** Reads the person's presence while an app is kept told active between calls (see watchPresence). */
+	private presenceWatch: NodeJS.Timeout | undefined;
+	/** The pid each call's keys go to, resolved once per call (see keyboardPidResolver). */
+	private readonly keyboardPids = new WeakMap<InputCall, Promise<number | undefined>>();
 	private readonly activationReleaseTimers = new Map<number, NodeJS.Timeout>();
+	/** Ends the task once no call has touched it for the task's hold: the idle-sleep hold and marked windows go. */
+	private taskIdleTimer: NodeJS.Timeout | undefined;
+	/** Apps whose window this controller marked while driving it, cleared when the task ends. */
+	private readonly markedPids = new Set<number>();
 	/**
 	 * Registered on process exit while any app is held: a process that ends (a server turns termination
 	 * signals into an exit) still tells every app it told it is active otherwise, synchronously on the way out.
@@ -328,8 +878,10 @@ export class MacOSInputController {
 	};
 	private exitHookRegistered = false;
 	private readonly overlay: PointerOverlay;
-	private readonly processPointers: VirtualPointerSet;
-	private readonly pointerSeed: Point;
+	/** Built on first use: reading where the person's pointer is costs a WindowServer round trip (about 50 ms the first time). */
+	private processPointerSet: VirtualPointerSet | undefined;
+	/** Where every virtual pointer starts: the person's pointer when the first one was needed. */
+	private seed: Point | undefined;
 	private readonly pointersByIdentity = new Map<string, VirtualPointerSet>();
 	private readonly isLocked: () => boolean;
 	private readonly displaySleep: DisplaySleepAssertion;
@@ -357,9 +909,17 @@ export class MacOSInputController {
 		this.overlay = overlay;
 		this.isLocked = isLocked;
 		this.displaySleep = displaySleep;
-		this.pointerSeed = readRealCursorPosition();
-		this.processPointers = new VirtualPointerSet(this.pointerSeed);
 		this.setTarget(targetPid);
+	}
+
+	private pointerSeed(): Point {
+		this.seed ??= readRealCursorPosition();
+		return this.seed;
+	}
+
+	private get processPointers(): VirtualPointerSet {
+		this.processPointerSet ??= new VirtualPointerSet(this.pointerSeed());
+		return this.processPointerSet;
 	}
 
 	private get pointers(): VirtualPointerSet {
@@ -369,7 +929,7 @@ export class MacOSInputController {
 		}
 		let pointers = this.pointersByIdentity.get(identity);
 		if (pointers === undefined) {
-			pointers = new VirtualPointerSet(this.pointerSeed);
+			pointers = new VirtualPointerSet(this.pointerSeed());
 			this.pointersByIdentity.set(identity, pointers);
 		}
 		return pointers;
@@ -377,8 +937,56 @@ export class MacOSInputController {
 
 	private beforeInput(): void {
 		this.assertOpen();
+		// Behind the lock screen macOS drops synthetic input, so input would report success for nothing delivered. A task
+		// keeps the display on (touchTask), so idle never locks it mid-task; a lock the person chose stops input here.
 		assertScreenUnlocked(this.isLocked());
+		this.touchTask();
+	}
+
+	/**
+	 * A call of the task (an action, or an observation between actions) happened: the display stays on, and an app
+	 * kept told it is active for an open menu keeps that for another full task hold.
+	 */
+	touchTask(): void {
+		if (this.closed) return;
 		this.displaySleep.acquire();
+		// With nothing held (no sleep hold, no app told active) the task's end has nothing to let go of.
+		if (this.displaySleep !== NOOP_DISPLAY_SLEEP || this.activations.size > 0) this.armTaskIdle();
+		for (const pid of this.activations.keys()) {
+			this.scheduleActivationRelease(pid);
+		}
+	}
+
+	/** The task's idle period starts over; it ends the task only once no input call is in flight. */
+	private armTaskIdle(): void {
+		if (this.taskIdleTimer !== undefined) clearTimeout(this.taskIdleTimer);
+		this.taskIdleTimer = setTimeout(() => {
+			this.taskIdleTimer = undefined;
+			if (this.activationHolders.size > 0) {
+				this.armTaskIdle();
+				return;
+			}
+			this.endTask();
+		}, BACKGROUND_ACTIVATION_IDLE_MILLISECONDS);
+		this.taskIdleTimer.unref();
+	}
+
+	/**
+	 * The task ended: every app told it is active is told otherwise (unless the person brought it forward), the marks
+	 * on the windows it worked in go, and the display may idle off again. The controller stays usable for the next task.
+	 */
+	endTask(): void {
+		if (this.taskIdleTimer !== undefined) clearTimeout(this.taskIdleTimer);
+		this.taskIdleTimer = undefined;
+		for (const pid of [...this.activations.keys()]) {
+			if (this.activationHolders.has(pid)) continue;
+			this.releaseActivationOf(pid);
+		}
+		for (const pid of this.markedPids) {
+			this.overlay.hide(pid);
+		}
+		this.markedPids.clear();
+		this.displaySleep.release();
 	}
 
 	private get isBackground(): boolean {
@@ -493,7 +1101,10 @@ export class MacOSInputController {
 			throw new Error("modified pointer input refused for an off-Space window; activation priming is unavailable");
 		}
 		const holder = pid !== undefined && targetWindow !== undefined ? pid : undefined;
-		if (holder !== undefined) this.holdActivation(holder);
+		if (holder !== undefined) {
+			this.holdActivation(holder);
+			this.closedFieldEditors.delete(holder);
+		}
 		try {
 			if (
 				holder !== undefined &&
@@ -518,13 +1129,11 @@ export class MacOSInputController {
 	 * window absorbs it; when no such point can be proven (the layout cannot be read) the primer is skipped and that is
 	 * logged, and the gesture's first click may then be spent on the activation.
 	 *
-	 * The app stays told until no background action has reached it for
-	 * {@link BACKGROUND_ACTIVATION_IDLE_MILLISECONDS} (or the controller closes): telling it otherwise
-	 * right after each action leaves some apps (Finder) deaf to the very next activation, while a chain of
-	 * actions shares one. An app held for another of its windows is told again, naming this one. True when
-	 * this controller holds the app active afterwards; the release is scheduled once no call holds it. Never done with
-	 * background activation turned off (OPENCUA_BACKGROUND_ACTIVATION=off), which avoids the release's autosave (see
-	 * releaseActivation) at the cost of the clicks and window commands above.
+	 * The app stays told only until the last input call on it ends (see dropActivationHold): while it believes it is
+	 * active it orders every window, sheet and panel it opens to the very front, over the person's app. An app held for
+	 * another of its windows is told again, naming this one. True when this controller holds the app active afterwards.
+	 * Never done with background activation turned off (OPENCUA_BACKGROUND_ACTIVATION=off), which avoids the release's
+	 * autosave (see releaseActivation) at the cost of the clicks and window commands above.
 	 */
 	private async activateBehind(pid: number, window: SkyLightTargetWindow, primer = true): Promise<boolean> {
 		// Notification hosts are nonactivating accessory apps, not document windows.
@@ -567,23 +1176,45 @@ export class MacOSInputController {
 	 * own: a popup or second window opened by the previous action takes it. Under background delivery the observed
 	 * window is named key to its app with the same per-process record activateBehind sends (no raise, the person's
 	 * front app and focus untouched), then accessibility is polled, bounded, until it reports that window (Chromium
-	 * applies it asynchronously). Nothing is done for the person's own front app (its key window is where they type),
-	 * a modal, or an untitled helper window of the target's own interaction; the callers' checks still decide.
+	 * applies it asynchronously). Where the app must not or cannot be told so (the person is at the Mac: see
+	 * mayNameKey; background activation is off; the record is refused), and once more when it has not followed after
+	 * KEY_WINDOW_ACCESSIBILITY_POLLS, accessibility makes the
+	 * window main and key instead (AXMain and AXFocused on the window: no activation, no raise). Nothing is done for the
+	 * person's own front app (its key window is where they type), an app-modal dialog, or an untitled helper window of
+	 * the target's own interaction; the callers' checks still decide.
+	 *
+	 * A sheet is modal for its own window only. The bound window's own sheet already takes its keys. A sheet on another
+	 * window (another agent's Save panel) is switched away from like that window itself: the sheet stays attached, and
+	 * its owner's next action makes that window key again, which hands the keys back to the sheet. Agents take turns on
+	 * an app (keepAppTurns), so the switch never lands in the middle of the other agent's action.
 	 */
 	private async keyWindowBehind(pid: number, window: SkyLightTargetWindow): Promise<void> {
-		if (!this.isBackground || !this.backgroundActivation || isOwnedSurfacePid(pid)) {
+		if (!this.isBackground || isOwnedSurfacePid(pid)) {
 			return;
 		}
 		const focusedId = focusedWindowIdForPid(pid);
 		// Unknown focus is left to the callers' checks unless the call is bound to this very window, which they
 		// would refuse anyway.
 		const bound = currentInputScope()?.target?.windowId === window.id;
-		if (
-			focusedId === window.id ||
-			(focusedId === undefined && !bound) ||
-			focusedWindowIsModal(pid) ||
-			(focusedId !== undefined && (await isUntitledHelperWindow(pid, focusedId, window)))
-		) {
+		if (focusedId === window.id || (focusedId === undefined && !bound)) {
+			return;
+		}
+		// An editor over this very window is left as it is: naming the window key ends the edit, so a rename would be
+		// committed before the key arrives and Return would start a second one. Whether its keys are this session's to
+		// send is takeKeyFocus's check. An editor over another window is switched away from like that window itself.
+		if (focusedId === undefined && (await fieldEditorOf(pid))?.hostId === window.id) {
+			return;
+		}
+		if (focusedWindowIsModal(pid)) {
+			const focus = bound ? focusedWindowIdsForObservationPid(pid) : undefined;
+			const sheetOwner = focus?.sheetRootWindowId ?? focus?.sheetOwnerWindowId;
+			// An Open panel standing alone is not modal (an app shows two side by side): it is switched away from like
+			// any other window of the app. A dialog that is modal for the whole app keeps the keys whatever is named.
+			const otherPanel = sheetOwner === undefined && isNonModalPanel(focus?.dialog);
+			if (!otherPanel && (sheetOwner === undefined || sheetOwner === window.id)) {
+				return;
+			}
+		} else if (focusedId !== undefined && (await isUntitledHelperWindow(pid, focusedId, window))) {
 			return;
 		}
 		const guard = focusGuardFor(window);
@@ -598,34 +1229,51 @@ export class MacOSInputController {
 			if (current !== undefined) {
 				setProcessAppActive(guard.targetPsn, current, false);
 			}
-			return setProcessAppActive(guard.targetPsn, window.id, true);
+			if (!setProcessAppActive(guard.targetPsn, window.id, true)) {
+				return false;
+			}
+			this.activations.set(pid, { window, psn: guard.targetPsn });
+			this.syncExitHook();
+			return true;
 		};
-		if (!name(focusedId)) {
+		const named = this.backgroundActivation && this.mayNameKey(pid) && name(focusedId);
+		if (!named && !focusWindowInApp(pid, window.id)) {
 			return;
 		}
-		this.activations.set(pid, { window, psn: guard.targetPsn });
-		this.syncExitHook();
 		focusStealWatcher(window);
 		const poll = Math.max(1, gestureFocusSettleMilliseconds());
 		for (let attempt = 1; attempt <= KEY_WINDOW_BEHIND_POLLS; attempt += 1) {
 			await delayMilliseconds(poll);
-			const current = focusedWindowIdForPid(pid);
-			if (current === window.id) {
+			if (focusTakesKeysFor(pid, window.id)) {
 				return;
 			}
-			if (attempt % KEY_WINDOW_RENAME_POLLS === 0) {
-				name(current);
+			if (named && attempt === KEY_WINDOW_ACCESSIBILITY_POLLS) {
+				// Told it is not active first: AppKit carries out AXMain and AXFocused as makeKeyAndOrderFront, which in
+				// an app that believes it is active orders the window over the person's app. The next naming tells it
+				// again.
+				this.releaseActivation(pid);
+				focusWindowInApp(pid, window.id);
+			} else if (named && attempt % KEY_WINDOW_RENAME_POLLS === 0) {
+				name(focusedWindowIdForPid(pid));
 			}
 		}
 	}
 
-	/** An input call on `pid` starts: the app's idle release waits until every call on it has ended. */
+	/** An input call on `pid` starts: the app's release waits until every call on it has ended. */
 	private holdActivation(pid: number): void {
 		this.activationHolders.set(pid, (this.activationHolders.get(pid) ?? 0) + 1);
 		this.cancelActivationRelease(pid);
 	}
 
-	/** An input call on `pid` ended, thrown or not: the last one to end starts the app's idle period, if it is held. */
+	/**
+	 * An input call on `pid` ended, thrown or not. When it was the last one in flight the app is told at once that it
+	 * is not active: what the call set off (a sheet arriving, a window closing) is then ordered as an inactive app's,
+	 * behind the person's app. Only a call that opened a menu leaves the app told active, for the call that picks from
+	 * it (see menuHolds), and one that leaves an inline name editor open (see editorHolds), each only while the person
+	 * is away: once they are back the app is told at once, and the editor closes, committing the name it holds. Such a call keeps
+	 * the app's input turn as long as it keeps the app told active (see AppTurns.keep): another agent's call in between
+	 * would make its own window key, end the edit, and claim the app back and forth with this one.
+	 */
 	private dropActivationHold(pid: number): void {
 		const remaining = (this.activationHolders.get(pid) ?? 1) - 1;
 		if (remaining > 0) {
@@ -633,8 +1281,43 @@ export class MacOSInputController {
 			return;
 		}
 		this.activationHolders.delete(pid);
-		if (this.activations.has(pid)) {
+		if (!this.closed && this.taskIdleTimer !== undefined) this.armTaskIdle();
+		const kept =
+			(this.menuHolds.delete(pid) && this.activations.has(pid)) ||
+			(this.editorHolds.has(pid) && this.activations.has(pid) && nameEditorOpen(pid));
+		if (kept && !readUserPresence().present) {
 			this.scheduleActivationRelease(pid);
+			this.watchPresence();
+			appTurns.keep(pid);
+			return;
+		}
+		if (kept) {
+			this.noteEditorClosedForPerson(pid);
+		}
+		this.releaseActivationOf(pid);
+	}
+
+	/**
+	 * Tell app `pid` now that it is not active, whatever still holds it: for an action that opens or closes its windows
+	 * and needs no active app (a window's close button, an accessibility press, a panel's chord).
+	 */
+	releaseActivationOf(pid: number): void {
+		this.cancelActivationRelease(pid);
+		this.menuHolds.delete(pid);
+		this.editorHolds.delete(pid);
+		this.releaseActivation(pid);
+	}
+
+	/**
+	 * Run `work` (an accessibility press) as an input call on `pid` that tells the app nothing: when it ends the app is
+	 * released like after any call, which ends a menu kept open for the press that picks from it.
+	 */
+	async inInputCall<T>(pid: number, work: () => Promise<T>): Promise<T> {
+		this.holdActivation(pid);
+		try {
+			return await work();
+		} finally {
+			this.dropActivationHold(pid);
 		}
 	}
 
@@ -672,6 +1355,7 @@ export class MacOSInputController {
 	 * believing it is active (AXFrontmost) behind the person's. Only not activating avoids it (backgroundActivation).
 	 */
 	private releaseActivation(pid: number): void {
+		appTurns.letGo(pid);
 		const held = this.activations.get(pid);
 		if (held === undefined) {
 			return;
@@ -697,7 +1381,6 @@ export class MacOSInputController {
 	/** Mouse events for `pid`, whichever app the controller is aimed at right now. */
 	private mousePostFor(pid: number): MousePost {
 		return async (kind, position, button, clickState, targetWindow, flags) => {
-			assertPointInInputRegion(position, `pointer ${kind}`);
 			postMouseEvent({ kind, position, button, clickState, targetPid: pid, targetWindow, flags });
 		};
 	}
@@ -709,17 +1392,51 @@ export class MacOSInputController {
 	 * behind the person's is told it is active with `window` as its key window (see activateBehind) before
 	 * `command` runs, when `wantsActivation()` says the command can use that (and always while this
 	 * controller already holds the app); the person's own frontmost app is told nothing. `command` learns
-	 * whether the app is held active; the hold lasts through it and ends once idle afterwards, like a
-	 * pointer gesture's.
+	 * whether the app is held active. The hold ends the moment `command` returns, pressed or failed: a command
+	 * runs inside its press, and the sheet or panel it asks for arrives after it, in an app that is told it is
+	 * not active again and so orders it behind the person's app. `shows` says what the command brings over the
+	 * person's front app while its app is told so (see WindowCommandShows). A menu closes when its app stops being
+	 * active, so the hold then lasts until the next call on the app ends; an inline name editor keeps it while the editor
+	 * stays open (see editorHolds). Anything shown that way comes up over the person's front app, so while they are at
+	 * the Mac such a command is refused before it is sent (see requireAwayToShow).
 	 */
 	async withWindowCommand<T>(
 		pid: number,
 		window: SkyLightTargetWindow,
 		wantsActivation: () => boolean,
 		command: (held: boolean) => Promise<T>,
+		shows: WindowCommandShows = "command",
 	): Promise<T> {
 		this.beforeInput();
+		// What the command shows comes up over the person's front app: whether it may is decided before anything is sent.
+		this.requireAwayToShow(pid, window, shows);
+		// A command is no key meant for an editor that was open: the next keys follow what the command leaves.
+		this.closedFieldEditors.delete(pid);
+		this.editorsClosedForPerson.delete(pid);
+		// Held from here on: making the window key can already tell the app it is active (keyWindowBehind), and a
+		// refusal after that must not leave it told so.
+		this.holdActivation(pid);
+		try {
+			const held = await this.activateForWindowCommand(pid, window, wantsActivation);
+			const result = await command(held);
+			if ((shows === "menu" || shows === "editor") && this.activations.has(pid)) {
+				this.menuHolds.add(pid);
+				if (shows === "editor") this.editorHolds.add(pid);
+			}
+			return result;
+		} finally {
+			this.dropActivationHold(pid);
+		}
+	}
+
+	/** Make `window` the key window of its app for a window command and tell the app it is active when asked to. */
+	private async activateForWindowCommand(
+		pid: number,
+		window: SkyLightTargetWindow,
+		wantsActivation: () => boolean,
+	): Promise<boolean> {
 		if (this.isBackground && !currentOnscreenWindowIds()?.includes(window.id)) {
+			refuseIfAppHidden(pid, "window command");
 			const target = await this.windowByIdForPid(pid, window.id, undefined, true);
 			if (target !== undefined) {
 				await this.keyWindowBehind(pid, target);
@@ -730,28 +1447,204 @@ export class MacOSInputController {
 			focusStealWatcher(target);
 			// Window commands of an app behind the person's read disabled until it is told it is active. The window is
 			// not on screen, so no click follows that a primer would absorb: the app is only told, never raised.
-			this.holdActivation(pid);
-			try {
-				const offscreenHeld =
-					(this.activations.has(pid) || wantsActivation()) && (await this.activateBehind(pid, target, false));
-				return await command(offscreenHeld);
-			} finally {
-				this.dropActivationHold(pid);
-			}
+			return (this.activations.has(pid) || wantsActivation()) && (await this.activateBehind(pid, target, false));
 		}
-		await this.keyWindowBehind(pid, window);
-		await keyboardWindowFocuser(pid, window.id);
-		if (currentInputScope()?.target?.windowId !== undefined && focusedWindowIdForPid(pid) !== window.id) {
-			throw new Error("observed command target is not the verified focused window; input refused");
-		}
+		await this.takeKeyFocus(
+			pid,
+			window,
+			currentInputScope()?.target?.windowId !== undefined,
+			"observed command target is not the verified focused window; input refused",
+		);
 		const activate = this.activations.has(pid) || (this.isBackground && wantsActivation());
-		this.holdActivation(pid);
+		// No primer: no click follows a command, and a primer is a mouse-down on this window in an app that believes it
+		// is active, which AppKit answers by ordering the window front (File > Save left the document over the person's
+		// app).
+		return activate ? await this.activateBehind(pid, window, false) : false;
+	}
+
+	/**
+	 * Have `window` take its app's keys: keyWindowBehind makes it the key window of an app behind the person's, then
+	 * keyboardWindowFocuser's check and, for a `bound` call, that the focus is that window or a sheet of it decide. A
+	 * refusal names the window that holds the focus instead (and, from a window lease, the session it belongs to) and
+	 * says why it was left there: the app is the person's own front app, whose key window is never touched; an app-modal
+	 * dialog takes every key of its app until it closes; or the app did not make the window key. Nothing waits here for
+	 * another agent's window or sheet: agents wait their turn on the app before this runs (keepAppTurns).
+	 */
+	private async takeKeyFocus(
+		pid: number,
+		window: SkyLightTargetWindow,
+		bound: boolean,
+		refusal: string,
+	): Promise<void> {
+		await this.keyWindowBehind(pid, window);
+		let failure: Error;
+		let editor: FieldEditor | undefined;
 		try {
-			const held = activate ? await this.activateBehind(pid, window) : false;
-			return await command(held);
-		} finally {
-			this.dropActivationHold(pid);
+			await keyboardWindowFocuser(pid, window.id);
+			if (bound && focusTakesKeysFor(pid, window.id)) {
+				return;
+			}
+			editor = await fieldEditorOf(pid);
+			if (editor === undefined ? !bound : this.ownsFieldEditor(pid, window.id, editor)) {
+				return;
+			}
+			failure = keysNotSent(editor?.hostId === window.id ? FOREIGN_EDITOR_REFUSAL : refusal);
+		} catch (error) {
+			if (!(error instanceof Error)) throw error;
+			failure = error;
 		}
+		if (editor !== undefined && editor.hostId !== window.id && this.isBackground) {
+			throw keysNotSent(
+				`${failure.message}: ${describeEditorHolder(pid, editor)}. Keys posted to the app would go into that edit, so nothing was sent; retry when it has ended, or call ask_user.`,
+			);
+		}
+		const holder = this.isBackground ? keyFocusElsewhere(pid, window.id) : undefined;
+		if (holder === undefined) {
+			throw failure;
+		}
+		let reason = "The app did not make the bound window key; retry, or call ask_user.";
+		if (focusGuardFor(window) === null) {
+			reason =
+				"The app is the person's front app, so its key window is left as they have it; observe that window, or call ask_user.";
+		} else if (holder.dialog !== undefined && holder.dialog.role !== "AXSheet" && !isNonModalPanel(holder.dialog)) {
+			reason =
+				"That dialog is modal for the whole app, so no other window takes keys until it closes; retry then, or call ask_user.";
+		} else if (holder.dialog !== undefined && holder.dialog.role !== "AXSheet") {
+			reason =
+				"That panel is not modal for the app, yet the app kept the keys on it instead of the bound window; retry, or call ask_user.";
+		}
+		const session = windowSessionOwner(pid, holder.windowId);
+		throw keysNotSent(`${failure.message}: ${describeFocusHolder(pid, holder)}. ${reason}`, {
+			focus_window_id: holder.windowId,
+			...(session === undefined ? {} : { focus_session: session }),
+		});
+	}
+
+	/**
+	 * Input turns for one caller of this controller (see AppTurns): one action, batch or script at a time sends input to
+	 * an app behind the person's, so making its own window key (keyWindowBehind) never cuts into another agent's typing.
+	 * Attended delivery sends everything through the app in front, one input at a time already, and an owned surface
+	 * merges its cursors' input itself, so neither takes turns.
+	 */
+	keepAppTurns(): InputTurnKeeper {
+		const keeper = appTurns.keeper({
+			taken: (pid) => this.beginFieldEditorWatch(pid),
+			leaving: (pid) => this.endFieldEditorWatch(pid),
+		});
+		return {
+			turn: (pid, work, signal) =>
+				this.isBackground && !isOwnedSurfacePid(pid) ? keeper.turn(pid, work, signal) : work(),
+			release: () => keeper.release(),
+		};
+	}
+
+	/**
+	 * A turn on `pid` is this controller's from here on: no other agent's input reaches the app until it is let go, so a
+	 * field editor that appears meanwhile was opened by this controller's own input. An editor of its own that is gone
+	 * now was ended between its turns, by something that was not its input.
+	 */
+	private async beginFieldEditorWatch(pid: number): Promise<void> {
+		const shown = await fieldEditorOf(pid).catch(() => undefined);
+		this.turnFieldEditors.set(pid, shown ?? null);
+		if (this.stopLateFieldEditorWatch(pid) && shown !== undefined) {
+			this.ownFieldEditors.set(pid, shown);
+		}
+		const own = this.ownFieldEditors.get(pid);
+		if (own !== undefined && shown?.editorId !== own.editorId) {
+			this.ownFieldEditors.delete(pid);
+			this.closedFieldEditors.set(pid, own);
+		}
+	}
+
+	/** The turn on `pid` ends: the editor it leaves open is remembered as this controller's when the turn opened it. */
+	private async endFieldEditorWatch(pid: number): Promise<void> {
+		const before = this.turnFieldEditors.get(pid);
+		this.turnFieldEditors.delete(pid);
+		this.closedFieldEditors.delete(pid);
+		const shown = await fieldEditorOf(pid).catch(() => undefined);
+		if (shown === undefined) {
+			this.ownFieldEditors.delete(pid);
+			this.watchForLateFieldEditor(pid);
+		} else if (before !== undefined && this.ownsFieldEditor(pid, shown.hostId, shown, before)) {
+			this.ownFieldEditors.set(pid, shown);
+		} else {
+			this.ownFieldEditors.delete(pid);
+		}
+	}
+
+	/** Watch `pid`, bounded, for a field editor that the turn just ended still opens; it is remembered as this controller's. */
+	private watchForLateFieldEditor(pid: number, polls = LATE_FIELD_EDITOR_POLLS): void {
+		this.stopLateFieldEditorWatch(pid);
+		if (this.closed || polls <= 0) {
+			return;
+		}
+		const timer = setTimeout(() => {
+			void fieldEditorOf(pid)
+				.catch(() => undefined)
+				.then((shown) => {
+					// A turn that began meanwhile stopped this watch and read the editor itself (beginFieldEditorWatch).
+					if (this.lateFieldEditorWatches.get(pid) !== timer) {
+						return;
+					}
+					this.lateFieldEditorWatches.delete(pid);
+					if (shown === undefined) {
+						this.watchForLateFieldEditor(pid, polls - 1);
+					} else {
+						this.ownFieldEditors.set(pid, shown);
+					}
+				});
+		}, LATE_FIELD_EDITOR_POLL_MILLISECONDS);
+		timer.unref();
+		this.lateFieldEditorWatches.set(pid, timer);
+	}
+
+	/** True when a watch for a late field editor of `pid` was still running. */
+	private stopLateFieldEditorWatch(pid: number): boolean {
+		const timer = this.lateFieldEditorWatches.get(pid);
+		if (timer === undefined) {
+			return false;
+		}
+		clearTimeout(timer);
+		this.lateFieldEditorWatches.delete(pid);
+		return true;
+	}
+
+	/**
+	 * Whether the keys `editor` holds are this controller's to send for window `windowId`: the editor is drawn over that
+	 * window, and this controller's input opened it (it was remembered so when an earlier turn ended, or it was not there
+	 * when the running turn began). A caller that takes no turns (attended delivery, an owned surface) has no other
+	 * agent's input to tell its own from, so the window alone decides there.
+	 */
+	private ownsFieldEditor(
+		pid: number,
+		windowId: number | undefined,
+		editor: FieldEditor,
+		before: FieldEditor | null | undefined = this.turnFieldEditors.get(pid),
+	): boolean {
+		if (editor.hostId === undefined || editor.hostId !== windowId) {
+			return false;
+		}
+		if (before === undefined) {
+			return true;
+		}
+		return (
+			this.ownFieldEditors.get(pid)?.editorId === editor.editorId ||
+			before?.editorId !== editor.editorId ||
+			before.hostId !== editor.hostId
+		);
+	}
+
+	/**
+	 * Whether the keyboard focus of `pid` is `windowId`'s now: the window, a sheet of it, or a field editor of it that
+	 * this controller opened. Read only: nothing is made key. An accessibility write to "the focused element" asks this
+	 * first, since that element is wherever the app's keys go, not where the caller observed.
+	 */
+	async holdsKeysFor(pid: number, windowId: number): Promise<boolean> {
+		if (focusTakesKeysFor(pid, windowId)) {
+			return true;
+		}
+		const editor = await fieldEditorOf(pid);
+		return editor !== undefined && this.ownsFieldEditor(pid, windowId, editor);
 	}
 
 	/** Whether this controller holds `pid` told it is active, so the app's own AXFrontmost is not the person's doing. */
@@ -759,7 +1652,117 @@ export class MacOSInputController {
 		return this.activations.has(pid);
 	}
 
-	/** Keys hold the app's activation for the whole call, every key of it: its idle period starts after the last call. */
+	/**
+	 * Whether a call on `pid` took a path that can bring a window over the person's front app since this was last asked,
+	 * allowed because they were away (see user-presence.ts). Asking clears it, so an action's reply says it once.
+	 */
+	takeUserAway(pid: number): boolean {
+		return this.awayRaises.delete(pid);
+	}
+
+	/**
+	 * Whether telling the app of `window` it is active could bring anything over the person's front app: background
+	 * delivery with background activation on, for an app behind theirs (the conditions activateBehind acts under).
+	 */
+	private claimCanRaise(pid: number, window: SkyLightTargetWindow): boolean {
+		return (
+			this.isBackground &&
+			this.backgroundActivation &&
+			window.layer !== 21 &&
+			!isOwnedSurfacePid(pid) &&
+			focusGuardFor(window) !== null
+		);
+	}
+
+	/**
+	 * A window command that shows something over the person's front app (see WindowCommandShows) runs only while they
+	 * are away, read right before it is sent: while they are at the Mac it is refused (USER_PRESENT_WOULD_RAISE) with
+	 * nothing sent, else noted for the reply. withWindowCommand asks itself; a caller that writes to the app through
+	 * accessibility before the command (making its window main, scrolling an element into view) asks first, so that a
+	 * refusal leaves the app as it was.
+	 */
+	requireAwayToShow(pid: number, window: SkyLightTargetWindow, shows: WindowCommandShows): void {
+		if (shows === "command" || !this.claimCanRaise(pid, window)) {
+			return;
+		}
+		const presence = readUserPresence();
+		if (presence.present) {
+			throw userPresentWouldRaise(shows === "menu" ? "Opening the menu" : "The window command", presence, shows);
+		}
+		this.awayRaises.add(pid);
+	}
+
+	/**
+	 * Whether keys for `window` may tell its app it is active (see requireSessionWindow). Web and WebView content drops
+	 * keys otherwise, so there they may. A native window takes keys without it, and an app told it is active orders
+	 * whatever the keys open or close (Return, Escape, a shortcut) over the person's front app, so while the person is at
+	 * the Mac its keys go without; while they are away the app is told, as before, and the reply says so.
+	 */
+	private keysMayClaim(pid: number, window: SkyLightTargetWindow): boolean {
+		if (!this.claimCanRaise(pid, window)) {
+			return true;
+		}
+		if (!readUserPresence().present) {
+			this.awayRaises.add(pid);
+			return true;
+		}
+		return focusedElementInWebArea(pid);
+	}
+
+	/**
+	 * Whether keyWindowBehind may name a window key with the record that tells its app it is active: the app stays told
+	 * so for the rest of the call, and whatever it opens meanwhile comes up over the person's front app. While they are at
+	 * the Mac accessibility makes the window key instead; while they are away the record is used, and noted.
+	 */
+	private mayNameKey(pid: number): boolean {
+		if (readUserPresence().present) {
+			return false;
+		}
+		this.awayRaises.add(pid);
+		return true;
+	}
+
+	/**
+	 * While an app is kept told active between calls (a menu or an inline editor opened while the person was away), their
+	 * presence is read every USER_PRESENCE_WATCH_MILLISECONDS: once they are back, every such app not inside a call is
+	 * told inactive at once. One inside a call is told when that call ends (see dropActivationHold).
+	 */
+	private watchPresence(): void {
+		if (this.presenceWatch !== undefined || this.closed) {
+			return;
+		}
+		this.presenceWatch = setInterval(() => {
+			const kept = [...this.activations.keys()].filter((pid) => !this.activationHolders.has(pid));
+			if (kept.length === 0) {
+				this.stopPresenceWatch();
+				return;
+			}
+			if (!readUserPresence().present) {
+				return;
+			}
+			for (const pid of kept) {
+				this.noteEditorClosedForPerson(pid);
+				this.releaseActivationOf(pid);
+			}
+		}, USER_PRESENCE_WATCH_MILLISECONDS);
+		this.presenceWatch.unref();
+	}
+
+	private stopPresenceWatch(): void {
+		if (this.presenceWatch !== undefined) {
+			clearInterval(this.presenceWatch);
+			this.presenceWatch = undefined;
+		}
+	}
+
+	/** An editor hold on `pid` is let go because the person came back: the next keys for its window are refused once. */
+	private noteEditorClosedForPerson(pid: number): void {
+		if (this.editorHolds.has(pid)) {
+			this.editorsClosedForPerson.set(pid, this.ownFieldEditors.get(pid)?.hostId);
+		}
+	}
+
+	/** Keys hold the app's activation for the whole call, every key of it: the app is told otherwise when it ends. */
 	private async keepingActivation<T>(call: InputCall, work: () => Promise<T>): Promise<T> {
 		const pid = call.pid;
 		if (pid !== undefined) this.holdActivation(pid);
@@ -829,10 +1832,12 @@ export class MacOSInputController {
 		this.defaultTargetPid = pid;
 	}
 
+	/** `everySpace` hands over the app's windows on every Space when the caller may already have read them. */
 	async rememberTargetWindow(
 		pid: number,
 		windowId?: number,
 		windows?: readonly MacOSWindowInfo[],
+		everySpace?: () => Promise<readonly MacOSWindowInfo[]>,
 	): Promise<SkyLightTargetWindow | undefined> {
 		if (!Number.isSafeInteger(pid) || pid <= 0) {
 			throw new Error("target pid must be a positive integer");
@@ -841,7 +1846,7 @@ export class MacOSInputController {
 		if (windowId === undefined) {
 			targetWindow = await this.visibleWindowForPid(pid, undefined, windows);
 		} else {
-			targetWindow = await this.windowByIdForPid(pid, windowId, windows, this.isBackground);
+			targetWindow = await this.windowByIdForPid(pid, windowId, windows, this.isBackground, everySpace);
 		}
 		if (targetWindow !== undefined) {
 			this.targetWindowsByPid.set(pid, targetWindow);
@@ -864,7 +1869,6 @@ export class MacOSInputController {
 					y: Math.max(window.bounds.y, Math.min(window.bounds.y + window.bounds.height - 1, previous.y)),
 				};
 			}
-			from = clampToInputRegion(from);
 			const duration = pointerTravelDuration(from, position);
 			const steps = dragSteps(duration);
 			if (this.delivery !== "background") {
@@ -894,7 +1898,7 @@ export class MacOSInputController {
 			return post;
 		}
 		return async (kind, position, button, clickState, window, flags) => {
-			const from = clampToInputRegion(this.pointerFor(call.pid).position());
+			const from = this.pointerFor(call.pid).position();
 			if (kind === "move" && Math.hypot(position.x - from.x, position.y - from.y) > 8) {
 				const duration = pointerTravelDuration(from, position);
 				const steps = dragSteps(duration);
@@ -985,8 +1989,7 @@ export class MacOSInputController {
 	private async postText(call: InputCall, text: string): Promise<void> {
 		this.beforeInput();
 		const targetWindow = await this.requireSessionWindow(call, "keyboard");
-		const keyboardPid = this.keyboardPid(call);
-		assertFocusInInputRegion(() => (keyboardPid === undefined ? undefined : focusedFrameSource(keyboardPid)));
+		const keyboardPid = await this.keyboardPid(call);
 		this.frameWindow(call.pid, targetWindow);
 		// The drawn cursor goes to the line being typed on first, the way a person looks at where they type.
 		await this.followCaret(keyboardPid, call.pid, true);
@@ -1006,9 +2009,15 @@ export class MacOSInputController {
 			}
 			// Read before every character, so a stop or a cancel ends a long text part-way rather than after it.
 			this.checkpoint(call);
+			if (i > 0 && i % KEY_FOCUS_RECHECK_INTERVAL === 0) {
+				await this.assertKeysStillHeld(
+					call,
+					targetWindow,
+					`after ${i} of ${segments.length} characters`,
+					keyboardPid,
+				);
+			}
 			this.assertDeliverable(keyboardPid);
-			// Focus can move between characters (another worker clicks elsewhere): recheck it before each one.
-			assertFocusInInputRegion(() => (keyboardPid === undefined ? undefined : focusedFrameSource(keyboardPid)));
 			postUnicodeText(segment, this.routedPid(keyboardPid), targetWindow);
 			if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
 			this.noteKeyboardInput(call.pid);
@@ -1034,17 +2043,13 @@ export class MacOSInputController {
 
 	private async postKey(call: InputCall, key: string, options?: KeyOptions): Promise<void> {
 		this.beforeInput();
-		assertFocusInInputRegion(() => {
-			const pid = this.keyboardPid(call);
-			return pid === undefined ? undefined : focusedFrameSource(pid);
-		});
 		if (await this.pasteAsTyping(call, key, options)) {
 			return;
 		}
 		const keyCode = virtualKeyCodeFor(key);
 		const flags = modifierFlags(options?.modifiers ?? []);
 		const targetWindow = await this.requireSessionWindow(call, "keyboard");
-		const keyboardPid = this.keyboardPid(call);
+		const keyboardPid = await this.keyboardPid(call);
 		this.showKeyboard();
 		this.checkpoint(call);
 		this.assertDeliverable(keyboardPid);
@@ -1084,15 +2089,19 @@ export class MacOSInputController {
 	}
 
 	/**
-	 * Aim keyboard input at the observed window without posting a key: an accessibility action that
-	 * stands in for a key (Select All on the focused field) must act on that window's focused element,
-	 * not on whichever window of the app happened to be focused.
+	 * Run `work` with keyboard input aimed at the observed window, without posting a key for that: an accessibility
+	 * action that stands in for a key (Select All on the focused field) must act on that window's focused element,
+	 * not on whichever window of the app happened to be focused. The app is told for the aim what keys tell it (see
+	 * requireSessionWindow), and that lasts through `work` and ends with it.
 	 */
-	async prepareKeyboardTarget(): Promise<void> {
+	async withKeyboardTarget<T>(work: () => Promise<T>): Promise<T> {
 		const call = this.beginCall("press keys");
-		this.beforeInput();
-		await this.requireSessionWindow(call, "keyboard");
-		this.showKeyboard();
+		return await this.keepingActivation(call, async () => {
+			this.beforeInput();
+			await this.requireSessionWindow(call, "keyboard");
+			this.showKeyboard();
+			return await work();
+		});
 	}
 
 	/**
@@ -1123,12 +2132,8 @@ export class MacOSInputController {
 		const amount = Math.max(0, Math.trunc(Math.abs(options.amount)));
 		const targetWindow = await this.requireSessionWindow(call, "scroll");
 		let position: Point;
-		const region = currentInputRegion();
 		if (options.position !== undefined) {
 			position = options.position;
-		} else if (region !== undefined) {
-			// A confined worker scrolls its own part of a shared window, not the window's centre.
-			position = { x: region.x + region.width / 2, y: region.y + region.height / 2 };
 		} else if (targetWindow !== undefined) {
 			position = {
 				x: targetWindow.bounds.x + targetWindow.bounds.width / 2,
@@ -1140,7 +2145,6 @@ export class MacOSInputController {
 		if (options.position !== undefined) {
 			await this.pointerWindow(call, position);
 		}
-		assertPointInInputRegion(position, "scroll");
 		this.showScrollPointer(position, call.pid, options.direction);
 		const unit: Record<ScrollOptions["direction"], [number, number]> = {
 			up: [0, 1],
@@ -1190,10 +2194,13 @@ export class MacOSInputController {
 			) {
 				throw new Error("drag waypoint is outside the target window; observe the destination window first");
 			}
-			for (const waypoint of options.waypoints ?? []) assertPointInInputRegion(waypoint, "drag waypoint");
-			await this.pointerWindow(call, options.to);
+			const dropWindow = await this.pointerWindow(call, options.to);
 			if (targetWindow !== undefined && !containsPoint(targetWindow, options.to)) {
 				throw new Error("drag destination is outside the target window; observe the destination window first");
+			}
+			if (this.isBackground && call.pid !== undefined && call.windowId !== undefined && targetWindow !== undefined) {
+				assertDragEndReaches(call.pid, targetWindow, options.from, "start");
+				assertDragEndReaches(call.pid, dropWindow ?? targetWindow, options.to, "drop");
 			}
 			this.checkpoint(call);
 			this.showDragPointer(options.from, call.pid);
@@ -1233,10 +2240,16 @@ export class MacOSInputController {
 			return;
 		}
 		this.closed = true;
+		if (this.taskIdleTimer !== undefined) clearTimeout(this.taskIdleTimer);
+		this.taskIdleTimer = undefined;
 		for (const timer of this.activationReleaseTimers.values()) {
 			clearTimeout(timer);
 		}
 		this.activationReleaseTimers.clear();
+		this.stopPresenceWatch();
+		for (const pid of [...this.lateFieldEditorWatches.keys()]) {
+			this.stopLateFieldEditorWatch(pid);
+		}
 		for (const pid of [...this.activations.keys()]) {
 			this.releaseActivation(pid);
 		}
@@ -1274,6 +2287,7 @@ export class MacOSInputController {
 	/** Keep the window being driven marked, at its current bounds, while input goes to it. */
 	private frameWindow(pid: number | undefined, window: SkyLightTargetWindow | undefined): void {
 		if (pid === undefined || window === undefined || (this.isBackground && !this.backgroundCues)) return;
+		this.markedPids.add(pid);
 		this.overlay.frame?.(window.bounds, pid);
 	}
 
@@ -1377,8 +2391,6 @@ export class MacOSInputController {
 	private mousePost(call: InputCall): MousePost {
 		return async (kind, position, button, clickState, targetWindow, flags) => {
 			this.assertDeliverable(call.pid);
-			// Every posted point, interpolated moves included, stays inside a confined worker's region.
-			assertPointInInputRegion(position, `pointer ${kind}`);
 			if (this.postsGlobally(call.pid)) {
 				// A plain HID event at screen coordinates: it moves the real pointer and reaches the window under it.
 				postMouseEvent({
@@ -1404,7 +2416,23 @@ export class MacOSInputController {
 	 * the input. An unbound call takes the app's window under the point.
 	 */
 	private async pointerWindow(call: InputCall, position: Point): Promise<SkyLightTargetWindow | undefined> {
-		assertPointInInputRegion(position, "pointer input");
+		// A point on no display (a hidden app's window parked far off screen) is nowhere a person could click.
+		const displays = displayBoundsSource();
+		if (
+			displays !== undefined &&
+			displays.length > 0 &&
+			!displays.some((display) => rectContains(display, position))
+		) {
+			throw new ToolFailure(
+				`pointer input refused: (${Math.round(position.x)}, ${Math.round(position.y)}) is outside every display; nothing was sent. Press the control through accessibility, or bring its window on screen and observe again`,
+				{
+					code: "TARGET_OFFSCREEN",
+					delivery: "not_sent",
+					retry: "safe",
+					hint: "Nothing was sent. Press the control through accessibility, or bring its window on screen and observe again.",
+				},
+			);
+		}
 		const pid = call.pid;
 		if (pid === undefined) {
 			return undefined;
@@ -1473,6 +2501,8 @@ export class MacOSInputController {
 		windowId: number,
 		windows?: readonly MacOSWindowInfo[],
 		allowOffscreen = false,
+		everySpace: () => Promise<readonly MacOSWindowInfo[]> = () =>
+			openWindowsForTargeting(undefined, { includeOffscreen: true, ownerPid: pid }),
 	): Promise<SkyLightTargetWindow | undefined> {
 		const onscreenIds = currentOnscreenWindowIds();
 		const currentList = windows ?? (await openWindowsForTargeting());
@@ -1483,8 +2513,7 @@ export class MacOSInputController {
 		if (!allowOffscreen || onscreenIds?.includes(windowId)) {
 			return undefined;
 		}
-		const allSpaces = await openWindowsForTargeting(undefined, { includeOffscreen: true });
-		const resolution = resolveTargetWindow(allSpaces, pid, onscreenIds, undefined, windowId, {
+		const resolution = resolveTargetWindow(await everySpace(), pid, onscreenIds, undefined, windowId, {
 			allowOffscreen: true,
 		});
 		if (resolution.kind !== "resolved" || windowMinimizedState(pid, windowId) !== false) {
@@ -1523,8 +2552,59 @@ export class MacOSInputController {
 		return true;
 	}
 
-	private keyboardPid(call: InputCall): number | undefined {
-		return call.pid === undefined ? undefined : keyboardPidResolver(call.pid);
+	private keyboardPid(call: InputCall): Promise<number | undefined> {
+		let resolved = this.keyboardPids.get(call);
+		if (resolved === undefined) {
+			resolved =
+				call.pid === undefined
+					? Promise.resolve(undefined)
+					: Promise.resolve(
+							keyboardPidResolver(
+								call.pid,
+								call.windowId,
+								this.isBackground,
+								this.isBackground && this.backgroundActivation,
+							),
+						);
+			this.keyboardPids.set(call, resolved);
+		}
+		return resolved;
+	}
+
+	/**
+	 * A long text goes out over seconds, and the app can move its keys meanwhile on its own (a dialog it opens, a window
+	 * the person clicks): the rest of the text is sent only while the keys are still the observed window's.
+	 */
+	private async assertKeysStillHeld(
+		call: InputCall,
+		window: SkyLightTargetWindow | undefined,
+		sent: string,
+		keyboardPid: number | undefined,
+	): Promise<void> {
+		if (!this.isBackground || call.pid === undefined || call.windowId === undefined || window === undefined) {
+			return;
+		}
+		// Text for a panel goes to its service, whose key window can move to another panel of the app on its own.
+		const panelMoved =
+			keyboardPid !== undefined &&
+			keyboardPid !== call.pid &&
+			panelServiceKeyWindow(call.pid, keyboardPid, window.id).kind !== "own";
+		if (!panelMoved && (await this.holdsKeysFor(call.pid, window.id))) {
+			return;
+		}
+		const holder = keyFocusElsewhere(call.pid, window.id);
+		const where = panelMoved
+			? "the panel service's key window moved off the observed panel (to another panel of the app)"
+			: `the app's keyboard focus left the observed window${holder === undefined ? "" : ` (${describeFocusHolder(call.pid, holder)})`}`;
+		throw new ToolFailure(
+			`keyboard input stopped ${sent}: ${where}, so the rest was not sent. Observe the app again to see what was typed.`,
+			{
+				code: "KEY_FOCUS_LOST",
+				delivery: "sent",
+				retry: "unsafe",
+				hint: "Part of the text was typed before the app's keyboard focus left the observed window. Observe the app, check what arrived, and type only the rest.",
+			},
+		);
 	}
 
 	/**
@@ -1552,6 +2632,7 @@ export class MacOSInputController {
 				targetWindow = await this.windowByIdForPid(pid, remembered.id, undefined, true);
 			}
 			if (remembered !== undefined && targetWindow === undefined) {
+				refuseIfAppHidden(pid, action);
 				throw new Error(
 					`${action} input refused: the remembered window ${remembered.id} is unavailable on this Space, is minimized, or its minimized state is unknown`,
 				);
@@ -1564,8 +2645,9 @@ export class MacOSInputController {
 		}
 		this.targetWindowsByPid.set(pid, targetWindow);
 		if (action === "keyboard") {
-			await this.keyWindowBehind(pid, targetWindow);
 			if (this.isBackground && !currentOnscreenWindowIds()?.includes(targetWindow.id)) {
+				await this.keyWindowBehind(pid, targetWindow);
+				refuseIfAppHidden(pid, action);
 				if (focusedWindowIdForPid(pid) !== targetWindow.id) {
 					throw new Error(
 						"keyboard input refused for an off-Space observed window: it must already be the app's verified focused window",
@@ -1577,19 +2659,74 @@ export class MacOSInputController {
 			if (this.isBackground) {
 				focusStealWatcher(targetWindow);
 			}
-			await keyboardWindowFocuser(pid, targetWindow.id);
-			if (call.windowId !== undefined && focusedWindowIdForPid(pid) !== targetWindow.id) {
-				throw new Error("observed keyboard target is not the verified focused window; input refused");
+			// Keys meant for an editor this controller left open would act on the window's list instead once that editor
+			// is gone (type-select, a second rename), so the first keys after it was ended from outside are refused once.
+			const closedForPerson = this.editorsClosedForPerson.get(pid);
+			if (
+				this.editorsClosedForPerson.has(pid) &&
+				(closedForPerson === undefined || closedForPerson === targetWindow.id)
+			) {
+				this.editorsClosedForPerson.delete(pid);
+				this.closedFieldEditors.delete(pid);
+				// The item it was renaming is still the selected one of the window the editor was over.
+				throw editorClosedForPerson(selectedListItemNames(pid, closedForPerson ?? targetWindow.id)?.[0]);
 			}
-			// Web and WebView content drops keys unless its app believes it is active with this window key, so the app
-			// is told so (without a raise or a primer click) for as long as input keeps reaching it, as for clicks.
-			if (await this.activateBehind(pid, targetWindow, false)) {
-				this.scheduleActivationRelease(pid);
+			const closed = this.closedFieldEditors.get(pid);
+			this.closedFieldEditors.delete(pid);
+			if (closed?.hostId === targetWindow.id) {
+				throw keysNotSent(CLOSED_EDITOR_REFUSAL);
+			}
+			await this.takeKeyFocus(
+				pid,
+				targetWindow,
+				call.windowId !== undefined,
+				"observed keyboard target is not the verified focused window; input refused",
+			);
+			const toPanel = (await this.keyboardPid(call)) !== pid;
+			if (toPanel || focusedWindowIsModal(pid)) {
+				// Keys for a sheet, a dialog or a Save or Open panel (whose service process takes them) reach it with the
+				// app not told it is active, and they are what opens and closes such windows (Return, Escape, Go to
+				// Folder): an app told it is active orders what they open, and the window a closing sheet hands back to,
+				// over the person's app. Any earlier claim is let go before they are posted.
+				this.releaseActivationOf(pid);
+				if (toPanel) {
+					// Letting go can move the panel service's key window, so where the keys go is read again after it.
+					this.keyboardPids.delete(call);
+				}
+			} else if ((await fieldEditorOf(pid))?.hostId !== targetWindow.id && this.keysMayClaim(pid, targetWindow)) {
+				// Web and WebView content drops keys unless its app believes it is active with this window key, so the
+				// app is told so (without a raise or a primer click) until the call posting them ends, as for clicks.
+				// Not while an editor of the window's own holds the keys: naming the window key would end that edit.
+				await this.activateBehind(pid, targetWindow, false);
 			}
 		}
 		await this.bringForward(pid, targetWindow);
 		return targetWindow;
 	}
+}
+
+/** A field editor over another window of the app, as a refusal names it: the window it edits in, and whose that is. */
+function describeEditorHolder(pid: number, editor: FieldEditor): string {
+	if (editor.hostId === undefined) {
+		return `an inline editor (window ${editor.editorId}) that belongs to no window this session can tell holds the app's keyboard focus`;
+	}
+	const title = windowTitlesForPid(pid).get(editor.hostId);
+	const owner = windowSessionOwner(pid, editor.hostId);
+	return `an inline editor (window ${editor.editorId}) open in window ${editor.hostId}${title ? ` ("${title}")` : ""} holds the app's keyboard focus${
+		owner === undefined ? "" : `; it belongs to another session ("${owner}")`
+	}`;
+}
+
+function describeFocusHolder(pid: number, holder: KeyFocusHolder): string {
+	const title = windowTitlesForPid(pid).get(holder.windowId);
+	const owner = windowSessionOwner(pid, holder.windowId);
+	const dialog =
+		holder.dialog === undefined
+			? ""
+			: ` with an ${holder.dialog.role}${holder.dialog.title ? ` ("${holder.dialog.title}")` : ""} open`;
+	return `window ${holder.windowId}${title ? ` ("${title}")` : ""} holds the app's keyboard focus${dialog}${
+		owner === undefined ? "" : `; it belongs to another session ("${owner}")`
+	}`;
 }
 
 function containsPoint(window: SkyLightTargetWindow, position: Point): boolean {

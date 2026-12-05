@@ -19,7 +19,9 @@ export const NOOP_DISPLAY_SLEEP: DisplaySleepAssertion = {
 
 const ASSERTION_REASON = "opencua Computer Use";
 
-export function createDisplaySleepAssertion(binding: AssertionBinding = defaultBinding): DisplaySleepAssertion {
+export function createDisplaySleepAssertion(
+	binding: AssertionBinding = bindingFor(DISPLAY_SLEEP_ASSERTION_TYPE),
+): DisplaySleepAssertion {
 	let assertionId: number | undefined;
 	return {
 		acquire(): void {
@@ -46,7 +48,7 @@ export function createDisplaySleepAssertion(binding: AssertionBinding = defaultB
 
 const ioKit = koffi.load("/System/Library/Frameworks/IOKit.framework/IOKit");
 const K_IOPM_ASSERTION_LEVEL_ON = 255;
-const ASSERTION_TYPE = "PreventUserIdleDisplaySleep";
+const DISPLAY_SLEEP_ASSERTION_TYPE = "PreventUserIdleDisplaySleep";
 
 const IOPMAssertionCreateWithName = ioKit.func(
 	"int IOPMAssertionCreateWithName(void* assertionType, uint32_t assertionLevel, void* assertionName, _Out_ uint32_t* assertionID)",
@@ -56,9 +58,9 @@ const IOPMAssertionRelease = ioKit.func("IOPMAssertionRelease", "int", ["uint32_
 	(id: number) => number
 >;
 
-const defaultBinding: AssertionBinding = {
+const bindingFor = (assertionType: string): AssertionBinding => ({
 	create(reason: string): number | undefined {
-		return withCFString(ASSERTION_TYPE, (type) =>
+		return withCFString(assertionType, (type) =>
 			withCFString(reason, (name) => {
 				const idOut = new Uint32Array(1);
 				const result = IOPMAssertionCreateWithName(type, K_IOPM_ASSERTION_LEVEL_ON, name, idOut);
@@ -69,4 +71,4 @@ const defaultBinding: AssertionBinding = {
 	release(id: number): void {
 		IOPMAssertionRelease(id);
 	},
-};
+});

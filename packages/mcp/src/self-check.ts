@@ -6,7 +6,6 @@ import {
 	isSckitAvailable,
 	probeHostCapabilities,
 	requestAccessibility,
-	requestInputMonitoring,
 	requestScreenRecording,
 } from "@opencua/core";
 import type { AutomationStatus, HostCapabilities, StopStatusSource } from "@opencua/core";
@@ -46,7 +45,7 @@ export interface SelfCheckSources {
  * server under, which is why `opencua doctor` reads its permissions from here rather than from its own process.
  */
 export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSources()): Record<string, unknown> {
-	const { toolset, iphone } = resolveServerOptions();
+	const { toolset } = resolveServerOptions();
 	return {
 		...capabilityReport({
 			delivery: deliveryFromProcessEnvironment(),
@@ -54,7 +53,7 @@ export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSourc
 			allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 			stop: sources.stop,
 			toolset,
-			toolNames: toolNamesFor(toolset, iphone),
+			toolNames: toolNamesFor(toolset),
 		}),
 		process: { node: process.version, arch: process.arch, execPath: process.execPath, pid: process.pid },
 		nativeCapture: sources.nativeCapture(),
@@ -65,7 +64,6 @@ export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSourc
 export type PermissionRequest =
 	| { readonly kind: "accessibility" }
 	| { readonly kind: "screen-recording" }
-	| { readonly kind: "input-monitoring" }
 	| { readonly kind: "automation"; readonly bundleId: string; readonly ask: boolean };
 
 export function parsePermissionRequests(value: string): PermissionRequest[] {
@@ -74,14 +72,14 @@ export function parsePermissionRequests(value: string): PermissionRequest[] {
 		.map((item) => item.trim())
 		.filter((item) => item !== "")
 		.map((item): PermissionRequest => {
-			if (item === "accessibility" || item === "screen-recording" || item === "input-monitoring") {
+			if (item === "accessibility" || item === "screen-recording") {
 				return { kind: item };
 			}
 			const [prefix = "", ...rest] = item.split(":");
 			const bundleId = rest.join(":").trim();
 			if ((prefix !== "automation" && prefix !== "automation-status") || bundleId === "") {
 				throw new Error(
-					`unknown permission request "${item}" (accessibility, screen-recording, input-monitoring, automation:<bundle id>, automation-status:<bundle id>)`,
+					`unknown permission request "${item}" (accessibility, screen-recording, automation:<bundle id>, automation-status:<bundle id>)`,
 				);
 			}
 			return { kind: "automation", bundleId, ask: prefix === "automation" };
@@ -91,7 +89,6 @@ export function parsePermissionRequests(value: string): PermissionRequest[] {
 export interface PermissionRequestSources {
 	readonly requestAccessibility: () => boolean;
 	readonly requestScreenRecording: () => boolean;
-	readonly requestInputMonitoring: () => boolean;
 	readonly automation: (bundleId: string, ask: boolean) => AutomationStatus;
 	/** Starts System Events in the background; it has no window, and Automation can only be asked of a running app. */
 	readonly launchSystemEvents: () => void;
@@ -101,7 +98,6 @@ export interface PermissionRequestSources {
 export interface PermissionRequestReport {
 	accessibility?: boolean;
 	screenRecording?: boolean;
-	inputMonitoring?: boolean;
 	automation?: Record<string, AutomationStatus>;
 }
 
@@ -116,8 +112,6 @@ export function requestPermissions(
 			report.accessibility = sources.requestAccessibility();
 		} else if (request.kind === "screen-recording") {
 			report.screenRecording = sources.requestScreenRecording();
-		} else if (request.kind === "input-monitoring") {
-			report.inputMonitoring = sources.requestInputMonitoring();
 		} else {
 			let status = sources.automation(request.bundleId, false);
 			if (status === "not-running" && request.bundleId === SYSTEM_EVENTS) {
@@ -141,7 +135,6 @@ function nativePermissionRequestSources(): PermissionRequestSources {
 	return {
 		requestAccessibility,
 		requestScreenRecording,
-		requestInputMonitoring,
 		automation: automationPermission,
 		launchSystemEvents: () => {
 			spawnSync("/usr/bin/open", ["-g", "-j", "-b", SYSTEM_EVENTS], { stdio: "ignore" });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
-import { withCursorIdentity } from "../../computer/cursor-scope.js";
+import { withCursorIdentity, withCursorPurpose } from "../../computer/cursor-scope.js";
 import {
 	AGENT_GLIDE_MILLISECONDS,
 	type OverlayTransport,
@@ -133,6 +133,39 @@ describe("#given two overlay instances #when one closes #then it hides only the 
 		expect(transports.get("first")?.sends).toEqual(["pid 101 set 10 20\n", "pid 101 hide\n"]);
 		expect(transports.get("second")?.sends).toEqual(["pid 202 set 30 40\n", "pid 202 hide\n"]);
 		expect([...transports.values()].every((transport) => transport.closed)).toBe(true);
+	});
+});
+
+describe("#given a lane purpose #when its cursor moves #then the overlay labels the cursor until the purpose ends", () => {
+	it("sends the purpose before the move, clears it after the purpose ends and labels again after a hide", () => {
+		const transport = fakeTransport();
+		const overlay = createCursorOverlay(() => transport);
+
+		withCursorIdentity("lane-a", () => {
+			withCursorPurpose("Fill the\nsignup form", () => {
+				overlay.set({ x: 10, y: 20 }, 42);
+				overlay.setMode("click", 42);
+			});
+			overlay.set({ x: 30, y: 40 }, 42);
+			withCursorPurpose("Submit", () => {
+				overlay.set({ x: 50, y: 60 }, 42);
+				overlay.hide(42);
+				overlay.set({ x: 50, y: 60 }, 42);
+			});
+		});
+
+		expect(transport.sends).toEqual([
+			"pid 42 label Fill the signup form\n",
+			"pid 42 set 10 20\n",
+			"pid 42 mode click\n",
+			"pid 42 label\n",
+			"pid 42 set 30 40\n",
+			"pid 42 label Submit\n",
+			"pid 42 set 50 60\n",
+			"pid 42 hide\n",
+			"pid 42 label Submit\n",
+			"pid 42 set 50 60\n",
+		]);
 	});
 });
 

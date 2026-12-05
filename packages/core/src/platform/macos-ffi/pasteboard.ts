@@ -46,7 +46,10 @@ export interface ClipboardImage {
 export interface ClipboardReadResult {
 	readonly types: readonly string[];
 	readonly text?: string;
+	/** The image's bytes, read only when asked for: a file copied in Finder carries its icon as megabytes of TIFF. */
 	readonly image?: ClipboardImage;
+	/** The pasteboard type of an image left unread (not asked for); ask again with the image to get its bytes. */
+	readonly imageType?: string;
 	readonly fileUrls: readonly string[];
 }
 
@@ -63,15 +66,23 @@ export interface ClipboardWriteResult {
 
 export interface PasteboardAccess {
 	types(): string[];
+	/** The first item's string for `type`: a copy of several files holds one item per file. */
 	stringForType(type: string): string | null;
+	/** Every item's string for `type`, in item order. */
+	itemStringsForType(type: string): string[];
 	dataForType(type: string): Buffer | null;
 	clear(): void;
-	setString(type: string, value: string): boolean;
-	writeImage(path: string): boolean;
-	writeFileUrls(paths: readonly string[]): boolean;
+	/**
+	 * Build what a write will put on the pasteboard without touching it; undefined when it cannot be built (the file
+	 * is not an image). The returned function writes it and answers whether the pasteboard took it.
+	 */
+	prepare(input: ClipboardWriteInput): (() => boolean) | undefined;
 }
 
-export function readClipboard(access: PasteboardAccess = nativePasteboard): ClipboardReadResult {
+export function readClipboard(
+	access: PasteboardAccess = nativePasteboard,
+	options: { readonly includeImage?: boolean } = {},
+): ClipboardReadResult {
 	const types = access.types();
 	const textType = types.includes(TEXT_TYPE)
 		? TEXT_TYPE
@@ -80,8 +91,8 @@ export function readClipboard(access: PasteboardAccess = nativePasteboard): Clip
 			: undefined;
 	const text = textType === undefined ? null : access.stringForType(textType);
 	const imageType = IMAGE_TYPES.find((candidate) => types.includes(candidate));
-	const imageData = imageType === undefined ? null : access.dataForType(imageType);
-	const fileUrl = types.includes(FILE_URL_TYPE) ? access.stringForType(FILE_URL_TYPE) : null;
+	const imageData = imageType === undefined || options.includeImage !== true ? null : access.dataForType(imageType);
+	const fileUrls = types.includes(FILE_URL_TYPE) ? access.itemStringsForType(FILE_URL_TYPE) : [];
 	let image: ClipboardImage | undefined;
 	if (imageType !== undefined && imageData !== null) {
 		image = {
@@ -94,7 +105,8 @@ export function readClipboard(access: PasteboardAccess = nativePasteboard): Clip
 		types,
 		...(text === null ? {} : { text }),
 		...(image === undefined ? {} : { image }),
-		fileUrls: fileUrl === null ? [] : [fileUrl],
+		...(imageType === undefined || options.includeImage === true ? {} : { imageType }),
+		fileUrls,
 	};
 }
 
@@ -103,20 +115,13 @@ export function writeClipboard(
 	access: PasteboardAccess = nativePasteboard,
 ): ClipboardWriteResult {
 	const prepared = prepareClipboardInput(input);
-	access.clear();
-	let succeeded: boolean;
-	switch (prepared.type) {
-		case "text":
-			succeeded = access.setString(TEXT_TYPE, prepared.text);
-			break;
-		case "image":
-			succeeded = access.writeImage(prepared.path);
-			break;
-		case "file-url":
-			succeeded = access.writeFileUrls(prepared.paths);
-			break;
+	// Built before the pasteboard is cleared: content that cannot be written leaves what the person copied in place.
+	const write = access.prepare(prepared);
+	if (write === undefined) {
+		throw new Error(`clipboard_write: the ${prepared.type} content could not be read; the clipboard is unchanged`);
 	}
-	if (!succeeded) {
+	access.clear();
+	if (!write()) {
 		throw new Error(`clipboard_write: NSPasteboard refused ${prepared.type} content`);
 	}
 	return { overwritten: true, writtenType: prepared.type, types: access.types() };
@@ -161,6 +166,11 @@ function generalPasteboard(): object {
 	return pasteboard;
 }
 
+/** NSPasteboard.generalPasteboard.changeCount: every write, by any process, raises it. Read-only. */
+export function pasteboardChangeCount(): number {
+	return msgInteger(generalPasteboard(), requireSelector("changeCount"));
+}
+
 function nativeTypes(): string[] {
 	const array = msgPointer(generalPasteboard(), requireSelector("types"));
 	if (array === null) {
@@ -185,6 +195,29 @@ function nativeStringForType(type: string): string | null {
 	try {
 		const value = msgPointerObject(generalPasteboard(), requireSelector("stringForType:"), typeReference);
 		return value === null ? null : msgCString(value, requireSelector("UTF8String"));
+	} finally {
+		cfRelease(typeReference);
+	}
+}
+
+function nativeItemStringsForType(type: string): string[] {
+	const items = msgPointer(generalPasteboard(), requireSelector("pasteboardItems"));
+	if (items === null) {
+		return [];
+	}
+	const typeReference = toCFString(type);
+	try {
+		const strings: string[] = [];
+		const count = msgInteger(items, requireSelector("count"));
+		for (let index = 0; index < count; index += 1) {
+			const item = msgPointerInteger(items, requireSelector("objectAtIndex:"), index);
+			const value = item === null ? null : msgPointerObject(item, requireSelector("stringForType:"), typeReference);
+			const text = value === null ? null : msgCString(value, requireSelector("UTF8String"));
+			if (text !== null) {
+				strings.push(text);
+			}
+		}
+		return strings;
 	} finally {
 		cfRelease(typeReference);
 	}
@@ -225,28 +258,45 @@ function nativeSetString(type: string, value: string): boolean {
 	}
 }
 
-function nativeWriteImage(path: string): boolean {
-	const imageClass = requireClass("NSImage");
-	const allocated = msgPointer(imageClass, requireSelector("alloc"));
-	if (allocated === null) {
-		return false;
-	}
-	const pathReference = toCFString(path);
-	let image: object | null = null;
-	try {
-		image = msgPointerObject(allocated, requireSelector("initWithContentsOfFile:"), pathReference);
-		return image !== null && nativeWriteObjects([image]);
-	} finally {
-		cfRelease(pathReference);
-		if (image !== null) {
-			msgPointer(image, requireSelector("release"));
-		} else {
-			msgPointer(allocated, requireSelector("release"));
-		}
+function nativePrepare(input: ClipboardWriteInput): (() => boolean) | undefined {
+	switch (input.type) {
+		case "text":
+			return () => nativeSetString(TEXT_TYPE, input.text);
+		case "image":
+			return nativePrepareImage(input.path);
+		case "file-url":
+			return nativePrepareFileUrls(input.paths);
 	}
 }
 
-function nativeWriteFileUrls(paths: readonly string[]): boolean {
+function nativePrepareImage(path: string): (() => boolean) | undefined {
+	const imageClass = requireClass("NSImage");
+	const allocated = msgPointer(imageClass, requireSelector("alloc"));
+	if (allocated === null) {
+		return undefined;
+	}
+	const pathReference = toCFString(path);
+	let image: object | null;
+	try {
+		// A failed init has already released the allocation, so nothing is left to release when this is null.
+		image = msgPointerObject(allocated, requireSelector("initWithContentsOfFile:"), pathReference);
+	} finally {
+		cfRelease(pathReference);
+	}
+	if (image === null) {
+		return undefined;
+	}
+	const loaded = image;
+	return () => {
+		try {
+			return nativeWriteObjects([loaded]);
+		} finally {
+			msgPointer(loaded, requireSelector("release"));
+		}
+	};
+}
+
+function nativePrepareFileUrls(paths: readonly string[]): (() => boolean) | undefined {
 	const urlClass = requireClass("NSURL");
 	const urls: object[] = [];
 	for (const path of paths) {
@@ -254,14 +304,14 @@ function nativeWriteFileUrls(paths: readonly string[]): boolean {
 		try {
 			const url = msgPointerObject(urlClass, requireSelector("fileURLWithPath:"), pathReference);
 			if (url === null) {
-				return false;
+				return undefined;
 			}
 			urls.push(url);
 		} finally {
 			cfRelease(pathReference);
 		}
 	}
-	return nativeWriteObjects(urls);
+	return () => nativeWriteObjects(urls);
 }
 
 function nativeWriteObjects(objects: readonly object[]): boolean {
@@ -305,11 +355,10 @@ function requireSelector(name: string): object {
 const nativePasteboard: PasteboardAccess = {
 	types: nativeTypes,
 	stringForType: nativeStringForType,
+	itemStringsForType: nativeItemStringsForType,
 	dataForType: nativeDataForType,
 	clear: () => {
 		msgInteger(generalPasteboard(), requireSelector("clearContents"));
 	},
-	setString: nativeSetString,
-	writeImage: nativeWriteImage,
-	writeFileUrls: nativeWriteFileUrls,
+	prepare: nativePrepare,
 };

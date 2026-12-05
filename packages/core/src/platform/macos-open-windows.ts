@@ -1,4 +1,3 @@
-import { openWindows } from "get-windows";
 import { isSystemCallHost } from "./macos-call-helpers.js";
 import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
 import type { ListedWindow } from "./macos-ffi/window-list.js";
@@ -19,8 +18,8 @@ const OWNED_SURFACE_LAYER = -1;
 export interface OpenWindowsSources {
 	/** The in-process WindowServer listing; undefined means this build cannot read it. */
 	readonly listNative: () => readonly MacOSWindowInfo[] | undefined;
-	/** All-Spaces in-process listing; undefined means unsupported or unreadable. */
-	readonly listNativeAllSpaces?: () => readonly MacOSWindowInfo[] | undefined;
+	/** All-Spaces in-process listing; undefined means unsupported or unreadable. Given a pid, it may answer that app's windows alone. */
+	readonly listNativeAllSpaces?: (ownerPid?: number) => readonly MacOSWindowInfo[] | undefined;
 	/** The helper-binary listing, kept for builds where the in-process binding cannot load. */
 	readonly listBinary: () => Promise<readonly MacOSWindowInfo[]>;
 }
@@ -43,19 +42,11 @@ export function targetableWindows(
 			if (window.layer !== 21 && !ownedSurface) {
 				continue;
 			}
-			if (ownedSurface) {
-				windows.push({
-					id: window.id,
-					bounds: window.bounds,
-					owner: { processId: window.ownerPid, name: window.ownerName },
-					title: window.title,
-					layer: window.layer,
-				});
-				continue;
-			}
-			const application = applicationForPid(window.ownerPid);
-			if (application === undefined || !isSystemCallHost(application.bundleId, application.path)) {
-				continue;
+			if (!ownedSurface) {
+				const application = applicationForPid(window.ownerPid);
+				if (application === undefined || !isSystemCallHost(application.bundleId, application.path)) {
+					continue;
+				}
 			}
 		}
 		windows.push({
@@ -64,13 +55,14 @@ export function targetableWindows(
 			owner: { processId: window.ownerPid, name: window.ownerName },
 			title: window.title,
 			layer: window.layer,
+			...(window.onScreen === undefined ? {} : { onScreen: window.onScreen }),
 		});
 	}
 	return windows;
 }
 
 let nativeSourceOverride: (() => readonly MacOSWindowInfo[] | undefined) | undefined;
-let nativeAllSpacesSourceOverride: (() => readonly MacOSWindowInfo[] | undefined) | undefined;
+let nativeAllSpacesSourceOverride: ((ownerPid?: number) => readonly MacOSWindowInfo[] | undefined) | undefined;
 
 /**
  * Test seam in the shape of setOnscreenWindowIdsSourceForTesting: production reads the real
@@ -79,7 +71,7 @@ let nativeAllSpacesSourceOverride: (() => readonly MacOSWindowInfo[] | undefined
  */
 export function setOpenWindowsSourceForTesting(
 	source: (() => readonly MacOSWindowInfo[] | undefined) | undefined,
-	allSpacesSource?: (() => readonly MacOSWindowInfo[] | undefined) | undefined,
+	allSpacesSource?: ((ownerPid?: number) => readonly MacOSWindowInfo[] | undefined) | undefined,
 ): void {
 	nativeSourceOverride = source;
 	nativeAllSpacesSourceOverride = allSpacesSource;
@@ -87,8 +79,9 @@ export function setOpenWindowsSourceForTesting(
 
 /** The full WindowServer listing for read-only validation of an explicitly observed window. */
 export function observedWindowForPid(pid: number, windowId: number): MacOSWindowInfo | undefined {
-	const source = nativeAllSpacesSourceOverride ?? nativeSourceOverride ?? listNativeAllSpacesWindows;
-	const listed = source();
+	const source: (ownerPid?: number) => readonly MacOSWindowInfo[] | undefined =
+		nativeAllSpacesSourceOverride ?? nativeSourceOverride ?? listNativeAllSpacesWindows;
+	const listed = source(pid);
 	return listed?.find((window) => window.id === windowId && window.owner?.processId === pid);
 }
 
@@ -112,6 +105,9 @@ async function listBinaryWindows(): Promise<readonly MacOSWindowInfo[]> {
  * observation turns into a bare "Command failed" from the helper binary. The binary stays as the
  * fallback for builds where the in-process binding cannot load at all, and an unreadable listing
  * is reported as an error rather than as "nothing is on screen".
+ *
+ * `ownerPid` with `includeOffscreen` answers that app's windows alone, which is all a caller looking for one app's
+ * window needs and much less to read out of the WindowServer's answer.
  */
 export async function openWindowsForTargeting(
 	sources: OpenWindowsSources = {
@@ -119,19 +115,21 @@ export async function openWindowsForTargeting(
 		listNativeAllSpaces: nativeAllSpacesSourceOverride ?? listNativeAllSpacesWindows,
 		listBinary: listBinaryWindows,
 	},
-	options: { readonly includeOffscreen?: boolean } = {},
+	options: { readonly includeOffscreen?: boolean; readonly ownerPid?: number } = {},
 ): Promise<readonly MacOSWindowInfo[]> {
 	if (options.includeOffscreen === true) {
 		if (sources.listNativeAllSpaces === undefined) {
 			throw new Error("all-Spaces window listing is unavailable; the helper binary only lists on-screen windows");
 		}
-		const allSpaces = sources.listNativeAllSpaces();
+		const { ownerPid } = options;
+		const allSpaces = sources.listNativeAllSpaces(ownerPid);
 		if (allSpaces === undefined) {
 			throw new Error(
 				"all-Spaces WindowServer listing could not be read; the helper binary only lists on-screen windows",
 			);
 		}
-		return allSpaces;
+		// A source may ignore the pid (a test's fixture does), so the answer is narrowed here either way.
+		return ownerPid === undefined ? allSpaces : allSpaces.filter((window) => window.owner?.processId === ownerPid);
 	}
 	const native = sources.listNative();
 	if (native !== undefined) {
@@ -140,8 +138,8 @@ export async function openWindowsForTargeting(
 	return await sources.listBinary();
 }
 
-function listNativeAllSpacesWindows(): readonly MacOSWindowInfo[] | undefined {
-	const listed = listWindows({ onScreenOnly: false });
+function listNativeAllSpacesWindows(ownerPid?: number): readonly MacOSWindowInfo[] | undefined {
+	const listed = listWindows({ onScreenOnly: false, ...(ownerPid === undefined ? {} : { ownerPid }) });
 	return listed === undefined
 		? undefined
 		: targetableWindows(withoutMenuBarStrips(listed, onlineDisplayBounds() ?? []));
@@ -175,6 +173,9 @@ async function openWindowsWithRetry(): Promise<readonly MacOSWindowInfo[]> {
 	let lastError: Error | undefined;
 	for (let attempt = 1; attempt <= OPEN_WINDOWS_ATTEMPTS; attempt += 1) {
 		try {
+			// Loaded on first use: it is the fallback for the in-process listing and pulls in a native module and its
+			// installer stack, which every server start would otherwise pay for.
+			const { openWindows } = await import("get-windows");
 			return await openWindows();
 		} catch (error) {
 			if (!(error instanceof Error)) {

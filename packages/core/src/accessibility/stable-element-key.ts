@@ -8,5 +8,5 @@ import type { AXTreeElement } from "./types.js";
  * really moved vertically is reported as removed plus added, which is the truth.
  */
 export function stableElementKey(element: AXTreeElement): string {
-	return [element.role, element.label ?? "", Math.round(element.frame.y)].join("|");
+	return `${element.role}|${element.label ?? ""}|${Math.round(element.frame.y)}`;
 }

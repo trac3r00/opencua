@@ -6,8 +6,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { planMove } from "../../../vendor/cua-cursor-motion.js";
-import { type CursorOwner, currentCursorIdentity, currentCursorOwner } from "../../computer/cursor-scope.js";
+import {
+	type CursorOwner,
+	currentCursorIdentity,
+	currentCursorOwner,
+	currentCursorPurpose,
+} from "../../computer/cursor-scope.js";
+import { taskHoldMilliseconds } from "../../computer/task-hold.js";
 import type { Point, Rect } from "../../types/index.js";
+import { cursorColor, validCursorIdentity } from "../cursor-colors.js";
 import {
 	CURSOR_MOTION_ENV,
 	type CursorMotionConfig,
@@ -85,28 +92,16 @@ const overlayBinaryCandidatePaths: readonly string[] = [
 	join(moduleDirectory, "../../native/cursor-overlay"),
 ];
 
-// Each process has its own daemon unless callers supply a stable cursor identity.
-const DEFAULT_CURSOR_IDENTITY = `process-${process.pid}`;
-
-export function cursorOverlaySocketPath(
-	identity = process.env["OPENCUA_CURSOR_ID"] ?? DEFAULT_CURSOR_IDENTITY,
-): string {
-	if (
-		identity.length === 0 ||
-		identity.length > 1_024 ||
-		Array.from(identity).some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)
-	) {
-		throw new Error("OPENCUA_CURSOR_ID must be a non-empty identity without control characters");
-	}
+export function cursorOverlaySocketPath(identity?: string): string {
+	const key = validCursorIdentity(identity);
 	// macOS sun_path holds 104 bytes including its terminator. Keep the filename
 	// short enough for the per-user /var/folders temporary directory.
-	const digest = createHash("sha256").update(identity).digest("hex").slice(0, 24);
+	const digest = createHash("sha256").update(key).digest("hex").slice(0, 24);
 	return join(tmpdir(), `ac-${digest}.sock`);
 }
-// Long enough to stay visible across a multi-step agent session (vision steps take
-// a few seconds each) so the cursor glides continuously instead of fading out and
-// back in between commands; still self-cleans when the session truly ends.
-const overlayIdleSeconds = "15";
+// The task's hold (see task-hold.ts): the cursor and the window's border stay up through the agent's thinking between
+// calls instead of fading out and back in; the daemon still exits once the task is truly idle.
+const overlayIdleSeconds = String(Math.ceil(taskHoldMilliseconds() / 1000));
 // The daemon exits after that idle time, so a later command can find nobody listening again and
 // must start a fresh one. Spawns are spaced by this much so the first command's retries (150 ms
 // apart) never start duplicates while one daemon is still binding its socket.
@@ -127,10 +122,19 @@ export function createCursorOverlay(
 	);
 	const transportsByIdentity = new Map<string | undefined, OverlayTransport | undefined>();
 	const pidsByIdentity = new Map<string | undefined, Set<number>>();
+	// The purpose label each cursor shows now, by identity and then marker pid (undefined: the session's own cursor).
+	const labelsByIdentity = new Map<string | undefined, Map<number | undefined, string>>();
 	const factory: OverlayTransportFactory =
 		transportFactory ??
 		((scopedIdentity, _owner, configured) =>
-			defaultSocketTransport(Date.now, spawn, configured, cursorOverlaySocketPath(scopedIdentity)));
+			defaultSocketTransport(
+				Date.now,
+				spawn,
+				configured,
+				cursorOverlaySocketPath(scopedIdentity),
+				connect,
+				cursorColor(scopedIdentity),
+			));
 
 	function send(command: string, pid?: number, direct = false): void {
 		const identity = currentCursorIdentity();
@@ -145,8 +149,25 @@ export function createCursorOverlay(
 		if (!transportsByIdentity.has(identity)) {
 			transportsByIdentity.set(identity, safeTransport(factory, identity, configuration));
 		}
+		let labels = labelsByIdentity.get(identity);
+		if (labels === undefined) {
+			labels = new Map<number | undefined, string>();
+			labelsByIdentity.set(identity, labels);
+		}
+		const transport = transportsByIdentity.get(identity);
 		try {
-			transportsByIdentity.get(identity)?.send(command, pid, direct);
+			if (command === "hide\n") {
+				// Hiding the cursor drops its label in the overlay too.
+				labels.delete(pid);
+			} else {
+				const label = overlayLabel(currentCursorPurpose());
+				if (label !== labels.get(pid)) {
+					if (label === undefined) labels.delete(pid);
+					else labels.set(pid, label);
+					transport?.send(label === undefined ? "label\n" : `label ${label}\n`, pid);
+				}
+			}
+			transport?.send(command, pid, direct);
 		} catch {
 			/* best-effort overlay */
 		}
@@ -167,7 +188,13 @@ export function createCursorOverlay(
 			send(`set ${Math.round(point.x)} ${Math.round(point.y)}\n`, pid, direct);
 		},
 		async glide(point: Point, from: Point, pid?: number): Promise<void> {
-			send(`set ${Math.round(point.x)} ${Math.round(point.y)}\n`, pid);
+			// With motion on, `from` rides along so a cursor not yet shown glides in from there instead of popping up.
+			send(
+				configuration === undefined
+					? `set ${Math.round(point.x)} ${Math.round(point.y)}\n`
+					: `set ${Math.round(point.x)} ${Math.round(point.y)} ${Math.round(from.x)} ${Math.round(from.y)}\n`,
+				pid,
+			);
 			// Motion off (configuration undefined) draws the cursor in place: there is nothing to wait for.
 			if (configuration !== undefined) await delay(glideWaitMilliseconds(configuration, from, point));
 		},
@@ -208,6 +235,7 @@ export function createCursorOverlay(
 					}
 				}
 			}
+			labelsByIdentity.clear();
 			// Intentionally does NOT stop the daemon — it is shared across commands and
 			// self-terminates on its idle timeout. Closing here would kill the cursor
 			// the moment a single verb's process exits (the original "never showed" bug).
@@ -220,6 +248,12 @@ export function createCursorOverlay(
 			}
 		},
 	};
+}
+
+/** A purpose as one command line: control and format characters (a newline would end the command) become spaces. */
+function overlayLabel(purpose: string | undefined): string | undefined {
+	const label = purpose?.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
+	return label === undefined || label === "" ? undefined : label;
 }
 
 function safeTransport(
@@ -281,6 +315,7 @@ export function defaultSocketTransport(
 	motion?: CursorMotionConfig,
 	socketPath = cursorOverlaySocketPath(),
 	connectSocket: ConnectOverlaySocket = connect,
+	color?: string,
 ): OverlayTransport {
 	let lastSpawnAt = Number.NEGATIVE_INFINITY;
 	// A binary that cannot be executed (ENOENT/EACCES) will not become executable by retrying every
@@ -320,10 +355,14 @@ export function defaultSocketTransport(
 			return;
 		}
 		try {
-			const child = spawnProcess(binaryPath, ["--socket", socketPath, "--idle", overlayIdleSeconds], {
-				detached: true,
-				stdio: "ignore",
-			});
+			const child = spawnProcess(
+				binaryPath,
+				["--socket", socketPath, "--idle", overlayIdleSeconds, ...(color === undefined ? [] : ["--color", color])],
+				{
+					detached: true,
+					stdio: "ignore",
+				},
+			);
 			// Spawn failures such as ENOENT arrive asynchronously as an 'error' event; without a listener
 			// Node rethrows it as an uncaught exception and takes the whole server down.
 			child.on("error", (error: Error) => {

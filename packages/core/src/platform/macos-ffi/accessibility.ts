@@ -1,6 +1,12 @@
 import { existsSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { KoffiFunc } from "koffi";
-import type { AXTreeElement, AxUnavailableReason } from "../../accessibility/types.js";
+import type { AXOverlay, AXTreeElement, AxUnavailableReason, FilePanelKind } from "../../accessibility/types.js";
+import { currentCursorIdentity } from "../../computer/cursor-scope.js";
+import { requireAttendedHostDelivery } from "../../computer/host-interaction-policy.js";
+import { ToolFailure } from "../../computer/tool-failure.js";
+import { hasCursorLanes } from "../cursor-lanes.js";
+import { SAVE_PANEL_NAME_FIELD, isPathLike, savePanelPathRefused } from "../save-panel-name.js";
 import {
 	type AxRestoreResult,
 	DEFAULT_WALK_BUDGET,
@@ -8,7 +14,7 @@ import {
 	createAxActivation,
 	looksFlat,
 } from "./ax-activation.js";
-import { AX_ERROR_CANNOT_COMPLETE, resolveAxMessagingTimeoutSeconds } from "./ax-timeout.js";
+import { AX_ERROR_CANNOT_COMPLETE, isAxMessagingTimeout, resolveAxMessagingTimeoutSeconds } from "./ax-timeout.js";
 import {
 	type CFArrayRef,
 	type CFStringRef,
@@ -53,6 +59,9 @@ export const K_AX_DESCRIPTION_ATTRIBUTE = "AXDescription";
 const K_AX_POSITION_ATTRIBUTE = "AXPosition";
 const K_AX_SIZE_ATTRIBUTE = "AXSize";
 export const K_AX_CHILDREN_ATTRIBUTE = "AXChildren";
+const K_AX_SUBROLE_ATTRIBUTE = "AXSubrole";
+const K_AX_MODAL_ATTRIBUTE = "AXModal";
+const K_AX_MAIN_ATTRIBUTE = "AXMain";
 const K_AX_SELECTED_TEXT_ATTRIBUTE = "AXSelectedText";
 export const K_AX_SELECTED_TEXT_RANGE_ATTRIBUTE = "AXSelectedTextRange";
 
@@ -65,6 +74,7 @@ const DOUBLE_SIZE = 8;
 const CG_PAIR_SIZE = DOUBLE_SIZE * 2;
 
 interface AXElementSnapshot {
+	readonly pid: number;
 	readonly maxDepth: number;
 	readonly maxElements: number;
 	readonly scope: AXWalkScope;
@@ -79,6 +89,10 @@ interface ObservedElementShape {
 	readonly role: string;
 	readonly label: string | null;
 	readonly y: number;
+	/** A control that did not answer: the read kept its id and left its subtree unwalked. */
+	readonly unread?: true;
+	/** A title-bar button: the read left what is inside it unwalked, and a lookup by walking does the same. */
+	readonly leaf?: true;
 }
 
 /**
@@ -93,7 +107,18 @@ interface AXWalkScope {
 	readonly subtreeOf: number | undefined;
 	/** Lists, tables and outlines were walked by the rows they show, so ordinals skip the rows they hold. */
 	readonly visibleOnly: boolean;
+	/** Only the menu bar was walked: an app-level observation bound to none of the app's windows. */
+	readonly menuBarOnly?: true;
 }
+
+const MENU_BAR_SCOPE: AXWalkScope = {
+	windowId: undefined,
+	includeMenuBar: true,
+	scoped: true,
+	subtreeOf: undefined,
+	visibleOnly: false,
+	menuBarOnly: true,
+};
 
 const UNMATCHED_WINDOW_SCOPE: AXWalkScope = {
 	windowId: undefined,
@@ -112,6 +137,7 @@ function walkKeyFor(scope: AXWalkScope, maxDepth: number, maxElements: number): 
 		maxDepth,
 		maxElements,
 		...(scope.visibleOnly ? [true] : []),
+		...(scope.menuBarOnly === true ? ["menu-bar"] : []),
 	]);
 }
 
@@ -135,6 +161,8 @@ const NON_ACTIONABLE_ROLES: ReadonlySet<string> = new Set([
 	"AXWindow",
 ]);
 
+const K_AX_SELECTED_ATTRIBUTE = "AXSelected";
+
 /** Attributes read in a single AX round trip per element, children included so the walk
  * does not spend a second round trip discovering them. */
 const ELEMENT_FACT_ATTRIBUTES = [
@@ -145,19 +173,54 @@ const ELEMENT_FACT_ATTRIBUTES = [
 	K_AX_POSITION_ATTRIBUTE,
 	K_AX_SIZE_ATTRIBUTE,
 	K_AX_CHILDREN_ATTRIBUTE,
+	K_AX_SUBROLE_ATTRIBUTE,
+	K_AX_MODAL_ATTRIBUTE,
+	K_AX_SELECTED_ATTRIBUTE,
 ] as const;
+
+/**
+ * A window's close, zoom, minimize and full-screen buttons. The zoom button holds a glyph group that gains a child
+ * while its app draws itself active and loses it again (read on TextEdit: one element more while this driver holds the
+ * app active for an action), which would renumber every element walked after it between two reads. Nothing inside
+ * these buttons is a control, so the walk stops at them.
+ */
+const TITLE_BAR_BUTTON_SUBROLES: ReadonlySet<string> = new Set([
+	"AXCloseButton",
+	"AXZoomButton",
+	"AXMinimizeButton",
+	"AXFullScreenButton",
+]);
+
+function isTitleBarButton(facts: AXElementFacts): boolean {
+	return facts.role === "AXButton" && facts.subrole !== null && TITLE_BAR_BUTTON_SUBROLES.has(facts.subrole);
+}
 
 interface AXElementFacts {
 	readonly role: string;
 	readonly label: string | null;
 	readonly value: string | null;
 	readonly frame: AXTreeElement["frame"];
+	/** Read for windows and buttons only when attributes are read one by one; it only matters for them. */
+	readonly subrole: string | null;
+	readonly modal: boolean;
+	/** A row that is part of its table's or outline's selection. */
+	readonly selected: boolean;
 	/** Retained child elements; the caller releases each one. */
 	readonly children: readonly AXUIElementRef[];
 }
 
-const elementSnapshots = new Map<number, AXElementSnapshot>();
+/**
+ * Each app's latest walk, which its element ids index. Where separate cursors drive one app (its windows split among
+ * workers, an owned surface) each cursor keeps its own walk, so a sibling reading its window never renumbers the ids
+ * this cursor acts on.
+ */
+const elementSnapshots = new Map<number | string, AXElementSnapshot>();
 let nextSnapshotGeneration = 0;
+
+function snapshotKey(pid: number): number | string {
+	const identity = currentCursorIdentity();
+	return identity !== undefined && hasCursorLanes(pid) ? `${pid}:${identity}` : pid;
+}
 
 const applicationServices = koffi.load("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices");
 const AX_UI_ELEMENT_REF = koffi.pointer("AXUIElementRef", koffi.opaque());
@@ -305,7 +368,7 @@ function assertAppAnswersAccessibility(root: AXUIElementRef, pid: number): void 
 	});
 	if (error === AX_ERROR_CANNOT_COMPLETE) {
 		throw new Error(
-			`the app (pid ${pid}) did not answer within the accessibility messaging timeout of ${resolveAxMessagingTimeoutSeconds()}s; it may be busy loading, or showing a sheet only a person can clear`,
+			`the app (pid ${pid}) did not answer within the accessibility messaging timeout of ${resolveAxMessagingTimeoutSeconds()}s (AXError ${AX_ERROR_CANNOT_COMPLETE}); it may be busy loading, or showing a sheet only a person can clear`,
 		);
 	}
 }
@@ -317,20 +380,31 @@ export interface AccessibilityTreeResult {
 	readonly axUnavailable?: AxUnavailableReason;
 	/** Title of the exactly matched AX window, never borrowed from an unmatched app-wide walk. */
 	readonly windowTitle?: string;
-	/** True when the walk stopped at the element budget, so the tree is a partial view. */
+	/**
+	 * The walk was asked for a window the app does not expose over accessibility while it answers with other top-level
+	 * elements: nothing was walked, and nothing of another window (or the app) stands in for it.
+	 */
+	readonly windowUnresolved?: true;
+	/** True when the walk stopped at the element budget, depth limit or time budget, so the tree is a partial view. */
 	readonly truncated: boolean;
+	/** True when the app answered too slowly for the time budget; the elements read before it ran out are returned. */
+	readonly timedOut?: boolean;
 	/**
 	 * Identifies the exact traversal that produced these element ids. Two walks are only
 	 * comparable (same ids, same coverage) when their keys match, so diffs must not cross
 	 * keys.
 	 */
 	readonly walkKey: string;
+	/** The walk's scope and depth without its element cap: two untruncated walks with one scope key read the same elements. */
+	readonly walkScopeKey?: string;
 	/**
 	 * True when the app answered with application elements where its windows should be. That is
 	 * what a session without the physical console (fast user switching, Screen Sharing) gets: the
 	 * window content is not reachable over accessibility at all, only the menu bar is.
 	 */
 	readonly windowContentUnavailable?: boolean;
+	/** Sheets, popovers, dialogs and modal windows the walk passed, in walk order; absent when none. */
+	readonly overlays?: readonly AXOverlay[];
 }
 
 export function createApplicationElement(pid: number): AXUIElementRef {
@@ -357,22 +431,40 @@ export function focusedWindowIdForPid(pid: number): number | undefined {
 	return readFocusedWindowIds(pid, false).focusedWindowId;
 }
 
+interface FocusedWindowIds {
+	readonly focusedWindowId: number | undefined;
+	readonly sheetOwnerWindowId: number | undefined;
+	/** The window at the bottom of a chain of sheets (a Go to Folder sheet on a Save sheet), when it is not the owner. */
+	readonly sheetRootWindowId?: number;
+	/**
+	 * Present when the focused window is a sheet, a dialog or an app-modal window: its role and title. `appModal` says it
+	 * takes every key of its app until it closes (a dialog, a modal window); a file panel that stands alone is described
+	 * here too without being modal, since an app can show two Open panels side by side.
+	 */
+	readonly dialog?: {
+		readonly role: string;
+		readonly title?: string;
+		readonly appModal?: true;
+		readonly filePanel?: FilePanelKind;
+	};
+	/**
+	 * The WindowServer window of the app's focused element while the app reports no focused window. Finder edits a file
+	 * name in a text field that is a window of its own over the row: AXFocusedWindow then has no value (AXError -25212),
+	 * and the editor holds the keys.
+	 */
+	readonly focusedElementWindowId?: number;
+}
+
 /**
  * Focused window identity for app-state observation. When focus is an AXSheet and AX exposes
  * its owning AXWindow ancestor, return both ids so a caller can prefer the owner while retaining
- * the focused sheet as the safe fallback.
+ * the focused sheet as the safe fallback. A focused sheet or dialog is also described.
  */
-export function focusedWindowIdsForObservationPid(pid: number): {
-	readonly focusedWindowId: number | undefined;
-	readonly sheetOwnerWindowId: number | undefined;
-} {
+export function focusedWindowIdsForObservationPid(pid: number): FocusedWindowIds {
 	return readFocusedWindowIds(pid, true);
 }
 
-function readFocusedWindowIds(
-	pid: number,
-	resolveSheetOwner: boolean,
-): { readonly focusedWindowId: number | undefined; readonly sheetOwnerWindowId: number | undefined } {
+function readFocusedWindowIds(pid: number, resolveSheetOwner: boolean): FocusedWindowIds {
 	if (!isRunning(pid) || AXUIElementGetWindowSpi === null) {
 		return { focusedWindowId: undefined, sheetOwnerWindowId: undefined };
 	}
@@ -382,30 +474,79 @@ function readFocusedWindowIds(
 		root = createApplicationElement(pid);
 		focused = copyOptionalAttributeValue(root, K_AX_FOCUSED_WINDOW_ATTRIBUTE);
 		if (focused === null || !cfGetTypeId(focused)) {
-			return { focusedWindowId: undefined, sheetOwnerWindowId: undefined };
+			const element = resolveSheetOwner ? copyOptionalAttributeValue(root, K_AX_FOCUSED_UI_ELEMENT_ATTRIBUTE) : null;
+			try {
+				const focusedElementWindowId = element === null ? undefined : windowIdOf(element as AXUIElementRef);
+				return {
+					focusedWindowId: undefined,
+					sheetOwnerWindowId: undefined,
+					...(focusedElementWindowId === undefined ? {} : { focusedElementWindowId }),
+				};
+			} finally {
+				cfRelease(element);
+			}
 		}
 		const focusedElement = focused as AXUIElementRef;
 		const focusedWindowId = windowIdOf(focusedElement);
-		if (!resolveSheetOwner || copyStringAttribute(focusedElement, K_AX_ROLE_ATTRIBUTE) !== "AXSheet") {
+		const role = resolveSheetOwner ? dialogRole(focusedElement) : undefined;
+		// An alert never becomes the main window: a main window with the dialog subrole (a new Safari window was
+		// reported so, as System Settings' is) is a window the action opened, not a dialog to follow. A standalone Open
+		// or Save panel does become it (TextEdit's Open panel is its main window), and is still a panel to follow.
+		if (
+			role === undefined ||
+			(role !== "AXSheet" &&
+				copyStringAttribute(focusedElement, K_AX_MAIN_ATTRIBUTE) === "true" &&
+				!isFilePanelSheet(focusedElement))
+		) {
 			return { focusedWindowId, sheetOwnerWindowId: undefined };
 		}
+		const title =
+			copyStringAttribute(focusedElement, K_AX_TITLE_ATTRIBUTE) ||
+			copyStringAttribute(focusedElement, K_AX_DESCRIPTION_ATTRIBUTE);
+		const filePanel = filePanelKind(focusedElement);
+		if (role !== "AXSheet") {
+			return {
+				focusedWindowId,
+				sheetOwnerWindowId: undefined,
+				dialog: {
+					role,
+					...(title ? { title } : {}),
+					...(isAppModalWindow(focusedElement) ? { appModal: true as const } : {}),
+					...(filePanel === undefined ? {} : { filePanel }),
+				},
+			};
+		}
+		const dialog = { role, ...(title ? { title } : {}), ...(filePanel === undefined ? {} : { filePanel }) };
+		// A sheet on a sheet (Go to Folder on a Save sheet) belongs to the sheet under it, which is still open after it;
+		// the keys still belong to the window at the bottom of the chain, which callers check focus against.
+		let sheetOwnerWindowId: number | undefined;
 		let ancestor = copyOptionalAttributeValue(focusedElement, "AXParent");
 		try {
 			for (let depth = 0; ancestor !== null && depth < MAX_FILE_PANEL_ANCESTORS; depth += 1) {
 				const ancestorElement = ancestor as AXUIElementRef;
-				if (copyStringAttribute(ancestorElement, K_AX_ROLE_ATTRIBUTE) === "AXWindow") {
-					const sheetOwnerWindowId = windowIdOf(ancestorElement);
-					return {
-						focusedWindowId,
-						sheetOwnerWindowId:
-							sheetOwnerWindowId !== undefined && sheetOwnerWindowId > 0 ? sheetOwnerWindowId : undefined,
-					};
+				const ancestorRole = copyStringAttribute(ancestorElement, K_AX_ROLE_ATTRIBUTE);
+				if (ancestorRole === "AXWindow" || ancestorRole === "AXSheet") {
+					const id = windowIdOf(ancestorElement);
+					const windowId = id !== undefined && id > 0 ? id : undefined;
+					if (sheetOwnerWindowId === undefined) {
+						sheetOwnerWindowId = windowId;
+					}
+					if (ancestorRole === "AXWindow" || windowId === undefined) {
+						return {
+							focusedWindowId,
+							sheetOwnerWindowId,
+							...(windowId !== undefined && windowId !== sheetOwnerWindowId
+								? { sheetRootWindowId: windowId }
+								: {}),
+							dialog,
+						};
+					}
 				}
 				const parent = copyOptionalAttributeValue(ancestorElement, "AXParent");
 				cfRelease(ancestor);
 				ancestor = parent;
 			}
-			return { focusedWindowId, sheetOwnerWindowId: undefined };
+			return { focusedWindowId, sheetOwnerWindowId, dialog };
 		} finally {
 			cfRelease(ancestor);
 		}
@@ -422,10 +563,171 @@ function readFocusedWindowIds(
 }
 
 const MODAL_WINDOW_SUBROLES: ReadonlySet<string> = new Set(["AXDialog", "AXSystemDialog"]);
+const OVERLAY_ROLES: ReadonlySet<string> = new Set(["AXSheet", "AXPopover", "AXDialog"]);
+
+/** The role an element is reported under when it sits over the app's content, or undefined when it does not. */
+function overlayRole(facts: AXElementFacts): string | undefined {
+	if (OVERLAY_ROLES.has(facts.role)) {
+		return facts.role;
+	}
+	if (facts.subrole !== null && MODAL_WINDOW_SUBROLES.has(facts.subrole)) {
+		return facts.subrole;
+	}
+	return facts.role === "AXWindow" && facts.modal ? facts.role : undefined;
+}
+
+/** The role a focused window is described by when it is a sheet, a dialog or an app-modal window; else undefined. */
+function dialogRole(window: AXUIElementRef): string | undefined {
+	const role = copyStringAttribute(window, K_AX_ROLE_ATTRIBUTE);
+	if (role === "AXSheet") {
+		return role;
+	}
+	const subrole = copyStringAttribute(window, "AXSubrole");
+	if (subrole !== null && MODAL_WINDOW_SUBROLES.has(subrole)) {
+		return subrole;
+	}
+	if (role !== "AXWindow") {
+		return undefined;
+	}
+	// A standalone Open panel reads as an ordinary window (standard subrole, not modal), yet takes the app's keys.
+	return copyStringAttribute(window, K_AX_MODAL_ATTRIBUTE) === "true" || isFilePanelSheet(window) ? role : undefined;
+}
+
+/** Whether a window takes every key of its app until it closes: a dialog by subrole, or a window that says it is modal. */
+function isAppModalWindow(window: AXUIElementRef): boolean {
+	const subrole = copyStringAttribute(window, "AXSubrole");
+	return (
+		(subrole !== null && MODAL_WINDOW_SUBROLES.has(subrole)) ||
+		copyStringAttribute(window, K_AX_MODAL_ATTRIBUTE) === "true"
+	);
+}
+
+/** A dialog or file panel an app has open as a window of its own (not a sheet on one of its windows). */
+export interface PanelWindow {
+	readonly windowId: number;
+	readonly title?: string;
+	readonly appModal: boolean;
+	/** A Save or Open panel, whose keys its panel service process takes. */
+	readonly filePanel?: true;
+}
 
 /**
- * True when the app's focused window is a sheet or dialog (a Save panel, an alert). Keys belong to
- * that modal UI, so it must not be raised over; the caller's document window is its owner anyway.
+ * The dialogs and file panels app `pid` has open as windows of their own. While one is open the app can keep the
+ * commands of its other windows disabled, so a refusal of such a command names it instead of guessing another cause.
+ */
+export function panelWindowsForPid(pid: number): readonly PanelWindow[] {
+	const panels: PanelWindow[] = [];
+	if (!isRunning(pid) || AXUIElementGetWindowSpi === null) {
+		return panels;
+	}
+	let root: AXUIElementRef | null = null;
+	let windows: CFTypeRef | null = null;
+	try {
+		root = createApplicationElement(pid);
+		windows = copyOptionalAttributeValue(root, "AXWindows");
+		if (windows === null || !isCFArray(windows)) {
+			return panels;
+		}
+		for (let index = 0; index < cfArrayLength(windows); index++) {
+			const window = cfArrayValueAt(windows, index) as AXUIElementRef | null;
+			const role = window === null ? undefined : dialogRole(window);
+			const windowId = window === null ? undefined : windowIdOf(window);
+			if (window === null || role === undefined || role === "AXSheet" || windowId === undefined) {
+				continue;
+			}
+			const title = copyStringAttribute(window, K_AX_TITLE_ATTRIBUTE);
+			panels.push({
+				windowId,
+				...(title ? { title } : {}),
+				appModal: isAppModalWindow(window),
+				...(isFilePanelSheet(window) ? { filePanel: true as const } : {}),
+			});
+		}
+		return panels;
+	} catch {
+		return panels;
+	} finally {
+		cfRelease(windows);
+		if (root !== null) {
+			releaseAXElement(root);
+		}
+	}
+}
+
+/** How deep sheets are looked for on sheets: a Go to Folder sheet on a Save sheet on its window is two. */
+const MAX_SHEET_DEPTH = 4;
+
+/**
+ * The window each sheet of app `pid` is attached to, by WindowServer id: a Save sheet to its document, a Go to Folder
+ * sheet to the Save sheet under it. A sheet is no window of its app's own list but a child of the window it is on.
+ * Undefined when the app's windows cannot be read.
+ */
+export function sheetOwnersForPid(pid: number): ReadonlyMap<number, number> | undefined {
+	if (!isRunning(pid) || AXUIElementGetWindowSpi === null) {
+		return undefined;
+	}
+	let root: AXUIElementRef | null = null;
+	let windows: CFTypeRef | null = null;
+	const owners = new Map<number, number>();
+	const visit = (element: AXUIElementRef, ownerId: number, depth: number): void => {
+		const children = copyElementChildren(element);
+		try {
+			for (const child of children) {
+				const sheetId =
+					copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) === "AXSheet" ? windowIdOf(child) : undefined;
+				if (sheetId === undefined || sheetId === ownerId) {
+					continue;
+				}
+				owners.set(sheetId, ownerId);
+				if (depth < MAX_SHEET_DEPTH) {
+					visit(child, sheetId, depth + 1);
+				}
+			}
+		} finally {
+			for (const child of children) {
+				releaseAXElement(child);
+			}
+		}
+	};
+	try {
+		root = createApplicationElement(pid);
+		windows = copyOptionalAttributeValue(root, "AXWindows");
+		if (windows === null || !isCFArray(windows)) {
+			return undefined;
+		}
+		for (let index = 0; index < cfArrayLength(windows); index++) {
+			const window = cfArrayValueAt(windows, index) as AXUIElementRef | null;
+			const windowId = window === null ? undefined : windowIdOf(window);
+			if (window !== null && windowId !== undefined) {
+				visit(window, windowId, 1);
+			}
+		}
+		return owners;
+	} catch {
+		return undefined;
+	} finally {
+		cfRelease(windows);
+		if (root !== null) {
+			releaseAXElement(root);
+		}
+	}
+}
+
+/**
+ * True when a window is the one being observed rather than something over it: the walk's root window (a scoped walk
+ * starts at it), or a top-level window that is the app's main window. System Settings' main window carries the dialog
+ * subrole, as an app's settings window may; an alert or a panel never becomes the main window.
+ */
+function isObservedWindow(element: AXUIElementRef, role: string, depth: number): boolean {
+	if (role !== "AXWindow" || depth > 1) {
+		return false;
+	}
+	return depth === 0 || copyStringAttribute(element, K_AX_MAIN_ATTRIBUTE) === "true";
+}
+
+/**
+ * True when the app's focused window is a sheet, a dialog or an app-modal window (a Save panel, an alert, a
+ * standalone Open panel). Keys belong to that modal UI, so it must not be raised over.
  */
 export function focusedWindowIsModal(pid: number): boolean {
 	if (!isRunning(pid)) {
@@ -439,12 +741,7 @@ export function focusedWindowIsModal(pid: number): boolean {
 		if (focused === null) {
 			return false;
 		}
-		const window = focused as AXUIElementRef;
-		if (copyStringAttribute(window, K_AX_ROLE_ATTRIBUTE) === "AXSheet") {
-			return true;
-		}
-		const subrole = copyStringAttribute(window, "AXSubrole");
-		return subrole !== null && MODAL_WINDOW_SUBROLES.has(subrole);
+		return dialogRole(focused as AXUIElementRef) !== undefined;
 	} catch {
 		return false;
 	} finally {
@@ -455,20 +752,69 @@ export function focusedWindowIsModal(pid: number): boolean {
 	}
 }
 
-const FILE_PANEL_SHEET_LABELS: ReadonlySet<string> = new Set(["save", "open"]);
+const FILE_PANEL_SHEET_LABELS: ReadonlyMap<string, FilePanelKind> = new Map([
+	["open", "open"],
+	["save", "save"],
+]);
+/** AppKit's own names (AXIdentifier) for its Open and Save panel windows, the same in every language. */
+const FILE_PANEL_IDENTIFIERS: ReadonlyMap<string, FilePanelKind> = new Map([
+	["open-panel", "open"],
+	["save-panel", "save"],
+]);
 const MAX_FILE_PANEL_ANCESTORS = 8;
 
-function isFilePanelSheet(element: AXUIElementRef): boolean {
-	if (copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) !== "AXSheet") {
-		return false;
+/**
+ * Which of AppKit's file panels a window or sheet is. AppKit labels its Save and Open sheets "save"/"open"
+ * (AXDescription). A panel that stands alone carries no description (TextEdit's Open panel is a standard window titled
+ * "Open"); it is known by its identifier, the same in every language. A window's title is a document name, so only a
+ * sheet's title counts.
+ */
+function filePanelKind(element: AXUIElementRef): FilePanelKind | undefined {
+	const role = copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE);
+	if (role !== "AXSheet" && role !== "AXWindow") {
+		return undefined;
 	}
 	const label =
-		copyStringAttribute(element, K_AX_DESCRIPTION_ATTRIBUTE) ?? copyStringAttribute(element, K_AX_TITLE_ATTRIBUTE);
-	return label !== null && FILE_PANEL_SHEET_LABELS.has(label);
+		copyStringAttribute(element, K_AX_DESCRIPTION_ATTRIBUTE) ??
+		(role === "AXSheet" ? copyStringAttribute(element, K_AX_TITLE_ATTRIBUTE) : null);
+	const labelled = label === null ? undefined : FILE_PANEL_SHEET_LABELS.get(label);
+	if (labelled !== undefined) {
+		return labelled;
+	}
+	const identifier = copyStringAttribute(element, "AXIdentifier");
+	return identifier === null ? undefined : FILE_PANEL_IDENTIFIERS.get(identifier);
 }
 
-/** True when the app's focused window is showing AppKit's Save or Open panel (sheet "save"/"open"). */
-export function focusedWindowShowsFilePanel(pid: number): boolean {
+function isFilePanelSheet(element: AXUIElementRef): boolean {
+	return filePanelKind(element) !== undefined;
+}
+
+function elementPid(element: AXUIElementRef): number | undefined {
+	const pid = new Int32Array(1);
+	return AXUIElementGetPid(element, pid) === AX_SUCCESS ? pid[0] : undefined;
+}
+
+/** The app's focused window, or its front window when the app reports none (a background app can leave it unset). */
+function copyFocusedOrFrontWindow(root: AXUIElementRef): CFTypeRef | null {
+	const focused = copyOptionalAttributeValue(root, K_AX_FOCUSED_WINDOW_ATTRIBUTE);
+	if (focused !== null) {
+		return focused;
+	}
+	const windows = copyOptionalAttributeValue(root, "AXWindows");
+	try {
+		const front = windows !== null && isCFArray(windows) ? cfArrayValueAt(windows, 0) : null;
+		return front === null ? null : cfRetain(front);
+	} finally {
+		cfRelease(windows);
+	}
+}
+
+/**
+ * True when the app's focused window (its front one when it names none) is AppKit's Save or Open panel: a sheet or a
+ * standalone panel window labelled so, a window inside one (Go to Folder), or, given the app's panel service, a window
+ * whose content that service draws (a sandboxed app's panel is the service's view hosted in the app's window).
+ */
+export function focusedWindowShowsFilePanel(pid: number, servicePid?: number): boolean {
 	if (!isRunning(pid)) {
 		return false;
 	}
@@ -477,7 +823,7 @@ export function focusedWindowShowsFilePanel(pid: number): boolean {
 	let children: CFTypeRef | null = null;
 	try {
 		root = createApplicationElement(pid);
-		focused = copyOptionalAttributeValue(root, K_AX_FOCUSED_WINDOW_ATTRIBUTE);
+		focused = copyFocusedOrFrontWindow(root);
 		if (focused === null) {
 			return false;
 		}
@@ -502,7 +848,11 @@ export function focusedWindowShowsFilePanel(pid: number): boolean {
 		}
 		for (let index = 0; index < cfArrayLength(children); index++) {
 			const child = cfArrayValueAt(children, index);
-			if (child !== null && isFilePanelSheet(child as AXUIElementRef)) {
+			if (
+				child !== null &&
+				(isFilePanelSheet(child as AXUIElementRef) ||
+					(servicePid !== undefined && elementPid(child as AXUIElementRef) === servicePid))
+			) {
 				return true;
 			}
 		}
@@ -519,12 +869,12 @@ export function focusedWindowShowsFilePanel(pid: number): boolean {
 }
 
 /**
- * Make `windowId` the app's focused window so keyboard input posted to the process lands there:
- * AppKit hands key events to the key window whatever window the event names. AXRaise orders the
- * window front inside its own app without activating the app, so the user's frontmost app keeps
- * focus. Returns false when the window is not reachable over accessibility.
+ * Order `windowId` front with AXRaise, for attended delivery only: the raise puts the window over whatever the
+ * person has in front, so it is refused (HostInteractionDenied) in a process that did not opt into attended
+ * delivery, before any accessibility call. Returns false when the window is not reachable over accessibility.
  */
 export function raiseWindowInApp(pid: number, windowId: number): boolean {
+	requireAttendedHostDelivery("host-window");
 	if (!isRunning(pid) || AXUIElementGetWindowSpi === null) {
 		return false;
 	}
@@ -579,6 +929,50 @@ export function copyWindowElementForPid(pid: number, windowId: number): AXUIElem
 	} finally {
 		cfRelease(windows);
 		releaseAXElement(root);
+	}
+}
+
+/**
+ * Make `windowId` its app's main and key window through accessibility alone: AXMain and AXFocused set on the window,
+ * which AppKit carries out as makeMainWindow and makeKeyWindow. Neither activates the app nor orders the window front
+ * (AXRaise does, see raiseWindowInApp), so nothing moves over the person's app. False when the window is not reachable
+ * or took neither.
+ */
+export function focusWindowInApp(pid: number, windowId: number): boolean {
+	let window: AXUIElementRef | null = null;
+	try {
+		window = copyWindowElementForPid(pid, windowId);
+		if (window === null) {
+			return false;
+		}
+		let taken = false;
+		for (const attribute of [K_AX_MAIN_ATTRIBUTE, "AXFocused"]) {
+			try {
+				setAttributeValue(window, attribute, cfBooleanTrue());
+				taken = true;
+			} catch {
+				// The app refused this attribute; the other one may still take.
+			}
+		}
+		return taken;
+	} catch {
+		return false;
+	} finally {
+		cfRelease(window);
+	}
+}
+
+/** The file a document window shows (its AXDocument, a file URL), as a path; undefined for a window with no file. */
+export function windowDocumentPath(pid: number, windowId: number): string | undefined {
+	let window: AXUIElementRef | null = null;
+	try {
+		window = copyWindowElementForPid(pid, windowId);
+		const url = window === null ? null : copyStringAttribute(window, "AXDocument");
+		return url?.startsWith("file://") === true ? fileURLToPath(url) : undefined;
+	} catch {
+		return undefined;
+	} finally {
+		cfRelease(window);
 	}
 }
 
@@ -648,16 +1042,16 @@ export function releaseAccessibilitySnapshot(pid: number): void {
 
 /** The pids that currently hold an element snapshot. */
 export function accessibilitySnapshotPids(): readonly number[] {
-	return [...elementSnapshots.keys()];
+	return [...new Set([...elementSnapshots.values()].map((snapshot) => snapshot.pid))];
 }
 
 export function releaseSnapshotsForExitedPids(runningPids: readonly number[]): number {
 	const runningPidSet = new Set(runningPids);
 	axActivation.forgetExcept(runningPidSet);
 	let released = 0;
-	for (const pid of elementSnapshots.keys()) {
-		if (!runningPidSet.has(pid)) {
-			releaseAccessibilitySnapshot(pid);
+	for (const [key, snapshot] of elementSnapshots) {
+		if (!runningPidSet.has(snapshot.pid)) {
+			dropElementSnapshot(key);
 			released += 1;
 		}
 	}
@@ -849,7 +1243,7 @@ export function caretFrameFrom(
 	return undefined;
 }
 
-function copyRangeAttribute(
+export function copyRangeAttribute(
 	element: AXUIElementRef,
 	attribute: string,
 ): { readonly location: number; readonly length: number } | null {
@@ -941,7 +1335,7 @@ function retainedRelocatableElement(pid: number, elementIndex: number): AXUIElem
 	if (!isRunning(pid)) {
 		throw new Error(`invalid process or element index: ${pid}:${elementIndex}`);
 	}
-	const observed = elementSnapshots.get(pid)?.identity[elementIndex];
+	const observed = elementSnapshots.get(snapshotKey(pid))?.identity[elementIndex];
 	const element = retainedElementForIndex(pid, elementIndex);
 	if (observed === undefined || element === undefined) {
 		throw new Error(`element ${elementIndex} not found in snapshot`);
@@ -952,6 +1346,12 @@ function retainedRelocatableElement(pid: number, elementIndex: number): AXUIElem
 			skippedApplications: 0,
 			depthTruncated: false,
 			visibleOnly: false,
+			deadline: Number.POSITIVE_INFINITY,
+			extensionMs: 0,
+			slowReply: false,
+			skippedSlowElements: 0,
+			timedOut: false,
+			overlays: [],
 		});
 		for (const child of facts.children) {
 			releaseAXElement(child);
@@ -1000,12 +1400,13 @@ export function relocatedElementFrame(pid: number, elementIndex: number): AXElem
  * moved-control check after a deliberate scroll. Only this one id is re-baselined.
  */
 export function rebaselineObservedElement(pid: number, elementIndex: number): void {
-	const snapshot = elementSnapshots.get(pid);
+	const key = snapshotKey(pid);
+	const snapshot = elementSnapshots.get(key);
 	const frame = relocatedElementFrame(pid, elementIndex);
 	if (snapshot === undefined || frame === undefined) {
 		return;
 	}
-	elementSnapshots.set(pid, {
+	elementSnapshots.set(key, {
 		...snapshot,
 		identity: snapshot.identity.map((shape, index) =>
 			index === elementIndex ? { ...shape, y: Math.round(frame.y) } : shape,
@@ -1030,12 +1431,20 @@ export interface AccessibilityTreeOptions {
 	/**
 	 * Scope the walk to an exact WindowServer id, including a matching AXWindows or
 	 * AXFocusedWindow root off-Space. A match includes non-window top-level children
-	 * (sheets, panels, popovers); a missing match keeps only app-level popup menus.
-	 * If window identity cannot be read, return no elements, never unrelated windows.
+	 * (sheets, panels, popovers) no other window owns; a missing match walks nothing and says so
+	 * (windowUnresolved). If window identity cannot be read, return no elements, never unrelated windows.
 	 */
 	readonly windowId?: number | undefined;
+	/**
+	 * The app window a helper window is drawn over, by the helper's WindowServer id (see hostOfHelperWindow); undefined
+	 * when the stacking does not tell. Finder's inline name editor is such a helper: a text field at the app's top level
+	 * that names no window, so a window-scoped walk keeps it only when it is drawn over the walked window.
+	 */
+	readonly helperWindowHost?: ((helperWindowId: number) => number | undefined) | undefined;
 	/** Include the menu bar, which is app-level rather than window content. Default false. */
 	readonly includeMenuBar?: boolean;
+	/** Walk only the app's menu bar, none of its windows: an app-level observation (`windowId` is ignored). */
+	readonly menuBarOnly?: boolean;
 	/**
 	 * Poll for change detection instead of observing. The walk still returns the capped
 	 * signature, but it does not replace the retained snapshot, so element ids from the last
@@ -1055,9 +1464,82 @@ export interface AccessibilityTreeOptions {
 	 * Ids number the walk that was made, and an action on one re-walks the same way.
 	 */
 	readonly visibleOnly?: boolean;
+	/**
+	 * Milliseconds the read may take. An app that answers slowly stops the walk there, and the elements read so far
+	 * come back marked truncated and timedOut; ids number the same walk order, so each still means the control a full
+	 * walk would give it. A walk that ran out because the app replied slowly (a reply of SLOW_AX_REPLY_MS or a messaging
+	 * timeout), not because its tree is large, gets one extension of at least the messaging timeout.
+	 * Default DEFAULT_AX_READ_BUDGET_MS.
+	 */
+	readonly readBudgetMs?: number;
 }
 
+export const DEFAULT_AX_READ_BUDGET_MS = 1_500;
+
 export function extractAccessibilityTree(pid: number, options: AccessibilityTreeOptions = {}): AccessibilityTreeResult {
+	const walk = treeWalk(pid, options);
+	let step = walk.next();
+	while (step.done !== true) {
+		const { element, depth, state } = step.value;
+		let read: WalkedElement | undefined;
+		try {
+			read = readWalkedElementPatiently(element, depth, state);
+		} catch (error) {
+			// Raised where the walk waits for this read, so the walk lets go of everything it holds.
+			step = walk.throw(error);
+			continue;
+		}
+		step = walk.next(read);
+	}
+	return step.value;
+}
+
+/**
+ * The tree {@link extractAccessibilityTree} reads, without holding this thread while the app answers. An element's
+ * two requests (its facts and its action names) go out together, which costs the app one pass over the element where
+ * two requests in a row cost it two, and the elements the walk reaches next are asked ahead of need, so the wait for
+ * one answer overlaps the wait for the next. The walk is the same one: its order, ids, limits and patience.
+ */
+export async function readAccessibilityTree(
+	pid: number,
+	options: AccessibilityTreeOptions = {},
+): Promise<AccessibilityTreeResult> {
+	const walk = treeWalk(pid, options);
+	const ahead = new ElementReadAhead();
+	try {
+		let step = walk.next();
+		while (step.done !== true) {
+			let read: WalkedElement | undefined;
+			try {
+				read = await ahead.read(step.value);
+			} catch (error) {
+				step = walk.throw(error);
+				continue;
+			}
+			step = walk.next(read);
+		}
+		return step.value;
+	} finally {
+		await ahead.settle();
+	}
+}
+
+/** One read the walk asks for. It resumes with what was read, or with undefined for a control left unread. */
+interface WalkRequest {
+	readonly element: AXUIElementRef;
+	readonly depth: number;
+	/** Whether the walk goes on to this element's children; at its depth limit it does not. */
+	readonly descends: boolean;
+	readonly state: WalkState;
+}
+
+/** A walk that names each element it needs read and leaves how it is read (and how long that waits) to its caller. */
+type TreeWalk<TResult> = Generator<WalkRequest, TResult, WalkedElement | undefined>;
+
+function* treeWalk(pid: number, options: AccessibilityTreeOptions): TreeWalk<AccessibilityTreeResult> {
+	const budgetMs = options.readBudgetMs ?? DEFAULT_AX_READ_BUDGET_MS;
+	const deadline = Date.now() + budgetMs;
+	const extensionMs = Math.max(budgetMs, resolveAxMessagingTimeoutSeconds() * 1_000);
 	const keepIndexSpace = options.signatureOnly === true;
 	const trusted = AXIsProcessTrusted();
 	const reachable = trusted && isRunning(pid);
@@ -1094,7 +1576,7 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 				: resolveSubtreeWalkScope(pid, options.subtreeOf, options);
 		walkRoots.push(...scope.roots);
 		const descriptor: AXWalkScope = { ...scope.descriptor, visibleOnly: options.visibleOnly === true };
-		if (scope.appChildren === 0) {
+		if (scope.appChildren === 0 || scope.windowUnresolved === true) {
 			if (!keepIndexSpace) {
 				replaceElementSnapshot(pid, undefined);
 			}
@@ -1104,6 +1586,7 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 				axUnavailable: "app-not-accessible",
 				truncated: false,
 				walkKey: unavailableWalkKey(maxDepth, maxElements),
+				...(scope.windowUnresolved === true ? { windowUnresolved: true as const } : {}),
 			};
 		}
 
@@ -1113,24 +1596,28 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 		// walk starts at the matched window because the application element is not part of
 		// a window observation.
 		const walkInputs = scope.scoped ? scope.roots : [root];
-		const walkResult = walkElements(
+		const walkResult = yield* walkElements(
 			walkInputs,
 			maxDepth,
 			maxElements,
 			elements,
 			snapshotElements,
 			descriptor.visibleOnly,
+			deadline,
+			extensionMs,
 		);
 		const contentUnavailable =
 			scope.degenerate > 0 || walkResult.skippedApplications > 0 ? { windowContentUnavailable: true } : {};
 		const budgetExhausted = elements.length >= maxElements;
-		const truncated = budgetExhausted || walkResult.depthTruncated;
+		const { timedOut } = walkResult;
+		const truncated = budgetExhausted || walkResult.depthTruncated || timedOut;
 		// A subtree is a branch, not the app, so neither its size nor a missing web area under it says anything.
 		if (options.subtreeOf === undefined) {
 			axActivation.afterWalk(pid, {
 				budgetExhausted,
 				depthTruncated: walkResult.depthTruncated,
-				sizesTree: options.maxElements === undefined && options.maxDepth === undefined && !keepIndexSpace,
+				sizesTree:
+					options.maxElements === undefined && options.maxDepth === undefined && !keepIndexSpace && !timedOut,
 				flat: looksFlat(elements),
 			});
 		}
@@ -1147,6 +1634,8 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 				...contentUnavailable,
 			};
 		}
+		const unread = new Set(walkResult.unread);
+		const leaves = new Set(walkResult.leaves);
 		if (!keepIndexSpace) {
 			replaceElementSnapshot(pid, {
 				maxDepth,
@@ -1157,6 +1646,8 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 					role: element.role,
 					label: element.label,
 					y: Math.round(element.frame.y),
+					...(unread.has(element.id) ? { unread: true as const } : {}),
+					...(leaves.has(element.id) ? { leaf: true as const } : {}),
 				})),
 			});
 			snapshotInstalled = true;
@@ -1175,9 +1666,13 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 			elements,
 			axAvailable: true,
 			truncated,
-			walkKey: walkKeyFor(descriptor, maxDepth, maxElements),
+			// A walk cut short by time covers less than a full one, so diffs must never compare the two.
+			walkKey: `${walkKeyFor(descriptor, maxDepth, maxElements)}${timedOut ? "|timed-out" : ""}`,
+			...(truncated ? {} : { walkScopeKey: walkKeyFor(descriptor, maxDepth, Number.NaN) }),
+			...(timedOut ? { timedOut } : {}),
 			...(windowTitle === undefined ? {} : { windowTitle }),
 			...contentUnavailable,
+			...(walkResult.overlays.length === 0 ? {} : { overlays: walkResult.overlays }),
 		};
 	} finally {
 		if (!snapshotInstalled) {
@@ -1206,13 +1701,16 @@ interface ResolvedWalkScope {
 	readonly appChildren: number;
 	/** Children that were application elements standing in for windows; see windowContentUnavailable. */
 	readonly degenerate: number;
+	/** The requested window is not among the app's top-level elements, which there are: nothing is walked for it. */
+	readonly windowUnresolved?: boolean;
 }
 
 /**
  * Decide what to walk. The scoped case walks the matched AX window first and then the
- * app's non-window top-level children (sheets, panels, popovers, popup menus), because those are
- * visible content of the observation; other windows and the menu bar are not. Any
- * failure to match the requested window keeps only app-level popup menus, never another window.
+ * app's non-window top-level children (sheets, panels, popovers, popup menus) that no other window owns, because
+ * those are visible content of the observation; other windows and the menu bar are not. A failure to match the
+ * requested window walks nothing: an app-level popup menu or editor may be another window's, and would come back
+ * under this window's name.
  */
 function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOptions): ResolvedWalkScope {
 	const children = copyElementChildren(root);
@@ -1223,6 +1721,11 @@ function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOption
 		let appChildren = children.length;
 		const includeMenuBar = options.includeMenuBar === true;
 		const windowId = options.windowId;
+		if (options.menuBarOnly === true) {
+			const menuBars = children.filter((child) => copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) === "AXMenuBar");
+			transferred = menuBars;
+			return { roots: menuBars, descriptor: MENU_BAR_SCOPE, scoped: true, appChildren, degenerate: 0 };
+		}
 		if (windowId === undefined) {
 			transferred = children;
 			return { roots: children, descriptor: UNMATCHED_WINDOW_SCOPE, scoped: false, appChildren, degenerate: 0 };
@@ -1256,19 +1759,45 @@ function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOption
 			return !childWindowIds.has(windowIdOf(window));
 		});
 		const candidates = [...children, ...windowsFromAttribute];
+		// Finder lists its desktop among its windows: a scroll area with no WindowServer window. What an app lists as a
+		// window that way is a window of its own, never part of another window's observation.
+		const windowlessWindowRoles = new Set(
+			availableWindows
+				.filter((window) => windowIdOf(window) === undefined)
+				.map((window) => copyStringAttribute(window, K_AX_ROLE_ATTRIBUTE) ?? "")
+				.filter((role) => !WINDOW_ROLES.has(role)),
+		);
 		const windows: AXUIElementRef[] = [];
 		const attached: AXUIElementRef[] = [];
 		const degenerate: AXUIElementRef[] = [];
 		for (const child of candidates) {
-			if (windowIdOf(child) === windowId) {
+			const childWindowId = windowIdOf(child);
+			if (childWindowId === windowId) {
 				windows.push(child);
 				continue;
 			}
 			const role = copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) ?? "";
 			if (role === "AXApplication") {
 				degenerate.push(child);
-			} else if (!WINDOW_ROLES.has(role) && (includeMenuBar || (role !== "AXMenuBar" && role !== "AXMenuBarItem"))) {
+			} else if (
+				!WINDOW_ROLES.has(role) &&
+				(includeMenuBar || (role !== "AXMenuBar" && role !== "AXMenuBarItem")) &&
+				!(childWindowId === undefined && windowlessWindowRoles.has(role)) &&
+				!ownedByOtherWindow(child, windowId) &&
+				!(isOwnerlessEditor(child, role) && !drawnOver(child, windowId, options.helperWindowHost))
+			) {
 				attached.push(child);
+			}
+		}
+		// A sheet is no app child and not in AXWindows: asked for by its own window id, it is found under its window.
+		if (windows.length === 0) {
+			const sheet = copySheetForId(
+				candidates.filter((candidate) => copyStringAttribute(candidate, K_AX_ROLE_ATTRIBUTE) === "AXWindow"),
+				windowId,
+			);
+			if (sheet !== null) {
+				windows.push(sheet);
+				owned.push(sheet);
 			}
 		}
 		appChildren = Math.max(appChildren, windows.length);
@@ -1288,17 +1817,13 @@ function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOption
 		// freed elements and release them twice, which crashed the process whenever the window was not
 		// among the AX children (a locked screen, another Space, a window replaced mid-navigation).
 		if (windows.length === 0) {
-			const popupMenus = attached.filter((child) => {
-				const role = copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE);
-				return role === "AXMenu" || role === "AXMenuItem";
-			});
-			transferred = popupMenus;
 			return {
-				roots: popupMenus,
+				roots: [],
 				descriptor: requestedScope,
 				scoped: true,
 				appChildren,
 				degenerate: 0,
+				windowUnresolved: appChildren > 0,
 			};
 		}
 		transferred = [...windows, ...attached];
@@ -1319,6 +1844,99 @@ function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOption
 			releaseAXElement(element);
 		}
 	}
+}
+
+/**
+ * Whether a top-level app child (a field editor, a popover, a panel) belongs to a window other than `windowId`: the
+ * window its AXWindow names, else the first window up its AXParent chain. Several agents' windows of one app (Finder's
+ * inline rename editor, a Suggestions popover) all sit at the app's top level, and only the observed window's own are
+ * part of its observation. A child that names no window is kept.
+ */
+function ownedByOtherWindow(child: AXUIElementRef, windowId: number): boolean {
+	const named = copyOptionalAttributeValue(child, "AXWindow");
+	try {
+		// A popover can name itself as its window; only a real window decides here.
+		const owner =
+			named !== null && copyStringAttribute(named as AXUIElementRef, K_AX_ROLE_ATTRIBUTE) === "AXWindow"
+				? windowIdOf(named as AXUIElementRef)
+				: undefined;
+		if (owner !== undefined) {
+			return owner !== windowId;
+		}
+	} finally {
+		cfRelease(named);
+	}
+	let ancestor = copyOptionalAttributeValue(child, "AXParent");
+	try {
+		for (let depth = 0; ancestor !== null && depth < MAX_FILE_PANEL_ANCESTORS; depth += 1) {
+			const element = ancestor as AXUIElementRef;
+			const role = copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE);
+			if (role === "AXApplication") {
+				return false;
+			}
+			if (role === "AXWindow") {
+				const owner = windowIdOf(element);
+				return owner !== undefined && owner !== windowId;
+			}
+			const parent = copyOptionalAttributeValue(element, "AXParent");
+			cfRelease(ancestor);
+			ancestor = parent;
+		}
+		return false;
+	} finally {
+		cfRelease(ancestor);
+	}
+}
+
+/** Whether the helper window `child` is drawn in (its own WindowServer window) sits over window `windowId`. */
+function drawnOver(
+	child: AXUIElementRef,
+	windowId: number,
+	hostOf: AccessibilityTreeOptions["helperWindowHost"],
+): boolean {
+	const helperId = hostOf === undefined ? undefined : windowIdOf(child);
+	return helperId !== undefined && hostOf?.(helperId) === windowId;
+}
+
+/**
+ * Whether a top-level app child is an editor that names no owner: a text field whose parent is the application and
+ * that has no AXWindow. Finder's inline rename editor reads so (live: AXParent the app, AXWindow and
+ * AXTopLevelUIElement absent, a WindowServer window of its own). Which window it edits a row of is told only by the
+ * stacking (see drawnOver): which window is main says nothing when several agents each rename in a window of their own.
+ */
+function isOwnerlessEditor(child: AXUIElementRef, role: string): boolean {
+	if (!TEXT_ENTRY_ROLES.has(role)) {
+		return false;
+	}
+	const named = copyOptionalAttributeValue(child, "AXWindow");
+	cfRelease(named);
+	if (named !== null) {
+		return false;
+	}
+	const parent = copyOptionalAttributeValue(child, "AXParent");
+	try {
+		return parent !== null && copyStringAttribute(parent as AXUIElementRef, K_AX_ROLE_ATTRIBUTE) === "AXApplication";
+	} finally {
+		cfRelease(parent);
+	}
+}
+
+/** The sheet with WindowServer id `windowId` attached to one of `windows` (or to a sheet of one), retained; else null. */
+function copySheetForId(windows: readonly AXUIElementRef[], windowId: number): AXUIElementRef | null {
+	for (const window of windows) {
+		const children = copyElementChildren(window);
+		let found: AXUIElementRef | null = null;
+		try {
+			const sheets = children.filter((child) => copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) === "AXSheet");
+			found = sheets.find((sheet) => windowIdOf(sheet) === windowId) ?? copySheetForId(sheets, windowId) ?? null;
+			return found;
+		} finally {
+			for (const child of children) {
+				if (child !== found) releaseAXElement(child);
+			}
+		}
+	}
+	return null;
 }
 
 function resolveSubtreeWalkScope(pid: number, subtreeOf: number, options: AccessibilityTreeOptions): ResolvedWalkScope {
@@ -1347,12 +1965,12 @@ function resolveSubtreeWalkScope(pid: number, subtreeOf: number, options: Access
 }
 
 function retainedElementForIndex(pid: number, elementIndex: number): AXUIElementRef | undefined {
-	const snapshot = elementSnapshots.get(pid);
+	const snapshot = elementSnapshots.get(snapshotKey(pid));
 	const cached = snapshot?.elements[elementIndex];
 	return cached === undefined ? undefined : cfRetain(cached);
 }
 
-function windowIdOf(element: AXUIElementRef): number | undefined {
+export function windowIdOf(element: AXUIElementRef): number | undefined {
 	if (AXUIElementGetWindowSpi === null) {
 		return undefined;
 	}
@@ -1370,35 +1988,75 @@ function copyFocusedWindowForId(root: AXUIElementRef, windowId: number): AXUIEle
 }
 
 const WINDOW_ROLES: ReadonlySet<string> = new Set(["AXWindow", "AXSheet", "AXDialog"]);
-function walkElements(
+function* walkElements(
 	roots: readonly AXUIElementRef[],
 	maxDepth: number,
 	maxElements: number,
 	elements: AXTreeElement[],
 	snapshotElements: AXUIElementRef[],
 	visibleOnly: boolean,
-): { skippedApplications: number; depthTruncated: boolean } {
+	deadline: number,
+	extensionMs: number,
+): TreeWalk<{
+	skippedApplications: number;
+	depthTruncated: boolean;
+	timedOut: boolean;
+	overlays: readonly AXOverlay[];
+	unread: readonly number[];
+	leaves: readonly number[];
+}> {
 	const state: WalkState = {
 		useMultipleAttributes: true,
 		skippedApplications: 0,
 		depthTruncated: false,
 		visibleOnly,
+		deadline,
+		extensionMs,
+		slowReply: false,
+		skippedSlowElements: 0,
+		timedOut: false,
+		overlays: [],
+		unread: [],
+		leaves: [],
 	};
 	for (const root of roots) {
 		if (elements.length >= maxElements) {
 			break;
 		}
-		appendAXElement(root, 0, maxDepth, maxElements, elements, snapshotElements, state);
+		yield* appendAXElement(root, 0, maxDepth, maxElements, elements, snapshotElements, state);
 	}
-	return { skippedApplications: state.skippedApplications, depthTruncated: state.depthTruncated };
+	return {
+		skippedApplications: state.skippedApplications,
+		depthTruncated: state.depthTruncated,
+		// A control skipped for not answering leaves the tree as partial as running out of time does.
+		timedOut: state.timedOut || state.skippedSlowElements > 0,
+		overlays: state.overlays,
+		unread: state.unread ?? [],
+		leaves: state.leaves ?? [],
+	};
 }
 
 interface WalkState {
 	useMultipleAttributes: boolean;
 	/** Nested application elements left out of the walk; see windowContentUnavailable. */
 	skippedApplications: number;
+	/** Epoch ms after which no further element is read. */
+	deadline: number;
+	/** How far the deadline moves, once, when the app's slow replies spent it; 0 once used. */
+	extensionMs: number;
+	/** True once a reply took SLOW_AX_REPLY_MS or missed the messaging timeout. */
+	slowReply: boolean;
+	/** Elements left out (with their subtrees) because they missed the messaging timeout twice. */
+	skippedSlowElements: number;
+	/** Ids of the controls left unread; lookups by re-walking must leave their subtrees out as the read did. */
+	readonly unread?: number[];
+	/** Ids of the title-bar buttons, whose insides the walk leaves out; a lookup by re-walking does the same. */
+	readonly leaves?: number[];
+	timedOut: boolean;
 	depthTruncated: boolean;
 	readonly visibleOnly: boolean;
+	/** Sheets, popovers, dialogs and modal windows walked so far, read from facts the walk already fetched. */
+	readonly overlays: AXOverlay[];
 }
 
 /** An application element below the root is the app answering for a window it cannot expose. */
@@ -1406,11 +2064,408 @@ function isNestedApplication(element: AXUIElementRef): boolean {
 	return copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) === "AXApplication";
 }
 
-const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]);
+export const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set([
+	"AXTextField",
+	"AXTextArea",
+	"AXComboBox",
+	"AXSearchField",
+]);
 
-export function performActionByIndex(pid: number, elementIndex: number, action: string): void {
+/**
+ * Pseudo-actions for a row of a table or outline (an Open panel's file list): `select` makes it the selection, and
+ * `select_add` adds it, through the table's AXSelectedRows, where a press or click on the row selects nothing.
+ */
+const ROW_SELECTION_ACTIONS: Readonly<Record<string, boolean>> = { select: false, select_add: true };
+
+/**
+ * Set the selection of the table or outline holding a row to that row, or add the row to what it has selected. The
+ * selection is the row's: asked of a row's cell or name field, it is set for the row holding it.
+ */
+export function selectRowElement(element: AXUIElementRef, add: boolean): void {
+	const enclosing = copyEnclosingRow(element);
+	try {
+		selectRow(enclosing ?? element, add);
+	} finally {
+		cfRelease(enclosing);
+	}
+}
+
+function selectRow(row: AXUIElementRef, add: boolean): void {
+	const table = copyOptionalAttributeValue(row, "AXParent");
+	if (table === null) {
+		throw new Error("the row belongs to no table or outline whose selection could be set");
+	}
+	const selected = add ? copyOptionalAttributeValue(table as AXUIElementRef, "AXSelectedRows") : null;
+	// A list drawn by another process (an Open panel's, by the panel service) can fail to answer for its selection:
+	// its rows then say themselves whether they are selected. Adding to a selection that cannot be read at all would
+	// replace it with this one row, which is what dropping the Command of a command-click looks like, so it is refused.
+	const listed =
+		add && (selected === null || !isCFArray(selected))
+			? copyOptionalAttributeValue(table as AXUIElementRef, "AXRows")
+			: null;
+	try {
+		const rows: CFTypeRef[] = [];
+		if (selected !== null && isCFArray(selected)) {
+			for (let index = 0; index < cfArrayLength(selected); index++) {
+				const value = cfArrayValueAt(selected, index);
+				if (value !== null) {
+					rows.push(value);
+				}
+			}
+		} else if (listed !== null && isCFArray(listed)) {
+			for (let index = 0; index < cfArrayLength(listed); index++) {
+				const value = cfArrayValueAt(listed, index);
+				if (value !== null && copyStringAttribute(value as AXUIElementRef, "AXSelected") === "true") {
+					rows.push(value);
+				}
+			}
+		} else if (add) {
+			throw new Error(
+				"select_add refused: the list did not answer for its current selection, so adding this row would have replaced that selection with it. Nothing was changed; observe the list and retry, or select each row with its own select_add once the list answers",
+			);
+		}
+		rows.push(row);
+		withCFArray(rows, (array) => setAttributeValue(table as AXUIElementRef, "AXSelectedRows", array));
+	} finally {
+		cfRelease(listed);
+		cfRelease(selected);
+		cfRelease(table);
+	}
+}
+
+/** The AX error an element answers for an action it does not list: nothing was performed. */
+const AX_ERROR_ACTION_UNSUPPORTED = -25206;
+
+/** The first cell of `row` that lists `action`, retained for the caller to release; null when `row` is no row or none does. */
+function copyRowCellListing(row: AXUIElementRef, action: string): AXUIElementRef | null {
+	if (copyStringAttribute(row, K_AX_ROLE_ATTRIBUTE) !== "AXRow") {
+		return null;
+	}
+	const cells = copyElementChildren(row);
+	try {
+		const listing = cells.find((cell) => copyActionNames(cell).includes(action));
+		return listing === undefined ? null : cfRetain(listing);
+	} finally {
+		for (const cell of cells) {
+			releaseAXElement(cell);
+		}
+	}
+}
+
+/**
+ * The name `element` lists `action` under. An observation's element table shows actions without their AX prefix (Open,
+ * Confirm), and an app answers a name it does not list with an error and does nothing (Finder answered -25205 to
+ * "Open" on a folder's name field and left the folder closed), so a name given that way becomes the AX name the
+ * element, or a cell of the row it is, lists. A name listed as given, or in neither form, is kept as it is.
+ */
+function listedActionName(element: AXUIElementRef, action: string): string {
+	if (action.startsWith("AX")) {
+		return action;
+	}
+	const prefixed = `AX${action}`;
+	const listed = copyActionNames(element);
+	if (listed.includes(action)) {
+		return action;
+	}
+	if (listed.includes(prefixed)) {
+		return prefixed;
+	}
+	const cell = copyRowCellListing(element, prefixed);
+	releaseAXElement(cell);
+	return cell === null ? action : prefixed;
+}
+
+/**
+ * Perform `action` on `element`, under the name the element lists it by (see listedActionName). A row of a table or
+ * outline lists only its own actions (a file list's rows list AXShowDefaultUI and AXShowAlternateUI) while the cell
+ * that names the file lists AXOpen, so an action a row refuses as unsupported is performed on the cell of that row
+ * that lists it. Any other refusal is raised as it is.
+ */
+export function performElementAction(element: AXUIElementRef, action: string): void {
+	const named = listedActionName(element, action);
+	try {
+		performAction(element, named);
+	} catch (error) {
+		const unsupported = error instanceof Error && error.message.includes(`AXError ${AX_ERROR_ACTION_UNSUPPORTED}`);
+		const cell = unsupported ? copyRowCellListing(element, named) : null;
+		if (cell === null) {
+			throw error;
+		}
+		try {
+			performAction(cell, named);
+		} finally {
+			releaseAXElement(cell);
+		}
+	}
+}
+
+/** How far up a file panel's list a name field sits below its panel window (field, cell, row, outline, three groups). */
+const MAX_ROW_TO_PANEL_ANCESTORS = 12;
+
+/** The row that is `element` or holds it (a row's cell or name field), retained for the caller to release; else null. */
+function copyEnclosingRow(element: AXUIElementRef): AXUIElementRef | null {
+	let current: AXUIElementRef | null = cfRetain(element);
+	for (let depth = 0; current !== null && depth < 3; depth += 1) {
+		if (copyStringAttribute(current, K_AX_ROLE_ATTRIBUTE) === "AXRow") {
+			return current;
+		}
+		const parent: CFTypeRef | null = copyOptionalAttributeValue(current, "AXParent");
+		cfRelease(current);
+		current = parent;
+	}
+	cfRelease(current);
+	return null;
+}
+
+/**
+ * Whether an observed element is a row of an Open or Save panel's file list, or sits in one. The list is drawn by the
+ * panel service in a window of its own, so a pointer click sent to the app selects nothing there (a command-click on a
+ * row of TextEdit's Open panel left the selection as it was); the row's selection is set through accessibility.
+ */
+export function filePanelRowByIndex(pid: number, elementIndex: number): boolean {
 	const element = refetchElement(pid, elementIndex);
 	try {
+		return inFilePanelRow(element);
+	} finally {
+		releaseAXElement(element);
+	}
+}
+
+/**
+ * Whether an observed element is the default button of an Open or Save panel (Open, Save). The panel service draws it,
+ * and an AXPress to it can leave the app waiting on that service past the messaging timeout (read live: after a second
+ * press TextEdit answered no accessibility request for minutes), where Return presses it with no reply to wait for.
+ */
+export function filePanelDefaultButtonByIndex(pid: number, elementIndex: number): boolean {
+	const element = refetchElement(pid, elementIndex);
+	let current: AXUIElementRef | null = null;
+	try {
+		if (copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) !== "AXButton") {
+			return false;
+		}
+		current = copyOptionalAttributeValue(element, "AXParent");
+		for (let depth = 0; current !== null && depth < MAX_ROW_TO_PANEL_ANCESTORS; depth += 1) {
+			const role = copyStringAttribute(current, K_AX_ROLE_ATTRIBUTE);
+			if (role === "AXWindow" || role === "AXSheet") {
+				return isFilePanelSheet(current) && isDefaultButtonOf(current, element);
+			}
+			if (role === "AXApplication") {
+				return false;
+			}
+			const parent: CFTypeRef | null = copyOptionalAttributeValue(current, "AXParent");
+			cfRelease(current);
+			current = parent;
+		}
+		return false;
+	} finally {
+		cfRelease(current);
+		releaseAXElement(element);
+	}
+}
+
+/** Whether `button` is the default button `panel` names: the same control by role, title and frame. */
+function isDefaultButtonOf(panel: AXUIElementRef, button: AXUIElementRef): boolean {
+	const named = copyOptionalAttributeValue(panel, "AXDefaultButton");
+	try {
+		if (named === null || copyStringAttribute(named, K_AX_ROLE_ATTRIBUTE) !== "AXButton") {
+			return false;
+		}
+		const namedFrame = copyFrame(named);
+		const frame = copyFrame(button);
+		return (
+			copyStringAttribute(named, K_AX_TITLE_ATTRIBUTE) === copyStringAttribute(button, K_AX_TITLE_ATTRIBUTE) &&
+			namedFrame.x === frame.x &&
+			namedFrame.y === frame.y &&
+			namedFrame.width === frame.width &&
+			namedFrame.height === frame.height
+		);
+	} finally {
+		cfRelease(named);
+	}
+}
+
+/**
+ * Whether an observed element is the text a list row shows its name in (Finder's name field, an Open panel's), inside
+ * the row rather than the row itself: an accessibility press of that field selects nothing, the row's selection does.
+ */
+export function rowTextFieldByIndex(pid: number, elementIndex: number): boolean {
+	const element = refetchElement(pid, elementIndex);
+	let row: AXUIElementRef | null = null;
+	try {
+		const role = copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE);
+		if (role !== "AXTextField" && role !== "AXStaticText") {
+			return false;
+		}
+		row = copyEnclosingRow(element);
+		return row !== null;
+	} finally {
+		cfRelease(row);
+		releaseAXElement(element);
+	}
+}
+
+/** {@link filePanelRowByIndex} for an element in hand. */
+export function inFilePanelRow(element: AXUIElementRef): boolean {
+	let current: AXUIElementRef | null = cfRetain(element);
+	try {
+		let inRow = false;
+		for (let depth = 0; current !== null && depth < MAX_ROW_TO_PANEL_ANCESTORS; depth += 1) {
+			const role = copyStringAttribute(current, K_AX_ROLE_ATTRIBUTE);
+			if (role === "AXRow") {
+				inRow = true;
+			} else if (role === "AXWindow" || role === "AXSheet") {
+				return inRow && isFilePanelSheet(current);
+			} else if (role === "AXApplication") {
+				return false;
+			}
+			const parent: CFTypeRef | null = copyOptionalAttributeValue(current, "AXParent");
+			cfRelease(current);
+			current = parent;
+		}
+		return false;
+	} finally {
+		cfRelease(current);
+	}
+}
+
+/**
+ * Refuse, before anything is sent, an action on a control of a sheet or window that has a sheet open on it (Go to Folder
+ * on a Save sheet, a Save sheet on its document). The open sheet takes that input first from a person, but an
+ * accessibility action on the control under it is carried out regardless: Save pressed under Go to Folder saved into
+ * the folder the Save sheet showed before.
+ */
+function assertNotUnderOpenSheet(element: AXUIElementRef): void {
+	let current: CFTypeRef | null = copyOptionalAttributeValue(element, "AXParent");
+	try {
+		for (let depth = 0; current !== null && depth < MAX_ROW_TO_PANEL_ANCESTORS; depth += 1) {
+			const role = copyStringAttribute(current, K_AX_ROLE_ATTRIBUTE);
+			if (role === "AXApplication") {
+				return;
+			}
+			if (role === "AXSheet" || role === "AXWindow") {
+				const children = copyElementChildren(current);
+				try {
+					const sheet = children.find((child) => copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) === "AXSheet");
+					if (sheet !== undefined) {
+						throw coveredBySheet(copyStringAttribute(sheet, K_AX_TITLE_ATTRIBUTE));
+					}
+				} finally {
+					for (const child of children) {
+						releaseAXElement(child);
+					}
+				}
+				return;
+			}
+			const parent: CFTypeRef | null = copyOptionalAttributeValue(current, "AXParent");
+			cfRelease(current);
+			current = parent;
+		}
+	} finally {
+		cfRelease(current);
+	}
+}
+
+function coveredBySheet(title: string | null): ToolFailure {
+	const named = title ? ` ("${title}")` : "";
+	return new ToolFailure(`the control is under a sheet${named} open on its sheet or window; nothing was sent`, {
+		code: "TARGET_COVERED",
+		delivery: "not_sent",
+		retry: "safe",
+		hint: `Nothing was sent. The sheet${named} on top takes this input first, as it would a person's: act in it or dismiss it (Return or Escape), then observe again.`,
+		evidence: { covering: { role: "AXSheet", ...(title ? { title } : {}) } },
+	});
+}
+
+/** AppKit's names (AXIdentifier) for a file panel's Go to Folder sheet and its controls, the same in every language. */
+const GO_TO_FOLDER_SHEET = "GoToWindow";
+const GO_TO_FOLDER_CLOSE = "CloseButton";
+const GO_TO_FOLDER_PATH = "PathTextField";
+/** Polls (and their spacing) for Go to Folder's path to read empty after its Close button cleared it. */
+const GO_TO_FOLDER_CLEAR_POLLS = 10;
+const GO_TO_FOLDER_CLEAR_POLL_MILLISECONDS = 30;
+
+/** The Go to Folder sheet `element` is a control of, retained for the caller to release; null for any other element. */
+function copyGoToFolderSheet(element: AXUIElementRef): AXUIElementRef | null {
+	const parent = copyOptionalAttributeValue(element, "AXParent");
+	if (parent !== null && copyStringAttribute(parent as AXUIElementRef, "AXIdentifier") === GO_TO_FOLDER_SHEET) {
+		return parent as AXUIElementRef;
+	}
+	cfRelease(parent);
+	return null;
+}
+
+/** The path Go to Folder's field holds; undefined when the sheet shows no such field. */
+function goToFolderPath(sheet: AXUIElementRef): string | undefined {
+	const children = copyElementChildren(sheet);
+	try {
+		const field = children.find((child) => copyStringAttribute(child, "AXIdentifier") === GO_TO_FOLDER_PATH);
+		return field === undefined ? undefined : (copyStringValueAttribute(field) ?? "");
+	} finally {
+		for (const child of children) {
+			releaseAXElement(child);
+		}
+	}
+}
+
+/**
+ * Act on a control of Go to Folder as a person's input would, read live in the background: its Close button clears a
+ * path the field holds on the first press and closes the sheet on the next, so one press there clears and closes;
+ * AXConfirm on the path field only ends its editing, leaving the sheet open with Return then reaching the sheet
+ * instead of the field, and the field has no cancel, so both are refused with the way that works. False for any other
+ * action, which runs as usual.
+ */
+function actOnGoToFolder(element: AXUIElementRef, sheet: AXUIElementRef, action: string): boolean {
+	const identifier = copyStringAttribute(element, "AXIdentifier");
+	if (action === "AXConfirm" || action === "AXCancel") {
+		throw new ToolFailure(
+			`${action} refused on Go to Folder: ${action === "AXConfirm" ? "confirming its path field only ends the field's editing and leaves the sheet open, and Return then does nothing" : "its controls have no cancel action"}. Nothing was sent.`,
+			{
+				code: "ACTION_NOT_APPLICABLE",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "To go to the folder: set_value or type_text its path into the sheet's path field, then press_keys Return. To cancel: click the sheet's Close button.",
+			},
+		);
+	}
+	if (identifier !== GO_TO_FOLDER_CLOSE || action !== K_AX_PRESS_ACTION) {
+		return false;
+	}
+	const clearsFirst = (goToFolderPath(sheet) ?? "") !== "";
+	performAction(element, K_AX_PRESS_ACTION);
+	if (!clearsFirst) {
+		return true;
+	}
+	for (let poll = 0; poll < GO_TO_FOLDER_CLEAR_POLLS && (goToFolderPath(sheet) ?? "") !== ""; poll += 1) {
+		Atomics.wait(SLEEP_CELL, 0, 0, GO_TO_FOLDER_CLEAR_POLL_MILLISECONDS);
+	}
+	if (goToFolderPath(sheet) === "") {
+		performAction(element, K_AX_PRESS_ACTION);
+	}
+	return true;
+}
+
+export function performActionByIndex(pid: number, elementIndex: number, requested: string): void {
+	const element = refetchElement(pid, elementIndex);
+	try {
+		if (!requested.startsWith("AXScroll")) {
+			assertNotUnderOpenSheet(element);
+		}
+		const add = ROW_SELECTION_ACTIONS[requested];
+		if (add !== undefined) {
+			selectRowElement(element, add);
+			return;
+		}
+		const action = listedActionName(element, requested);
+		const goToFolder = copyGoToFolderSheet(element);
+		if (goToFolder !== null) {
+			try {
+				if (actOnGoToFolder(element, goToFolder, action)) {
+					return;
+				}
+			} finally {
+				cfRelease(goToFolder);
+			}
+		}
 		// A text view or a list lists no page-scroll action itself (AXError -25205), and the scroll area
 		// around it refuses the action while its app is in the background; moving the scroll area's
 		// scroll bar by one visible page works in both cases without bringing the app forward.
@@ -1420,7 +2475,7 @@ export function performActionByIndex(pid: number, elementIndex: number, action: 
 		if (action in SCROLL_PAGE_DIRECTIONS && scrollOnePageWithScrollBar(element, action)) {
 			return;
 		}
-		performAction(element, action);
+		performElementAction(element, action);
 		// Pressing a text field in web content does not move keyboard focus to it, so typing that
 		// follows would land wherever focus was (Safari's address bar). A click focuses the field, so
 		// focus it explicitly; a field that refuses focus keeps the press alone.
@@ -1894,9 +2949,32 @@ export function pressElementAtScreenPoint(targetPid: number, x: number, y: numbe
 export function setValueByIndex(pid: number, elementIndex: number, value: string): void {
 	const element = refetchElement(pid, elementIndex);
 	try {
-		setStringAttributeValue(element, K_AX_VALUE_ATTRIBUTE, value);
+		assertNotUnderOpenSheet(element);
+		if (isPathLike(value) && copyStringAttribute(element, "AXIdentifier") === SAVE_PANEL_NAME_FIELD) {
+			throw savePanelPathRefused("set_value", value);
+		}
+		try {
+			setStringAttributeValue(element, K_AX_VALUE_ATTRIBUTE, value);
+		} catch (error) {
+			// A busy app can apply the value yet answer after the messaging timeout; one read-back tells that apart from a
+			// write that did not land, which keeps its error.
+			if (!isAxMessagingTimeout(error) || !valueReadsBack(element, value)) {
+				throw error;
+			}
+		}
 	} finally {
 		releaseAXElement(element);
+	}
+}
+
+/** Whether the element holding the keys of `pid` is a Save panel's name field. */
+export function savePanelNameFieldFocused(pid: number): boolean {
+	const field = focusedTextEntryElement(pid);
+	if (field === null) return false;
+	try {
+		return copyStringAttribute(field, "AXIdentifier") === SAVE_PANEL_NAME_FIELD;
+	} finally {
+		releaseAXElement(field);
 	}
 }
 
@@ -1914,7 +2992,7 @@ export function refetchElement(
 		replaceElementSnapshot(pid, undefined);
 		throw new Error(`invalid process or element index: ${pid}:${elementIndex}`);
 	}
-	const snapshot = elementSnapshots.get(pid);
+	const snapshot = elementSnapshots.get(snapshotKey(pid));
 	// Ids name the walk that produced them, whose budget may have grown past the default for a large app.
 	const maxDepth = requestedMaxDepth ?? snapshot?.maxDepth ?? DEFAULT_AX_MAX_DEPTH;
 	const maxElements = requestedMaxElements ?? snapshot?.maxElements ?? DEFAULT_AX_MAX_ELEMENTS;
@@ -1948,7 +3026,16 @@ export function refetchElement(
 			}
 			walkRoots.push(subtreeRoot);
 			const cursor = { value: 0 };
-			const matched = findAXElement(subtreeRoot, elementIndex, 0, maxDepth, maxElements, cursor, scope.visibleOnly);
+			const matched = findAXElement(
+				subtreeRoot,
+				elementIndex,
+				0,
+				maxDepth,
+				maxElements,
+				cursor,
+				scope.visibleOnly,
+				snapshot?.identity,
+			);
 			if (matched !== null) {
 				try {
 					assertStillObservedControl(matched, snapshot?.identity[elementIndex], elementIndex);
@@ -1963,12 +3050,22 @@ export function refetchElement(
 		const resolved = resolveWalkScope(root, {
 			windowId: scope.windowId,
 			includeMenuBar: scope.includeMenuBar,
+			...(scope.menuBarOnly === true ? { menuBarOnly: true } : {}),
 		});
 		walkRoots.push(...resolved.roots);
 		const walkInputs = resolved.scoped ? resolved.roots : [root];
 		const cursor = { value: 0 };
 		for (const walkInput of walkInputs) {
-			const matched = findAXElement(walkInput, elementIndex, 0, maxDepth, maxElements, cursor, scope.visibleOnly);
+			const matched = findAXElement(
+				walkInput,
+				elementIndex,
+				0,
+				maxDepth,
+				maxElements,
+				cursor,
+				scope.visibleOnly,
+				snapshot?.identity,
+			);
 			if (matched !== null) {
 				try {
 					assertStillObservedControl(matched, snapshot?.identity[elementIndex], elementIndex);
@@ -1988,7 +3085,7 @@ export function refetchElement(
 	}
 }
 
-function appendAXElement(
+function* appendAXElement(
 	element: AXUIElementRef,
 	depth: number,
 	maxDepth: number,
@@ -1996,20 +3093,47 @@ function appendAXElement(
 	elements: AXTreeElement[],
 	snapshotElements: AXUIElementRef[],
 	state: WalkState,
-): number | undefined {
-	if (depth > maxDepth || elements.length >= maxElements) {
+): TreeWalk<number | undefined> {
+	if (depth > maxDepth || elements.length >= maxElements || state.timedOut) {
 		return undefined;
 	}
+	// The first element is always read, so a slow app still answers with its root.
+	if (elements.length > 0 && Date.now() >= state.deadline) {
+		if (!state.slowReply || state.extensionMs <= 0) {
+			state.timedOut = true;
+			return undefined;
+		}
+		// Slow replies spent the budget, not a large tree: the rest of the tree gets one more budget.
+		state.deadline = Date.now() + state.extensionMs;
+		state.extensionMs = 0;
+	}
 
-	const facts = copyElementFacts(element, state);
+	const read = yield { element, depth, descends: depth < maxDepth, state };
+	if (read === undefined) {
+		// A control that did not answer keeps its id, as findAXElement counts it, so the ids after it name the same
+		// controls as in a read where it answers. Acting on the placeholder is refused by the identity check.
+		const id = elements.length;
+		state.unread?.push(id);
+		snapshotElements.push(cfRetain(element));
+		elements.push({
+			id,
+			role: "AXUnknown",
+			label: null,
+			value: null,
+			frame: { x: 0, y: 0, width: 0, height: 0 },
+			actions: [],
+			children: [],
+		});
+		return id;
+	}
+	const { facts, children } = read;
 	if (depth > 0 && facts.role === "AXApplication") {
 		state.skippedApplications += 1;
-		for (const child of facts.children) {
+		for (const child of children) {
 			releaseAXElement(child);
 		}
 		return undefined;
 	}
-	const children = walkChildren(element, facts, state.visibleOnly);
 	try {
 		const id = elements.length;
 		snapshotElements.push(cfRetain(element));
@@ -2019,17 +3143,32 @@ function appendAXElement(
 			label: facts.label,
 			value: facts.value,
 			frame: facts.frame,
-			actions: copyActionsForRole(element, facts.role),
+			actions: read.actions,
 			children: [],
+			...(facts.selected ? { selected: true as const } : {}),
 		});
+		if (isTitleBarButton(facts)) {
+			state.leaves?.push(id);
+		}
+		if (read.overlay !== undefined) {
+			state.overlays.push({ elementId: id, role: read.overlay, title: facts.label, frame: facts.frame });
+		}
 
 		const childIds: number[] = [];
 		if (depth < maxDepth) {
 			for (const child of children) {
-				if (elements.length >= maxElements) {
+				if (elements.length >= maxElements || state.timedOut) {
 					break;
 				}
-				const childId = appendAXElement(child, depth + 1, maxDepth, maxElements, elements, snapshotElements, state);
+				const childId = yield* appendAXElement(
+					child,
+					depth + 1,
+					maxDepth,
+					maxElements,
+					elements,
+					snapshotElements,
+					state,
+				);
 				if (childId !== undefined) {
 					childIds.push(childId);
 				}
@@ -2049,6 +3188,280 @@ function appendAXElement(
 			releaseAXElement(child);
 		}
 	}
+}
+
+/** A reply this slow marks the app as loaded, which earns its walk one extension of the read budget. */
+const SLOW_AX_REPLY_MS = 100;
+
+interface WalkedElement {
+	readonly facts: AXElementFacts;
+	/** Retained children to walk; the caller releases each one. */
+	readonly children: readonly AXUIElementRef[];
+	readonly actions: string[];
+	/** The role the element is reported under as an overlay, or undefined when it is not one. */
+	readonly overlay: string | undefined;
+}
+
+/**
+ * Read one element for the walk. A loaded app can miss the messaging timeout for one control while the rest of its
+ * tree answers, so a timed-out read is tried once more; a control that misses it again is left unread with its subtree
+ * (undefined) and the read is marked partial, instead of one slow control costing the whole tree. `firstAttempt` 2
+ * says a first try already timed out, so one is left.
+ */
+function readWalkedElementPatiently(
+	element: AXUIElementRef,
+	depth: number,
+	state: WalkState,
+	firstAttempt = 1,
+): WalkedElement | undefined {
+	for (let attempt = firstAttempt; ; attempt += 1) {
+		const startedAt = Date.now();
+		try {
+			const read = readWalkedElement(element, depth, state);
+			state.slowReply ||= Date.now() - startedAt >= SLOW_AX_REPLY_MS;
+			return read;
+		} catch (error) {
+			if (!isAxMessagingTimeout(error)) {
+				throw error;
+			}
+			state.slowReply = true;
+			if (attempt === 2) {
+				state.skippedSlowElements += 1;
+				return undefined;
+			}
+		}
+	}
+}
+
+function readWalkedElement(element: AXUIElementRef, depth: number, state: WalkState): WalkedElement {
+	return walkedElement(element, depth, state, copyElementFacts(element, state), () => copyActionNames(element));
+}
+
+/** What the walk keeps of an element whose facts are read; `actionNames` is asked only for a role that can act. */
+function walkedElement(
+	element: AXUIElementRef,
+	depth: number,
+	state: WalkState,
+	facts: AXElementFacts,
+	actionNames: () => string[],
+): WalkedElement {
+	// A nested application is skipped by the caller, so nothing more is read for it.
+	if (depth > 0 && facts.role === "AXApplication") {
+		return { facts, children: facts.children, actions: [], overlay: undefined };
+	}
+	const children = isTitleBarButton(facts)
+		? releasedChildren(facts.children)
+		: walkChildren(element, facts, state.visibleOnly);
+	try {
+		// A role that cannot act has no action list worth a round trip.
+		const actions = NON_ACTIONABLE_ROLES.has(facts.role) ? [] : actionNames();
+		const overlay = overlayRole(facts);
+		return {
+			facts,
+			children,
+			actions,
+			overlay: overlay === undefined || isObservedWindow(element, facts.role, depth) ? undefined : overlay,
+		};
+	} catch (error) {
+		for (const child of children) {
+			releaseAXElement(child);
+		}
+		throw error;
+	}
+}
+
+/** Let go of children a walk does not descend into; it walks none of them. */
+function releasedChildren(children: readonly AXUIElementRef[]): readonly AXUIElementRef[] {
+	for (const child of children) {
+		releaseAXElement(child);
+	}
+	return [];
+}
+
+/** How many elements have their requests out at once: the one the walk waits for and the one it reaches next. */
+const ELEMENTS_IN_FLIGHT = 2;
+
+/** Both answers about one element. `facts` is undefined unless the app answered the batched read with success. */
+interface ElementReplies {
+	readonly facts: AXElementFacts | undefined;
+	readonly factsError: number;
+	readonly actions: string[];
+	readonly actionsError: number;
+	readonly elapsedMs: number;
+}
+
+/**
+ * Reads the elements of one walk off this thread, asking for those the walk reaches next before it gets there. Every
+ * request holds its element for as long as it is out, so nothing the walk lets go of meanwhile is used after that.
+ */
+class ElementReadAhead {
+	private attributes: { readonly names: readonly CFStringRef[]; readonly array: CFArrayRef } | undefined;
+	/** Answers on their way that the walk has not taken yet, by the element as the walk names it. */
+	private readonly sent = new Map<AXUIElementRef, Promise<ElementReplies>>();
+	private readonly asked = new WeakSet<AXUIElementRef>();
+	/** The elements the walk reaches next, soonest last, each held until it is asked or dropped. */
+	private readonly upcoming: { readonly element: AXUIElementRef; readonly held: AXUIElementRef }[] = [];
+	private inFlight = 0;
+	private settled = false;
+
+	async read({ element, depth, descends, state }: WalkRequest): Promise<WalkedElement | undefined> {
+		if (!state.useMultipleAttributes) {
+			return readWalkedElementPatiently(element, depth, state);
+		}
+		const replies = await this.take(element);
+		if (replies.factsError === AX_ERROR_CANNOT_COMPLETE) {
+			state.slowReply = true;
+			return readWalkedElementPatiently(element, depth, state, 2);
+		}
+		if (replies.facts === undefined) {
+			// An app without the batched read: the one-at-a-time path notes that and reads attribute by attribute.
+			return readWalkedElementPatiently(element, depth, state);
+		}
+		let read: WalkedElement;
+		try {
+			read = walkedElement(element, depth, state, replies.facts, () => {
+				if (replies.actionsError === AX_ERROR_CANNOT_COMPLETE) {
+					assertAXSuccess("AXUIElementCopyActionNames", replies.actionsError);
+				}
+				return replies.actions;
+			});
+		} catch (error) {
+			if (!isAxMessagingTimeout(error)) {
+				throw error;
+			}
+			state.slowReply = true;
+			return readWalkedElementPatiently(element, depth, state, 2);
+		}
+		state.slowReply ||= replies.elapsedMs >= SLOW_AX_REPLY_MS;
+		// The walk descends neither below its depth limit nor into a nested application, so nothing there is asked ahead.
+		if (descends && (depth === 0 || replies.facts.role !== "AXApplication")) {
+			for (let index = read.children.length - 1; index >= 0; index -= 1) {
+				const child = read.children[index];
+				if (child !== undefined) {
+					this.upcoming.push({ element: child, held: cfRetain(child) });
+				}
+			}
+		}
+		this.fill();
+		return read;
+	}
+
+	/** Wait for every request still out and let go of what the walk never took. */
+	async settle(): Promise<void> {
+		this.settled = true;
+		for (const { held } of this.upcoming.splice(0)) {
+			releaseAXElement(held);
+		}
+		for (const replies of [...this.sent.values()]) {
+			const unused = await replies.catch(() => undefined);
+			for (const child of unused?.facts?.children ?? []) {
+				releaseAXElement(child);
+			}
+		}
+		this.sent.clear();
+		if (this.attributes !== undefined) {
+			cfRelease(this.attributes.array);
+			for (const name of this.attributes.names) {
+				cfRelease(name);
+			}
+		}
+	}
+
+	private take(element: AXUIElementRef): Promise<ElementReplies> {
+		const replies = this.sent.get(element) ?? this.send(element, cfRetain(element));
+		this.sent.delete(element);
+		return replies;
+	}
+
+	private fill(): void {
+		while (!this.settled && this.inFlight < ELEMENTS_IN_FLIGHT) {
+			const next = this.upcoming.pop();
+			if (next === undefined) {
+				return;
+			}
+			if (this.asked.has(next.element)) {
+				releaseAXElement(next.held);
+			} else {
+				const replies = this.send(next.element, next.held);
+				// Nobody waits for this answer yet; a failure is raised where the walk takes it, not as an unhandled one.
+				replies.catch(() => undefined);
+				this.sent.set(next.element, replies);
+			}
+		}
+	}
+
+	private async send(element: AXUIElementRef, held: AXUIElementRef): Promise<ElementReplies> {
+		this.asked.add(element);
+		this.inFlight += 1;
+		const startedAt = Date.now();
+		const [facts, actions] = await Promise.all([askElementFacts(held, this.factAttributes()), askActionNames(held)]);
+		releaseAXElement(held);
+		this.inFlight -= 1;
+		this.fill();
+		return { ...facts, ...actions, elapsedMs: Date.now() - startedAt };
+	}
+
+	private factAttributes(): CFArrayRef {
+		if (this.attributes === undefined) {
+			const names = ELEMENT_FACT_ATTRIBUTES.map((attribute) => toCFString(attribute));
+			// The array does not retain its values, so the names are kept until the last request is answered.
+			this.attributes = { names, array: withCFArray(names, (array) => cfRetain(array)) };
+		}
+		return this.attributes.array;
+	}
+}
+
+/**
+ * The batched read of copyElementFacts, off this thread. It never rejects: an answer the walk cannot use comes back
+ * without facts, and the walk reads that element again one request at a time, which raises what there is to raise.
+ */
+function askElementFacts(
+	element: AXUIElementRef,
+	attributes: CFArrayRef,
+): Promise<Pick<ElementReplies, "facts" | "factsError">> {
+	return new Promise((resolve) => {
+		const outValues: Array<CFArrayRef | null> = [null];
+		AXUIElementCopyMultipleAttributeValues.async(
+			element,
+			attributes,
+			0,
+			outValues,
+			(failure: unknown, error: number) => {
+				const values = outValues[0];
+				if ((failure !== null && failure !== undefined) || error === AX_ERROR_CANNOT_COMPLETE) {
+					resolve({ facts: undefined, factsError: AX_ERROR_CANNOT_COMPLETE });
+					return;
+				}
+				if (error !== AX_SUCCESS || values === undefined || values === null) {
+					resolve({ facts: undefined, factsError: error });
+					return;
+				}
+				let facts: AXElementFacts | undefined;
+				try {
+					facts = factsFromValues(values);
+				} catch {
+					facts = undefined;
+				} finally {
+					cfRelease(values);
+				}
+				resolve({ facts, factsError: error });
+			},
+		);
+	});
+}
+
+/** The action names of copyActionNames, off this thread; like askElementFacts it never rejects. */
+function askActionNames(element: AXUIElementRef): Promise<Pick<ElementReplies, "actions" | "actionsError">> {
+	return new Promise((resolve) => {
+		const outActions: Array<CFArrayRef | null> = [null];
+		AXUIElementCopyActionNames.async(element, outActions, (failure: unknown, error: number) => {
+			if ((failure !== null && failure !== undefined) || error === AX_ERROR_CANNOT_COMPLETE) {
+				resolve({ actions: [], actionsError: AX_ERROR_CANNOT_COMPLETE });
+				return;
+			}
+			resolve({ actions: error === AX_SUCCESS ? takeActionNames(outActions[0]) : [], actionsError: error });
+		});
+	});
 }
 
 /**
@@ -2098,14 +3511,18 @@ function copyElementFacts(element: AXUIElementRef, state: WalkState): AXElementF
 
 function copyElementFactsOneByOne(element: AXUIElementRef): AXElementFacts {
 	const label =
-		copyStringAttribute(element, K_AX_TITLE_ATTRIBUTE) ?? copyStringAttribute(element, K_AX_DESCRIPTION_ATTRIBUTE);
-	return {
-		role: copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "",
-		label,
-		value: copyStringValueAttribute(element),
-		frame: copyFrame(element),
-		children: copyElementChildren(element),
-	};
+		nonEmpty(copyStringAttribute(element, K_AX_TITLE_ATTRIBUTE)) ??
+		copyStringAttribute(element, K_AX_DESCRIPTION_ATTRIBUTE);
+	const role = copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "";
+	// Each single read is a round trip, so the window-only attributes are read for windows alone.
+	const window = role === "AXWindow";
+	const value = copyStringValueAttribute(element);
+	const frame = copyFrame(element);
+	const subrole = window || role === "AXButton" ? copyStringAttribute(element, K_AX_SUBROLE_ATTRIBUTE) : null;
+	const modal = window && copyStringAttribute(element, K_AX_MODAL_ATTRIBUTE) === "true";
+	const selected = role === "AXRow" && copyStringAttribute(element, K_AX_SELECTED_ATTRIBUTE) === "true";
+	// Children are retained, so they are read last: a read that times out before them leaves nothing to release.
+	return { role, label, value, frame, subrole, modal, selected, children: copyElementChildren(element) };
 }
 
 function factsFromValues(values: CFArrayRef): AXElementFacts {
@@ -2117,10 +3534,11 @@ function factsFromValues(values: CFArrayRef): AXElementFacts {
 		return value === null || isCFNull(value) ? null : value;
 	};
 
-	const title = stringOrNull(valueAt(1));
+	const title = nonEmpty(stringOrNull(valueAt(1)));
 	const descriptionValue = title === null ? stringOrNull(valueAt(2)) : null;
+	const role = stringOrNull(valueAt(0)) ?? "";
 	return {
-		role: stringOrNull(valueAt(0)) ?? "",
+		role,
 		label: title ?? descriptionValue,
 		value: stringOrNull(valueAt(3)),
 		frame: {
@@ -2128,7 +3546,15 @@ function factsFromValues(values: CFArrayRef): AXElementFacts {
 			...(sizeFromValue(valueAt(5)) ?? { width: 0, height: 0 }),
 		},
 		children: childrenFromValue(valueAt(6)),
+		subrole: stringOrNull(valueAt(7)),
+		modal: stringOrNull(valueAt(8)) === "true",
+		selected: role === "AXRow" && stringOrNull(valueAt(9)) === "true",
 	};
+}
+
+/** A title that says nothing (an icon button's empty AXTitle, as Go to Folder's Close has) leaves the label to the description. */
+function nonEmpty(title: string | null): string | null {
+	return title === "" ? null : title;
 }
 
 function childrenFromValue(value: CFTypeRef | null): AXUIElementRef[] {
@@ -2156,23 +3582,32 @@ function stringOrNull(value: CFTypeRef | null): string | null {
 	return value === null ? null : stringFromValue(value);
 }
 
-/** Roles that cannot act do not need their action list fetched over AX. */
-function copyActionsForRole(element: AXUIElementRef, role: string): string[] {
-	return NON_ACTIONABLE_ROLES.has(role) ? [] : copyActionNames(element);
+function dropElementSnapshot(key: number | string): void {
+	const previous = elementSnapshots.get(key);
+	if (previous === undefined) {
+		return;
+	}
+	for (const element of previous.elements) {
+		releaseAXElement(element);
+	}
+	elementSnapshots.delete(key);
 }
 
-function replaceElementSnapshot(pid: number, snapshot: Omit<AXElementSnapshot, "generation"> | undefined): void {
-	const previous = elementSnapshots.get(pid);
-	if (previous !== undefined) {
-		for (const element of previous.elements) {
-			releaseAXElement(element);
+function replaceElementSnapshot(
+	pid: number,
+	snapshot: Omit<AXElementSnapshot, "generation" | "pid"> | undefined,
+): void {
+	const key = snapshotKey(pid);
+	dropElementSnapshot(key);
+	// Walks kept per cursor while separate cursors drove the app go once it is driven as one app again.
+	for (const [other, held] of elementSnapshots) {
+		if (held.pid === pid && other !== key && !hasCursorLanes(pid)) {
+			dropElementSnapshot(other);
 		}
 	}
-	if (snapshot === undefined) {
-		elementSnapshots.delete(pid);
-	} else {
+	if (snapshot !== undefined) {
 		nextSnapshotGeneration += 1;
-		elementSnapshots.set(pid, { ...snapshot, generation: nextSnapshotGeneration });
+		elementSnapshots.set(key, { ...snapshot, pid, generation: nextSnapshotGeneration });
 	}
 }
 
@@ -2182,7 +3617,7 @@ function replaceElementSnapshot(pid: number, snapshot: Omit<AXElementSnapshot, "
  * which is what stops an index outliving the tree it was derived from.
  */
 export function currentObservationKey(pid: number): string | undefined {
-	const snapshot = elementSnapshots.get(pid);
+	const snapshot = elementSnapshots.get(snapshotKey(pid));
 	if (snapshot === undefined) {
 		return undefined;
 	}
@@ -2208,6 +3643,12 @@ function assertStillObservedControl(
 		skippedApplications: 0,
 		depthTruncated: false,
 		visibleOnly: false,
+		deadline: Number.POSITIVE_INFINITY,
+		extensionMs: 0,
+		slowReply: false,
+		skippedSlowElements: 0,
+		timedOut: false,
+		overlays: [],
 	});
 	for (const child of facts.children) {
 		releaseAXElement(child);
@@ -2228,6 +3669,7 @@ function findAXElement(
 	maxElements: number,
 	cursor: { value: number },
 	visibleOnly: boolean,
+	identity: readonly ObservedElementShape[] | undefined,
 ): AXUIElementRef | null {
 	if (depth > maxDepth || cursor.value >= maxElements) {
 		return null;
@@ -2235,9 +3677,12 @@ function findAXElement(
 	if (cursor.value === targetIndex) {
 		return cfRetain(element);
 	}
+	const index = cursor.value;
 	cursor.value += 1;
 
-	if (depth >= maxDepth) {
+	// A control the read left unread, or a title-bar button it stopped at, has no subtree in its ids, so its children
+	// are not counted here either.
+	if (depth >= maxDepth || identity?.[index]?.unread === true || identity?.[index]?.leaf === true) {
 		return null;
 	}
 
@@ -2248,7 +3693,16 @@ function findAXElement(
 			if (isNestedApplication(child)) {
 				continue;
 			}
-			const matched = findAXElement(child, targetIndex, depth + 1, maxDepth, maxElements, cursor, visibleOnly);
+			const matched = findAXElement(
+				child,
+				targetIndex,
+				depth + 1,
+				maxDepth,
+				maxElements,
+				cursor,
+				visibleOnly,
+				identity,
+			);
 			if (matched !== null) {
 				return matched;
 			}
@@ -2264,7 +3718,7 @@ function findAXElement(
 	}
 }
 
-function copyStringAttribute(element: AXUIElementRef, attribute: string): string | null {
+export function copyStringAttribute(element: AXUIElementRef, attribute: string): string | null {
 	const value = copyOptionalAttributeValue(element, attribute);
 	if (value === null) {
 		return null;
@@ -2273,6 +3727,15 @@ function copyStringAttribute(element: AXUIElementRef, attribute: string): string
 		return stringFromValue(value);
 	} finally {
 		cfRelease(value);
+	}
+}
+
+/** True when the element's value reads back as `value`; a read that fails proves nothing and reads as false. */
+function valueReadsBack(element: AXUIElementRef, value: string): boolean {
+	try {
+		return copyStringValueAttribute(element) === value;
+	} catch {
+		return false;
 	}
 }
 
@@ -2430,10 +3893,11 @@ function copyActionNames(element: AXUIElementRef): string[] {
 	if (error === AX_ERROR_CANNOT_COMPLETE) {
 		assertAXSuccess("AXUIElementCopyActionNames", error);
 	}
-	if (error !== AX_SUCCESS) {
-		return [];
-	}
-	const actions = outActions[0];
+	return error === AX_SUCCESS ? takeActionNames(outActions[0]) : [];
+}
+
+/** The names in a copied action list, which is released. */
+function takeActionNames(actions: CFArrayRef | null | undefined): string[] {
 	if (actions === undefined || actions === null) {
 		return [];
 	}

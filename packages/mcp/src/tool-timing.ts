@@ -2,9 +2,15 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult, ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
-import { resolveSnapshotRefs, withSnapshotRefs } from "./snapshot-refs.js";
+import {
+	parseJsonObject,
+	resolveSnapshotRefs,
+	withSnapshotRefFormat,
+	withSnapshotRefText,
+	withSnapshotRefs,
+} from "./snapshot-refs.js";
 import { failurePayload } from "./tool-errors.js";
-import type { ToolResult } from "./tool-result.js";
+import type { ToolContent, ToolResult } from "./tool-result.js";
 
 const MAX_SAMPLES = 512;
 
@@ -120,47 +126,70 @@ export class ToolUsageRegistry {
 	}
 }
 
-export function mergeTiming(
-	result: ToolResult,
-	timing: {
-		total: number;
-		handler?: number;
-		bytes?: number;
-		[key: string]: number | undefined;
-	},
-): ToolResult {
-	const content = [...result.content];
-	let hasText = false;
+type Timing = {
+	total: number;
+	handler?: number;
+	bytes?: number;
+	[key: string]: number | undefined;
+};
+
+/** The payload timing merges into: the last text item that holds a JSON object, parsed. */
+function timedPayload(
+	content: readonly ToolContent[],
+): { readonly index: number; readonly payload: Record<string, unknown> } | undefined {
 	for (let index = content.length - 1; index >= 0; index--) {
 		const item = content[index];
 		if (item?.type !== "text") continue;
-		hasText = true;
-		try {
-			const parsed: unknown = JSON.parse(item.text);
-			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
-			const existing = parsed as Record<string, unknown>;
-			content[index] = {
-				type: "text",
-				text: JSON.stringify({
-					...existing,
-					timing_ms: {
-						...(typeof existing["timing_ms"] === "object" && existing["timing_ms"] !== null
-							? existing["timing_ms"]
-							: {}),
-						...timing,
-					},
-				}),
-			};
-			return { content, ...(result.isError === undefined ? {} : { isError: result.isError }) };
-		} catch {
-			// Continue to earlier text content until a JSON object is found.
-		}
+		const payload = parseJsonObject(item.text);
+		if (payload !== undefined) return { index, payload };
 	}
+	return undefined;
+}
+
+function withTiming(payload: Record<string, unknown>, timing: Timing): Record<string, unknown> {
+	const existing = payload["timing_ms"];
+	return {
+		...payload,
+		timing_ms: { ...(typeof existing === "object" && existing !== null ? existing : {}), ...timing },
+	};
+}
+
+function resultOf(content: ToolContent[], isError: boolean | undefined): ToolResult {
+	return { content, ...(isError === undefined ? {} : { isError }) };
+}
+
+/** A result with no JSON object gets timing as its own text, ahead of the original last text item when there is one. */
+function withTimingText(result: ToolResult, timing: Timing): ToolResult {
 	const timingText = { type: "text" as const, text: JSON.stringify({ timing_ms: timing }) };
 	// Keep the original last text item last: clients that select the final text block still see the payload.
-	if (hasText) content.unshift(timingText);
-	else content.push(timingText);
-	return { content, ...(result.isError === undefined ? {} : { isError: result.isError }) };
+	const content = result.content.some((item) => item.type === "text")
+		? [timingText, ...result.content]
+		: [...result.content, timingText];
+	return resultOf(content, result.isError);
+}
+
+export function mergeTiming(result: ToolResult, timing: Timing): ToolResult {
+	const found = timedPayload(result.content);
+	if (found === undefined) return withTimingText(result, timing);
+	const content = [...result.content];
+	content[found.index] = { type: "text", text: JSON.stringify(withTiming(found.payload, timing)) };
+	return resultOf(content, result.isError);
+}
+
+/**
+ * What a wrapped tool answers: `withSnapshotRefs(mergeTiming(result, timing))`, byte for byte, with the payload parsed
+ * and serialized once instead of twice. An observation's payload is most of its cost to answer.
+ */
+export function finishToolResult(result: ToolResult, timing: Timing): ToolResult {
+	const found = timedPayload(result.content);
+	if (found === undefined) return withSnapshotRefs(withTimingText(result, timing));
+	const content = result.content.map(
+		(item, index): ToolContent =>
+			index === found.index
+				? { type: "text", text: JSON.stringify(withSnapshotRefFormat(withTiming(found.payload, timing))) }
+				: withSnapshotRefText(item),
+	);
+	return resultOf(content, result.isError);
 }
 
 export type HeartbeatTimer = { unref?: () => void };
@@ -291,13 +320,11 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 				const durationMs = performance.now() - startedAt;
 				const bytes = resultBytes(result);
 				usage.record(name, durationMs, result.isError === true, bytes);
-				return withSnapshotRefs(
-					mergeTiming(result as ToolResult, {
-						total: Math.round(durationMs * 10) / 10,
-						handler: Math.round(durationMs * 10) / 10,
-						bytes,
-					}),
-				);
+				return finishToolResult(result as ToolResult, {
+					total: Math.round(durationMs * 10) / 10,
+					handler: Math.round(durationMs * 10) / 10,
+					bytes,
+				});
 			} catch (error: unknown) {
 				const durationMs = performance.now() - startedAt;
 				usage.record(name, durationMs, true, 0);

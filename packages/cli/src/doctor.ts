@@ -6,7 +6,6 @@ import type { AutomationStatus, StopStatus } from "@opencua/core";
 import { StopSwitch } from "@opencua/core/light";
 import { missingSkillLink } from "./client-skills.js";
 import { CLIENT_NAMES, type ClientInspection, inspectClient } from "./clients.js";
-import { historyLaunchAgentPath } from "./history-service.js";
 import { type Environment, type Layout, displayPath, homeDirectory, resolveLayout } from "./layout.js";
 import { loadSettings, plannedRegistration } from "./settings.js";
 
@@ -21,7 +20,6 @@ export const PRIVACY_PANES = {
 	accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
 	screenRecording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
 	automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
-	inputMonitoring: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent",
 } as const;
 /** The command that walks a person through every permission grant. */
 export const GRANT_COMMAND = "opencua permissions grant";
@@ -94,7 +92,7 @@ export interface HelperFacts {
 	readonly inputs?: { readonly built: string; readonly current: string | undefined } | undefined;
 }
 
-const PERMISSION_NAMES = ["accessibility", "screenRecording", "inputMonitoring"] as const;
+const PERMISSION_NAMES = ["accessibility", "screenRecording"] as const;
 export type PermissionErrors = Readonly<Partial<Record<(typeof PERMISSION_NAMES)[number], string>>>;
 
 /** The part of `server.js --doctor` output the doctor reads. */
@@ -102,8 +100,6 @@ export interface SelfCheckReport {
 	readonly permissions: {
 		readonly accessibility: boolean;
 		readonly screenRecording: boolean;
-		/** Undefined from a helper that predates the Input Monitoring check. */
-		readonly inputMonitoring?: boolean | undefined;
 		/** Why a permission reads false because its check threw in the helper, not because it was denied. */
 		readonly errors?: PermissionErrors | undefined;
 	};
@@ -147,8 +143,6 @@ export interface DoctorFacts {
 	readonly selfCheck: SelfCheckResult | undefined;
 	readonly stop: StopStatus;
 	readonly config: ConfigFacts;
-	/** Whether `opencua history start` installed the cua-history watcher, the only part that needs Input Monitoring. */
-	readonly historyInstalled?: boolean | undefined;
 	/** Shortens paths under the home directory in summaries; identity when absent. */
 	readonly showPath?: ((path: string) => string) | undefined;
 }
@@ -408,7 +402,7 @@ function helperChecks(facts: DoctorFacts): DoctorCheck[] {
 			check(
 				"helper-inputs",
 				"warn",
-				"the helper was built from an older launcher, Info.plist or cua-history watcher than this checkout has",
+				"the helper was built from an older launcher or Info.plist than this checkout has",
 				REBUILD_HELPER,
 			),
 		);
@@ -448,7 +442,6 @@ function automationChecks(automation: SelfCheckReport["automation"]): DoctorChec
 	});
 }
 
-/** Only the cua-history watcher listens to input, so Input Monitoring is checked once `opencua history start` ran. */
 /** A permission check that threw: whether it is granted is unknown, and granting it again would not help. */
 function unreadPermission(id: string, name: string, error: string): DoctorCheck {
 	return check(
@@ -457,39 +450,6 @@ function unreadPermission(id: string, name: string, error: string): DoctorCheck 
 		`${name} could not be checked in "${HELPER_DISPLAY_NAME}" (${error}), so whether it is granted is unknown`,
 		REBUILD_HELPER,
 	);
-}
-
-function inputMonitoringChecks(facts: DoctorFacts, report: SelfCheckReport): DoctorCheck[] {
-	if (facts.historyInstalled !== true) {
-		return [];
-	}
-	const granted = report.permissions.inputMonitoring;
-	if (granted === true) {
-		return [check("permission:input-monitoring", "ok", `Input Monitoring granted to "${HELPER_DISPLAY_NAME}"`)];
-	}
-	const error = report.permissions.errors?.inputMonitoring;
-	if (error !== undefined) {
-		return [unreadPermission("permission:input-monitoring", "Input Monitoring", error)];
-	}
-	if (granted === undefined) {
-		return [
-			check(
-				"permission:input-monitoring",
-				"warn",
-				"the helper app predates cua-history and cannot report Input Monitoring",
-				REBUILD_HELPER,
-			),
-		];
-	}
-	return [
-		check(
-			"permission:input-monitoring",
-			"fail",
-			`Input Monitoring not granted to "${HELPER_DISPLAY_NAME}" (cua-history needs it to record keystrokes and clicks)`,
-			permissionFix("Input Monitoring", "Input Monitoring"),
-			true,
-		),
-	];
 }
 
 function selfCheckChecks(facts: DoctorFacts): DoctorCheck[] {
@@ -550,7 +510,6 @@ function selfCheckChecks(facts: DoctorFacts): DoctorCheck[] {
 						permissionFix("Screen Recording", "Screen & System Audio Recording"),
 						true,
 					),
-		...inputMonitoringChecks(facts, report),
 		...automationChecks(report.automation),
 	);
 	if (report.nativeCapture !== undefined) {
@@ -813,8 +772,6 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckReport | undefine
 		permissions: {
 			accessibility: permissions["accessibility"],
 			screenRecording: permissions["screenRecording"],
-			inputMonitoring:
-				typeof permissions["inputMonitoring"] === "boolean" ? permissions["inputMonitoring"] : undefined,
 			errors: Object.keys(errors).length > 0 ? errors : undefined,
 		},
 		sessionMode: typeof session?.["mode"] === "string" ? session["mode"] : undefined,
@@ -1002,7 +959,6 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 		},
 		selfCheck,
 		stop: new StopSwitch().status(),
-		historyInstalled: existsSync(historyLaunchAgentPath(home)),
 		config: readConfigFacts(layout, env),
 		showPath: (path) => displayPath(path, home),
 	};

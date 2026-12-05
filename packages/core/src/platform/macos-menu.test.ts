@@ -4,11 +4,16 @@ import {
 	type MenuAccessibility,
 	type WindowMenuRunner,
 	chooseMenuAction,
+	closeWindowByButton,
+	ensureMainWindow,
 	findMenuKeyEquivalent,
 	invokeMenu,
 	invokeWindowMenu,
+	menuCommandClosesWindow,
+	menuCommandIsWindowIndependent,
 	planBackgroundKeyEquivalent,
 	waitForKeyEquivalentEnabled,
+	windowCommandShows,
 } from "./macos-menu.js";
 
 interface MenuNode {
@@ -20,6 +25,7 @@ interface MenuNode {
 	readonly cmdChar?: string;
 	readonly cmdModifiers?: number;
 	readonly frontmost?: boolean;
+	readonly identifier?: string;
 }
 
 describe("invokeMenu #given a live native menu hierarchy #when an exact path is invoked #then every hop resolves and acts in order", () => {
@@ -39,20 +45,220 @@ describe("invokeMenu #given a live native menu hierarchy #when an exact path is 
 });
 
 describe("invokeMenu #given duplicate exact titles #when resolving a hop #then ambiguity is refused", () => {
-	it("reports the failed hop and does not invoke either ambiguous item", async () => {
-		const menu = node("AXMenuBar", undefined, [
+	const closeWindows = () =>
+		node("AXMenuBar", undefined, [
 			node("AXMenuBarItem", "File", [
-				node("AXMenu", undefined, [node("AXMenuItem", "Open", []), node("AXMenuItem", "Open", [])]),
+				node("AXMenu", undefined, [item("Close Window", "W", 1, true), item("Close Window", "W", 0, false)]),
 			]),
+		]);
+
+	it("reports the failed hop with each candidate's index, opens no menu and invokes neither item", async () => {
+		const fake = fakeAccessibility(closeWindows());
+
+		await expect(invokeMenu(42, ["File", "Close Window"], fake.accessibility)).rejects.toThrow(
+			'invoke_menu: path segment 1 ("Close Window") is ambiguous: 2 items share this title ([0] shift+cmd+W, [1] cmd+W disabled); pass index to choose one; failed at hop 1',
+		);
+		expect(fake.performed).toEqual([]);
+		expect(fake.delays).toEqual([]);
+	});
+
+	it("#when an index is given #then that occurrence is pressed", async () => {
+		const menu = closeWindows();
+		const fake = fakeAccessibility(menu);
+
+		const result = await invokeMenu(42, ["File", "Close Window"], fake.accessibility, { index: 0 });
+
+		expect(result).toEqual({ resolvedPath: ["File", "Close Window"], action: "AXPress" });
+		expect(fake.pressed.map((pressed) => pressed.cmdModifiers)).toEqual([1]);
+	});
+
+	it("#when the index names no occurrence #then the candidates are listed and nothing is pressed", async () => {
+		const fake = fakeAccessibility(closeWindows());
+
+		await expect(invokeMenu(42, ["File", "Close Window"], fake.accessibility, { index: 2 })).rejects.toThrow(
+			/has no occurrence at index 2: 2 items share this title \(\[0\] shift\+cmd\+W, \[1\] cmd\+W disabled\)/,
+		);
+		expect(fake.performed).toEqual([]);
+	});
+});
+
+describe("invokeMenu #given an Option alternate (Finder's Move Item Here, which AppKit retitles while the menu is shown)", () => {
+	const OPTION = 2;
+	const editMenu = () =>
+		node("AXMenuBar", undefined, [
+			node("AXMenuBarItem", "Edit", [
+				node("AXMenu", undefined, [
+					item("Copy", "C", 0, true),
+					item("Paste Item", "V", 0, true),
+					item("Move Item Here", "V", OPTION, true),
+				]),
+			]),
+		]);
+
+	it("#when the path names its base item with an Option mark #then the alternate is pressed", async () => {
+		const fake = fakeAccessibility(editMenu());
+
+		await invokeMenu(42, ["Edit", "⌥Paste Item"], fake.accessibility);
+
+		expect(fake.pressed.map((pressed) => pressed.title)).toEqual(["Move Item Here"]);
+	});
+
+	it("#when the base item has no Option alternate #then nothing is pressed and the failure says so", async () => {
+		const fake = fakeAccessibility(editMenu());
+
+		await expect(invokeMenu(42, ["Edit", "⌥Copy"], fake.accessibility)).rejects.toThrow("has no Option alternate");
+		expect(fake.pressed.filter((pressed) => pressed.role === "AXMenuItem")).toEqual([]);
+	});
+
+	it("#when the path names the title shown with Option held #then the not-found failure points at the Option mark", async () => {
+		const fake = fakeAccessibility(editMenu());
+
+		await expect(invokeMenu(42, ["Edit", "Move 3 Items Here"], fake.accessibility)).rejects.toThrow(
+			'prefix its base item with "⌥"',
+		);
+		expect(fake.pressed.filter((pressed) => pressed.role === "AXMenuItem")).toEqual([]);
+	});
+});
+
+describe("invokeMenu #given a path whose last item opens a submenu (Safari's File > New Window with profiles)", () => {
+	it("#when it is invoked #then it fails closed, names the submenu's items and presses nothing", async () => {
+		const newWindow: MenuNode = {
+			role: "AXMenuItem",
+			title: "New Window",
+			enabled: true,
+			actions: ["AXPress", "AXCancel"],
+			children: [node("AXMenu", undefined, [node("AXMenuItem", "Personal", []), node("AXMenuItem", "Work", [])])],
+		};
+		const menu = node("AXMenuBar", undefined, [
+			node("AXMenuBarItem", "File", [node("AXMenu", undefined, [newWindow])]),
 		]);
 		const fake = fakeAccessibility(menu);
 
-		await expect(invokeMenu(42, ["File", "Open"], fake.accessibility)).rejects.toThrow(
-			'invoke_menu: path segment 1 ("Open") is ambiguous; failed at hop 1',
+		await expect(invokeMenu(42, ["File", "New Window"], fake.accessibility)).rejects.toThrow(
+			'invoke_menu: path segment 1 ("New Window") opens a submenu (Personal, Work); add one of its items to the path; failed at hop 1',
 		);
-		// Neither "Open" is pressed; the direct press could not pick one, and the walk that opened the
-		// File menu closes it again.
-		expect(fake.performed).toEqual(["File:AXPress", "AXMenu:AXCancel"]);
+		expect(fake.performed).toEqual([]);
+	});
+});
+
+describe("ensureMainWindow #given a menu command bound to one of an app's two documents", () => {
+	const menuBar = node("AXMenuBar", undefined, []);
+
+	it("#when the other document is main #then the bound one is made main through AXMain alone", async () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71, 72], main: 71 });
+
+		const changed = await ensureMainWindow(42, 72, true, fake.accessibility);
+
+		expect(changed).toBe(true);
+		expect(fake.mainWindow()).toBe(72);
+		// No AXRaise and no activation: setting AXMain is the only write.
+		expect(fake.performed).toEqual(["72:AXMain=true"]);
+	});
+
+	it("#when the bound document is already main #then nothing is written", async () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71, 72], main: 72 });
+
+		await expect(ensureMainWindow(42, 72, true, fake.accessibility)).resolves.toBe(false);
+		expect(fake.performed).toEqual([]);
+	});
+
+	it("#when the app keeps the other document main #then the command is refused after a bounded wait, naming both", async () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71, 72], main: 71, refuseMain: [72] });
+
+		await expect(ensureMainWindow(42, 72, true, fake.accessibility)).rejects.toMatchObject({
+			message: expect.stringMatching(/window 72 is not the app's main window \(window 71 is\)/),
+			delivery: "not_sent",
+			retry: "safe",
+		});
+		expect(fake.mainWindow()).toBe(71);
+		expect(fake.delays.reduce((total, milliseconds) => total + milliseconds, 0)).toBeLessThanOrEqual(1_000);
+	});
+
+	it("#when the app is the person's front app #then its main window is left alone and the command is refused", async () => {
+		const fake = fakeAccessibility(menuBar, true, { windows: [71, 72], main: 71 });
+
+		await expect(ensureMainWindow(42, 72, false, fake.accessibility)).rejects.toThrow(
+			/window 72 is not the app's main/,
+		);
+		expect(fake.performed).toEqual([]);
+		expect(fake.mainWindow()).toBe(71);
+	});
+
+	it("#when the app reports no main window #then the command goes ahead untouched", async () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71, 72] });
+
+		await expect(ensureMainWindow(42, 72, true, fake.accessibility)).resolves.toBe(false);
+		expect(fake.performed).toEqual([]);
+	});
+});
+
+describe("menuCommandIsWindowIndependent #given TextEdit's menu bar", () => {
+	const textEdit = () =>
+		fakeAccessibility(
+			node("AXMenuBar", undefined, [
+				node("AXMenuBarItem", "Apple", []),
+				node("AXMenuBarItem", "TextEdit", []),
+				node("AXMenuBarItem", "File", []),
+				node("AXMenuBarItem", "Edit", []),
+			]),
+		).accessibility;
+
+	it.each([
+		[["File", "New"]],
+		[["File", "Open…"]],
+		[["File", "Open..."]],
+		[["File", "Open Recent", "notes.txt"]],
+		[["TextEdit", "Settings…"]],
+		[["TextEdit", "Services", "Make New Sticky Note"]],
+		[["Apple", "About This Mac"]],
+	])("#when the path is %j #then the app carries it out whichever window is key", (path) => {
+		expect(menuCommandIsWindowIndependent(42, path, textEdit())).toBe(true);
+	});
+
+	it.each([
+		[["File", "Save…"]],
+		[["File", "Close"]],
+		[["File", "New", "File…"]],
+		[["File", "New Tab"]],
+		[["Edit", "Paste"]],
+		[["Format", "Font", "Bold"]],
+	])("#when the path is %j #then it acts on the key window", (path) => {
+		expect(menuCommandIsWindowIndependent(42, path, textEdit())).toBe(false);
+	});
+
+	it("#when the app exposes no menu bar #then nothing is taken to be window-independent", () => {
+		const accessibility = { ...textEdit(), elementAttribute: () => null };
+
+		expect(menuCommandIsWindowIndependent(42, ["TextEdit", "Settings…"], accessibility)).toBe(false);
+	});
+});
+
+describe("menuCommandIsWindowIndependent #given a path naming a File item without the ellipsis its menu shows", () => {
+	const fileMenu = (titles: readonly string[]) =>
+		fakeAccessibility(
+			node("AXMenuBar", undefined, [
+				node("AXMenuBarItem", "Apple", []),
+				node("AXMenuBarItem", "TextEdit", []),
+				node("AXMenuBarItem", "File", [
+					node(
+						"AXMenu",
+						undefined,
+						titles.map((title) => node("AXMenuItem", title, [])),
+					),
+				]),
+			]),
+		).accessibility;
+
+	it("#when TextEdit's File menu shows Open… #then File > Open goes to the document controller, as File > New does", () => {
+		const accessibility = fileMenu(["New", "Open…", "Open Recent", "Close", "Save…"]);
+
+		expect(menuCommandIsWindowIndependent(42, ["File", "Open"], accessibility)).toBe(true);
+	});
+
+	it("#when Finder's File menu shows its own Open #then File > Open acts on the key window's selection", () => {
+		const accessibility = fileMenu(["New Finder Window", "New Folder", "Open", "Open With", "Close Window"]);
+
+		expect(menuCommandIsWindowIndependent(42, ["File", "Open"], accessibility)).toBe(false);
 	});
 });
 
@@ -375,30 +581,94 @@ function item(title: string, cmdChar: string, cmdModifiers: number, enabled: boo
 	return { role: "AXMenuItem", title, enabled, actions: ["AXPress"], children: [], cmdChar, cmdModifiers };
 }
 
+interface WindowsSpec {
+	readonly windows: readonly number[];
+	readonly main?: number;
+	/** Windows the app will not make main (a panel, or an app that ignores AXMain). */
+	readonly refuseMain?: readonly number[];
+	/** How many tabs each tabbed window shows. */
+	readonly tabs?: Readonly<Record<number, number>>;
+	readonly noCloseButton?: readonly number[];
+}
+
 function fakeAccessibility(
 	menuBar: MenuNode,
 	frontmost = true,
+	windowsSpec: WindowsSpec = { windows: [] },
 ): {
 	readonly accessibility: MenuAccessibility;
 	readonly performed: string[];
+	readonly pressed: MenuNode[];
 	readonly delays: number[];
+	readonly mainWindow: () => number | undefined;
 } {
 	const application: MenuNode = { role: "AXApplication", frontmost };
 	const performed: string[] = [];
+	const pressed: MenuNode[] = [];
 	const delays: number[] = [];
-	const reference = (value: MenuNode): AXUIElementRef => value;
+	const windows = new Map(
+		windowsSpec.windows.map((id) => {
+			const tabs = windowsSpec.tabs?.[id];
+			const tabGroup: MenuNode[] =
+				tabs === undefined
+					? []
+					: [
+							node(
+								"AXTabGroup",
+								undefined,
+								Array.from({ length: tabs }, () => node("AXRadioButton", "tab", [])),
+							),
+						];
+			return [
+				id,
+				{
+					role: "AXWindow",
+					windowId: id,
+					children: tabGroup,
+					closeButton: windowsSpec.noCloseButton?.includes(id)
+						? undefined
+						: { role: "AXButton", title: `close ${id}`, actions: ["AXPress"] },
+				},
+			] as const;
+		}),
+	);
+	let main = windowsSpec.main;
+	const reference = (value: object): AXUIElementRef => value;
 	return {
 		performed,
+		pressed,
 		delays,
+		mainWindow: () => main,
 		accessibility: {
 			createApplication: () => reference(application),
-			elementAttribute: (element, attribute) =>
-				element === application && attribute === "AXMenuBar" ? reference(menuBar) : null,
+			elementAttribute: (element, attribute) => {
+				if (attribute === "AXCloseButton") {
+					const button = (element as { readonly closeButton?: MenuNode }).closeButton;
+					return button === undefined ? null : reference(button);
+				}
+				if (element !== application) return null;
+				if (attribute === "AXMenuBar") return reference(menuBar);
+				const mainWindow = main === undefined ? undefined : windows.get(main);
+				return attribute === "AXMainWindow" && mainWindow !== undefined ? reference(mainWindow) : null;
+			},
+			windows: () => [...windows.values()].map(reference),
+			windowId: (element) => (element as { readonly windowId?: number }).windowId,
+			makeMain: (element) => {
+				const id = (element as { readonly windowId?: number }).windowId;
+				performed.push(`${id}:AXMain=true`);
+				if (id !== undefined && !windowsSpec.refuseMain?.includes(id)) {
+					main = id;
+				}
+				return true;
+			},
 			copyChildren: (element) => ((element as MenuNode).children ?? []).map(reference),
 			stringAttribute: (element, attribute) => {
 				const item = element as MenuNode;
 				if (attribute === "AXMenuItemCmdChar") {
 					return item.cmdChar ?? null;
+				}
+				if (attribute === "AXIdentifier") {
+					return item.identifier ?? null;
 				}
 				return attribute === "AXRole" ? item.role : attribute === "AXTitle" ? (item.title ?? null) : null;
 			},
@@ -412,8 +682,10 @@ function fakeAccessibility(
 			numberAttribute: (element, attribute) =>
 				attribute === "AXMenuItemCmdModifiers" ? ((element as MenuNode).cmdModifiers ?? null) : null,
 			actionNames: (element) => [...((element as MenuNode).actions ?? [])],
-			perform: (element, action) =>
-				performed.push(`${(element as MenuNode).title ?? (element as MenuNode).role}:${action}`),
+			perform: (element, action) => {
+				pressed.push(element as MenuNode);
+				performed.push(`${(element as MenuNode).title ?? (element as MenuNode).role}:${action}`);
+			},
 			release: () => undefined,
 			delay: async (milliseconds) => {
 				delays.push(milliseconds);
@@ -421,3 +693,141 @@ function fakeAccessibility(
 		},
 	};
 }
+
+describe("invokeMenu #given an item the app retitles with its main window, as TextEdit names Save with an ellipsis for a document never saved", () => {
+	const fileMenu = (save: string) =>
+		node("AXMenuBar", undefined, [
+			node("AXMenuBarItem", "File", [
+				node("AXMenu", undefined, [node("AXMenuItem", save, []), node("AXMenuItem", "Save As…", [])]),
+			]),
+		]);
+
+	it("#when the path names it without the ellipsis the menu shows now #then that item is pressed", async () => {
+		const fake = fakeAccessibility(fileMenu("Save…"));
+
+		await invokeMenu(42, ["File", "Save"], fake.accessibility);
+
+		expect(fake.performed).toEqual(["Save…:AXPress"]);
+	});
+
+	it("#when the path names it with an ellipsis the menu no longer shows #then that item is pressed", async () => {
+		const fake = fakeAccessibility(fileMenu("Save"));
+
+		await invokeMenu(42, ["File", "Save..."], fake.accessibility);
+
+		expect(fake.performed).toEqual(["Save:AXPress"]);
+	});
+
+	it("#when no item matches #then the failure says nothing was sent, is safe to retry and lists the items there", async () => {
+		const fake = fakeAccessibility(fileMenu("Save…"));
+
+		const failure = await invokeMenu(42, ["File", "Save All"], fake.accessibility).catch((error: unknown) => error);
+
+		expect(failure).toMatchObject({ code: "MENU_ITEM_NOT_FOUND", delivery: "not_sent", retry: "safe" });
+		expect((failure as Error).message).toContain('items here: "Save…", "Save As…"');
+		expect(fake.performed.filter((performed) => performed.startsWith("Save"))).toEqual([]);
+	});
+});
+
+describe("menuCommandClosesWindow #given File menu items #when asked whether one is the window's own close", () => {
+	const fileMenu = (close: MenuNode) =>
+		fakeAccessibility(
+			node("AXMenuBar", undefined, [
+				node("AXMenuBarItem", "File", [node("AXMenu", undefined, [close, item("Save…", "S", 0, true)])]),
+			]),
+			false,
+		).accessibility;
+	const named = (title: string, identifier: string | undefined): MenuNode => ({
+		...item(title, "W", 0, true),
+		...(identifier === undefined ? {} : { identifier }),
+	});
+
+	it("#when the item names AppKit's performClose: #then it is, whatever language its title is in", () => {
+		expect(menuCommandClosesWindow(42, ["File", "닫기"], fileMenu(named("닫기", "performClose:")))).toBe(true);
+	});
+
+	it("#when the item names another action (a tab's close) #then it is not, although it is titled Close", () => {
+		expect(menuCommandClosesWindow(42, ["File", "Close"], fileMenu(named("Close", "closeTab:")))).toBe(false);
+	});
+
+	it("#when the item names no action #then the titles Close and Close Window in File are taken as the close", () => {
+		expect(menuCommandClosesWindow(42, ["File", "Close"], fileMenu(named("Close", undefined)))).toBe(true);
+		expect(menuCommandClosesWindow(42, ["File", "Close Tab"], fileMenu(named("Close Tab", undefined)))).toBe(false);
+	});
+
+	it("#when the path is another command or names no item #then it is not", () => {
+		const accessibility = fileMenu(named("Close", "performClose:"));
+
+		expect(menuCommandClosesWindow(42, ["File", "Save…"], accessibility)).toBe(false);
+		expect(menuCommandClosesWindow(42, ["File", "Missing"], accessibility)).toBe(false);
+	});
+});
+
+describe("closeWindowByButton #given a window of an app that was not told it is active", () => {
+	const menuBar = node("AXMenuBar", undefined, []);
+
+	it("#when the window has a close button #then only that button is pressed: no menu item, no AXMain, no raise", () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71, 72], main: 71 });
+
+		expect(closeWindowByButton(42, 72, fake.accessibility)).toBe(true);
+		expect(fake.performed).toEqual(["close 72:AXPress"]);
+	});
+
+	it("#when the window shows several tabs #then nothing is pressed: its close button would close every tab", () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71], tabs: { 71: 2 } });
+
+		expect(closeWindowByButton(42, 71, fake.accessibility)).toBe(false);
+		expect(fake.performed).toEqual([]);
+	});
+
+	it("#when the window is not the app's or has no close button #then nothing is pressed", () => {
+		const fake = fakeAccessibility(menuBar, false, { windows: [71], noCloseButton: [71] });
+
+		expect(closeWindowByButton(42, 99, fake.accessibility)).toBe(false);
+		expect(closeWindowByButton(42, 71, fake.accessibility)).toBe(false);
+		expect(fake.performed).toEqual([]);
+	});
+});
+
+describe("windowCommandShows #given a window command #when asked what it shows over the person's app while its app is told active", () => {
+	const FINDER = "com.apple.finder";
+	const menuOf = (menu: string, ...items: MenuNode[]) =>
+		fakeAccessibility(
+			node("AXMenuBar", undefined, [node("AXMenuBarItem", menu, [node("AXMenu", undefined, items)])]),
+			false,
+		).accessibility;
+	const named = (title: string, identifier?: string): MenuNode => ({
+		...item(title, "", 0, true),
+		...(identifier === undefined ? {} : { identifier }),
+	});
+
+	it("#when Finder's Rename or New Folder #then the inline name editor it keeps open", () => {
+		const accessibility = menuOf("File", named("Rename"), named("New Folder"));
+
+		expect(windowCommandShows(42, ["File", "Rename"], FINDER, accessibility)).toBe("editor");
+		expect(windowCommandShows(42, ["File", "New Folder"], FINDER, accessibility)).toBe("editor");
+	});
+
+	it("#when Finder's Get Info, Show Inspector or New Finder Window #then the window it opens in its press", () => {
+		const accessibility = menuOf("File", named("Get Info"), named("Show Inspector"), named("New Finder Window"));
+
+		for (const title of ["Get Info", "Show Inspector", "New Finder Window"]) {
+			expect(windowCommandShows(42, ["File", title], FINDER, accessibility)).toBe("window");
+		}
+	});
+
+	it("#when an item names an AppKit action that orders a window or panel front (Show Fonts) #then a window, in any language", () => {
+		const accessibility = menuOf("Format", named("서체 보기", "orderFrontFontPanel:"));
+
+		expect(windowCommandShows(42, ["Format", "서체 보기"], "com.apple.TextEdit", accessibility)).toBe("window");
+	});
+
+	it("#when another command, or Finder's titles in another app #then nothing that outlasts its press", () => {
+		const accessibility = menuOf("File", named("Save…", "saveDocument:"), named("Get Info"), named("Rename"));
+
+		expect(windowCommandShows(42, ["File", "Save…"], "com.apple.TextEdit", accessibility)).toBe("command");
+		expect(windowCommandShows(42, ["File", "Get Info"], "com.apple.TextEdit", accessibility)).toBe("command");
+		expect(windowCommandShows(42, ["File", "Rename"], "com.apple.TextEdit", accessibility)).toBe("command");
+		expect(windowCommandShows(42, ["File", "Missing"], FINDER, accessibility)).toBe("command");
+	});
+});

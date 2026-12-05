@@ -20,6 +20,8 @@ export interface MacOSWindowInfo {
 	} | null;
 	readonly title?: string | null;
 	readonly layer?: number | null;
+	/** Whether the WindowServer draws it now; absent when the listing did not say. */
+	readonly onScreen?: boolean;
 }
 
 export function visibleWindowsForPid(windows: readonly MacOSWindowInfo[], pid: number): readonly MacOSWindowInfo[] {
@@ -54,8 +56,9 @@ export interface TargetWindowPolicy {
  * An explicit `windowId` is authoritative: when it is gone, or the WindowServer does not
  * report it on screen, the answer is a refusal with a reason instead of another window of the
  * same app. Without an id, only on-screen windows are candidates, `onscreenWindowIds` is in
- * the WindowServer's front-to-back order, so a position picks the window under it and the
- * fallback is the app's front window rather than whatever order the listing returned.
+ * the WindowServer's front-to-back order, so a position picks the frontmost window under it (where
+ * windows overlap, the one the person sees there) and the fallback is the app's front window, never
+ * whatever order the listing returned.
  */
 export function resolveTargetWindow(
 	windows: readonly MacOSWindowInfo[],
@@ -96,11 +99,11 @@ export function resolveTargetWindow(
 		};
 	}
 
-	const containing = position === undefined ? undefined : onscreen.find((window) => containsPoint(window, position));
 	const ordered = [...onscreen].sort(
 		(left, right) =>
 			(frontToBack.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (frontToBack.get(right.id) ?? Number.MAX_SAFE_INTEGER),
 	);
+	const containing = position === undefined ? undefined : ordered.find((window) => containsPoint(window, position));
 	const target = containing ?? ordered[0];
 	if (target === undefined) {
 		return { kind: "unavailable", reason: "this app has no window on the current space" };

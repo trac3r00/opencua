@@ -20,8 +20,6 @@ const DESKTOP_COMMANDS = new Set([
 	"screen",
 	"windows",
 	"apps",
-	"ios",
-	"utm",
 ]);
 
 /** Whether a command (its path below the program, such as "apps state") needs the helper's macOS permissions. */
@@ -32,10 +30,6 @@ export function needsHelperPermissions(commandPath: string): boolean {
 	}
 	if (command === "daemon") {
 		return subcommand === "run";
-	}
-	if (command === "buddy") {
-		// Only ask captures the screen; listen and agent jobs must not run as the helper (see buddy-commands.ts).
-		return subcommand === "ask";
 	}
 	return command !== undefined && DESKTOP_COMMANDS.has(command);
 }

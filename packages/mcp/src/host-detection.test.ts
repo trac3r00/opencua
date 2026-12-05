@@ -5,10 +5,6 @@ describe("#given client names #when host detection runs #then each named host is
 	it.each([
 		["  CLAUDE Desktop ", "claude-code"],
 		["Codex CLI", "codex"],
-		["opencua-pi-extension", "pi"],
-		["apple-cua-pi-extension", "pi"],
-		["pi-agent", "pi"],
-		["pi", "pi"],
 		["Senpi runtime", "omo"],
 		["openclaw", "openclaw"],
 		["Hermes agent", "hermes"],
@@ -28,7 +24,6 @@ describe("#given host environment markers #when client info is absent #then each
 		[{ SENPI_CODING_AGENT_DIR: "/tmp/senpi" }, "omo"],
 		[{ CLAUDECODE: "1" }, "claude-code"],
 		[{ CODEX_SESSION: "1" }, "codex"],
-		[{ PI_CODING_AGENT: "1" }, "pi"],
 		[{ HERMES_SESSION_ID: "session" }, "hermes"],
 		[{ HERMES_HOME: "/tmp/hermes" }, "hermes"],
 		[{ OPENCLAW_STATE_DIR: "/tmp/openclaw" }, "openclaw"],
@@ -63,7 +58,7 @@ describe("#given ambiguous host signals #when detection falls through #then prec
 });
 
 describe("#given a host and delivery mode #when spawn guidance is requested #then concurrency matches delivery", () => {
-	it.each(["omo", "claude-code", "codex", "pi", "openclaw", "hermes", "gemini", "cursor", "unknown"] as const)(
+	it.each(["omo", "claude-code", "codex", "openclaw", "hermes", "gemini", "cursor", "unknown"] as const)(
 		"returns machine guidance for %s",
 		(host) => {
 			const background = spawnGuidance(host, "background");

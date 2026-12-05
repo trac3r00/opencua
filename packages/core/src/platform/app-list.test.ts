@@ -44,6 +44,22 @@ describe("#given mocked AppKit running applications #when enumerating #then JXA-
 	});
 });
 
+describe("#given AppKit's pid lookup answering with nothing for an app that still runs (a loaded machine)", () => {
+	it("#when the app is found by pid #then the enumeration of running apps answers instead", async () => {
+		const lookup = { ...mockLookup([FINDER, TERMINAL]), findRunningApplication: vi.fn(() => undefined) };
+		setRunningApplicationLookupForTesting(lookup);
+
+		expect(await findRunningApp(FINDER.pid)).toEqual({ ...FINDER, isRunning: true });
+	});
+
+	it("#when the pid has really quit #then it is still reported missing", async () => {
+		const lookup = { ...mockLookup([TERMINAL]), findRunningApplication: vi.fn(() => undefined) };
+		setRunningApplicationLookupForTesting(lookup);
+
+		expect(await findRunningApp(FINDER.pid)).toBeUndefined();
+	});
+});
+
 describe("#given a pid or bundle identifier #when finding one running app #then full enumeration is avoided", () => {
 	it("delegates pid lookup directly to NSRunningApplication", async () => {
 		const lookup = mockLookup([FINDER]);

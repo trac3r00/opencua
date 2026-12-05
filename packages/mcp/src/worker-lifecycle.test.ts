@@ -24,7 +24,10 @@ afterEach(async () => {
 const FINDER_PID = 1234;
 
 function registryFor(pid: number): WorkerRegistry {
-	return fileWorkerRegistry(directory, (candidate) => (dead.has(candidate) ? undefined : "boot"), pid);
+	return fileWorkerRegistry(directory, {
+		identify: (candidate) => (dead.has(candidate) ? undefined : "boot"),
+		ownerPid: pid,
+	});
 }
 
 function processAt(pid: number): {

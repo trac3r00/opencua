@@ -1,7 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { spawn } from "node:child_process";
 import { pcmWav } from "./mouth.js";
-import { type ShellCommand, SurfaceDriver } from "./surface-driver.js";
 
 function pythonWave(wav: Buffer): Promise<{ channels: number; width: number; rate: number; frames: number[] }> {
 	const script =
@@ -37,17 +36,5 @@ describe("#given agent speech samples #when packed as WAV #then an independent W
 			frames: [0, 32767, -32767, 16384, -16383, 32767, -32767, 0, 0, 0],
 		});
 		expect(() => pcmWav(samples, 100)).toThrow(RangeError);
-	});
-});
-
-describe("#given a surface driver #when it starts and the agent speaks #then the shell gets the mouth script and the clip", () => {
-	it("sends the mouth script first and the clip as base64, refusing an empty clip", () => {
-		const commands: ShellCommand[] = [];
-		const driver = new SurfaceDriver((command) => commands.push(command));
-		expect(commands[0]?.t).toBe("init");
-		const clip = pcmWav(new Float32Array([0.25]), 8000);
-		driver.speak(clip);
-		expect(commands.at(-1)).toEqual({ t: "speak", audio: clip.toString("base64") });
-		expect(() => driver.speak(Buffer.alloc(0))).toThrow(RangeError);
 	});
 });

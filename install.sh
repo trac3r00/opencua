@@ -6,7 +6,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash -s -- --add-to-path
 #
 # Options go to scripts/setup.sh: --add-to-path (append the line that puts ~/.local/bin on PATH to your shell
-# startup file, backed up first), --register omo|claude|codex|gemini|cursor|hermes|openclaw|pi|json, --allow <apps>,
+# startup file, backed up first), --register omo|claude|codex|gemini|cursor|hermes|openclaw|json, --allow <apps>,
 # --yes, ...
 #
 #   OPENCUA_HOME     where opencua keeps its state, and the checkout in app/ (default ~/.opencua)
@@ -54,7 +54,7 @@ command into ~/.local/bin (OPENCUA_BIN_DIR). OPENCUA_REPO and OPENCUA_REF choose
 
 Options are passed to scripts/setup.sh, for example:
   --add-to-path         append the line that puts ~/.local/bin on PATH to your shell startup file (backed up first)
-  --register <client>   register the MCP server with omo, claude, codex, gemini, cursor, hermes, openclaw, pi, or
+  --register <client>   register the MCP server with omo, claude, codex, gemini, cursor, hermes, openclaw, or
                         json (prints a block to paste); repeatable or comma-separated
   --allow <apps>        optionally restrict agents to these apps, by name or bundle id (e.g. TextEdit)
   -y, --yes             do not ask; download Node.js when needed
@@ -84,15 +84,7 @@ main() {
 
 	local host_os
 	host_os="$(uname -s)"
-	case "$host_os" in
-		Darwin) ;;
-		Linux)
-			command -v git >/dev/null 2>&1 || die "git is required" \
-				"apt: sudo apt-get install git; dnf: sudo dnf install git; pacman: sudo pacman -S git"
-			;;
-		*) die "unsupported OS $host_os; on Windows use scripts/install.ps1" ;;
-	esac
-	if [[ "$host_os" == Darwin ]]; then
+	[[ "$host_os" == Darwin ]] || die "unsupported OS $host_os; opencua runs on macOS only"
 	local version major
 	version="${OPENCUA_MACOS_VERSION:-$(sw_vers -productVersion)}"
 	major="${version%%.*}"
@@ -104,7 +96,6 @@ main() {
 	if ! xcode-select -p >/dev/null 2>&1; then
 		die "the Xcode Command Line Tools are not installed (opencua needs their git and clang)" \
 			"run: xcode-select --install   then run the installer again"
-	fi
 	fi
 
 	if [[ -e "$checkout" ]]; then

@@ -279,7 +279,7 @@ describe("#given an omo config with other servers #when opencua is registered #t
 
 		const change = registerClient(
 			"omo",
-			desired({ allowedApps: ["com.apple.TextEdit"], toolset: "lean", iphone: true }),
+			desired({ allowedApps: ["com.apple.TextEdit"], toolset: "lean" }),
 			context(),
 		);
 
@@ -292,7 +292,6 @@ describe("#given an omo config with other servers #when opencua is registered #t
 				OPENCUA_ALLOWED_BUNDLE_IDS: "com.apple.TextEdit",
 				OPENCUA_DELIVERY: "background",
 				OPENCUA_TOOLSET: "lean",
-				OPENCUA_IPHONE: "1",
 			},
 			enabled: true,
 			lifecycle: "keep-alive",

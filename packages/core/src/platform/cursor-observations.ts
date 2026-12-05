@@ -33,6 +33,15 @@ export class CursorKeyedObservations<T> {
 		this.entries.delete(this.key(pid));
 	}
 
+	/** What the other cursors hold for `pid`; nothing for an app every cursor shares one entry of. */
+	othersFor(pid: number): T[] {
+		if (!this.shared(pid)) return [];
+		const own = this.key(pid);
+		return [...this.entries]
+			.filter(([key, entry]) => key !== own && entry.pid === pid)
+			.map(([, entry]) => entry.value);
+	}
+
 	/** Every app that has an observation, whichever cursor made it. */
 	pids(): number[] {
 		return [...new Set([...this.entries.values()].map((entry) => entry.pid))];

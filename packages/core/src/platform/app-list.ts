@@ -84,7 +84,13 @@ export async function getRunningMacOSApps(): Promise<RunningAppInfo[]> {
 
 export async function findRunningApp(identifier: RunningApplicationIdentifier): Promise<RunningAppInfo | undefined> {
 	try {
-		const application = runningApplicationLookup.findRunningApplication(identifier);
+		const application =
+			runningApplicationLookup.findRunningApplication(identifier) ??
+			// AppKit's pid lookup answers with nothing now and then on a loaded machine (a Safari page load did), which
+			// reported an app that still runs as quit; the enumeration is the second, independent source, as for bundle ids.
+			(typeof identifier === "number"
+				? runningApplicationLookup.getRunningApplications().find((running) => running.pid === identifier)
+				: undefined);
 		return application === undefined ? undefined : mapRunningApp(application);
 	} catch {
 		const applications = await getRunningMacOSAppsWithJxa();

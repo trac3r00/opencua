@@ -38,6 +38,11 @@ export interface SetWindowFrameResult {
 	readonly applied: Rect | null;
 	readonly verified: boolean;
 	readonly attempts: number;
+	/**
+	 * macOS kept the window from the requested frame (above the menu bar, off every display) and it holds still where the
+	 * system put it: `applied` is that frame, and it is the result.
+	 */
+	readonly clamped?: true;
 }
 
 export async function setWindowFrame(
@@ -65,11 +70,22 @@ export async function setWindowFrame(
 		applyCorrections(element, requested, null, dependencies);
 		attempts += 1;
 		const deadline = dependencies.now() + VERIFY_TIMEOUT_MILLISECONDS;
+		let previous: Rect | null = null;
 		while (true) {
 			const frame = (await dependencies.windowFrames()).find((window) => window.id === windowId)?.frame ?? null;
 			if (frame !== null && framesApproximatelyEqual(requested, frame)) {
 				return { requested: { ...requested }, applied: { ...frame }, verified: true, attempts };
 			}
+			// The window moved off where it was, then held still through a rewrite: the system clamped it there.
+			if (
+				frame !== null &&
+				previous !== null &&
+				framesApproximatelyEqual(previous, frame) &&
+				!framesApproximatelyEqual(initial.frame, frame)
+			) {
+				return { requested: { ...requested }, applied: { ...frame }, verified: true, attempts, clamped: true };
+			}
+			previous = frame;
 			if (dependencies.now() >= deadline) {
 				return {
 					requested: { ...requested },

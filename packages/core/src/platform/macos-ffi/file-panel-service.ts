@@ -1,5 +1,6 @@
 import type { KoffiFunc } from "koffi";
 import { koffi } from "./koffi.js";
+import { listOnscreenWindows } from "./window-list.js";
 
 /**
  * AppKit's Save and Open panels draw inside the app's window but run in a separate XPC service,
@@ -31,13 +32,61 @@ export function filePanelServicePid(appPid: number): number | undefined {
 		if (pid === undefined || pid <= 0) {
 			continue;
 		}
-		const length = procPidPath(pid, path, path.byteLength);
-		if (length <= 0 || !path.subarray(0, length).toString("utf8").includes(SERVICE_NAME)) {
-			continue;
-		}
-		if (responsiblePid(pid) === appPid) {
+		if (isFilePanelService(pid, path) && responsiblePid(pid) === appPid) {
 			return pid;
 		}
 	}
 	return undefined;
+}
+
+function isFilePanelService(pid: number, path: Buffer): boolean {
+	const length = procPidPath(pid, path, path.byteLength);
+	return length > 0 && path.subarray(0, length).toString("utf8").includes(SERVICE_NAME);
+}
+
+/**
+ * The app a UI service process draws for: an XPC service or app extension (the file panel service, a share sheet)
+ * whose "responsible" process is that app. Undefined for any other process, an app among them.
+ */
+export function serviceClientPid(pid: number): number | undefined {
+	const path = Buffer.alloc(PATH_BUFFER_BYTES);
+	const length = procPidPath(pid, path, path.byteLength);
+	if (length <= 0) {
+		return undefined;
+	}
+	const executable = path.subarray(0, length).toString("utf8");
+	if (!executable.includes(".xpc/") && !executable.includes(".appex/")) {
+		return undefined;
+	}
+	const client = responsiblePid(pid);
+	return client > 0 && client !== pid ? client : undefined;
+}
+
+/** The app whose Save and Open panels process `pid` draws, or undefined when `pid` is not a file panel service. */
+export function filePanelServiceClient(pid: number): number | undefined {
+	if (!isFilePanelService(pid, Buffer.alloc(PATH_BUFFER_BYTES))) {
+		return undefined;
+	}
+	const client = responsiblePid(pid);
+	return client > 0 ? client : undefined;
+}
+
+/** Window levels up to AppKit's modal panel level: a panel the service draws sits at one of these, never above. */
+const MAX_PANEL_WINDOW_LAYER = 8;
+
+/**
+ * Where the panel service's on-screen window stands: `front` when it lies in front of every ordinary window of
+ * `appPid` (the panel is that app's frontmost UI), `behind` when the app has a window in front of it, `none` when the
+ * service shows no window (its panel is drawn inside the app's own window, or none is open).
+ */
+export function filePanelServiceWindowOrder(appPid: number, servicePid: number): "front" | "behind" | "none" {
+	const windows = listOnscreenWindows() ?? [];
+	const panel = windows.findIndex(
+		(window) => window.ownerPid === servicePid && window.layer <= MAX_PANEL_WINDOW_LAYER,
+	);
+	if (panel === -1) {
+		return "none";
+	}
+	const app = windows.findIndex((window) => window.ownerPid === appPid && window.layer === 0);
+	return app === -1 || panel < app ? "front" : "behind";
 }

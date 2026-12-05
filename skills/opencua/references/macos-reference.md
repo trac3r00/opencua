@@ -1,6 +1,6 @@
 # OpenCUA on macOS: full reference
 
-The complete macOS and iPhone guidance. SKILL.md links here for detail.
+The complete macOS guidance. SKILL.md links here for detail.
 
 # opencua: context before input
 
@@ -42,28 +42,7 @@ when the task depends on layout, icons, canvas, or visual verification.
 2. Keep one observation token alive through that batch; do not interleave another observation.
 3. Verify the exact visible result with `expect`, `verify_state`, or a fresh read before claiming
    completion.
-4. Use the native browser skill for web pages; use this skill for the desktop and the phone.
-
-## Two targets: macOS apps and the phone
-
-The server drives two kinds of thing, and they are not interchangeable:
-
-- **macOS apps.** Eyes are the accessibility tree plus a window capture; hands are CGEvent input
-  targeted at one app's window. This is the default target and the one to prefer.
-- **A real iPhone**, through the macOS iPhone Mirroring window. Eyes are Apple's Vision OCR over
-  the capture (the phone image is a video stream, so accessibility sees nothing inside it) and
-  hands are synthesized events delivered to that window's own process. The phone is driven
-  without bringing its window forward. The `ios_*` tools exist only when the host started the
-  server with `OPENCUA_IPHONE=1`; if they are missing, the phone is not available to you.
-
-Use the phone only when the task genuinely needs the phone: an iOS-only app, something tied to
-the user's phone number or 2FA, or checking how something looks on the device. If a Mac app or a
-web page can do it, do it there. Before touching the phone, read
-[references/ios-automation.md](references/ios-automation.md): it holds the session states, the
-direction semantics, the decision loop, and the one rule that matters most, that a blocked
-session (Unlock iPhone, iPhone in Use, paused, ended) is the user's to clear and never something
-to tap through. To find text that is off screen on the phone, use `ios_find_text`, a bounded
-search that scrolls and reads but never taps; it is detailed there.
+4. Use the native browser skill for web pages; use this skill for the desktop.
 
 ## Understand the task first
 
@@ -92,6 +71,10 @@ Keep one controller for the desktop.
    respect that restriction and never widen it yourself. When the app the
    task needs is not running, `open_app` activates it in place or launches it and waits until it
    is observable — opening an app is not authorization either, so observe it before acting.
+   `list_windows` reads the whole screen in one call: each window drawn now has `z` (0 is in
+   front), `occluded_by` (`{app: [window_id, ...]}`: the windows in front covering it, by app, menu bar and
+   floating panels included) and `visible_fraction` (how much of it is on a display and uncovered), and the active app's front window has `frontmost: true`. Windows on
+   another Space, minimized or hidden have no `z`.
 2. **Observe the chosen app.** Call `get_app_state` and read its screenshot, accessibility
    elements, target metadata and any local app guidance. Identify the relevant field/control,
    blocking dialog, current value and expected next state before choosing an action. Spend
@@ -115,6 +98,12 @@ Keep one controller for the desktop.
    shortcut is pressed as its menu item, and anything else (Cmd+S, Cmd+W) is refused with the
    reason instead of silently doing nothing. Replace a field's text with `set_value`, and call
    `ask_user` when a window command such as Save genuinely needs the app in front.
+   While the person is using the Mac, an action that can only work by bringing the app's window
+   over theirs (Finder's rename or new-folder name editor, Get Info, a popup menu) is refused with
+   `USER_PRESENT_WOULD_RAISE`: nothing was sent, and it runs once they have been idle for
+   `session.presence.away_after_s` seconds (see `get_capabilities`). Do other work meanwhile, retry
+   later, or call `ask_user`. When such an action runs because they were away, its reply carries
+   `user_away: true`, next to `raised_over_user` when a window did come up over their app.
 3. **Use the actual observation.** Every mutating MCP call requires the returned
    `observation_token`. `element_index` is an element's returned **`id`**, never its array
    position. IDs/tokens from earlier observations, other apps or previous sessions are invalid.
@@ -231,7 +220,9 @@ Keep one controller for the desktop.
    outcome.
 6. **Verify rather than assume.** `verify_state` re-reads the app freshly and answers per
    expectation: an element still exists, an element is gone, a `value`/`label` matches, or a
-   window titled `window_title` is open. Each check returns `verified` plus the `actual`
+   window titled `window_title` is open. Name the element by `target` (`role`, `label`, `text`, ...)
+   rather than `element_index` when the action can insert or remove rows, since ids shift; it is
+   matched in the fresh read. Each check returns `verified` plus the `actual`
    value found, so a failed check tells you what is true instead of only that you were wrong;
    `timeout_ms` polls until every check passes or the deadline passes, which is how to wait
    for a slow screen change without guessing a sleep. Never treat `suspected_noop` or a
@@ -294,7 +285,7 @@ when the needed target cannot be established.
 ### Full-toolset worker delegation
 
 With the full toolset, one main agent may use `manage_workers` to assign
-non-overlapping app tasks, then spawn those workers through its own host runtime.
+tasks on separate apps or windows, then spawn those workers through its own host runtime.
 Each worker receives its `session_id` (omitted means `default`), `worker_id` and assignment `observation_token`, acts
 only through `run_worker`, and returns an outcome for the main agent to verify.
 The assign answer's `spawn` (also `get_capabilities` `host.workers`) names the
@@ -303,7 +294,8 @@ connected harness and its spawn mechanism; launch every worker in one round. See
 Worker observations omit screenshots unless `include_screenshot: true`.
 The MCP server does not contain an LLM scheduler or spawn agents. Background
 delivery remains invisible. Virtual cursor identities and positions are isolated, not independent
-operating-system mice. Sessions may reuse worker names but cannot own the same app process.
+operating-system mice. Sessions may reuse worker names; a window belongs to one worker, and a worker assigned
+without `window_id` holds its whole app.
 Release workers only after their runs finish, or release all idle workers with `op: "release_session"`.
 Assignment observations default to text-only tables; for refreshes request `element_format: "table"`.
 Request `include_screenshot: true` for visual decisions and use `diff_only: true` for compact refreshes.
@@ -315,15 +307,16 @@ reassignment because ownership is pinned to the original process.
 
 Separate parallel thinking from parallel input. Planners can compare approaches,
 draft content, or review supplied observations concurrently without owning apps
-or receiving live tokens. Give each app-owning worker one disjoint app and a
-verifiable outcome; do not split two windows of one app between workers.
-Only that worker should observe or mutate its assigned app until it returns.
+or receiving live tokens. Give each worker its own app, or its own window of an
+app (`window_id` from `list_windows`), and a verifiable outcome; input steps of
+workers in one app take turns. Only that worker should observe or mutate its
+assigned app or window until it returns.
 The coordinator must not also use `get_app_state`, `observe_apps`, `run_parallel`
 or `run_script` on that app: a new observation replaces its live token.
 Worker ownership coordinates cooperative agents, not access control between
 host clients. See [the delegation workflow](references/workflow-patterns.md#planners-and-app-owning-workers)
 for handoff, reporting and recovery, and [subagents](references/subagents.md) for
-host-specific spawning prompts, browser spaces, and phone ownership.
+host-specific spawning prompts.
 
 Read `visual_context` with the screenshot. Window-scoped AX frames are already
 in screenshot pixels; OCR frames are global logical screen points.
@@ -373,8 +366,12 @@ human consent. The server cannot infer the user's intent or classify every UI co
 ## Phone and FaceTime call banners
 
 Menu bar apps (LSUIElement, such as Raycast or a dev build of a status-bar tool) are targets like any app when
-they live outside /System: name them, give their bundle id, or their pid. One with no window open answers
-`No visible target window`; open its window first. Apple's own accessory processes (permission, password and
+they live outside /System: name them, give their bundle id, or their pid. An app with no window open (launched
+hidden, or every window closed) is observed at app level: `get_app_state` answers its menu bar with
+`windowless: true` and a token that menu commands (`invoke_menu`, a script's `menu()`) accept, such as File > New
+Window; other input is refused until a window is open and observed. A window that exists but is not on screen (on another
+Space, minimized, or hidden with its app) is not that case: background delivery reads it where it is and marks it
+with `windowOffscreen`, without raising, restoring or moving it. Apple's own accessory processes (permission, password and
 alert prompts) stay out of reach unless listed below.
 
 On macOS 26, the top-right "Click to Call" banner is composited by
@@ -412,11 +409,7 @@ If the result is `effect: "unverifiable"`, pause further dialing and obtain
 confirmation of the previous attempt's outcome from the recipient. Never replay
 an uncertain Call action or switch to foreground/global input to force delivery.
 
-Mac Phone/FaceTime and a mirrored iPhone are separate targets. iOS 26/27 meet
-Apple's iOS 18-or-later Mirroring requirement, but eligibility is not project
-validation. The helper layout was observed on macOS 26.7; macOS 27 and iOS 26/27
-end-to-end calling remain unverified. iPhone Mirroring cannot provide microphone
-access for calls; use the configured Mac Phone/FaceTime service for those.
+The helper layout was observed on macOS 26.7; macOS 27 end-to-end calling remains unverified.
 
 ## Entry points and setup
 
@@ -424,11 +417,10 @@ access for calls; use the configured Mac Phone/FaceTime service for those.
 |---|---|---|
 | Stdio MCP | Autonomous OpenClaw, Hermes and other MCP clients | Context/token and pre-input policy enforced by this server |
 | CLI | Human-directed diagnostics or scripts with their own policy | Low-level; no persistent MCP observation-token contract |
-| Pi extension / core library | Integrations that implement their own orchestration | Element and coordinate input must follow a `get_app_state` in the same session; the driver refuses input whose observation is no longer the current one, but token, viewport and post-action policy remain the harness's job |
+| Core library | Integrations that implement their own orchestration | Element and coordinate input must follow a `get_app_state` in the same session; the driver refuses input whose observation is no longer the current one, but token, viewport and post-action policy remain the harness's job |
 
 - [Installation and local permissions](references/installation.md)
 - [Background, targeting, observation and drawing patterns](references/workflow-patterns.md)
-- [iPhone Mirroring automation](references/ios-automation.md)
 - [MCP and CLI usage](references/usage.md)
 - [OpenClaw/Hermes configuration](references/harnesses.md)
 - [Troubleshooting](references/troubleshooting.md)

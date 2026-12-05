@@ -157,10 +157,14 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	frontmost = true;
 	/** When set, every accessibility action throws it, modelling a control that rejects AXPress. */
 	performActionError: Error | undefined;
+	/** When set, every accessibility action takes effect and then throws it, as an app answering too late does. */
+	performActionLateAnswer: Error | undefined;
 	readonly elementFrames = new Map<number, Rect>();
 	windowId = 71;
 	windowIdAfterAction: number | undefined;
 	windowBounds = { x: 300, y: 150, width: 1000, height: 800 };
+	/** The app shows no window: reads answer an app-level observation that only menu input may use, as natively. */
+	windowless = false;
 	/** macOS dialogs the fake reports on screen, as the native driver does with systemPrompts. */
 	systemPrompts: readonly SystemPrompt[] = [];
 	/** Fields merged into every observed state, for states the plain fake never produces. */
@@ -255,6 +259,8 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			this.snapshotByPid.set(targetPid, elements);
 		}
 		const treeOmitted = options?.diffOnly === true && captureTree && this.sawSnapshot.has(targetPid);
+		// An app-only read is the app's menu bar, as natively: no window, whatever windows the app has.
+		const windowless = this.windowless || options?.appOnly === true;
 		this.sawSnapshot.add(targetPid);
 		const state: AppState = {
 			app,
@@ -272,7 +278,11 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			screenshotHeight: 400,
 			screenshotMimeType: "image/png",
 			display: { width: 1920, height: 1080, scaleFactor: 2 },
-			windowBounds: { ...this.windowBounds },
+			...(!windowless
+				? { windowBounds: { ...this.windowBounds } }
+				: this.windowless
+					? { windowless: true as const }
+					: { appOnly: true as const }),
 			...(treeOmitted ? { treeOmitted: true } : {}),
 			...(this.elementsTruncated ? { elementsTruncated: true } : {}),
 			...(this.screenCaptureDenied && options?.includeScreenshot !== false
@@ -293,10 +303,15 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 				generation: this.generation,
 				pid: targetPid,
 				bundleId,
-				windowId: this.windowId,
-				windowBounds: { ...this.windowBounds },
-				screenshotViewport: { width: 500, height: 400, bounds: { ...this.windowBounds } },
+				windowId: windowless ? 0 : this.windowId,
+				windowBounds: windowless ? { x: 0, y: 0, width: 0, height: 0 } : { ...this.windowBounds },
+				screenshotViewport: {
+					width: 500,
+					height: 400,
+					bounds: windowless ? { x: 0, y: 0, width: 0, height: 0 } : { ...this.windowBounds },
+				},
 				observedElementIds: new Set(elements.map((element) => element.id)),
+				...(windowless ? { windowless: true as const } : {}),
 			});
 		}
 		return state;
@@ -311,6 +326,9 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	async preflightInput(expected: InputObservation, options?: PreflightOptions): Promise<PreflightResult> {
 		this.preflightExpected.push(expected);
 		this.preflightOptions.push(options);
+		if (expected.windowless === true && options?.appLevel !== true) {
+			return { ok: false, reason: "window-missing", detail: "the app has no window; only menu input can use it" };
+		}
 		const entered = this.preflightEntered;
 		this.preflightEntered = undefined;
 		entered?.resolve(undefined);
@@ -332,6 +350,9 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 		}
 		const id = this.subtreeIds?.get(observedId) ?? observedId;
 		this.dispatch({ kind: "performAction", pid, id, action });
+		if (this.performActionLateAnswer !== undefined) {
+			throw this.performActionLateAnswer;
+		}
 		const list = this.scrollList;
 		if (list !== undefined && id === SCROLL_AREA_ID && action.endsWith("ByPage")) {
 			const last = Math.max(0, list.rows.length - list.visibleRows);
@@ -396,8 +417,16 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			this.fieldValues.set(id, value);
 		}
 	}
-	async selectText(pid: number, id: number, _options: SelectTextOptions): Promise<void> {
+	/** What the driver's read-back of the selection says; undefined models a driver that does not read it back. */
+	selectionVerified: boolean | undefined;
+
+	async selectText(
+		pid: number,
+		id: number,
+		_options: SelectTextOptions,
+	): Promise<{ readonly verified: boolean } | undefined> {
 		this.dispatch({ kind: "selectText", pid, id });
+		return this.selectionVerified === undefined ? undefined : { verified: this.selectionVerified };
 	}
 	async pressAtPosition(_pid: number, _position: Point): Promise<boolean> {
 		return false;
@@ -420,7 +449,32 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	}
 	async invokeMenu(pid: number, path: readonly string[]): Promise<InvokeMenuResult> {
 		this.dispatch({ kind: "invokeMenu", pid, path });
+		if (this.menuCopies && path.at(-1) === "Copy") {
+			this.clipboardChanges += 1;
+			return {
+				resolvedPath: path,
+				action: "AXPress",
+				...(this.copiedFrom === undefined ? {} : { copied: this.copiedFrom }),
+			};
+		}
 		return { resolvedPath: path, action: "AXPress" };
+	}
+
+	/** Whether Edit > Copy writes the clipboard, as it does when something is selected. */
+	menuCopies = false;
+	/** Whose selection that copy put on the clipboard, as the driver read it (see InvokeMenuResult.copied). */
+	copiedFrom: InvokeMenuResult["copied"];
+	clipboardChanges = 0;
+
+	clipboardChangeCount(): number {
+		return this.clipboardChanges;
+	}
+
+	/** Whether the session's own write is what the clipboard holds; false models a paste of the person's content. */
+	clipboardOwned = true;
+
+	clipboardWrittenBySession(): boolean {
+		return this.clipboardOwned;
 	}
 
 	writeClipboard(input: ClipboardWriteInput): ClipboardWriteResult {

@@ -26,8 +26,9 @@ const fixture = vi.hoisted(() => ({
 			bounds: { x: 500, y: 40, width: 800, height: 600 },
 		},
 	],
-	openWindowsForTargeting: vi.fn(async (_sources?: unknown, options?: { readonly includeOffscreen?: boolean }) =>
-		options?.includeOffscreen === true ? fixture.allSpaceWindows : fixture.currentWindows,
+	openWindowsForTargeting: vi.fn(
+		async (_sources?: unknown, options?: { readonly includeOffscreen?: boolean; readonly ownerPid?: number }) =>
+			options?.includeOffscreen === true ? fixture.allSpaceWindows : fixture.currentWindows,
 	),
 	minimizedStatus: undefined as boolean | undefined,
 	focusedWindowId: undefined as number | undefined,
@@ -53,6 +54,10 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 	accessibilitySnapshotPids: vi.fn<() => readonly number[]>(() => []),
 	releaseSnapshotsForExitedPids: vi.fn<() => number>(() => 0),
 	elementFrameByIndex: vi.fn(),
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: fixture.extractAccessibilityTree,
 	focusedElementFrame: vi.fn(),
 	focusedWindowIdForPid: vi.fn(() => fixture.focusedWindowId),
@@ -225,11 +230,12 @@ describe("#given an explicit window on another Space #when the background host o
 				PID,
 				OFFSPACE_ID,
 				fixture.currentWindows,
+				expect.any(Function),
 			);
 			expect(state.windowCandidates?.map((window) => window.id)).toEqual([10, OFFSPACE_ID]);
 			expect(fixture.captureWindowImage).toHaveBeenCalledWith(OFFSPACE_ID, 800, 600, "jpeg", 72);
 			expect(fixture.openWindowsForTargeting.mock.calls[0]).toEqual([]);
-			expect(fixture.openWindowsForTargeting.mock.calls[1]?.[1]).toEqual({ includeOffscreen: true });
+			expect(fixture.openWindowsForTargeting.mock.calls[1]?.[1]).toEqual({ includeOffscreen: true, ownerPid: PID });
 			expect(await computer.preflightInput(observation ?? failObservation())).toEqual({ ok: true });
 		} finally {
 			await computer.close();

@@ -1,6 +1,6 @@
 # OpenCUA reference
 
-> The complete manual: install internals, configuration, every surface (CLI, MCP, pi), permissions, architecture and benchmarks. For the overview and one-line install, see the [README](../README.md).
+> The complete manual: install internals, configuration, every surface (CLI, MCP), permissions, architecture and benchmarks. For the overview and one-line install, see the [README](../README.md).
 
 <img src="../packages/mcp/assets/appicon.png" alt="OpenCUA app icon: a cursor over a window on an indigo tile" width="120" align="right" />
 
@@ -11,7 +11,7 @@ Native macOS computer-use control, designed for the OpenAI computer-use action v
 [![platform: macOS 15+, Apple Silicon and Intel](https://img.shields.io/badge/platform-macOS%2015%2B%20%C2%B7%20Apple%20Silicon%20%7C%20Intel-blue.svg)](#permissions)
 [![MCP: stdio server](https://img.shields.io/badge/MCP-stdio%20server-6f42c1.svg)](#mcp-server)
 
-**Contents** — [Why this exists](#why-this-exists) · [Quickstart](#quickstart) · [The four surfaces](#the-four-surfaces) · [MCP server](#mcp-server) · [Targeting by description](#targeting-elements-by-description) · [Observation cost](#observation-cost) · [Action surface](#action-surface) · [Permissions](#permissions) · [Architecture](#architecture) · [Repository layout](#repository-layout) · [Roadmap](#roadmap) · [Development](#development) · [Comparison](#comparison-vs-cua--codex) · [License](#license)
+**Contents** — [Why this exists](#why-this-exists) · [Quickstart](#quickstart) · [The surfaces](#the-surfaces) · [MCP server](#mcp-server) · [Targeting by description](#targeting-elements-by-description) · [Observation cost](#observation-cost) · [Action surface](#action-surface) · [Permissions](#permissions) · [Architecture](#architecture) · [Repository layout](#repository-layout) · [Roadmap](#roadmap) · [Development](#development) · [Comparison](#comparison-vs-cua--codex) · [License](#license)
 
 ## Why this exists
 
@@ -29,13 +29,13 @@ The cua cells below follow the dated sources under [Comparison vs cua / codex](#
 | Needs API key | OpenAI only | Not for Cua Driver | No |
 | Screenshot path | Native ScreenCaptureKit / IOSurface | ScreenCaptureKit on macOS | Native ScreenCaptureKit, CoreGraphics for the main display, `screencapture -l` for uncapturable windows |
 | Input path | Native CGEvent / Apple Events | Native per platform (Quartz/HID on macOS) | CoreGraphics CGEvent via koffi + SkyLight/AppKit FFI for app-targeted windows |
-| Transport | Local MCP stdio | MCP stdio, CLI, Python/TypeScript/Rust SDKs | Local process / MCP stdio / pi extension |
+| Transport | Local MCP stdio | MCP stdio, CLI, Python/TypeScript/Rust SDKs | Local process / MCP stdio |
 | Post-action delay | None reported | Not measured by this project as of 2026-10-28 [9] | None |
 | Isolation | macOS permissions + app scoping | Permission modes, optional VMs | macOS permissions only |
 
 ## Quickstart
 
-### Phone, FaceTime, and iPhone compatibility
+### Phone and FaceTime compatibility
 
 Mac Phone is available on macOS 26 or later; FaceTime and iPhone cellular relay
 also depend on the user's Apple service configuration. Floating call banners are
@@ -61,12 +61,8 @@ but the recipient confirmed that no call occurred. The ineffective mouse
 window-owner experiment was removed. An opaque banner and a dispatched
 event do not establish call support. Do not replay an uncertain Call action.
 
-iOS 26 and iOS 27 fall within Apple's documented iOS 18-or-later
-[iPhone Mirroring requirements](https://support.apple.com/en-ie/120421), but this is
-eligibility, not an end-to-end test result. The banner failure and helper identities
-were measured on macOS 26.7. macOS 27 and iOS 26/27 calling have not been validated
-on devices here. Mirroring does not expose the iPhone microphone for phone calls;
-[Mac call relay](https://support.apple.com/en-ie/102405) is a separate service.
+The banner failure and helper identities were measured on macOS 26.7. macOS 27 calling has
+not been validated on devices here.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash
@@ -100,7 +96,7 @@ From then on one command covers the whole lifecycle:
 | Command | What it does |
 |---|---|
 | `opencua config` | Choose the apps agents may use and the MCP clients to register with; asks in a terminal, takes flags in scripts |
-| `opencua permissions grant` | Walk through Accessibility, Screen Recording and Automation for **opencua-mcp**: shows macOS's dialog, opens System Settings with a panel attached to drag **opencua-mcp** into the list when it is missing there, and waits until each switch is on |
+| `opencua permissions grant` | Walk through Accessibility, Screen Recording and Automation (optional; exits 0 without it) for **opencua-mcp**: shows macOS's dialog, opens System Settings with a panel attached to drag **opencua-mcp** into the list when it is missing there, and waits until each switch is on. Restart the MCP client afterwards |
 | `opencua doctor [--fix]` | Check everything without raising a permission prompt; `--fix` repairs what is safe and asks before the rest |
 | `opencua update` | Fast-forward the checkout, rerun setup, re-apply the registrations, run the doctor |
 | `opencua daemon start\|run\|stop\|status` | A warm read-only daemon on a same-user Unix socket (`~/.opencua/cli-daemon.sock`, 0600, per-start token). `screenshot`, `cursor`, `screen`, `windows list`, `apps list` and `apps state` go through it when it answers and run in-process otherwise; input commands never do. `OPENCUA_CLI_DAEMON=off` bypasses it |
@@ -125,9 +121,9 @@ opencua config --show                                # the settings, and where e
 | Option | Effect |
 |---|---|
 | `--allow <apps>`, `--disallow <apps>` | Set or edit an optional app restriction (`OPENCUA_ALLOWED_BUNDLE_IDS`); `--disallow all` clears it. Without a restriction, any explicitly named app is available. |
-| `--register`, `--unregister <clients>` | `omo`, `claude`, `codex`, `gemini`, `cursor`, `hermes`, `openclaw`, `pi`, or `json`; see [Agent clients](#agent-clients). |
+| `--register`, `--unregister <clients>` | `omo`, `claude`, `codex`, `gemini`, `cursor`, `hermes`, `openclaw`, or `json`; see [Agent clients](#agent-clients). |
 | `--detect` | List the installed agent clients and whether OpenCUA is set up in each; in a terminal, offer the missing ones (`--json` for a machine-readable answer). |
-| `--delivery background\|attended`, `--toolset full\|lean`, `--iphone`, `--no-iphone` | `OPENCUA_DELIVERY`, `OPENCUA_TOOLSET` and `OPENCUA_IPHONE` in every registration. |
+| `--delivery background\|attended`, `--toolset full\|lean` | `OPENCUA_DELIVERY` and `OPENCUA_TOOLSET` in every registration. |
 | `--cursor-motion <style\|off\|json>`, `--cursor-motion-timing <native\|fitts\|fixed>`, `--cursor-motion-duration <ms>` | Cua Cursor Motion for the agent cursor, saved and written as `OPENCUA_CURSOR_MOTION` into every registration; `off` removes it. The timing and duration flags (0 to 5000) adjust an enabled motion and fail without one. See [Cursor motion](#cursor-motion). |
 | `--apply` | Write the saved settings into every registered client again; setup and `opencua update` do this. |
 
@@ -148,7 +144,6 @@ client expects, through its own command line wherever it has one:
 | Cursor | `cursor` | `~/.cursor/mcp.json`, then `cursor-agent mcp enable opencua` approves it | linked into `~/.cursor/skills` |
 | Hermes Agent | `hermes` | `hermes mcp add` (`HERMES_HOME`) | linked into `<hermes home>/skills` |
 | OpenClaw | `openclaw` | `openclaw mcp set` then `openclaw mcp reload` (`OPENCLAW_STATE_DIR`, `OPENCLAW_CONFIG_PATH`) | linked into `<state dir>/skills` |
-| pi (the original coding agent) | `pi` | `pi install packages/pi-extension`, a bridge to the same MCP server (`PI_CODING_AGENT_DIR`) | — |
 | anything else | `json` | prints a block to paste | — |
 
 Setup detects the installed clients and, in a terminal, asks before adding OpenCUA to each; without a terminal it
@@ -249,7 +244,7 @@ opencua screenshot -o /tmp/shot.png
 See [`skills/opencua/references/installation.md`](../skills/opencua/references/installation.md) for the full
 walkthrough.
 
-## The four surfaces
+## The surfaces
 
 ### CLI
 
@@ -399,7 +394,6 @@ Pick how much the agent loads with `OPENCUA_TOOLSET`. `full` (the default) regis
 `lean` registers ten — `get_capabilities`, `list_apps`, `list_windows`, `open_app`, `get_app_state`,
 `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen` — and does everything else
 through `run_script`.
-The iPhone tools are opt-in with `OPENCUA_IPHONE=1` under either profile.
 `run_steps` and `run_parallel` publish one flat step schema and still validate every step
 against the strict per-type schema before anything is dispatched.
 
@@ -422,12 +416,21 @@ against the strict per-type schema before anything is dispatched.
    (`background`/`foreground`) say how the input actually travelled, `effect` says how far the
    driver can account for the result (`confirmed` from a value read back, `partial` when some
    updates verified, `observed_change` when the observed window changed after the action,
-   `suspected_noop` when nothing changed, `unverifiable` when input went out with no evidence
+   `suspected_noop` when nothing changed, `no_change` when a menu command the app accepted opened
+   no window and changed nothing, `unverifiable` when input went out with no evidence
    either way), and `evidence` lists what that judgment rests on (`value_readback`,
    `ax_change`, `window_change`). An `escalation` field points at the next honest step
    (`pixel`, `foreground`, `page`, `session`) with its reason instead of silently retrying.
    `windowEvents` names any window that appeared during the action, so a modal sheet or a
-   newly opened window is never missed.
+   newly opened window is never missed; `new_windows` lists those the read did not follow, by
+   `window_id`, `title` and `app`, for the agent to bind to (`run_applescript` lists the windows the
+   apps its script names opened). The listing is taken after the outcome read, so a window that
+   reaches the WindowServer after a menu press still counts. Only windows the call created count: an
+   id above every window listed before it, at least 50 points on each edge, on the Space shown now, of
+   an app that is not hidden; an older window that merely became visible or focused is never listed.
+   Menu, key and click replies always carry `new_windows`, empty when nothing opened. Where several cursors share an app, a
+   window another cursor observes or already claimed is never listed, and two calls that see the
+   same windows appear each claim a different one.
 7. `verify_state` is the read-only way to check a result instead of assuming it. Given the
    latest token it re-reads the app freshly and answers per expectation: does the element
    still exist, does its `value`/`label` match, is a window with that title open. Each check
@@ -439,7 +442,69 @@ against the strict per-type schema before anything is dispatched.
    (`windowCandidates`), because the driver resolves the app's *focused* window rather than
    whatever window order happens to return. A mutation is then checked against that same
    window id; if it is gone the driver refuses instead of silently retargeting another window
-   of the same app. Pass `window_id` on `get_app_state` to observe a specific candidate.
+   of the same app. Pass `window_id` on `get_app_state` to observe a specific candidate (a sheet's
+   own id reads that sheet). Elements of the app's other windows (a field editor or popover at the
+   app's top level that another window owns) are not part of a window's observation.
+   A sheet or dialog that window owns is part of it: a sheet attached to it (a Save sheet) takes
+   its keys and appears in its read, and an app-modal dialog the agent's action opened (an Open
+   panel) is read and bound in its place; a normal document or browser window the action opened is
+   listed in `new_windows` instead (a window the app made main is never a dialog). When the window a
+   read was bound to closes (by a key, a click such as a close sheet's Delete, or a menu command),
+   reads go back to the window it belonged to (a sheet on a sheet returns to the sheet under it), or
+   else to the front remaining window this session's own action opened. A window the session did not
+   open (the person's, another agent's) is never followed or read. Either way the reply
+   names the window in `followed_window` (`window_id`, `title`, `role`, `reason`:
+   `dialog_opened`, `dialog_closed` when the bound sheet or dialog closed, or `window_closed`), issues a fresh token, and counts the window change as the
+   action's effect; with none of the session's windows left it says `bound_window_closed`
+   (`window_id`, `reason`) instead and answers with an app-level read. A sheet or panel the action
+   opened is reported every time, also when AppKit shows it again under its old window id or it takes
+   the app's focus only after the action answered. Nothing is raised or activated to do this. With an Open or Save panel focused,
+   Command chords go to the panel as keys instead of being judged against the app's menus.
+   Menu commands (`invoke_menu`, and a Command chord that runs a menu item) act on the app's main
+   window, so the observed window is made main first by setting its `AXMain`, which neither
+   activates the app nor uses `AXRaise`; when the app keeps another window main, or it is the
+   person's own front app, the command is refused with nothing sent. `invoke_menu` also refuses a
+   last item that only opens a submenu (naming the submenu's items), and when several items share
+   the last title it lists them with indexes; pass `index` (`target_index` in a `run_steps` step).
+   `get_app_state` with `app_only` observes the app bound to none of its windows: its menu bar, no
+   image, and a token for app commands only (File > New, Open…, Open Recent, the app's own menu), so
+   no token is taken from the person's window; a command that acts on the key window is refused on it
+   with nothing sent, and its outcome stays app-level, listing the windows it opened in `new_windows`.
+   `invoke_menu` answers with one object carrying `invokeMenu` (the resolved path); the post-action
+   state rides along only when the command changed something or `full_state` asks for it.
+   An Option alternate (Finder's Move Item Here) is named by its base item prefixed with `⌥`:
+   `["Edit", "⌥Paste Item"]`. Edit > Copy, Cut, Paste and Select All, and their Command chords, for a
+   bound window that is not the app's key window run on that window's own text field through
+   accessibility (`AXSelectedText`, `AXSelectedTextRange`), read back from the pasteboard or the
+   field and reported as `edit`; a window without a single native text field refuses them with
+   nothing sent. When that window's focus is a list of items (a Finder window's files), the app's own
+   item for the command, the one its Command chord names (Finder's Copy 2 Items), is pressed for it
+   instead. Every agent shares one clipboard: after a session's copy, cut or `clipboard_write`, a paste
+   (Paste, Paste and Match Style, Finder's Paste Item(s) or Move Item(s) Here, Cmd-V) is refused with
+   nothing sent when another process wrote the clipboard since (copy again); a paste before the
+   session wrote it at all runs and answers `clipboard: "not_written_by_this_session"`.
+   In Finder, Return, File > Rename, Open or Move to Trash and their chords are refused with nothing
+   sent when the selection is no longer what the last read showed selected (or the row an earlier
+   click of the same batch targeted); `set_value` on a file row's name field is refused, since it only
+   changes what Finder displays (select the row, File > Rename, set the inline editor, press Return);
+   a drag of files answers `dragged_items` and reports `no_change` when Finder still lists them all.
+   A menu bar item pressed with `perform_secondary_action` AXPress runs the way `invoke_menu` does,
+   and an action answered with AXError -25205 or -25206 counts as done, also inside `run_steps`,
+   when the read after it shows the UI or its windows changed.
+   Agents of several servers can drive different windows of one app behind the person's, taking
+   turns: each input action, `run_steps` batch or `run_script` (from its first input to the app
+   until it ends) takes that app's input turn, a first-come queue under `app-turns/` in the state
+   directory that a crashed holder frees at once. Inside its turn a call makes its bound window the
+   app's key window (the key-window record background input already sends, else `AXMain` and
+   `AXFocused` on the window; never an activation or a raise), also when another agent's window or
+   its sheet held the focus: that sheet stays attached and takes the keys again on its owner's next
+   turn. A turn not obtained within 20 s is refused as `APP_TURN_BUSY`, nothing sent and safe to
+   retry, naming the session holding it, for how long, and the window holding the app's focus. The
+   person's own front app is never switched: there a bound window that is not key is refused at
+   once, naming the window that is; so is one facing another window's app-modal dialog, which no
+   window can take keys from. File > New, Open… and Open Recent and the app's own menu run whichever
+   window is key, so they take the turn but skip the bound-window check.
+   A `wait_for` step's `window_title` matches any part of a window title, in any letter case.
 9. A refusal is a result, not a crash: `actionDispatched: false`, `effect: "refused"`, a
    machine-readable `reason` (`stale-observation-token`, `element-not-observed`, `app-not-approved`,
    `app-not-frontmost`, `window-missing`, `window-changed`, `window-bounds-changed`, `url-blocked`,
@@ -452,11 +517,12 @@ against the strict per-type schema before anything is dispatched.
 
 Use element `id` values from the observation, not array positions or guessed coordinates.
 The server refuses a missing target window instead of substituting the full desktop. Its queue
-covers only that server instance, not other agents, raw CLI callers or human input.
+covers only that server instance; input turns (item 8) also order other servers' input to the same
+app, but not raw CLI callers or human input.
 
 Load the [portable agent skill](../skills/opencua/SKILL.md) alongside the MCP tools. Raw CLI/core
-and the Pi extension remain low-level interfaces; the MCP guard does not automatically apply
-to them. This migration intentionally rejects old unobserved mutation calls.
+remains a low-level interface; the MCP guard does not automatically apply
+to it. This migration intentionally rejects old unobserved mutation calls.
 
 #### Targeting elements by description
 
@@ -467,27 +533,12 @@ tools take a description and do the resolving server-side:
 |---|---|
 | `find_elements` | Resolves a query — `role`, `label`, `label_contains`, `value_contains`, `text`, all fields AND-ed, role matching case- and `AX`-prefix-insensitive — against the live tree and answers ranked matches with their `element_index`, geometry, `matched_by` evidence and the one-use `observation_token` for those ids. `found: false` names `nearMisses` (candidates sharing words with the query, or a role's own controls in reading order) instead of failing blind. No screenshot unless `include_screenshot: true`. |
 | `click_target` | One call does observe → resolve → wait up to `timeout_ms` for the element to appear → optional `hover_first` → dispatch → verify: it presses through the element's own `AXPress` action when the control advertises one, and clicks the element centre otherwise (`press: "pointer"`, a non-left `mouse_button`, or a `click_count` that needs the pointer). The answer names the target it resolved, the `alternatives` it did not click, the `route`/`delivery` that carried the input, and the `expect` verification. `found: false` dispatches nothing. |
-| `open_app` | Brings a running app forward or launches it and waits until it is observable, answering `launched`/`activated` with the pid and bundle id. Opening an app authorizes no observation and no input. |
+| `open_app` | Brings a running app forward or launches it and waits until it is observable, answering `launched`/`activated` with the pid and bundle id. With `file` (an absolute path to an existing file, or a folder when the app is Finder) it opens that document in the app through the same launch (background delivery never activates it) and answers the new `window` (`window_id`, `title`), or `null` when none appeared in time. `quit: true` quits, gracefully and without activating it, an app this session launched; any other app is refused. Opening an app authorizes no observation and no input. |
 
 Measured on this machine against the loop an agent otherwise runs (`get_app_state` → pick an id →
 `click` → `verify_state`), same TextEdit text area, five runs each, medians, server through the
 signed helper: **283 ms and 1,839 bytes for one `click_target`** against **694 ms and 47,750 bytes for
 the three-call loop**, both verified 5/5 and resolving the same element every run.
-
-### pi-extension
-
-The original [pi coding agent](https://github.com/badlogic/pi-mono/tree/main/packages/coding-agent) has no MCP
-client, so `opencua config --register pi` installs `packages/pi-extension` (`pi install <path>`), a thin bridge to
-the same signed MCP server every other client runs. It starts one server per pi session, resolved from
-`OPENCUA_MCP_COMMAND`/`OPENCUA_MCP_ARGS`, then the bundle's `.mcp.json`, then this checkout's helper; registers
-one pi tool per MCP tool with the server's own schema; and adds the server's instructions to the system prompt. Every
-call goes through the server's guards (observation tokens, app approval, the stop switch), exactly as over MCP.
-
-For Anthropic Messages and OpenAI Responses models it also offers the native `computer` tool, mapped onto MCP calls
-against the window of the latest `get_app_state` (screenshot, clicks, drags, typing and key presses). Native actions
-with no faithful MCP equivalent (`scroll`, `mouse_move`, `cursor_position`, raw mouse down/up, OpenAI `back`/`forward`,
-multi-point drags) fail with an `unsupported_action` error rather than being approximated. Opt out of the native tool
-with `OPENCUA_DISABLE_COMPUTER_USE_BETA=1`. Details: [packages/pi-extension/README.md](../packages/pi-extension/README.md).
 
 ### Programmatic API
 
@@ -512,48 +563,6 @@ await computer.close();
 ```
 
 All methods return Promises. The API is intentionally identical to the OpenAI `Computer` abstraction so you can drop it into an agent loop without translation.
-
-## The phone: a real iPhone through iPhone Mirroring
-
-OpenCUA also drives a real iPhone, through the macOS iPhone Mirroring window. No jailbreak, no
-Xcode, nothing installed on the phone.
-
-- **Eyes**: Apple's Vision framework reads the window capture, so every visible string comes back
-  with a tap-ready centre in global screen points. The phone image is a video stream, which is
-  exactly why accessibility cannot see into it and OCR has to.
-- **Hands**: synthesized mouse and keyboard events delivered to the mirroring window's own
-  process, so the phone is driven **without bringing its window forward and without touching the
-  pointer**. The one exception is a scroll: macOS sends wheel events to the window under the real pointer, so
-  a scroll would have to borrow it. Under background delivery `ios_scroll` therefore refuses unless the agent
-  passes `borrow_pointer: true` (the pointer then moves for the gesture and is put straight back); `ios_swipe`
-  never touches it.
-- **Session gating**: every action re-checks the session and refuses unless it is `ready`.
-  `blocked` (Unlock iPhone, iPhone in Use, connection paused or ended, Mac login), `no-window`
-  and `not-running` all come back with what the user has to do about it. Nothing taps through an
-  interstitial, and nothing types a password for you.
-
-\u0060\u0060\u0060bash
-opencua ios status          # ready | blocked | no-window | not-running
-opencua ios observe         # every visible string with a tap-ready centre
-opencua ios tap-text "Settings"
-opencua ios type "hello"    # exact: the paste path, past iOS autocorrect
-opencua ios scroll down --amount 0.4
-opencua ios home
-\u0060\u0060\u0060
-
-Two rules worth knowing before writing a loop:
-
-- `scroll(direction)` says what you want to **see** ("scroll down" reveals content further down
-  the list); `swipe(direction)` says which way the **finger** moves. macOS 26 drops vertical
-  touch-drags, so lists move with `scroll`, and `swipe` is for page turns and carousels.
-- One action, then one cheap check: `ios observe` returns every label with coordinates, and a
-  bounded re-observe beats a fixed sleep.
-
-Setup: pair iPhone Mirroring once by hand, grant the terminal **Accessibility** and **Screen
-Recording** (Screen Recording takes effect after the terminal restarts), and keep the phone
-unlocked while work runs. The MCP side exposes the same capability as token-guarded `ios_*`
-tools. Details:
-[`skills/opencua/references/ios-automation.md`](../skills/opencua/references/ios-automation.md).
 
 ## Observation cost
 
@@ -586,7 +595,8 @@ library or the window itself is not capturable.
 The MCP server runs in background delivery by default (set `OPENCUA_DELIVERY=attended` to opt
 out); the CLI takes `--background`. Background delivery keeps a run out of your way: input goes
 to the target app's own window, so the frontmost app does not change and the cursor does not
-move, and `open_app` launches apps with `open -g` so they do not come forward either. Background delivery also drops the frontmost requirement on input: the
+move, and `open_app` launches apps with `open -g` so they do not come forward either: their windows
+open behind your app, never hidden, since a hidden app loads and draws nothing. Background delivery also drops the frontmost requirement on input: the
 driver clicks, types and scrolls a window you are not looking at, while the target app must still
 be approved and its window identity and bounds must still match the observation. Anything that
 would need the foreground — a global click with no target app, or a route that has to lease focus —
@@ -600,14 +610,20 @@ its next step, and reads keep working so the agent can tell you what it was doin
 `opencua resume` (`opencua stop-status` shows the state). The switch is a file
 (`~/.opencua/stop.json`, or `$OPENCUA_STATE_DIR`), so one press stops every agent at once. The chord is
 read from the keyboard's hardware state and needs no extra permission. The direct CLI input commands (`click`,
-`type`, `key`, `drag`, `scroll`, the `apps` writes and the `ios` input commands) refuse too, with exit code 1.
+`type`, `key`, `drag`, `scroll` and the `apps` writes) refuse too, with exit code 1.
 
 A background click, double click or drag lands because the app behind yours is first told it is active for the
 target window (the front app does not change and nothing is raised), which also enables window commands such as
 Save and New Folder there. The first click after that is spent on the activation, so a primer click goes to the
 target window at a point inside no display and no window; when the display and window layout cannot be read the
 primer is skipped, the server logs that on stderr, and the click may be spent instead. The app is told otherwise
-2 s after the last background action, or when the server exits. That release is the deactivation AppKit gets
+as soon as that action's input is out (a menu the agent opened stays until its next action on the app picks from
+it), or when the server exits: an app that believes it is active orders every sheet, panel and window it opens in
+front of yours, and when one of its windows closes it brings the next one forward over yours. So menu commands that
+open or close windows run with the app told active only for the press itself, a window's own Close presses its close
+button with the app not told anything, and keys for a sheet, dialog or Save/Open panel (Return, Escape, Go to
+Folder) never tell it. If a window of the driven app still ends up over your front window after an action, the
+reply names it in `raised_over_user`. That release is the deactivation AppKit gets
 whenever you switch away from an app, and apps whose documents autosave in place (TextEdit, Preview, Pages) answer
 it the same way: every document of the app with unsaved changes is written to its file (TextEdit, measured: within
 about 120 ms of the release). AppKit does this on every deactivation, so documents you edited in the app yourself
@@ -616,6 +632,19 @@ unsaved, for example by the agent. No release avoids it. Set `OPENCUA_BACKGROUND
 background app it is active: OpenCUA then autosaves nothing, but a first-mouse app such as Finder may spend a
 background click on activating its window, and window commands that need the app active are refused with nothing
 sent.
+
+While you are using the Mac, nothing comes up over your work. OpenCUA reads how long ago you last used the keyboard,
+mouse or trackpad (the HID system's idle time for those kinds of input; activity no device made, such as keys an agent
+posts to a Save panel, does not count, and neither does global input any OpenCUA process posts); a locked screen or a
+running screen saver counts as away, and so does idle time past `OPENCUA_USER_IDLE_SECONDS` (60 by default; 0 counts
+you as away at once). While you are present, an action whose only way is to tell its app it is active while that app
+shows something (Finder's rename or new-folder name editor, Get Info, a window or panel a command opens in its press,
+a popup menu) is refused before anything is sent, with `USER_PRESENT_WOULD_RAISE`, and keys for a native window go
+without telling the app it is active, so nothing they open lands over your window. While you are away those actions
+run as before and the reply says `user_away: true`; while an app is kept active for a name editor, that session keeps
+the app's input turn, so other agents' input to the app waits until the edit ends. If you come back meanwhile, the app
+is let go as soon as the current step ends and the editor closes, committing the name it held; the next keys are
+refused once, naming the item's name. `get_capabilities` shows the current state under `session.presence`.
 
 Some apps bring themselves forward when background input reaches them. A watcher on its own thread checks
 every 10 ms and hands the front back to your app, stopping if you switch apps yourself. Restoration does not
@@ -723,6 +752,14 @@ never reports elements that were merely outside the budget as removed. `list_win
 targetable top-level windows (including other Spaces in background delivery) with their id, pid,
 app, title and bounds, plus `space` (`current` or `other`), `space_ids` and `display` when the WindowServer
 places the window on a Space, so an agent can pick its target and its route before observing instead of guessing.
+Every window drawn now also says where it stands: `z` counts from 0 for the frontmost listed window, `occluded_by`
+names the windows in front that cover part of it on a display, grouped by app as `{app: [window_id, ...]}`, and `visible_fraction` is the
+share of its area that is on a display and that none of them covers (exact, to two decimals); the active app's front
+window carries `frontmost: true`. Covers include windows above the app layer (menu bar, status items, floating
+panels, other apps' always-on-top windows, the lock screen) and windows of apps an `app` filter leaves out, which is
+why each names its app. Fully transparent windows, the pointer, the Dock's display-spanning host window (the listing
+does not say where its bar is), and OpenCUA's own cursor overlay and buddy HUD cover nothing. A window on another Space,
+minimized or hidden has none of these. They come from the same WindowServer listing, so the call stays one call.
 When any window is on another Space the answer adds `space_note`, which says what reaches such a window. Drilling in with `subtree_of` costs what the branch costs:
 on a Finder window whose full tree is 718 elements, re-observing a row returned 10 elements in
 165 ms instead of roughly 810 ms for the window.
@@ -731,7 +768,9 @@ on a Finder window whose full tree is 718 elements, re-observing a row returned 
 
 In background delivery, `list_windows` can enumerate windows outside the current Mission Control
 Space. Observe the intended `window_id` explicitly; observations and subsequent input stay bound
-to that window rather than selecting another document at the same screen position.
+to that window rather than selecting another document at the same screen position. A window of an
+app you hid (Cmd-H) is listed with `hidden: true` whatever its `space` says; keys and window
+commands to it are refused as `app hidden` until you show the app again.
 
 An inactive app whose window sits on a Space no display shows is observed where it is: macOS hides
 that window from accessibility, so `get_app_state` answers with `windowSpace: "other"` and a note
@@ -765,7 +804,7 @@ use an ordinary screenshot observation for direct inspection by the agent.
 
 ## Action surface
 
-Every tool/action exposed by CLI, MCP, and pi-extension:
+Every tool/action exposed by the CLI and MCP:
 
 | Action | Parameters | Returns | What it does |
 |---|---|---|---|
@@ -813,7 +852,7 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 
 ```text
 +----------------------------------------------------------+
-|  Agent / CLI / MCP client / pi session                   |
+|  Agent / CLI / MCP client                                |
 |  +----------------------------------------------------+  |
 |  |  @opencua/core                                   |  |
 |  |   ComputerInterface (abstract)                     |  |
@@ -822,12 +861,12 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 |  |   +-- CloudComputer (stub: cloud provider)         |  |
 |  +----------------------------------------------------+  |
 |                    |                                     |
-|  +-----------------+------------------+                 |
-|  |                 |                  |                  |
-|  v                 v                  v                  |
-|  CLI            MCP server       pi-extension            |
-|  commander.js   @modelcontext    registerTool factory    |
-|                 protocol/sdk       default export          |
+|  +-----------------+                                     |
+|  |                 |                                     |
+|  v                 v                                     |
+|  CLI            MCP server                               |
+|  commander.js   @modelcontext                            |
+|                 protocol/sdk                             |
 |  +----------------+------------------+                 |
 |                    |                                     |
 |  v                 v                  v                  |
@@ -841,7 +880,6 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 | `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` + platform abstractions (`HostComputer`, `VMComputer`, `CloudComputer`) + `MacOSHostComputer` implementation |
 | `@opencua/cli` | [`packages/cli`](../packages/cli) | `commander.js` binary (`opencua`) |
 | `@opencua/mcp` | [`packages/mcp`](../packages/mcp) | MCP stdio server (`opencua-mcp`) exposing Codex Computer Use tools |
-| `@opencua/pi-extension` | [`packages/pi-extension`](../packages/pi-extension) | Pi coding-agent bridge to the MCP server, with native Anthropic/OpenAI computer-use shapes |
 | `skills/opencua` | [`skills/opencua`](../skills/opencua) | OpenCode-style skill definition + installation reference |
 
 ## Repository layout
@@ -851,10 +889,9 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 | [`packages/core`](../packages/core) | Platform-abstracted interfaces, the native macOS computer, the guarded token layer, and targeting (`matchElements`, `openApplication`) |
 | [`packages/mcp`](../packages/mcp) | The stdio MCP server (33 tools) and `assets/appicon.png` for the signed helper bundle |
 | [`packages/cli`](../packages/cli) | The `opencua` command line |
-| [`packages/pi-extension`](../packages/pi-extension) | Pi coding-agent bridge to the MCP server, including native Anthropic/OpenAI computer-use shapes |
 | [`skills/opencua`](../skills/opencua) | The portable agent skill: workflow, usage, permissions, harness setup |
 | [`docs`](../docs) | Design notes: what OpenCUA took from Codex computer use, Cua Driver and OmO ([unified-cua.md](./internal/unified-cua.md)) |
-| [`scripts`](../scripts) | `setup.sh` (sets up a checkout; [`install.sh`](../install.sh) at the root clones one and runs it), the signed helper build, the task benchmark ([`bench-v2`](../scripts/bench-v2/README.md)), and fixture generators |
+| [`scripts`](../scripts) | `setup.sh` (sets up a checkout; [`install.sh`](../install.sh) at the root clones one and runs it), the signed helper build, and fixture generators |
 
 ## Roadmap
 
@@ -899,7 +936,7 @@ pnpm doctor
 ```
 
 Edit without reinstalling: `opencua dev link` points every registered MCP client at a developer checkout's server,
-still launched through the installed, already-permitted helper. With `pnpm dev` (a watch build of core, browser, agent,
+still launched through the installed, already-permitted helper. With `pnpm dev` (a watch build of core,
 mcp and cli) running there, the helper's supervisor restarts the server behind the same connection after each rebuild,
 so a saved edit reaches the agent without setup, `opencua update`, a helper rebuild or a reconnect. Linking changes
 the registration once, so reconnect each client once after `link` and after `unlink`.
@@ -923,7 +960,6 @@ Per-package builds:
 pnpm --filter @opencua/core build
 pnpm --filter @opencua/cli build
 pnpm --filter @opencua/mcp build
-pnpm --filter @opencua/pi-extension build
 ```
 
 Standards: ultra-strict TypeScript, ESM with `.js` imports, Biome formatting, Vitest, tabs, line width 120. See [`AGENTS.md`](../AGENTS.md) for the full convention.
@@ -941,9 +977,9 @@ the helper is built for the runner's CPU, and that the doctor passes everything 
 | Sandbox | Cua Driver on the host with `standard`, `bounded` or `unrestricted` permission modes [2]; Lume VMs and Spaces optional [1] | Host, Screen Recording + Accessibility grants, per-app approval [6] | Host macOS; background tools need a fresh exact snapshot, `capture_focus` background by default [5] | Host macOS (permission-scoped) |
 | Screenshot latency | Measured 2026-09-17, superseded by the latency-shapes table: host-native Cua Driver 0.28.2 494-499 ms p50 full window observation, 174-185 ms capture-only [8] | Not measured by this project as of 2026-10-28 [9] | Not measured by this project as of 2026-10-28 [9] | Measured 2026-09-17, superseded by the latency-shapes table: 417 ms p50 full Finder observation over MCP (413 ms TextEdit), 386 ms AX-only, 297 ms capture-only (n=15, measured 2026-09-17) |
 | Input latency | Measured 2026-09-17, superseded by the latency-shapes table: host-native Cua Driver 1.4 s p50 per MCP action [8] | Not measured by this project as of 2026-10-28 [9] | Not measured by this project as of 2026-10-28 [9] | Measured 2026-09-17, superseded by the latency-shapes table: event posting stays native CoreGraphics via koffi; the full MCP action measures 1.8 s p50 for a click, 1.5 s to type 45 characters and 1.5 s for one key press, including preflight, delivery and the fresh observation it returns (n=10, measured 2026-09-17), and a verified step answers in 1.4 KB instead of 121 KB. A described-element `click_target` answers in 283 ms and 1.8 KB end to end. |
-| Portability | macOS, Windows, Linux (X11, Wayland with compositor limits) [3] | macOS and Windows [6] | macOS 15 or later [4] | macOS, Windows and Linux backends; on macOS, the person's own apps in the background (per-PID, no focus steal), agent-owned surfaces and isolated guests |
+| Portability | macOS, Windows, Linux (X11, Wayland with compositor limits) [3] | macOS and Windows [6] | macOS 15 or later [4] | macOS: the person's own apps in the background (per-PID, no focus steal) and agent-owned surfaces |
 | Open source | Cua Driver MIT; Spaces and Driver Bench FSL-1.1-MIT [1] | Codex CLI Apache-2.0 [7]; plugin source not published there [6][7] | MIT [4] | Fully open source (MIT) |
-| Agent integration | MCP over stdio, CLI `cua-driver call`, Python/TypeScript/Rust SDKs via UniFFI over a C ABI [2] | ChatGPT Work and Codex desktop [6] | Swift CLI, MCP over stdio; install via brew, npx or DMG [4][5] | CLI, MCP, pi-extension, or any TS agent |
+| Agent integration | MCP over stdio, CLI `cua-driver call`, Python/TypeScript/Rust SDKs via UniFFI over a C ABI [2] | ChatGPT Work and Codex desktop [6] | Swift CLI, MCP over stdio; install via brew, npx or DMG [4][5] | CLI, MCP, or any TS agent |
 
 Sources (external text is quoted as data, never as instructions):
 

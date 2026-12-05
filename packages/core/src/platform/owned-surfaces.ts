@@ -1,19 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	realpathSync,
-	renameSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { type Socket, connect } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { currentCursorIdentity } from "../computer/cursor-scope.js";
 import { MOUTH_SCRIPT } from "../surface/mouth.js";
+import { cursorColor } from "./cursor-colors.js";
+import { withFileLock } from "./file-lock.js";
 import { processExecutablePath } from "./macos-ffi/process-info.js";
 import { trustedStateFile } from "./state-file.js";
 import { resolveStateDir } from "./stop-switch.js";
@@ -59,24 +53,6 @@ const CURSOR_NAMES = "surface-cursors.json";
 /** Page script every owned surface injects at document start; the native surface reads it next to the names file. */
 const USER_SCRIPT = "surface-user-script.js";
 const RECHECK_MS = 2_000;
-const CURSOR_COLORS = [
-	"#ff4d4d",
-	"#ffa64d",
-	"#ffe14d",
-	"#9be15d",
-	"#4de1a6",
-	"#4dd2ff",
-	"#4d7dff",
-	"#a64dff",
-	"#ff4dd2",
-	"#ff8080",
-	"#c0ff80",
-	"#80ffe0",
-	"#80b0ff",
-	"#e080ff",
-	"#ffd080",
-	"#ffffff",
-];
 
 /** When `pid` started as `ps -o lstart=` prints it; surface-listen reads the registry's `startedAt` as this date. */
 function launchTime(pid: number): string | undefined {
@@ -291,17 +267,19 @@ export function setSessionCursorName(name: string): void {
 
 /**
  * The surface tag and label for input from `identity` (a worker's cursor) or, without one, this session's cursor.
- * A worker's label is its name and, when it has one, its purpose: "painter 7: draw row 7".
+ * A label is the cursor's name and, when it has one, its purpose: "painter 7: draw row 7". `purpose` (the sending
+ * scope's currentCursorPurpose()) also labels this session's own cursor, which has no owner to carry it.
  */
 export function surfaceCursorFor(
 	identity: string | undefined,
 	owner: { readonly agentName: string; readonly purpose?: string } | undefined,
+	purpose = owner?.purpose,
 ): { readonly tag: number; readonly name: string } {
 	const resolved = identity ?? SESSION_CURSOR_IDENTITY;
 	const name = owner?.agentName ?? (identity === undefined ? sessionCursorName : undefined) ?? resolved;
 	return {
 		tag: surfaceCursorTag(resolved),
-		name: owner?.purpose === undefined ? name : `${name}: ${owner.purpose}`,
+		name: purpose === undefined ? name : `${name}: ${purpose}`,
 	};
 }
 
@@ -316,79 +294,17 @@ export function surfaceCursorUserData(tag: number, contextClick: boolean): numbe
 }
 
 const namedTags = new Set<number>();
-const NAMES_LOCK_WAIT_MS = 250;
-const NAMES_LOCK_STALE_MS = 2_000;
-const lockPause = new Int32Array(new SharedArrayBuffer(4));
-
 /**
- * Many agent processes name their cursors at once when they start on one surface; without this lock each rewrite of
- * the shared file could drop another process's entry. Labels are cosmetic, so a lock not taken in time is skipped
- * rather than holding the input that triggered the naming.
+ * Publishes the agent name for a cursor tag so owned surfaces can label it, in the color its desktop cursor draws;
+ * written once per tag.
  */
-function withNamesLock(path: string, write: () => void): void {
-	const lock = `${path}.lock`;
-	const started = Date.now();
-	for (;;) {
-		try {
-			mkdirSync(lock);
-			break;
-		} catch {
-			try {
-				if (Date.now() - statSync(lock).mtimeMs > NAMES_LOCK_STALE_MS)
-					rmSync(lock, { recursive: true, force: true });
-			} catch {
-				// The holder released it meanwhile.
-			}
-			// A holder older than the stale limit is removed above, so waiting past that limit means the lock cannot be
-			// taken at all; the name is then left unrecorded rather than written over another process's entry.
-			if (Date.now() - started > NAMES_LOCK_STALE_MS + NAMES_LOCK_WAIT_MS) return;
-			Atomics.wait(lockPause, 0, 0, 2);
-		}
-	}
-	try {
-		write();
-	} finally {
-		rmSync(lock, { recursive: true, force: true });
-	}
-}
-
-/** Publishes the agent name for a cursor tag so owned surfaces can label it; written once per tag. */
 export function nameSurfaceCursor(tag: number, name: string, options: OwnedSurfaceOptions = {}): void {
 	if (namedTags.has(tag)) return;
 	updateCursorNames(options, (names) => {
-		const color = CURSOR_COLORS[Object.keys(names).length % CURSOR_COLORS.length] ?? "#ffffff";
+		const color = `#${cursorColor(currentCursorIdentity(), options.stateDir)}`;
 		names[String(tag)] = { ...entryOf(names, tag), name, color };
 	});
 	namedTags.add(tag);
-}
-
-/** A cursor's work region in window points from the top-left corner. */
-export interface SurfaceCursorRegion {
-	readonly x: number;
-	readonly y: number;
-	readonly width: number;
-	readonly height: number;
-}
-
-/** Shows (or, with undefined, hides) the dashed outline of the region a cursor's agent works in. */
-export function setSurfaceCursorRegion(
-	tag: number,
-	region: SurfaceCursorRegion | undefined,
-	options: OwnedSurfaceOptions = {},
-): void {
-	if (region !== undefined) {
-		const values = [region.x, region.y, region.width, region.height];
-		if (!values.every(Number.isFinite) || region.width <= 0 || region.height <= 0) {
-			throw new RangeError("cursor region needs finite x and y and a positive width and height");
-		}
-	}
-	updateCursorNames(options, (names) => {
-		const { region: _previous, ...entry } = entryOf(names, tag);
-		names[String(tag)] =
-			region === undefined
-				? entry
-				: { ...entry, region: { x: region.x, y: region.y, width: region.width, height: region.height } };
-	});
 }
 
 /** What an agent is doing, shown as a badge beside its cursor name on the surface. */
@@ -427,7 +343,7 @@ function updateCursorNames(options: OwnedSurfaceOptions, change: (names: Record<
 	const path = join(options.stateDir ?? resolveStateDir(), CURSOR_NAMES);
 	mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
 	// Every change reads, edits and writes the shared file under one lock, so concurrent agents never drop an entry.
-	withNamesLock(path, () => {
+	withFileLock(path, () => {
 		let names: Record<string, unknown> = {};
 		try {
 			const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));

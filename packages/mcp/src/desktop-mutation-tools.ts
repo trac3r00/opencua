@@ -3,8 +3,9 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { parseElementIndex } from "@opencua/core";
 import type { ElementQuery, GuardedComputerInterface } from "@opencua/core";
+import { cancelsDialog, hasCommandChord, selectionCommandOfKeys } from "./finder-items.js";
 import type { GuardedSession, RunControl } from "./guarded-session.js";
-import { validateElement } from "./guarded-session.js";
+import { assertEditableElement, validateElement, validateKeyboardTarget } from "./guarded-session.js";
 import {
 	click,
 	clickResolvedTarget,
@@ -77,6 +78,16 @@ function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotifica
 	};
 }
 
+/** The element a click names, for what the outcome should look for; a malformed id names none (validation refuses it). */
+function targetElementOf(elementIndex: string | undefined): { readonly targetElement?: number } {
+	if (elementIndex === undefined) return {};
+	try {
+		return { targetElement: parseElementIndex(elementIndex) };
+	} catch {
+		return {};
+	}
+}
+
 function mutationDescription(specific: string): string {
 	return `${specific} ${MUTATION_CONTRACT}`;
 }
@@ -93,7 +104,7 @@ export function registerDesktopMutationTools(
 		"click",
 		{
 			description: mutationDescription(
-				"Click an observed element id or screenshot coordinates x,y. click_count repeats; mouse_button selects left/right/middle. A single unmodified right click uses advertised AXShowMenu or pointer input, never AXPress. modifiers are held during the click; modified element clicks use the pointer at the element centre, not AXPress.",
+				"Click an observed element id or screenshot coordinates x,y. A single unmodified right click uses advertised AXShowMenu or pointer input, never AXPress. modifiers are held during the click; modified element clicks use the pointer at the element centre, not AXPress.",
 			),
 			inputSchema: clickSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -113,7 +124,11 @@ export function registerDesktopMutationTools(
 							? undefined
 							: elements?.get(parseElementIndex(input.element_index))?.actions,
 					),
-				{ ...outcomeOptions(input), screenPoints: input.element_index === undefined },
+				{
+					...outcomeOptions(input),
+					screenPoints: input.element_index === undefined,
+					...targetElementOf(input.element_index),
+				},
 			),
 	);
 
@@ -121,7 +136,7 @@ export function registerDesktopMutationTools(
 		"click_target",
 		{
 			description: mutationDescription(
-				"Observe and resolve a described element, optionally wait up to timeout_ms and hover first, then use AXPress when advertised or click its centre. A single right click uses AXShowMenu unless press=pointer, never AXPress. Returns target, alternatives, route, delivery, and expect verification. found=false means no input; near misses and the token are returned.",
+				"Observe and resolve a described element, optionally wait up to timeout_ms and hover first, then use AXPress when advertised or click its centre. A single right click uses AXShowMenu unless press=pointer, never AXPress. found=false means no input; near misses and the token are returned.",
 			),
 			inputSchema: clickTargetSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -153,7 +168,7 @@ export function registerDesktopMutationTools(
 		"perform_secondary_action",
 		{
 			description: mutationDescription(
-				"Invoke one of the secondary accessibility actions advertised for an observed element (for example AXShowMenu).",
+				"Invoke an advertised secondary action (e.g. AXShowMenu) of an observed element; on a table/outline row, select or select_add (multi-select) sets the selection.",
 			),
 			inputSchema: performSecondaryActionSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -177,7 +192,7 @@ export function registerDesktopMutationTools(
 		"set_value",
 		{
 			description: mutationDescription(
-				"Set the value of an observed editable accessibility element. Answers setValue with requested_value, observed_value and verified from a fresh read; input dispatch alone is not confirmation. Use set_fields to change several fields in one verified call.",
+				"Set an observed editable element's value. Answers setValue (requested_value, observed_value, verified) from a fresh read. Use set_fields to change several fields in one verified call.",
 			),
 			inputSchema: setValueSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -187,7 +202,10 @@ export function registerDesktopMutationTools(
 			return await session.mutate(
 				input.observation_token,
 				input.app,
-				(observation) => validateElement(observation, index()),
+				(observation, elements) => {
+					validateElement(observation, index());
+					assertEditableElement(index(), elements?.get(index()));
+				},
 				async (targetPid) => {
 					await resolvedComputer.setValue(targetPid, index(), input.value);
 					return { route: "accessibility", delivery: "background" } as const;
@@ -214,7 +232,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Run up to 20 ordered steps; type selects fields. Use element_index (rechecked) or target (resolved before action, including newly created UI). wait_for pauses for target/window_title; gone=true waits for disappearance. All steps validate before dispatch; stops at first failure, no match, or timeout with step status and reason. Cancellable between steps; progress needs progressToken. expect verifies outcome; pace=fast uses cheap guards between actions.",
+				"Run up to 20 ordered steps; type selects fields. Use element_index (rechecked) or target (resolved before action, including newly created UI). wait_for pauses for target/window_title (any part, any case); gone=true waits for disappearance. All steps validate before dispatch; stops at first failure, no match, or timeout with step status and reason. Cancellable between steps; progress needs progressToken. expect verifies outcome; pace=fast uses cheap guards between actions.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -256,7 +274,7 @@ export function registerDesktopMutationTools(
 		"drag",
 		{
 			description: mutationDescription(
-				"Drag between screenshot coordinates, optionally passing through up to 100 screenshot-local waypoints. Select mouse_button (left, right, middle), duration_ms (0-30000), and modifiers held throughout the gesture.",
+				"Drag between screenshot coordinates, optionally through screenshot-local waypoints; modifiers are held throughout.",
 			),
 			inputSchema: dragSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -267,7 +285,7 @@ export function registerDesktopMutationTools(
 				input.app,
 				(observation) => validateDrag(input, observation),
 				async (targetPid, observation) => await drag(resolvedComputer, targetPid, observation, input),
-				{ ...outcomeOptions(input), screenPoints: true },
+				{ ...outcomeOptions(input), screenPoints: true, definiteNoChange: true, finderDrag: input },
 			),
 	);
 
@@ -275,7 +293,7 @@ export function registerDesktopMutationTools(
 		"scroll",
 		{
 			description: mutationDescription(
-				"Scroll an observed scrollable element by whole pages through its page-scroll accessibility action (works in the background). Modifiers are refused before anything is sent. To scroll until something shows, give a click/set_value/select_text step in run_steps a target and a find field.",
+				"Scroll an observed scrollable element by whole pages through its page-scroll accessibility action. Modifiers are refused before anything is sent. To scroll until something shows, give a run_steps step a target and find.",
 			),
 			inputSchema: scrollSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -303,7 +321,7 @@ export function registerDesktopMutationTools(
 			await session.mutate(
 				input.observation_token,
 				input.app,
-				() => undefined,
+				(observation) => validateKeyboardTarget(observation, resolvedComputer.delivery),
 				async (targetPid) => await typeText(resolvedComputer, targetPid, input.text),
 				outcomeOptions(input),
 			),
@@ -316,13 +334,20 @@ export function registerDesktopMutationTools(
 			inputSchema: pressKeysSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
-		async (input) =>
-			await session.mutate(
+		async (input) => {
+			const selectionCommand = selectionCommandOfKeys(input.keys);
+			return await session.mutate(
 				input.observation_token,
 				input.app,
-				() => undefined,
+				(observation) => validateKeyboardTarget(observation, resolvedComputer.delivery),
 				async (targetPid) => await pressKeys(resolvedComputer, targetPid, input),
-				outcomeOptions(input),
-			),
+				{
+					...outcomeOptions(input),
+					...(selectionCommand === undefined ? {} : { selectionCommand }),
+					...(hasCommandChord(input.keys) ? { shortcut: true } : {}),
+					...(cancelsDialog(input.keys) ? { dismissesDialog: true } : {}),
+				},
+			);
+		},
 	);
 }

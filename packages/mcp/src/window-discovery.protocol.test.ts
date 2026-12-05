@@ -135,6 +135,153 @@ describe("window discovery #given a machine with on-screen windows #when the age
 		expect(typeof payload["space_note"]).toBe("string");
 	});
 
+	it("marks the windows of an app the person hid, so a window on the current Space is not taken as reachable", async () => {
+		const harness = await createHarness(undefined, async () => [
+			{
+				id: 7,
+				ownerPid: 911,
+				ownerName: "Safari",
+				title: "Start Page",
+				bounds: WINDOW_BOUNDS,
+				space: { spaceIds: [3], current: true, display: "main" },
+				hidden: true,
+			},
+		]);
+		closeHarness = harness.close;
+
+		const payload = jsonPayload(await harness.client.callTool({ name: "list_windows", arguments: {} }));
+
+		expect(payload["windows"]).toEqual([expect.objectContaining({ window_id: 7, space: "current", hidden: true })]);
+		expect(typeof payload["hidden_note"]).toBe("string");
+	});
+
+	it("says in one call what is in front, what covers each window and how much of it shows", async () => {
+		const asked: (TopLevelWindowOptions | undefined)[] = [];
+		const here = { spaceIds: [3], current: true, display: "main" };
+		const harness = await createHarness(undefined, async (options?: TopLevelWindowOptions) => {
+			asked.push(options);
+			return [
+				{
+					id: 1,
+					ownerPid: 489,
+					ownerName: "Finder",
+					title: "front",
+					bounds: WINDOW_BOUNDS,
+					space: here,
+					stacking: { z: 0, occludedBy: [], visibleFraction: 1, frontmost: true },
+				},
+				{
+					id: 2,
+					ownerPid: 76409,
+					ownerName: "TextEdit",
+					title: "buried",
+					bounds: WINDOW_BOUNDS,
+					space: here,
+					stacking: { z: 1, occludedBy: [{ id: 1, app: "Finder" }], visibleFraction: 0 },
+				},
+				{
+					id: 3,
+					ownerPid: 42729,
+					ownerName: "Calculator",
+					title: "Calculator",
+					bounds: WINDOW_BOUNDS,
+					space: { spaceIds: [4], current: false, display: "main" },
+				},
+			];
+		});
+		closeHarness = harness.close;
+
+		const payload = jsonPayload(await harness.client.callTool({ name: "list_windows", arguments: {} }));
+
+		expect(asked).toEqual([expect.objectContaining({ withStacking: true })]);
+		const placement = { bounds: WINDOW_BOUNDS, space: "current", space_ids: [3], display: "main" };
+		expect(payload["windows"]).toEqual([
+			{
+				window_id: 1,
+				window_ref: WINDOW_REF,
+				pid: 489,
+				app: "Finder",
+				title: "front",
+				...placement,
+				z: 0,
+				occluded_by: {},
+				visible_fraction: 1,
+				frontmost: true,
+			},
+			{
+				window_id: 2,
+				window_ref: WINDOW_REF,
+				pid: 76409,
+				app: "TextEdit",
+				title: "buried",
+				...placement,
+				z: 1,
+				occluded_by: { Finder: [1] },
+				visible_fraction: 0,
+			},
+			{
+				window_id: 3,
+				window_ref: WINDOW_REF,
+				pid: 42729,
+				app: "Calculator",
+				title: "Calculator",
+				bounds: WINDOW_BOUNDS,
+				space: "other",
+				space_ids: [4],
+				display: "main",
+			},
+		]);
+	});
+
+	it("names each cover by window id under its app, also when app filters the cover's own app out", async () => {
+		const here = { spaceIds: [3], current: true, display: "main" };
+		const harness = await createHarness(
+			undefined,
+			probeWith([
+				{
+					id: 2,
+					ownerPid: 5678,
+					ownerName: "Slack",
+					title: "front",
+					bounds: WINDOW_BOUNDS,
+					space: here,
+					stacking: { z: 0, occludedBy: [{ id: 8566, app: "Window Server" }], visibleFraction: 0.98 },
+				},
+				{
+					id: 1,
+					ownerPid: 1234,
+					ownerName: "Finder",
+					title: "behind",
+					bounds: WINDOW_BOUNDS,
+					space: here,
+					stacking: {
+						z: 1,
+						occludedBy: [
+							{ id: 8566, app: "Window Server" },
+							{ id: 2, app: "Slack" },
+							{ id: 3, app: "Slack" },
+						],
+						visibleFraction: 0,
+					},
+				},
+			]),
+		);
+		closeHarness = harness.close;
+
+		const payload = jsonPayload(
+			await harness.client.callTool({ name: "list_windows", arguments: { app: "Finder" } }),
+		);
+
+		expect(payload["windows"]).toEqual([
+			expect.objectContaining({
+				window_id: 1,
+				z: 1,
+				occluded_by: { "Window Server": [8566], Slack: [2, 3] },
+				visible_fraction: 0,
+			}),
+		]);
+	});
+
 	it("lists only the named app's windows when app is given", async () => {
 		const harness = await createHarness(
 			undefined,
@@ -298,10 +445,10 @@ describe("list_apps #given running apps #when the agent lists them #then each en
 	});
 });
 
-describe("get_app_state #given an inactive app whose window is on a Space no display shows #when it is observed #then the agent is told where it is and what works", () => {
+describe("get_app_state #given a window on a Space no display shows that its app still exposes over accessibility #when it is observed #then the agent is told where it is and what works", () => {
 	it("marks the window as on another Space and says how to act on it", async () => {
 		const computer = new FakeGuardedComputer();
-		computer.stateExtras = { windowOnHiddenSpace: true };
+		computer.stateExtras = { windowOffscreen: "other-space" };
 		const harness = await createHarness(computer);
 		closeHarness = harness.close;
 
@@ -310,7 +457,7 @@ describe("get_app_state #given an inactive app whose window is on a Space no dis
 		);
 
 		expect(payload["windowSpace"]).toBe("other");
-		expect(typeof payload["windowSpaceNote"]).toBe("string");
+		expect(typeof payload["windowOffscreenNote"]).toBe("string");
 		expect(typeof payload["observation_token"]).toBe("string");
 	});
 });

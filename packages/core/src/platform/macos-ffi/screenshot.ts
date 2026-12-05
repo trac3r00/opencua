@@ -58,7 +58,6 @@ const MAX_PIXEL_SIZE_KEY = "kCGImageDestinationImageMaxPixelSize";
 const LOSSY_QUALITY_KEY = "kCGImageDestinationLossyCompressionQuality";
 const CF_NUMBER_INT_TYPE = 9;
 const CF_NUMBER_DOUBLE_TYPE = 13;
-const SCK_WINDOW_DEFAULT_QUALITY = 100;
 
 const CGMainDisplayID = coreGraphics.func("CGMainDisplayID", "uint32_t", []) as KoffiFunc<() => number>;
 
@@ -145,10 +144,6 @@ export type CapturedScreenshot = {
 export type CapturedWindow = {
 	readonly data: Buffer;
 };
-
-export function captureWindowPng(windowId: number, maxWidth: number, maxHeight: number): CapturedWindow {
-	return captureWindowImage(windowId, maxWidth, maxHeight, "png", SCK_WINDOW_DEFAULT_QUALITY);
-}
 
 /**
  * Window capture in the requested encoding. Callers that show the image to a model want

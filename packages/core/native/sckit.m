@@ -8,6 +8,7 @@
 //   sck_free(*bytes) -> void
 //   sck_invalidate_cache() -> void   (call after display config change)
 //   sck_service_main_run_loop(ms) -> void   (main thread only; see waitServicingMainRunLoop)
+//   sck_record_window_start / _stop / _status   (one window's video, optionally audio, to a .mov)
 //
 // Deployment target: macOS 15.0, so SCScreenshotManager and SCContentFilter's geometry are always present.
 //
@@ -39,6 +40,14 @@
 #define SCK_ERR_TIMEOUT -6
 // sckit_capture_window's *outLen when the window belongs to a masked app: nothing was captured, on purpose.
 #define SCK_ERR_MASKED -7
+// sck_record_window_stop/_status for a handle no recording has (never started, or already stopped).
+#define SCK_ERR_NO_RECORDING -8
+// sck_record_window_start for a window id ScreenCaptureKit does not list.
+#define SCK_ERR_NO_WINDOW -9
+
+#define SCK_RECORD_STATE_RECORDING 0
+#define SCK_RECORD_STATE_FINISHED 1
+#define SCK_RECORD_STATE_FAILED 2
 
 #define SCK_WINDOW_FORMAT_PNG 0
 #define SCK_WINDOW_FORMAT_JPEG 1
@@ -159,17 +168,24 @@ static NSArray<NSNumber *> *onScreenWindowOwnerPids(void) {
 // what the completions need (2 ms slices still lost some).
 static const CFTimeInterval SCK_MAIN_RUN_LOOP_SLICE_SECONDS = 0.01;
 
-static long waitServicingMainRunLoop(dispatch_semaphore_t semaphore, dispatch_time_t deadline) {
+// `wait` is a dispatch wait (semaphore or group) with a deadline: 0 once the awaited thing happened.
+static long waitUntilServicingMainRunLoop(long (^wait)(dispatch_time_t), dispatch_time_t deadline) {
 	if (![NSThread isMainThread]) {
-		return dispatch_semaphore_wait(semaphore, deadline);
+		return wait(deadline);
 	}
-	while (dispatch_semaphore_wait(semaphore, DISPATCH_TIME_NOW) != 0) {
+	while (wait(DISPATCH_TIME_NOW) != 0) {
 		if (dispatch_time(DISPATCH_TIME_NOW, 0) >= deadline) {
-			return dispatch_semaphore_wait(semaphore, DISPATCH_TIME_NOW);
+			return wait(DISPATCH_TIME_NOW);
 		}
 		CFRunLoopRunInMode(kCFRunLoopDefaultMode, SCK_MAIN_RUN_LOOP_SLICE_SECONDS, true);
 	}
 	return 0;
+}
+
+static long waitServicingMainRunLoop(dispatch_semaphore_t semaphore, dispatch_time_t deadline) {
+	return waitUntilServicingMainRunLoop(^long(dispatch_time_t until) {
+		return dispatch_semaphore_wait(semaphore, until);
+	}, deadline);
 }
 
 // For a caller whose capture waits on another thread (koffi's async worker): its main thread calls this in a
@@ -868,6 +884,368 @@ int32_t sck_measure_process_audio(
 		os_unfair_lock_unlock(lock);
 		free(lock);
 		return result;
+	}
+}
+
+// ---- Window recording -------------------------------------------------------------------------------------------
+//
+// One window, wherever it is (behind other windows, on another Space), recorded the way a meeting app shares a
+// window: a desktop-independent window filter, so nothing is raised, activated or moved. SCRecordingOutput writes the
+// .mov (H.264). With audio, the stream's audio goes into the same file; it is also counted here, so the caller can
+// say whether any was heard. Recordings live until sck_record_window_stop takes them; one that ended on its own
+// (max_seconds, the window closed) keeps its result until then. Nothing here stops a recording at process exit: the
+// TypeScript recorder (window-recording.ts) stops every recording it started on exit, which finalizes the files.
+
+static const NSTimeInterval SCK_RECORD_FINALIZE_TIMEOUT_SECONDS = 10.0;
+// A recording that never received a frame has nothing to finalize and may never report finishing.
+static const NSTimeInterval SCK_RECORD_UNSTARTED_TIMEOUT_SECONDS = 2.0;
+static const double SCK_RECORD_MAX_LONG_SIDE = 1920.0;
+// AVFileTypeQuickTimeMovie and AVVideoCodecTypeH264, spelled out so the library need not link AVFoundation.
+static NSString *const kSckRecordFileType = @"com.apple.quicktime-movie";
+static NSString *const kSckRecordVideoCodec = @"avc1";
+
+@interface SCKWindowRecording : NSObject <SCStreamDelegate, SCStreamOutput, SCRecordingOutputDelegate>
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) SCRecordingOutput *output;
+// Entered once at start, left once when the file is finished or the recording failed.
+@property(nonatomic, strong) dispatch_group_t finished;
+@property(nonatomic, strong) dispatch_queue_t audioQueue;
+@property(nonatomic) NSTimeInterval startedAt;
+// Written under @synchronized(self).
+@property(nonatomic) BOOL stopRequested;
+@property(nonatomic) BOOL finishSignaled;
+@property(nonatomic) BOOL failed;
+@property(nonatomic) BOOL recordingStarted;
+@property(nonatomic) BOOL streamEnded;
+@property(nonatomic) NSTimeInterval endedAt;
+// Written on audioQueue only.
+@property(nonatomic) int64_t audioBuffers;
+@property(nonatomic) double audioPeak;
+@end
+
+@implementation SCKWindowRecording
+
+- (void)signalFinished:(BOOL)failed {
+	@synchronized(self) {
+		if (self.finishSignaled) {
+			return;
+		}
+		self.finishSignaled = YES;
+		self.failed = failed;
+		if (self.endedAt == 0) {
+			self.endedAt = [NSDate timeIntervalSinceReferenceDate];
+		}
+	}
+	dispatch_group_leave(self.finished);
+}
+
+- (void)recordingOutputDidStartRecording:(SCRecordingOutput *)recordingOutput {
+	@synchronized(self) {
+		self.recordingStarted = YES;
+	}
+}
+
+- (void)recordingOutput:(SCRecordingOutput *)recordingOutput didFailWithError:(NSError *)error {
+	[self signalFinished:YES];
+}
+
+- (void)recordingOutputDidFinishRecording:(SCRecordingOutput *)recordingOutput {
+	[self signalFinished:NO];
+}
+
+// The window closed or capture was revoked: the recording output finishes the file on its own.
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+	@synchronized(self) {
+		self.streamEnded = YES;
+		if (self.endedAt == 0) {
+			self.endedAt = [NSDate timeIntervalSinceReferenceDate];
+		}
+	}
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+	if (type != SCStreamOutputTypeAudio || !CMSampleBufferIsValid(sampleBuffer)) {
+		return;
+	}
+	size_t listSize = 0;
+	if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+			sampleBuffer, &listSize, NULL, 0, NULL, NULL, 0, NULL) != noErr || listSize == 0) {
+		return;
+	}
+	AudioBufferList *list = malloc(listSize);
+	CMBlockBufferRef block = NULL;
+	if (list != NULL && CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sampleBuffer, NULL, list, listSize,
+			NULL, NULL, kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &block) == noErr) {
+		double peak = self.audioPeak;
+		// ScreenCaptureKit delivers 32-bit float PCM.
+		for (UInt32 index = 0; index < list->mNumberBuffers; index += 1) {
+			const float *samples = list->mBuffers[index].mData;
+			size_t count = list->mBuffers[index].mDataByteSize / sizeof(float);
+			for (size_t sample = 0; samples != NULL && sample < count; sample += 1) {
+				if (isfinite(samples[sample])) {
+					peak = fmax(peak, fabs((double)samples[sample]));
+				}
+			}
+		}
+		self.audioPeak = peak;
+		self.audioBuffers += 1;
+	}
+	if (block != NULL) {
+		CFRelease(block);
+	}
+	free(list);
+}
+
+@end
+
+static os_unfair_lock recordingsLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSNumber *, SCKWindowRecording *> *recordings = nil;
+static int64_t nextRecordingHandle = 1;
+
+static int64_t registerRecording(SCKWindowRecording *recording) {
+	os_unfair_lock_lock(&recordingsLock);
+	if (recordings == nil) {
+		recordings = [NSMutableDictionary dictionary];
+	}
+	int64_t handle = nextRecordingHandle;
+	nextRecordingHandle += 1;
+	recordings[@(handle)] = recording;
+	os_unfair_lock_unlock(&recordingsLock);
+	return handle;
+}
+
+static SCKWindowRecording *lookUpRecording(int64_t handle, BOOL take) {
+	os_unfair_lock_lock(&recordingsLock);
+	SCKWindowRecording *recording = recordings[@(handle)];
+	if (take) {
+		[recordings removeObjectForKey:@(handle)];
+	}
+	os_unfair_lock_unlock(&recordingsLock);
+	return recording;
+}
+
+// Ends the capture once; the recording output then finishes the file and reports it.
+static void requestRecordingStop(SCKWindowRecording *recording) {
+	@synchronized(recording) {
+		if (recording.stopRequested) {
+			return;
+		}
+		recording.stopRequested = YES;
+		if (recording.endedAt == 0) {
+			recording.endedAt = [NSDate timeIntervalSinceReferenceDate];
+		}
+	}
+	NSError *error = nil;
+	[recording.stream removeRecordingOutput:recording.output error:&error];
+	[recording.stream stopCaptureWithCompletionHandler:^(NSError *stopError) {
+	}];
+}
+
+// Starts recording window `windowId` into the new file `path` (absolute, must not exist) at up to `fps` frames per
+// second, sized to the window's pixels with the long side capped at 1920. withAudio adds the stream's audio
+// (ScreenCaptureKit's, this process excluded). The recording stops on its own after maxSeconds (1..3600). A masked
+// app's window is refused with SCK_ERR_MASKED, like a capture. On success *outHandle names the recording for
+// sck_record_window_stop, and *outWidth/*outHeight are the video's size.
+int32_t sck_record_window_start(
+	uint32_t windowId,
+	const char *path,
+	int32_t withAudio,
+	int32_t maxSeconds,
+	int32_t fps,
+	int64_t *outHandle,
+	int32_t *outWidth,
+	int32_t *outHeight) {
+	if (outHandle == NULL || outWidth == NULL || outHeight == NULL || path == NULL || windowId == 0 ||
+		maxSeconds < 1 || maxSeconds > 3600 || fps < 1 || fps > 60) {
+		return SCK_ERR_INVALID_ARGS;
+	}
+	*outHandle = 0;
+	*outWidth = 0;
+	*outHeight = 0;
+	@autoreleasepool {
+		NSString *filePath = [NSString stringWithUTF8String:path];
+		if (filePath.length == 0 || !filePath.isAbsolutePath ||
+			[NSFileManager.defaultManager fileExistsAtPath:filePath]) {
+			return SCK_ERR_INVALID_ARGS;
+		}
+
+		__block SCShareableContent *shareableContent = nil;
+		dispatch_semaphore_t listed = dispatch_semaphore_create(0);
+		[SCShareableContent
+			getShareableContentExcludingDesktopWindows:NO
+			onScreenWindowsOnly:NO
+			completionHandler:^(SCShareableContent *content, NSError *error) {
+				if (error == nil) {
+					shareableContent = content;
+				}
+				dispatch_semaphore_signal(listed);
+			}];
+		if (waitServicingMainRunLoop(listed, dispatch_time(DISPATCH_TIME_NOW, SCK_TIMEOUT_NANOSECONDS)) != 0) {
+			return SCK_ERR_TIMEOUT;
+		}
+		if (shareableContent == nil) {
+			return SCK_ERR_NO_SHAREABLE_CONTENT;
+		}
+		SCWindow *targetWindow = nil;
+		for (SCWindow *window in shareableContent.windows) {
+			if (window.windowID == windowId) {
+				targetWindow = window;
+				break;
+			}
+		}
+		if (targetWindow == nil || targetWindow.owningApplication == nil) {
+			return SCK_ERR_NO_WINDOW;
+		}
+		if (isMaskedApplication(targetWindow.owningApplication)) {
+			return SCK_ERR_MASKED;
+		}
+
+		SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWindow];
+		CGRect contentRect = filter.contentRect;
+		if (!isfinite(contentRect.size.width) || !isfinite(contentRect.size.height) ||
+			contentRect.size.width <= 0 || contentRect.size.height <= 0) {
+			contentRect = targetWindow.frame;
+		}
+		double nativeWidth = round(contentRect.size.width * filter.pointPixelScale);
+		double nativeHeight = round(contentRect.size.height * filter.pointPixelScale);
+		if (!isfinite(nativeWidth) || !isfinite(nativeHeight) || nativeWidth < 1 || nativeHeight < 1) {
+			return SCK_ERR_NO_WINDOW;
+		}
+		double scale = fmin(1.0, SCK_RECORD_MAX_LONG_SIDE / fmax(nativeWidth, nativeHeight));
+		// H.264 wants even dimensions.
+		size_t videoWidth = (size_t)fmax(2.0, floor(nativeWidth * scale / 2.0) * 2.0);
+		size_t videoHeight = (size_t)fmax(2.0, floor(nativeHeight * scale / 2.0) * 2.0);
+
+		SCStreamConfiguration *configuration = [[SCStreamConfiguration alloc] init];
+		configuration.width = videoWidth;
+		configuration.height = videoHeight;
+		configuration.scalesToFit = YES;
+		configuration.showsCursor = NO;
+		configuration.minimumFrameInterval = CMTimeMake(1, fps);
+		configuration.capturesAudio = withAudio != 0;
+		configuration.excludesCurrentProcessAudio = YES;
+		configuration.sampleRate = 48000;
+		configuration.channelCount = 2;
+
+		SCKWindowRecording *recording = [[SCKWindowRecording alloc] init];
+		recording.finished = dispatch_group_create();
+		dispatch_group_enter(recording.finished);
+		recording.audioQueue = dispatch_queue_create("com.macoscua.sckit.record-audio", DISPATCH_QUEUE_SERIAL);
+		SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:recording];
+		NSError *error = nil;
+		if (withAudio != 0 &&
+			![stream addStreamOutput:recording type:SCStreamOutputTypeAudio sampleHandlerQueue:recording.audioQueue
+				error:&error]) {
+			return SCK_ERR_CAPTURE_FAILED;
+		}
+		SCRecordingOutputConfiguration *outputConfiguration = [[SCRecordingOutputConfiguration alloc] init];
+		outputConfiguration.outputURL = [NSURL fileURLWithPath:filePath];
+		outputConfiguration.outputFileType = kSckRecordFileType;
+		outputConfiguration.videoCodecType = kSckRecordVideoCodec;
+		SCRecordingOutput *output = [[SCRecordingOutput alloc] initWithConfiguration:outputConfiguration
+			delegate:recording];
+		if (![stream addRecordingOutput:output error:&error]) {
+			return SCK_ERR_CAPTURE_FAILED;
+		}
+		recording.stream = stream;
+		recording.output = output;
+
+		__block NSError *startError = nil;
+		dispatch_semaphore_t started = dispatch_semaphore_create(0);
+		[stream startCaptureWithCompletionHandler:^(NSError *captureError) {
+			startError = captureError;
+			dispatch_semaphore_signal(started);
+		}];
+		if (waitServicingMainRunLoop(started, dispatch_time(DISPATCH_TIME_NOW, SCK_TIMEOUT_NANOSECONDS)) != 0) {
+			// A start that answers late must not leave a capture running that nothing can stop.
+			requestRecordingStop(recording);
+			return SCK_ERR_TIMEOUT;
+		}
+		if (startError != nil) {
+			return SCK_ERR_CAPTURE_FAILED;
+		}
+		recording.startedAt = [NSDate timeIntervalSinceReferenceDate];
+		int64_t handle = registerRecording(recording);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)maxSeconds * NSEC_PER_SEC),
+			dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+				requestRecordingStop(recording);
+			});
+		*outHandle = handle;
+		*outWidth = (int32_t)videoWidth;
+		*outHeight = (int32_t)videoHeight;
+		return SCK_OK;
+	}
+}
+
+// Stops recording `handle` (if it has not stopped on its own) and waits, bounded, until its file is finished. Then
+// the handle is gone: a second stop answers SCK_ERR_NO_RECORDING. *outSeconds is the recorded duration;
+// *outAudioBuffers and *outAudioPeak say how much audio arrived and how loud it peaked (0..1). SCK_ERR_TIMEOUT means
+// the file was not reported finished in time; SCK_ERR_CAPTURE_FAILED that the recording failed.
+int32_t sck_record_window_stop(int64_t handle, double *outSeconds, int64_t *outAudioBuffers, double *outAudioPeak) {
+	if (outSeconds == NULL || outAudioBuffers == NULL || outAudioPeak == NULL) {
+		return SCK_ERR_INVALID_ARGS;
+	}
+	*outSeconds = 0;
+	*outAudioBuffers = 0;
+	*outAudioPeak = 0;
+	@autoreleasepool {
+		SCKWindowRecording *recording = lookUpRecording(handle, YES);
+		if (recording == nil) {
+			return SCK_ERR_NO_RECORDING;
+		}
+		requestRecordingStop(recording);
+		BOOL recordingStarted = NO;
+		@synchronized(recording) {
+			recordingStarted = recording.recordingStarted;
+		}
+		NSTimeInterval timeout =
+			recordingStarted ? SCK_RECORD_FINALIZE_TIMEOUT_SECONDS : SCK_RECORD_UNSTARTED_TIMEOUT_SECONDS;
+		dispatch_group_t finished = recording.finished;
+		long waited = waitUntilServicingMainRunLoop(^long(dispatch_time_t until) {
+			return dispatch_group_wait(finished, until);
+		}, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC)));
+		__block int64_t audioBuffers = 0;
+		__block double audioPeak = 0;
+		dispatch_sync(recording.audioQueue, ^{
+			audioBuffers = recording.audioBuffers;
+			audioPeak = recording.audioPeak;
+		});
+		CMTime duration = recording.output.recordedDuration;
+		*outSeconds = CMTIME_IS_NUMERIC(duration) ? CMTimeGetSeconds(duration) : 0;
+		*outAudioBuffers = audioBuffers;
+		*outAudioPeak = audioPeak;
+		BOOL failed = NO;
+		@synchronized(recording) {
+			failed = recording.failed;
+		}
+		if (waited != 0) {
+			return SCK_ERR_TIMEOUT;
+		}
+		return failed ? SCK_ERR_CAPTURE_FAILED : SCK_OK;
+	}
+}
+
+// Where recording `handle` is: SCK_RECORD_STATE_RECORDING, _FINISHED (stopped on its own or ended with its window)
+// or _FAILED, with *outElapsedSeconds since it started (up to when it ended); SCK_ERR_NO_RECORDING for an unknown
+// or already stopped handle.
+int32_t sck_record_window_status(int64_t handle, double *outElapsedSeconds) {
+	if (outElapsedSeconds == NULL) {
+		return SCK_ERR_INVALID_ARGS;
+	}
+	*outElapsedSeconds = 0;
+	SCKWindowRecording *recording = lookUpRecording(handle, NO);
+	if (recording == nil) {
+		return SCK_ERR_NO_RECORDING;
+	}
+	@synchronized(recording) {
+		NSTimeInterval end = recording.endedAt != 0 ? recording.endedAt : [NSDate timeIntervalSinceReferenceDate];
+		*outElapsedSeconds = fmax(0, end - recording.startedAt);
+		if (recording.failed) {
+			return SCK_RECORD_STATE_FAILED;
+		}
+		return recording.finishSignaled || recording.streamEnded || recording.stopRequested
+			? SCK_RECORD_STATE_FINISHED
+			: SCK_RECORD_STATE_RECORDING;
 	}
 }
 

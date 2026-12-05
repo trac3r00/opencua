@@ -11,18 +11,9 @@
 # Env:
 #   OPENCUA_CODESIGN_ID          identity name (default: "opencua dev")
 #   OPENCUA_CODESIGN_KEYCHAIN    keychain path (default: <repo>/.signing/opencua-signing.keychain-db)
-#   OPENCUA_CODESIGN_IDENTIFIER  code-signing identifier to stamp with --identifier. Set this to the
-#                                  opencua-mcp bundle id (dev.opencua.mcp) for a standalone helper that
-#                                  must share the MCP app's TCC grant (Accessibility, Input Monitoring)
-#                                  instead of appearing as its own entry in System Settings > Privacy.
 set -euo pipefail
 
 identity="${OPENCUA_CODESIGN_ID:-opencua dev}"
-identifier="${OPENCUA_CODESIGN_IDENTIFIER:-}"
-identifier_args=()
-if [[ -n "$identifier" ]]; then
-	identifier_args=(--identifier "$identifier")
-fi
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 keychain="${OPENCUA_CODESIGN_KEYCHAIN:-$repo/.signing/opencua-signing.keychain-db}"
 keychain_password="opencua-local-signing"
@@ -47,8 +38,8 @@ fi
 
 for path in "$@"; do
 	if [[ "$identity" == "-" ]]; then
-		codesign --force --sign - ${identifier_args[@]+"${identifier_args[@]}"} "$path"
+		codesign --force --sign - "$path"
 	else
-		codesign --force --sign "$identity" --keychain "$keychain" ${identifier_args[@]+"${identifier_args[@]}"} "$path"
+		codesign --force --sign "$identity" --keychain "$keychain" "$path"
 	fi
 done

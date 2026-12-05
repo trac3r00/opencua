@@ -216,6 +216,33 @@ function resetModules(): void {
 	}
 }
 
+/**
+ * Give a fake native function koffi's off-thread form: `native.async(...args, callback)` runs the call on a later
+ * turn of the event loop and hands its answer (or what it threw) to the callback, as koffi does from a worker thread.
+ */
+export function withOffThreadForm<TNative extends (...args: never[]) => unknown>(
+	native: TNative,
+): TNative & { async(...args: unknown[]): void } {
+	return Object.assign(native, {
+		async(...args: unknown[]): void {
+			const done = args.pop();
+			if (typeof done !== "function") {
+				throw new Error("the off-thread form of a native function takes its callback last");
+			}
+			setImmediate(() => {
+				let result: unknown;
+				try {
+					result = Reflect.apply(native, undefined, args);
+				} catch (failure) {
+					done(failure, undefined);
+					return;
+				}
+				done(null, result);
+			});
+		},
+	});
+}
+
 export const vi = Object.assign(bunVi, {
 	hoisted<T>(factory: () => T): T {
 		return factory();
@@ -236,3 +263,5 @@ export const vi = Object.assign(bunVi, {
 	resetModules,
 	mock: mockModule,
 });
+
+export * from "./property.js";

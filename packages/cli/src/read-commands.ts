@@ -222,7 +222,37 @@ async function appsStateCommand(
 }
 
 function output(host: ReadCommandHost, jsonValue: unknown, humanValue: string): CommandResult {
-	return { stdout: host.json() ? `${JSON.stringify(jsonValue)}\n` : `${humanValue}\n`, exitCode: 0 };
+	return { stdout: host.json() ? `${toJson(jsonValue)}\n` : `${humanValue}\n`, exitCode: 0 };
+}
+
+/**
+ * JSON for any value a window controller can return: a BigInt is written as its digits, a reference back to an object
+ * being written as "[Circular]", and a value JSON has no form for (undefined, a function) as null.
+ */
+function toJson(value: unknown, space?: number): string {
+	const ancestors: unknown[] = [];
+	return (
+		JSON.stringify(
+			value,
+			function (this: unknown, _key: string, item: unknown): unknown {
+				if (typeof item === "bigint") {
+					return item.toString();
+				}
+				if (typeof item !== "object" || item === null) {
+					return item;
+				}
+				while (ancestors.length > 0 && ancestors.at(-1) !== this) {
+					ancestors.pop();
+				}
+				if (ancestors.includes(item)) {
+					return "[Circular]";
+				}
+				ancestors.push(item);
+				return item;
+			},
+			space,
+		) ?? "null"
+	);
 }
 
 export async function loadWindows(): Promise<unknown> {
@@ -256,7 +286,7 @@ export function formatUnknown(value: unknown): string {
 	if (typeof value === "string") {
 		return value;
 	}
-	return JSON.stringify(value, null, 2);
+	return toJson(value, 2);
 }
 
 export function parseInteger(value: string, name: string): number {

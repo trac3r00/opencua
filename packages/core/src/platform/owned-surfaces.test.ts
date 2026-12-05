@@ -16,6 +16,8 @@ import { type Socket, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { withCursorIdentity } from "../computer/cursor-scope.js";
+import { cursorColor } from "./cursor-colors.js";
 import { processExecutablePath } from "./macos-ffi/process-info.js";
 import {
 	boardPageUrl,
@@ -28,7 +30,6 @@ import {
 	setSessionCursorName,
 	setSurfaceBinaryForTesting,
 	setSurfaceCursorIntent,
-	setSurfaceCursorRegion,
 	speakOnSurface,
 	surfaceAudioState,
 	surfaceAudioStatePath,
@@ -180,16 +181,15 @@ describe("#given a registry file this user does not solely control #when it is r
 	});
 });
 
-describe("#given a named surface cursor #when its region is set or cleared #then the surface reads it from the names file", () => {
+describe("#given a named surface cursor #when its label, badge or voice is set #then the surface reads it from the names file", () => {
 	const names = () => JSON.parse(readFileSync(join(stateDir, "surface-cursors.json"), "utf8"));
 
-	it("keeps the name and color beside the region and drops only the region when cleared", () => {
-		nameSurfaceCursor(9_001, "explorer", { stateDir });
-		const named = names()["9001"];
-		setSurfaceCursorRegion(9_001, { x: 10, y: 20, width: 300, height: 200 }, { stateDir });
-		expect(names()["9001"]).toEqual({ ...named, region: { x: 10, y: 20, width: 300, height: 200 } });
-		setSurfaceCursorRegion(9_001, undefined, { stateDir });
-		expect(names()["9001"]).toEqual(named);
+	it("labels each agent in the color its desktop cursor draws", () => {
+		withCursorIdentity("label-a", () => nameSurfaceCursor(9_011, "reader", { stateDir }));
+		withCursorIdentity("label-b", () => nameSurfaceCursor(9_012, "writer", { stateDir }));
+		expect(names()["9011"].color).toBe(`#${cursorColor("label-a", stateDir)}`);
+		expect(names()["9012"].color).toBe(`#${cursorColor("label-b", stateDir)}`);
+		expect(names()["9011"].color).not.toBe(names()["9012"].color);
 	});
 
 	it("sets and clears an intent badge beside the name and refuses unknown intents", () => {
@@ -207,20 +207,6 @@ describe("#given a named surface cursor #when its region is set or cleared #then
 		expect(readdirSync(stateDir).filter((name) => name.endsWith(".audio"))).toEqual([]);
 		expect(() => speakOnSurface(1, Buffer.alloc(0), { stateDir })).toThrow(RangeError);
 		expect(() => speakOnSurface(1, Buffer.alloc(16 * 1024 * 1024 + 1), { stateDir })).toThrow(RangeError);
-	});
-
-	it("rejects regions the surface would not draw and leaves the file untouched", () => {
-		setSurfaceCursorRegion(9_002, { x: 0, y: 0, width: 5, height: 5 }, { stateDir });
-		const before = readFileSync(join(stateDir, "surface-cursors.json"), "utf8");
-		for (const region of [
-			{ x: 0, y: 0, width: 0, height: 5 },
-			{ x: 0, y: 0, width: 5, height: -1 },
-			{ x: Number.NaN, y: 0, width: 5, height: 5 },
-			{ x: 0, y: Number.POSITIVE_INFINITY, width: 5, height: 5 },
-		]) {
-			expect(() => setSurfaceCursorRegion(9_002, region, { stateDir })).toThrow(RangeError);
-		}
-		expect(readFileSync(join(stateDir, "surface-cursors.json"), "utf8")).toBe(before);
 	});
 });
 
@@ -266,6 +252,15 @@ describe("#given input with or without a worker's cursor #when its surface curso
 
 	it("labels a worker's cursor with its name and purpose", () => {
 		expect(surfaceCursorFor("worker-7", { agentName: "painter 7", purpose: "draw row 7" }).name).toBe(
+			"painter 7: draw row 7",
+		);
+	});
+
+	it("labels the session's own cursor with the purpose its input runs under", () => {
+		setSessionCursorName("claude-code 4242");
+
+		expect(surfaceCursorFor(undefined, undefined, "fill the title").name).toBe("claude-code 4242: fill the title");
+		expect(surfaceCursorFor("worker-7", { agentName: "painter 7", purpose: "draw row 7" }, undefined).name).toBe(
 			"painter 7: draw row 7",
 		);
 	});

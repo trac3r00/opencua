@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The process entry point. It loads only what its role needs: the supervisor that owns the client's stdio never
 // loads the tool modules, so a new session reaches initialize after one load of them (in the child), not two.
-import { realpathSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PERMISSION_REQUEST_FLAG, SELF_CHECK_FLAG } from "./entry-flags.js";
 import { SUPERVISED_CHILD_FLAG, nodeSupervisorOptions, startSupervisor } from "./supervisor.js";
@@ -43,6 +44,29 @@ function isEntryPoint(): boolean {
 	}
 }
 
+/** The server's one-file build, written by scripts/bundle-server.mjs beside the compiled modules. */
+export const SERVER_BUNDLE = "mcp-server.bundle.js";
+
+/**
+ * The module the server runs from: the one-file build while it is newer than every compiled module beside it, else
+ * the compiled modules. A TypeScript-only rebuild (the watch in `pnpm dev`) leaves the bundle behind its sources, and
+ * then it must not run. `modified` answers a file's modification time; `names` are the files of the directory.
+ */
+export function serverModuleName(names: readonly string[], modified: (name: string) => number): string {
+	if (!names.includes(SERVER_BUNDLE)) {
+		return "mcp-server.js";
+	}
+	const bundled = modified(SERVER_BUNDLE);
+	const stale = names.some((name) => name.endsWith(".js") && name !== SERVER_BUNDLE && modified(name) > bundled);
+	return stale ? "mcp-server.js" : SERVER_BUNDLE;
+}
+
+function serverModuleUrl(): URL {
+	const directory = fileURLToPath(new URL(".", import.meta.url));
+	const name = serverModuleName(readdirSync(directory), (file) => statSync(join(directory, file)).mtimeMs);
+	return new URL(`./${name}`, import.meta.url);
+}
+
 async function run(): Promise<void> {
 	const requestIndex = process.argv.indexOf(PERMISSION_REQUEST_FLAG);
 	if (process.argv.includes(SELF_CHECK_FLAG)) {
@@ -55,7 +79,7 @@ async function run(): Promise<void> {
 	} else if (!process.argv.includes(SUPERVISED_CHILD_FLAG) && process.env["OPENCUA_SUPERVISOR"] !== "off") {
 		superviseServer();
 	} else {
-		const { main } = await import("./mcp-server.js");
+		const { main }: typeof import("./mcp-server.js") = await import(serverModuleUrl().href);
 		await main();
 	}
 }

@@ -33,8 +33,17 @@ export interface AppStateOptions {
 	 * always returns the full tree so element indices can be derived.
 	 */
 	diffOnly?: boolean;
-	/** Require a visible target window instead of falling back to a full-display capture. */
+	/**
+	 * Require a visible target window instead of falling back to a full-display capture. An app with no window at all
+	 * (and no windowId asked for) is then observed at app level: its menu bar, no image, marked `windowless`.
+	 */
 	requireWindow?: boolean;
+	/**
+	 * Observe the app itself, bound to none of its windows: its menu bar, no image, marked `windowless`, as an app with
+	 * no window is observed. The answer authorizes only menu commands, so an app-level command (File > New, Open…) never
+	 * needs a token from a window the person or another agent works in. `windowId` is ignored.
+	 */
+	appOnly?: boolean;
 	/**
 	 * Capture viewport dimensions are still reported when false, but no image is
 	 * captured, so element frames and coordinate mapping stay valid while the

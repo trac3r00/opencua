@@ -39,9 +39,16 @@ vi.mock("./macos-ffi/window-list.js", () => windowListMock);
 
 const accessibilityMock = vi.hoisted(() => ({
 	extractAccessibilityTree: vi.fn(),
+	// The off-thread reader answers what the test set up for the walk, and counts its own calls.
+	readAccessibilityTree: vi.fn((...args: unknown[]): unknown => accessibilityMock.extractAccessibilityTree(...args)),
 	focusedWindowIdsForObservationPid: vi.fn<
-		() => { readonly focusedWindowId: number | undefined; readonly sheetOwnerWindowId: number | undefined }
+		() => {
+			readonly focusedWindowId: number | undefined;
+			readonly sheetOwnerWindowId: number | undefined;
+			readonly dialog?: { readonly role: string; readonly title?: string };
+		}
 	>(() => ({ focusedWindowId: undefined, sheetOwnerWindowId: undefined })),
+	focusedWindowShowsFilePanel: vi.fn((_pid: number, _servicePid?: number) => false),
 	releaseAccessibilitySnapshot: vi.fn(),
 	accessibilitySnapshotPids: vi.fn<() => readonly number[]>(() => []),
 	releaseSnapshotsForExitedPids: vi.fn<() => number>(() => 0),
@@ -51,6 +58,7 @@ const accessibilityMock = vi.hoisted(() => ({
 	setValueByIndex: vi.fn(),
 	typeIntoFocusedAXElement: vi.fn(),
 	windowTitlesForPid: vi.fn<() => ReadonlyMap<number, string>>(() => new Map()),
+	windowMinimizedForPid: vi.fn<(pid: number, windowId: number) => boolean | undefined>(() => false),
 }));
 
 const screenshotMock = vi.hoisted(() => ({
@@ -187,6 +195,44 @@ describe("#given one observation #when the driver resolves its target window and
 		expect(state.windowTitle).toBe("Private folder");
 	});
 
+	it("carries the walk's overlays with frames in the same space as the element frames", async () => {
+		const frame = { x: 800, y: 550, width: 200, height: 160 };
+		accessibilityMock.extractAccessibilityTree.mockReturnValue({
+			axAvailable: true,
+			truncated: false,
+			walkKey: "scoped-window-99",
+			elements: [{ id: 0, role: "AXSheet", label: "Save", value: null, frame, actions: [], children: [] }],
+			overlays: [{ elementId: 0, role: "AXSheet", title: "Save", frame }],
+		});
+		const computer = new MacOSHostComputer();
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+		const sheet = state.elements[0];
+		if (sheet === undefined) throw new Error("the sheet element was not kept");
+		expect(sheet.frame).not.toEqual(frame);
+		expect(state.overlays).toEqual([{ elementId: 0, role: "AXSheet", title: "Save", frame: sheet.frame }]);
+	});
+
+	it("#given a read without an image #when it observes #then the tree is read off this thread", async () => {
+		const computer = new MacOSHostComputer();
+		accessibilityMock.readAccessibilityTree.mockClear();
+
+		await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+		expect(accessibilityMock.readAccessibilityTree.mock.calls.length).toBe(1);
+	});
+
+	it("#given a read with an image #when it observes #then the tree is walked on this thread beside the capture", async () => {
+		const computer = new MacOSHostComputer();
+		accessibilityMock.readAccessibilityTree.mockClear();
+
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		expect(accessibilityMock.readAccessibilityTree.mock.calls.length).toBe(0);
+		expect(accessibilityMock.extractAccessibilityTree.mock.calls.length).toBe(1);
+	});
+
 	it("calls the window enumeration once per observation instead of once per consumer", async () => {
 		windowMock.openWindows.mockClear();
 		windowMock.openWindows.mockResolvedValue([
@@ -204,6 +250,32 @@ describe("#given one observation #when the driver resolves its target window and
 
 		expect(state.windowId).toBe(99);
 		expect(windowMock.openWindows.mock.calls.length).toBe(1);
+	});
+
+	it("#given a window on another Space #when it is observed in the background #then every Space is listed once, for that app alone", async () => {
+		const asked: (number | undefined)[] = [];
+		setOpenWindowsSourceForTesting(
+			() => [],
+			(ownerPid) => {
+				asked.push(ownerPid);
+				return [
+					{ id: 77, title: "Parked", owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+					{ id: 78, title: "Another app", owner: { processId: 4321 }, bounds: WINDOW_BOUNDS },
+				];
+			},
+		);
+		const computer = new MacOSHostComputer();
+
+		const state = await computer.getAppState(TARGET_PID, {
+			settleMs: 0,
+			includeScreenshot: false,
+			requireWindow: true,
+			windowId: 77,
+		});
+
+		expect(state.windowId).toBe(77);
+		expect(state.windowTitle).toBe("Parked");
+		expect(asked).toEqual([TARGET_PID]);
 	});
 
 	it("associates a global-bounds window with its display without changing its bounds", async () => {
@@ -349,13 +421,18 @@ describe("#given OPENCUA_CURSOR #when the host decides whether to draw the agent
 	});
 });
 
-describe("#given a locked Mac #when get_app_state is asked for #then it stops with the unlock request before reading anything", () => {
-	it("refuses without enumerating windows", async () => {
+describe("#given the session locked #when background get_app_state is asked for #then it reads the elements and takes no image", () => {
+	it("goes on to the app's windows and says the image is missing because the Mac is locked", async () => {
 		windowMock.openWindows.mockClear();
 		const computer = new MacOSHostComputer({ isLocked: () => true });
 
-		await expect(computer.getAppState(TARGET_PID, { settleMs: 0 })).rejects.toThrow(/Mac is locked/);
-		expect(windowMock.openWindows).not.toHaveBeenCalled();
+		const outcome = await computer.getAppState(TARGET_PID, { settleMs: 0 }).then(
+			(state) => state.screenshotUnavailable,
+			(error: unknown) => String(error),
+		);
+
+		expect(outcome).toBe("screen-locked");
+		expect(windowMock.openWindows).toHaveBeenCalled();
 	});
 });
 
@@ -567,7 +644,10 @@ describe("#given an app with several windows #when the observation resolves a ta
 
 		expect(state.windowId).toBe(99);
 		expect(state.windowBounds).toEqual(WINDOW_BOUNDS);
-		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, { windowId: 99 });
+		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, {
+			windowId: 99,
+			helperWindowHost: expect.any(Function),
+		});
 		expect(screenshotMock.captureWindowImage.mock.calls[0]?.[0]).toBe(99);
 	});
 
@@ -612,9 +692,97 @@ describe("#given an app with several windows #when the observation resolves a ta
 		const state = await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 42 });
 
 		expect(state.windowId).toBe(42);
-		expect(accessibilityMock.focusedWindowIdsForObservationPid).not.toHaveBeenCalled();
-		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, { windowId: 42 });
+		expect(state.focusedDialog).toBeUndefined();
+		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, {
+			windowId: 42,
+			helperWindowHost: expect.any(Function),
+		});
 		expect(screenshotMock.captureWindowImage.mock.calls[0]?.[0]).toBe(42);
+	});
+
+	it("reports the focused sheet over the observed window as its focused dialog, owner included", async () => {
+		windowMock.openWindows.mockResolvedValue([
+			{ id: 99, title: "Presentation", owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+			{
+				id: 42,
+				title: "Save",
+				owner: { processId: TARGET_PID },
+				bounds: { x: 1333, y: 721, width: 370, height: 182 },
+			},
+		]);
+		accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+			focusedWindowId: 42,
+			sheetOwnerWindowId: 99,
+			dialog: { role: "AXSheet", title: "Save" },
+		});
+		const computer = new MacOSHostComputer({ delivery: "background" });
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99 });
+
+		expect(state.windowId).toBe(99);
+		expect(state.focusedDialog).toEqual({ windowId: 42, role: "AXSheet", title: "Save", ownerWindowId: 99 });
+	});
+
+	it("#given a standalone Open panel AppKit reports as a plain main window #when the document is observed #then the panel is its focused dialog", async () => {
+		windowMock.openWindows.mockResolvedValue([
+			{ id: 99, title: "notes.txt", owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+			{
+				id: 80,
+				title: "Open",
+				owner: { processId: TARGET_PID },
+				bounds: { x: 200, y: 100, width: 800, height: 500 },
+			},
+		]);
+		accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
+			focusedWindowId: 80,
+			sheetOwnerWindowId: undefined,
+		});
+		accessibilityMock.focusedWindowShowsFilePanel.mockReturnValue(true);
+		const computer = new MacOSHostComputer({ delivery: "background" });
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99 });
+
+		expect(state.focusedDialog).toEqual({ windowId: 80, role: "AXWindow", title: "Open" });
+		accessibilityMock.focusedWindowShowsFilePanel.mockReturnValue(false);
+	});
+
+	it("#given an observation and a cheaper outcome read capped at fewer elements #when neither hit its cap #then the outcome is diffed against the observation", async () => {
+		const read = (maxElements: number, labels: readonly string[]) => ({
+			axAvailable: true,
+			truncated: false,
+			walkKey: JSON.stringify([99, maxElements]),
+			walkScopeKey: JSON.stringify([99]),
+			elements: labels.map((label, id) => ({
+				id,
+				role: "AXStaticText",
+				label,
+				value: null,
+				frame: { x: 0, y: id * 20, width: 100, height: 18 },
+				actions: [],
+				children: [],
+			})),
+		});
+		accessibilityMock.extractAccessibilityTree
+			.mockReturnValueOnce(read(2000, ["notes.txt"]))
+			.mockReturnValueOnce(read(250, ["notes.txt", "untitled folder"]));
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(
+				null,
+				JSON.stringify([{ name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: true }]),
+				"",
+			);
+		});
+		const computer = new MacOSHostComputer({ delivery: "background" });
+
+		await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+		const outcome = await computer.getAppState(TARGET_PID, {
+			settleMs: 0,
+			includeScreenshot: false,
+			diffOnly: true,
+			maxElements: 250,
+		});
+
+		expect(outcome.axChangeSummary).toEqual({ added: 1, removed: 0, changed: 0 });
 	});
 
 	it("reports no candidates when the app has a single window", async () => {
@@ -1080,6 +1248,7 @@ describe("#given an inactive observed app #when opening a native menu #then the 
 				{ id: 99, bounds: WINDOW_BOUNDS },
 				expect.any(Function),
 				expect.any(Function),
+				"menu",
 			);
 			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, action);
 			expect(held).toBe(false);

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
 type ExecFileCallback = (error: Error | null, stdout: string | Buffer, stderr: string) => void;
@@ -111,6 +111,51 @@ describe("#given repeated transient native failure #when retry also fails #then 
 		);
 		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(2);
 		expect(captureMocks.execFile).not.toHaveBeenCalled();
+	});
+});
+
+describe("#given an in-process capture that does not answer #when windows are captured #then the screencapture command takes over until the cool-down ends", () => {
+	const failure = "Native ScreenCaptureKit window capture failed for window 42";
+	const size = { width: 1920, height: 1080 };
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("falls back at once, skips the wait for the next captures, keeps a failing command to the image alone, then tries in-process again", async () => {
+		// The stall is told by how long the failed capture took and the cool-down by the clock, so the clock is the test's.
+		vi.useFakeTimers();
+		vi.setSystemTime(Date.UTC(2020, 0, 1));
+		const fromCommand = createFakePng();
+		const fromScreenCaptureKit = createFakePng();
+		captureMocks.captureWindowImage.mockImplementationOnce(() => {
+			vi.setSystemTime(Date.now() + 3_000);
+			throw new Error(failure);
+		});
+		captureMocks.execFile.mockImplementation((_file, _args, _options, callback) => {
+			callback(null, fromCommand, "");
+		});
+
+		await expect(captureMacOSScreenshot(size, 42)).resolves.toBe(fromCommand);
+		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(1);
+		expect(captureMocks.execFile).toHaveBeenCalledTimes(1);
+
+		vi.setSystemTime(Date.now() + 10_000);
+		await expect(captureMacOSScreenshot(size, 42)).resolves.toBe(fromCommand);
+		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(1);
+		expect(captureMocks.execFile).toHaveBeenCalledTimes(2);
+
+		captureMocks.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+			callback(new Error("screencapture exited with 1"), "", "");
+		});
+		await expect(captureMacOSScreenshot(size, 42)).rejects.toThrow(/^window capture failed \(transient\): /);
+		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(1);
+
+		vi.setSystemTime(Date.now() + 60_000);
+		captureMocks.captureWindowImage.mockReturnValueOnce({ data: fromScreenCaptureKit });
+		await expect(captureMacOSScreenshot(size, 42)).resolves.toBe(fromScreenCaptureKit);
+		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(2);
+		expect(captureMocks.execFile).toHaveBeenCalledTimes(3);
 	});
 });
 

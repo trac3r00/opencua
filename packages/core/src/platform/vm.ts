@@ -36,7 +36,7 @@ export abstract class VMComputer implements ComputerInterface {
 		targetPid: number,
 		elementIndex: number,
 		options: import("../types/index.js").SelectTextOptions,
-	): Promise<void>;
+	): Promise<{ readonly verified: boolean } | undefined>;
 	abstract performAction(targetPid: number, elementIndex: number, action: string): Promise<void>;
 	abstract pressAtPosition(targetPid: number, position: import("../types/index.js").Point): Promise<boolean>;
 	abstract typeIntoFocused(

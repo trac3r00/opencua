@@ -5,7 +5,7 @@ import { vi } from "@opencua/test-support";
 
 /** Any report flag: the adapter must pass through exactly what the server gives it. */
 const SELF_CHECK_FLAG = "--report-flag";
-import type { SupervisedChild, SupervisorHandle } from "./supervisor.js";
+import type { StartAnswers, StartCache, SupervisedChild, SupervisorHandle } from "./supervisor.js";
 
 type WatchListener = (event: string, filename: string | null) => void;
 type Watch = (path: string, listener: WatchListener) => { close: () => void };
@@ -65,7 +65,7 @@ interface Fixture {
 }
 
 const fixtures: Fixture[] = [];
-function fixture(maxCrashes = 5): Fixture {
+function fixture(maxCrashes = 5, startCache?: StartCache): Fixture {
 	const input = new PassThrough();
 	const output = new PassThrough();
 	const children: FakeChild[] = [];
@@ -85,6 +85,7 @@ function fixture(maxCrashes = 5): Fixture {
 		output,
 		log: (line) => logs.push(line),
 		maxCrashes,
+		...(startCache === undefined ? {} : { startCache }),
 		now: () => now,
 		notify: notifications,
 		spawnChild: () => {
@@ -152,6 +153,103 @@ afterEach(async () => {
 		f.input.end();
 		await f.handle.done;
 	}
+});
+
+function memoryCache(initial: Record<string, StartAnswers> = {}) {
+	const entries = new Map(Object.entries(initial));
+	const cache: StartCache = {
+		read: (key) => entries.get(key),
+		write: (key, answers) => {
+			entries.set(key, answers);
+		},
+	};
+	return { cache, entries };
+}
+
+const START_PARAMS = { protocolVersion: "2025-03-26" };
+const START_KEY = JSON.stringify(START_PARAMS);
+const CACHED_TOOLS = { tools: [{ name: "get_app_state" }] };
+
+describe("#given a remembered start #when a new session starts #then it is answered while the child loads", () => {
+	it("answers initialize and tools/list from the cache before the child replies, then checks them against it", () => {
+		const { cache, entries } = memoryCache({
+			[START_KEY]: { initialize: { capabilities: {}, instructions: "cached" }, tools: CACHED_TOOLS },
+		});
+		const f = fixture(5, cache);
+		send(f, { jsonrpc: "2.0", id: 1, method: "initialize", params: START_PARAMS });
+		send(f, { jsonrpc: "2.0", method: "notifications/initialized" });
+		send(f, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+
+		expect(f.messages).toEqual([
+			{
+				jsonrpc: "2.0",
+				id: 1,
+				result: { capabilities: { tools: { listChanged: true } }, instructions: "cached" },
+			},
+			{ jsonrpc: "2.0", id: 2, result: CACHED_TOOLS },
+		]);
+		const child = childAt(f, 0);
+		expect(child.messages.map((message) => message["method"])).toEqual([
+			"initialize",
+			"notifications/initialized",
+			"tools/list",
+		]);
+
+		child.reply({
+			jsonrpc: "2.0",
+			id: child.messages[0]?.["id"],
+			result: { capabilities: {}, instructions: "fresh" },
+		});
+		child.reply({ jsonrpc: "2.0", id: child.messages[2]?.["id"], result: CACHED_TOOLS });
+		expect(f.messages).toHaveLength(2);
+		expect(entries.get(START_KEY)).toEqual({
+			initialize: { capabilities: {}, instructions: "fresh" },
+			tools: CACHED_TOOLS,
+		});
+
+		send(f, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "get_app_state" } });
+		expect(child.messages.at(-1)).toMatchObject({ id: 3, method: "tools/call" });
+	});
+
+	it("tells the client to list tools again when the loaded child offers different ones", () => {
+		const { cache, entries } = memoryCache({
+			[START_KEY]: { initialize: { capabilities: {} }, tools: CACHED_TOOLS },
+		});
+		const f = fixture(5, cache);
+		send(f, { jsonrpc: "2.0", id: 1, method: "initialize", params: START_PARAMS });
+		send(f, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+		const child = childAt(f, 0);
+		const current = { tools: [{ name: "get_app_state" }, { name: "find_elements" }] };
+		child.reply({ jsonrpc: "2.0", id: child.messages[0]?.["id"], result: { capabilities: {} } });
+		child.reply({ jsonrpc: "2.0", id: child.messages[1]?.["id"], result: current });
+
+		expect(f.messages.at(-1)).toEqual({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+		expect(entries.get(START_KEY)?.tools).toEqual(current);
+	});
+
+	it("forwards a start it has not seen and remembers the child's answers for the next session", () => {
+		const { cache, entries } = memoryCache({ [JSON.stringify({ protocolVersion: "other" })]: { initialize: {} } });
+		const f = fixture(5, cache);
+		send(f, { jsonrpc: "2.0", id: 1, method: "initialize", params: START_PARAMS });
+		expect(f.messages).toEqual([]);
+		const child = childAt(f, 0);
+		child.reply({ jsonrpc: "2.0", id: 1, result: { capabilities: {} } });
+		send(f, { jsonrpc: "2.0", id: 2, method: "tools/list" });
+		child.reply({ jsonrpc: "2.0", id: 2, result: CACHED_TOOLS });
+
+		expect(f.messages.map((message) => message["id"])).toEqual([1, 2]);
+		expect(entries.get(START_KEY)).toEqual({ initialize: { capabilities: {} }, tools: CACHED_TOOLS });
+	});
+
+	it("stops with a failure when the child rejects an initialize the client was already answered", async () => {
+		const { cache } = memoryCache({ [START_KEY]: { initialize: { capabilities: {} } } });
+		const f = fixture(5, cache);
+		send(f, { jsonrpc: "2.0", id: 1, method: "initialize", params: START_PARAMS });
+		const child = childAt(f, 0);
+		child.reply({ jsonrpc: "2.0", id: child.messages[0]?.["id"], error: { code: -32602, message: "bad" } });
+
+		expect(await f.handle.done).toBe(1);
+	});
 });
 
 describe("stdio supervisor", () => {
@@ -531,6 +629,12 @@ function nativeFixture(): {
 	return { processes, events, close };
 }
 
+/** A child's first line on stdout, which says it has loaded and answers. */
+async function answerFrom(child: FakeProcess): Promise<void> {
+	child.stdout.write('{"jsonrpc":"2.0","method":"notifications/message","params":{}}\n');
+	await vi.advanceTimersByTimeAsync(0);
+}
+
 function processAt(processes: readonly FakeProcess[], index: number): FakeProcess {
 	const process = processes[index];
 	if (!process) throw new Error(`Missing process ${index}`);
@@ -555,6 +659,7 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 				"/repo/packages/mcp/dist",
 				"/repo/packages/core/dist",
 			]);
+			await answerFrom(processAt(f.processes, 0));
 			processAt(f.processes, 1).report({ accessibility: true, screenRecording: true });
 			for (const event of f.events) event("change", "server.js.map");
 			await vi.advanceTimersByTimeAsync(1000);
@@ -568,6 +673,7 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledTimes(1);
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledWith("SIGTERM");
 			processAt(f.processes, 0).emit("exit");
+			await answerFrom(processAt(f.processes, 2));
 			expect(f.processes).toHaveLength(4);
 		} finally {
 			input.end();
@@ -592,6 +698,7 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 			notify: notifications,
 		});
 		try {
+			await answerFrom(processAt(f.processes, 0));
 			expect(native.spawn).toHaveBeenNthCalledWith(
 				2,
 				process.execPath,
@@ -607,9 +714,40 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledTimes(1);
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledWith("SIGTERM");
 			processAt(f.processes, 0).emit("exit");
+			await answerFrom(processAt(f.processes, 3));
 			processAt(f.processes, 4).report({ accessibility: true, screenRecording: true });
 			expect(vi.getTimerCount()).toBe(0);
 			expect(f.processes).toHaveLength(5);
+		} finally {
+			input.end();
+			await handle.done;
+			vi.useRealTimers();
+		}
+	});
+
+	it("#given a child still loading #when the supervisor starts #then the permission probe waits for the child's first answer", async () => {
+		vi.useFakeTimers();
+		const f = nativeFixture();
+		const input = new PassThrough();
+		const handle = startSupervisor({
+			...nodeSupervisorOptions("/repo/packages/mcp/dist/server.js", [], SELF_CHECK_FLAG),
+			input,
+			output: new PassThrough(),
+			log: () => undefined,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(f.processes).toHaveLength(1);
+
+			await answerFrom(processAt(f.processes, 0));
+
+			expect(f.processes).toHaveLength(2);
+			expect(native.spawn).toHaveBeenLastCalledWith(
+				process.execPath,
+				["/repo/packages/mcp/dist/server.js", SELF_CHECK_FLAG],
+				expect.anything(),
+			);
+			processAt(f.processes, 1).report({ accessibility: true, screenRecording: true });
 		} finally {
 			input.end();
 			await handle.done;

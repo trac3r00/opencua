@@ -35,8 +35,6 @@ export interface Settings {
 	readonly allowedApps: readonly string[];
 	readonly delivery: Delivery;
 	readonly toolset: Toolset;
-	/** Register the iPhone Mirroring tools. */
-	readonly iphone: boolean;
 	/** Cua Cursor Motion for the pointer overlay; omitted when disabled. */
 	readonly cursorMotion?: CursorMotionConfig | undefined;
 	/** The MCP clients opencua is registered with; settings changes are applied to each of them. */
@@ -47,14 +45,12 @@ export const DEFAULT_SETTINGS: Settings = {
 	allowedApps: [],
 	delivery: "background",
 	toolset: "full",
-	iphone: false,
 	clients: [],
 };
 
 const ALLOW_ENV = "OPENCUA_ALLOWED_BUNDLE_IDS";
 const DELIVERY_ENV = "OPENCUA_DELIVERY";
 const TOOLSET_ENV = "OPENCUA_TOOLSET";
-const IPHONE_ENV = "OPENCUA_IPHONE";
 
 const MOTION_KEYS = [
 	"style",
@@ -107,7 +103,6 @@ function settingsFromEnv(env: EnvMap): Omit<Settings, "clients"> {
 			allowedApps: parseAllowList(read(ALLOW_ENV)),
 			delivery: read(DELIVERY_ENV)?.trim().toLowerCase() === "attended" ? "attended" : "background",
 			toolset: read(TOOLSET_ENV)?.trim().toLowerCase() === "lean" ? "lean" : "full",
-			iphone: read(IPHONE_ENV)?.trim() === "1",
 		},
 		cursorMotion,
 	);
@@ -132,7 +127,6 @@ export function envMatchesSettings(env: EnvMap, settings: Settings): boolean {
 		sameSet(actual.allowedApps, settings.allowedApps) &&
 		actual.delivery === settings.delivery &&
 		actual.toolset === settings.toolset &&
-		actual.iphone === settings.iphone &&
 		sameMotion(actual.cursorMotion, settings.cursorMotion)
 	);
 }
@@ -147,17 +141,13 @@ export function envForSettings(settings: Settings): EnvUpdate {
 	const motion = normalizeMotion(settings.cursorMotion);
 	// Clear the legacy names too: a value left behind there would still be read as the setting.
 	const cleared = Object.fromEntries(
-		[ALLOW_ENV, DELIVERY_ENV, TOOLSET_ENV, IPHONE_ENV, CURSOR_MOTION_ENV].map((name) => [
-			legacyName(name),
-			undefined,
-		]),
+		[ALLOW_ENV, DELIVERY_ENV, TOOLSET_ENV, CURSOR_MOTION_ENV].map((name) => [legacyName(name), undefined]),
 	);
 	return {
 		...cleared,
 		[ALLOW_ENV]: settings.allowedApps.length === 0 ? undefined : settings.allowedApps.join(","),
 		[DELIVERY_ENV]: settings.delivery,
 		[TOOLSET_ENV]: settings.toolset,
-		[IPHONE_ENV]: settings.iphone ? "1" : undefined,
 		[CURSOR_MOTION_ENV]: motion === undefined ? undefined : JSON.stringify(motion),
 	};
 }
@@ -215,10 +205,6 @@ export function parseSettings(text: string, path: string): Settings {
 	if (!isToolset(toolset)) {
 		throw invalid("toolset", '"full" or "lean"');
 	}
-	const iphone = parsed["iphone"] ?? DEFAULT_SETTINGS.iphone;
-	if (typeof iphone !== "boolean") {
-		throw invalid("iphone", "true or false");
-	}
 	const clients = parsed["clients"] ?? DEFAULT_SETTINGS.clients;
 	if (!isStringList(clients) || !clients.every(isClientName)) {
 		throw invalid("clients", `a list of ${CLIENT_NAMES.join(", ")}`);
@@ -229,7 +215,6 @@ export function parseSettings(text: string, path: string): Settings {
 			allowedApps: parseAllowList(allowedApps.join(",")),
 			delivery,
 			toolset,
-			iphone,
 			clients: CLIENT_NAMES.filter((name) => clients.includes(name)),
 		},
 		cursorMotion,
@@ -258,7 +243,6 @@ export function saveSettings(path: string, settings: Settings): void {
 			allowedApps: [...settings.allowedApps],
 			delivery: settings.delivery,
 			toolset: settings.toolset,
-			iphone: settings.iphone,
 		},
 		normalizeMotion(settings.cursorMotion),
 	);
@@ -273,7 +257,6 @@ export function sameSettings(left: Settings, right: Settings): boolean {
 		left.allowedApps.join(",") === right.allowedApps.join(",") &&
 		left.delivery === right.delivery &&
 		left.toolset === right.toolset &&
-		left.iphone === right.iphone &&
 		sameMotion(left.cursorMotion, right.cursorMotion) &&
 		left.clients.join(",") === right.clients.join(",")
 	);
@@ -409,7 +392,6 @@ export interface SettingsChange {
 	readonly disallow?: readonly string[] | undefined;
 	readonly delivery?: Delivery | undefined;
 	readonly toolset?: Toolset | undefined;
-	readonly iphone?: boolean | undefined;
 	/** A config enables or replaces the motion; null disables it; undefined leaves it unchanged. */
 	readonly cursorMotion?: CursorMotionConfig | null | undefined;
 	readonly register?: readonly ClientName[] | undefined;
@@ -448,7 +430,6 @@ export function changeSettings(
 				allowedApps,
 				delivery: change.delivery ?? settings.delivery,
 				toolset: change.toolset ?? settings.toolset,
-				iphone: change.iphone ?? settings.iphone,
 				clients,
 			},
 			cursorMotion,

@@ -1,6 +1,6 @@
 ---
 name: opencua
-description: "Operate an explicitly authorized desktop app (macOS, Windows, Linux) with the OpenCUA MCP server in the background, without taking the user's mouse, keyboard focus or screen, or a real iPhone through iPhone Mirroring (observing it in the background; phone input needs attended delivery). Observe, act on observed element ids with the returned token, verify. Also turns repeated local history into skill suggestions."
+description: "Operate an explicitly authorized macOS desktop app with the OpenCUA MCP server in the background, without taking the user's mouse, keyboard focus or screen. Observe, act on observed element ids with the returned token, verify."
 ---
 
 # OpenCUA
@@ -28,7 +28,7 @@ action is not permission to act. If an API, file or the browser skill can do the
 | Situation | Do this |
 | --- | --- |
 | `effect: "refused"`, `actionDispatched: false` | Nothing was sent. Follow `reason` and `escalation`. |
-| `suspected_noop` or `unverifiable` | Read the state. Do not repeat a non-idempotent action. |
+| `suspected_noop`, `no_change` or `unverifiable` | Read the state. Do not repeat a non-idempotent action. |
 | `reason: "user-stopped"` | Stop at once and tell the user. Only they resume (`opencua resume`). |
 | A system dialog in `systemPrompts`, a login, a 2FA prompt, an ambiguous target | Call `ask_user`. Never click into it. |
 | Several windows of one app (a private and a regular browser window, two "Bookmarks") | Bind by the `window_ref` (`w-...`) from `apple.windows()` or an observation's `windowRef`: `apple.app("Brave Browser", {window: ref})`. It stays the same across calls; `private: true` / `privateWindow: true` marks private windows. |
@@ -50,8 +50,6 @@ statements that take the screen (`activate`, `keystroke`, `key code`, `click at`
 | OS | Eyes | Hands (background) | Needs |
 | --- | --- | --- | --- |
 | macOS | Accessibility tree + window capture | AX actions, per-window events | Accessibility, Screen Recording (`opencua doctor`) |
-| Windows | UI Automation tree + PrintWindow | UIA patterns (Invoke, Value, Toggle...) | Nothing extra at the same integrity level |
-| Linux | AT-SPI tree + X11/Wayland capture | AT-SPI actions | `at-spi2-core`; physical input only when explicitly allowed |
 
 Read `get_capabilities` for what this host supports before relying on a platform-specific tool.
 
@@ -59,16 +57,8 @@ Read `get_capabilities` for what this host supports before relying on a platform
 
 `opencua skills get <topic>` prints the same files from the installed version.
 
-- macOS and iPhone, every option: [references/macos-reference.md](references/macos-reference.md)
-- iPhone Mirroring: [references/ios-automation.md](references/ios-automation.md)
+- macOS, every option: [references/macos-reference.md](references/macos-reference.md)
 - Batching, drawing, off-screen targets: [references/workflow-patterns.md](references/workflow-patterns.md)
 - Parallel workers: [references/subagents.md](references/subagents.md)
 - Install and permissions: [references/installation.md](references/installation.md)
 - Troubleshooting: [references/troubleshooting.md](references/troubleshooting.md)
-
-## Skills from the user's history
-
-With history enabled (`OPENCUA_HISTORY=1`), `cua_history_suggest_skills` returns repeated workflows
-detected locally (no model call, typed text never included). Show the list, let the user pick one, draft
-the SKILL.md from its steps with parameters instead of private values, show the draft, and call
-`cua_history_save_skill` only after they approve. See the cua-history skill.

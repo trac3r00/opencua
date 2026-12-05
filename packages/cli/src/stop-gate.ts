@@ -20,24 +20,6 @@ const INPUT_COMMAND_PATHS: ReadonlySet<string> = new Set([
 	"apps set-value",
 	"apps perform-action",
 	"apps select-text",
-	"ios tap",
-	"ios tap-text",
-	"ios long-press",
-	"ios swipe",
-	"ios scroll",
-	"ios type",
-	"ios key",
-	"ios home",
-	"ios app-switcher",
-	"ios open-app",
-	"utm type",
-	"utm key",
-	"utm click",
-	"utm move",
-	"utm click-text",
-	"utm start",
-	"utm suspend",
-	"utm stop",
 ]);
 
 export function isInputCommand(commandPath: string): boolean {
@@ -53,7 +35,7 @@ export function stopRefusalFor(commandPath: string, stopSwitch: StopStatusSource
 	return status.stopped ? describeUserStop(status) : undefined;
 }
 
-/** "ios tap" for `opencua ios tap`: the command names from just below the program down to the command. */
+/** "apps set-value" for `opencua apps set-value`: the command names from just below the program down to the command. */
 export function commandPathOf(command: Command): string {
 	const names: string[] = [];
 	for (let current: Command | null = command; current?.parent; current = current.parent) {

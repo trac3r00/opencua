@@ -87,8 +87,6 @@ describe("#given opencua config with stdin from a pipe in a terminal #when it as
 				'send "\\r"',
 				"expect -re {Toolset[^\\n]*: }",
 				'send "lean\\r"',
-				"expect -re {iPhone Mirroring tools[^\\n]*: }",
-				'send "\\r"',
 				"expect -re {Register with[^\\n]*: }",
 				'send "\\r"',
 				"expect eof",

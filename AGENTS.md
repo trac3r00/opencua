@@ -12,7 +12,6 @@
 - `packages/core`: Platform-abstracted computer-use interfaces
 - `packages/cli`: Command-line interface
 - `packages/mcp`: Model Context Protocol server
-- `packages/pi-extension`: Pi coding agent extension
 - `skills/`: Agent skill definitions
 
 ## Testing

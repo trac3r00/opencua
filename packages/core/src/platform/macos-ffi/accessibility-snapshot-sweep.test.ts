@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { defined, vi } from "@opencua/test-support";
+import { defined, vi, withOffThreadForm } from "@opencua/test-support";
 
 const fixture = vi.hoisted(() => {
 	const firstWindow = { role: "AXWindow" };
@@ -59,7 +59,7 @@ vi.mock("./koffi.js", () => {
 							case "AXValueGetTypeID":
 								return () => 5;
 							case "AXUIElementCopyMultipleAttributeValues":
-								return () => -25205;
+								return withOffThreadForm(() => -25205);
 							case "AXUIElementCopyAttributeValue":
 								return (element: object, attribute: { value: string }, out: Array<object | null>) => {
 									if (attribute.value === "AXChildren") {
@@ -77,7 +77,7 @@ vi.mock("./koffi.js", () => {
 									return -25205;
 								};
 							default:
-								return vi.fn(() => 0);
+								return withOffThreadForm(vi.fn(() => 0));
 						}
 					},
 				};
@@ -111,7 +111,10 @@ vi.mock("../app-list.js", () => ({
 	getRunningMacOSApps: fixture.getRunningApps,
 	findRunningApp: fixture.findRunningApp,
 }));
-vi.mock("./power.js", () => ({ createDisplaySleepAssertion: () => ({ release: () => undefined }) }));
+vi.mock("./power.js", () => ({
+	createDisplaySleepAssertion: () => ({ acquire: () => undefined, release: () => undefined }),
+	NOOP_DISPLAY_SLEEP: { acquire: () => undefined, release: () => undefined },
+}));
 vi.mock("./coregraphics.js", () => ({
 	createEvent: vi.fn(),
 	postEvent: vi.fn(),

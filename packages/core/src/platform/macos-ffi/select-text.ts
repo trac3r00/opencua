@@ -6,6 +6,7 @@ import {
 	K_AX_SELECTED_TEXT_RANGE_ATTRIBUTE,
 	K_AX_VALUE_ATTRIBUTE,
 	copyAttributeValue,
+	copyRangeAttribute,
 	focusedTextEntryElement,
 	refetchElement,
 	releaseAXElement,
@@ -25,7 +26,11 @@ const K_AX_VALUE_CF_RANGE_TYPE = 4;
 const CF_RANGE_BYTES = 16;
 const CF_RANGE_LENGTH_OFFSET = 8;
 
-export function selectTextByIndex(pid: number, elementIndex: number, options: SelectTextOptions): void {
+/**
+ * Select the range `options` names in an observed text element. True when the element then reports that very range
+ * as its selection: the window's tree shows a selection nowhere, so this read-back is the only proof it was set.
+ */
+export function selectTextByIndex(pid: number, elementIndex: number, options: SelectTextOptions): boolean {
 	const element = refetchElement(pid, elementIndex);
 	try {
 		const value = readElementText(element);
@@ -36,6 +41,8 @@ export function selectTextByIndex(pid: number, elementIndex: number, options: Se
 		} finally {
 			cfRelease(axValue);
 		}
+		const selected = copyRangeAttribute(element, K_AX_SELECTED_TEXT_RANGE_ATTRIBUTE);
+		return selected?.location === range.location && selected.length === range.length;
 	} finally {
 		releaseAXElement(element);
 	}
@@ -121,7 +128,7 @@ function readElementText(element: AXUIElementRef): string {
 	}
 }
 
-function createCFRangeValue(range: { readonly location: number; readonly length: number }): CFTypeRef {
+export function createCFRangeValue(range: { readonly location: number; readonly length: number }): CFTypeRef {
 	const buffer = Buffer.alloc(CF_RANGE_BYTES);
 	buffer.writeBigInt64LE(BigInt(range.location), 0);
 	buffer.writeBigInt64LE(BigInt(range.length), CF_RANGE_LENGTH_OFFSET);

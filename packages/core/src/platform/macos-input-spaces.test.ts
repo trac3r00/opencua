@@ -60,6 +60,7 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedCaretFrame: () => undefined,
 	focusedElementInWebArea: vi.fn(() => false),
 	focusedWindowIdForPid: native.focusedWindowIdForPid,
+	focusedWindowIdsForObservationPid: vi.fn(() => ({ focusedWindowId: undefined, sheetOwnerWindowId: undefined })),
 	focusedWindowIsModal: vi.fn(() => false),
 	focusedWindowShowsFilePanel: vi.fn(() => false),
 	raiseWindowInApp: native.raiseWindowInApp,
@@ -87,7 +88,7 @@ vi.mock("./macos-ffi/skylight.js", () => ({
 }));
 
 const { runInInputScope } = await import("../computer/input-scope.js");
-const { setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
+const { setAppHiddenSourceForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 
 const noSleep = { acquire: vi.fn(), release: vi.fn() };
 
@@ -108,6 +109,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	setOnscreenWindowIdsSourceForTesting(() => []);
+	setAppHiddenSourceForTesting(() => false);
 });
 
 async function makeController(delivery: "background" | "attended" = "background") {
@@ -278,6 +280,30 @@ describe("#given an explicitly observed window on another Space", () => {
 			);
 			expect(command).not.toHaveBeenCalled();
 			expect(native.raiseWindowInApp).not.toHaveBeenCalled();
+			expect(native.setProcessAppActive).not.toHaveBeenCalled();
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when the person hid the app #then keys and window commands are refused as app hidden, not off-Space, with the fix", async () => {
+		setAppHiddenSourceForTesting((pid) => pid === 1234);
+		native.focusedWindowIdForPid.mockReturnValue(CURRENT.id);
+		const controller = await makeController();
+		const command = vi.fn(async () => undefined);
+		try {
+			await controller.rememberTargetWindow(1234, TARGET.id, [listedOnscreen]);
+			const typed = runInInputScope({ target: { pid: 1234, windowId: TARGET.id } }, () => controller.typeText("x"));
+			await expect(typed).rejects.toThrow(/app hidden/);
+			await expect(typed).rejects.not.toThrow(/off-Space/);
+			await expect(typed).rejects.toThrow(/Dock icon/);
+			const menu = controller.withWindowCommand(1234, TARGET, () => true, command);
+			await expect(menu).rejects.toThrow(/app hidden/);
+			await expect(menu).rejects.not.toThrow(/off-Space/);
+
+			expect(command).not.toHaveBeenCalled();
+			expect(native.postUnicodeText).not.toHaveBeenCalled();
+			expect(native.postKeyboardEvent).not.toHaveBeenCalled();
 			expect(native.setProcessAppActive).not.toHaveBeenCalled();
 		} finally {
 			controller.close();

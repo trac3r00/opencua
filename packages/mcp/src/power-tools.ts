@@ -1,9 +1,18 @@
+import { statSync } from "node:fs";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { invokeMenu, readClipboard, setWindowFrame, writeClipboard } from "@opencua/core";
-import type { GuardedComputerInterface, InputObservation, Rect } from "@opencua/core";
+import { clipboardUseOfMenuPath, invokeMenu, readClipboard, setWindowFrame, writeClipboard } from "@opencua/core";
+import type {
+	GuardedComputerInterface,
+	InputObservation,
+	InvokeMenuOptions,
+	InvokeMenuResult,
+	Rect,
+} from "@opencua/core";
 import { z } from "zod/v4";
 import { cleanupLedger } from "./cleanup-ledger.js";
+import { appOpenedWithMenu, opensFinderNameEditor, selectionCommandOfMenu } from "./finder-items.js";
 import type { GuardedSession } from "./guarded-session.js";
+import { clipboardNote } from "./mutation-actions.js";
 import { type StepDispatch, type ToolResult, textResult } from "./tool-result.js";
 import type { RunStep } from "./tool-schemas.js";
 
@@ -19,6 +28,7 @@ const mutationBase = {
 const invokeMenuSchema = z.object({
 	...mutationBase,
 	path: z.array(z.string()).min(1).max(16),
+	index: z.number().int().min(0).optional(),
 });
 
 const setWindowFrameSchema = z.object({
@@ -29,7 +39,7 @@ const setWindowFrameSchema = z.object({
 	height: z.number().positive().finite(),
 });
 
-const clipboardReadSchema = z.object({});
+const clipboardReadSchema = z.object({ include_image: z.boolean().optional() });
 const clipboardWriteSchema = z
 	.object({
 		...mutationBase,
@@ -45,10 +55,7 @@ const clipboardWriteSchema = z
 	);
 
 interface PowerComputerExtensions {
-	invokeMenu?(
-		pid: number,
-		path: readonly string[],
-	): Promise<{ readonly resolvedPath: readonly string[]; readonly action: string }>;
+	invokeMenu?(pid: number, path: readonly string[], options?: InvokeMenuOptions): Promise<InvokeMenuResult>;
 	setWindowFrame?(
 		pid: number,
 		windowId: number,
@@ -59,11 +66,75 @@ interface PowerComputerExtensions {
 		readonly verified: boolean;
 		readonly attempts: number;
 	}>;
-	readClipboard?(): ReturnType<typeof readClipboard>;
+	readClipboard?(options?: { readonly includeImage?: boolean }): ReturnType<typeof readClipboard>;
 	writeClipboard?(input: Parameters<typeof writeClipboard>[0]): ReturnType<typeof writeClipboard>;
+	/** The pasteboard's change count, which moves on every write to the clipboard. */
+	clipboardChangeCount?(): number;
+	/** The file a document window shows (its AXDocument), as a path; undefined for a window with no file. */
+	documentFile?(pid: number, windowId: number): string | undefined;
+}
+
+/** How often, and how far apart, a saved document's file is looked at for the write the save makes. */
+const SAVE_POLLS = 10;
+const SAVE_POLL_MILLISECONDS = 30;
+
+/** When a file was last written, in ms; undefined when it cannot be read (gone, or no file at all). */
+function modifiedAt(file: string): number | undefined {
+	try {
+		return statSync(file).mtimeMs;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Whether `file` was written after `before`, waiting a little for a save the app finishes after it answered. */
+async function written(file: string, before: number): Promise<boolean> {
+	for (let poll = 0; poll < SAVE_POLLS; poll += 1) {
+		const now = modifiedAt(file);
+		if (now !== undefined && now !== before) return true;
+		await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MILLISECONDS));
+	}
+	return false;
 }
 
 type PowerComputer = GuardedComputerInterface & PowerComputerExtensions;
+
+/**
+ * Invoke a menu path; `index` picks one of several items sharing the last segment's title. `windowId` is the window
+ * the command is for, whose document a Save writes.
+ */
+async function runMenu(
+	computer: PowerComputer,
+	pid: number,
+	path: readonly string[],
+	index: number | undefined,
+	windowId: number,
+): Promise<Awaited<ReturnType<typeof invokeMenu>> & Pick<StepDispatch, "clipboard" | "confirmed">> {
+	const options = index === undefined ? undefined : { index };
+	const use = clipboardUseOfMenuPath(path);
+	// Copy and Cut change nothing a window's tree shows: the pasteboard's change count moving is their evidence.
+	const before = use === "write" ? computer.clipboardChangeCount?.() : undefined;
+	// Saving a document that has a file changes nothing a window shows either: its file being written is the evidence.
+	const document = path.at(-1) === "Save" ? computer.documentFile?.(pid, windowId) : undefined;
+	const savedBefore = document === undefined ? undefined : modifiedAt(document);
+	const report = await (computer.invokeMenu?.(pid, path, options) ?? invokeMenu(pid, path, undefined, options));
+	const after = before === undefined ? undefined : computer.clipboardChangeCount?.();
+	const saved = document !== undefined && savedBefore !== undefined && (await written(document, savedBefore));
+	// A copy is confirmed only by the clipboard holding what the bound window had selected: AppKit sends Copy to the
+	// app's key window, which can be another agent's.
+	const copied =
+		report.copied === "other_window"
+			? { clipboard: "not_from_bound_window" as const }
+			: after !== undefined && after !== before
+				? { confirmed: "clipboard_change" as const }
+				: {};
+	return {
+		...report,
+		...clipboardNote(computer, use),
+		...copied,
+		...(saved ? { confirmed: "file_saved" as const } : {}),
+	};
+}
 
 /** Dispatch the power-tool step types inside a run_steps batch; returns undefined for other types. */
 export async function dispatchPowerStep(
@@ -75,8 +146,14 @@ export async function dispatchPowerStep(
 	const powerComputer: PowerComputer = computer;
 	switch (step.type) {
 		case "invoke_menu": {
-			const report = await (powerComputer.invokeMenu?.(targetPid, step.path) ?? invokeMenu(targetPid, step.path));
-			return { route: "accessibility", delivery: "background", detail: report };
+			const report = await runMenu(powerComputer, targetPid, step.path, step.target_index, observation.windowId);
+			return {
+				route: "accessibility",
+				delivery: "background",
+				detail: report,
+				...(report.clipboard === undefined ? {} : { clipboard: report.clipboard }),
+				...(report.confirmed === undefined ? {} : { confirmed: report.confirmed }),
+			};
 		}
 		case "set_window_frame": {
 			const requested = { x: step.x, y: step.y, width: step.width, height: step.height };
@@ -104,23 +181,37 @@ export function registerPowerTools(
 		"invoke_menu",
 		{
 			description:
-				"Invoke an exact live native menu path; no pixel fallback. Missing, ambiguous, disabled, or unsupported hops fail closed. Requires the target app/window's one-use observation_token.",
+				"Invoke an exact menu path on the observed window, made main (app_only token: app commands). Missing, ambiguous (index picks), disabled or submenu hops fail closed.",
 			inputSchema: invokeMenuSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
 		async (input) => {
-			let report: Awaited<ReturnType<typeof invokeMenu>> | undefined;
+			let report: Awaited<ReturnType<typeof runMenu>> | undefined;
+			const selectionCommand = selectionCommandOfMenu(input.path);
+			const opensIn = appOpenedWithMenu(input.path);
 			const result = await session.mutate(
 				input.observation_token,
 				input.app,
 				() => undefined,
-				async (targetPid) => {
-					report = await (powerComputer.invokeMenu?.(targetPid, input.path) ?? invokeMenu(targetPid, input.path));
-					return { route: "accessibility", delivery: "background" } as const;
+				async (targetPid, observation) => {
+					const ran = await runMenu(powerComputer, targetPid, input.path, input.index, observation.windowId);
+					report = ran;
+					return {
+						route: "accessibility",
+						delivery: "background",
+						...(ran.clipboard === undefined ? {} : { clipboard: ran.clipboard }),
+						...(ran.confirmed === undefined ? {} : { confirmed: ran.confirmed }),
+					} as const;
 				},
-				{ fullState: input.full_state === true },
+				{
+					fullState: input.full_state === true,
+					appLevel: true,
+					...(selectionCommand === undefined ? {} : { selectionCommand }),
+					...(opensFinderNameEditor(input.path) ? { opensNameEditor: true } : {}),
+					...(opensIn === undefined ? {} : { opensIn }),
+				},
 			);
-			return appendReport(result, "invokeMenu", report);
+			return menuResult(result, report, input.full_state === true);
 		},
 	);
 
@@ -153,11 +244,16 @@ export function registerPowerTools(
 		"clipboard_read",
 		{
 			description:
-				"Read available clipboard types and plain text, image, or file URL content. Clipboard data is sensitive.",
+				"Read clipboard types, plain text and file URLs; image bytes only with include_image. Clipboard data is sensitive.",
 			inputSchema: clipboardReadSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
-		async () => textResult(JSON.stringify(powerComputer.readClipboard?.() ?? readClipboard(), null, 2)),
+		async (input) => {
+			const options = { includeImage: input.include_image === true };
+			return textResult(
+				JSON.stringify(powerComputer.readClipboard?.(options) ?? readClipboard(undefined, options), null, 2),
+			);
+		},
 	);
 
 	server.registerTool(
@@ -239,11 +335,65 @@ function clipboardInput(input: {
 	throw new Error("clipboard_write: provide exactly one clipboard value");
 }
 
+/** What an invoke_menu answer keeps when the command changed nothing: the action, the window news and the next token. */
+const MENU_ACTION_KEYS: ReadonlySet<string> = new Set([
+	"app",
+	"clipboard",
+	"pid",
+	"windowId",
+	"windowTitle",
+	"windowless",
+	"appOnly",
+	"actionDispatched",
+	"observationStatus",
+	"paused",
+	"needsExplicitObservation",
+	"effect",
+	"route",
+	"delivery",
+	"evidence",
+	"escalation",
+	"fallback",
+	"windowEvents",
+	"new_windows",
+	"followed_window",
+	"bound_window_closed",
+	"raised_over_user",
+	"user_away",
+	"systemPrompts",
+	"answeredLate",
+	"axErrorOverruled",
+	"timing_ms",
+	"observation_token",
+]);
+
+/**
+ * invoke_menu's answer as one object, the menu report inside it. A menu press usually matters only as done, so the
+ * post-action state rides along only when it changed (or a window opened, closed or was followed) or full_state asked
+ * for it. A refusal, which carries no report, is answered as is.
+ */
+function menuResult(result: ToolResult, report: unknown, fullState: boolean): ToolResult {
+	const [first, ...rest] = result.content;
+	if (report === undefined || first?.type !== "text") {
+		return result;
+	}
+	const payload: Record<string, unknown> = JSON.parse(first.text);
+	// A command confirmed by its own read-back (the pasteboard changed) left the window as it was: no state to show.
+	const selfConfirmed = typeof report === "object" && report !== null && "confirmed" in report;
+	const changed = payload["effect"] === "observed_change" || (payload["effect"] === "confirmed" && !selfConfirmed);
+	const body =
+		fullState || changed
+			? payload
+			: Object.fromEntries(Object.entries(payload).filter(([key]) => MENU_ACTION_KEYS.has(key)));
+	return { ...result, content: [{ type: "text", text: JSON.stringify({ ...body, invokeMenu: report }) }, ...rest] };
+}
+
 function appendReport(result: ToolResult, key: string, report: unknown): ToolResult {
 	if (report === undefined) {
 		return result;
 	}
 	return {
+		...result,
 		content: [...result.content, { type: "text", text: JSON.stringify({ [key]: report }, null, 2) }],
 	};
 }

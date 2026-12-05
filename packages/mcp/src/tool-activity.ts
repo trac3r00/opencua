@@ -9,7 +9,6 @@ const HOST_LABELS: Record<HostInfo["name"], string> = {
 	omo: "OmO",
 	"claude-code": "Claude Code",
 	codex: "Codex",
-	pi: "Pi",
 	openclaw: "OpenClaw",
 	hermes: "Hermes",
 	gemini: "Gemini",

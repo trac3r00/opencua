@@ -1,6 +1,6 @@
 {
 	"name": "opencua",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"private": true,
 	"type": "module",
 	"description": "Native macOS computer-use control with cua-style platform abstractions",
@@ -12,28 +12,24 @@
 	},
 	"scripts": {
 		"build": "pnpm -r build",
-		"dev": "pnpm --filter @opencua/core --filter @opencua/browser --filter @opencua/agent --filter @opencua/mcp --filter @opencua/cli --parallel exec tsgo -p tsconfig.build.json --watch",
-		"typecheck": "pnpm -r typecheck",
-		"typecheck:tests": "tsgo --noEmit -p tsconfig.test.json",
+		"dev": "pnpm --filter @opencua/core --filter @opencua/mcp --filter @opencua/cli --parallel exec tsgo -p tsconfig.build.json --watch",
+		"typecheck": "tsgo --noEmit -p tsconfig.test.json",
 		"lint": "biome check .",
 		"lint:fix": "biome check . --write",
-		"pretest": "pnpm --filter @opencua/core build:ts && pnpm --filter @opencua/browser build",
-		"test": "scripts/bun-test.sh packages scripts/bench-v2 scripts/scenarios scripts/preflight.test.mjs scripts/test-support",
+		"pretest": "pnpm --filter @opencua/core build:ts",
+		"test": "scripts/bun-test.sh packages scripts/test-support",
 		"test:watch": "bun test --watch",
-		"test:browser:bun": "bun test --isolate packages/browser",
-		"smoke:browser:bun": "bun scripts/bun-browser-smoke.mjs",
-		"check": "biome check . && pnpm -r typecheck && pnpm typecheck:tests && pnpm test",
+		"check": "biome check . && pnpm typecheck && pnpm test",
 		"setup": "./scripts/setup.sh",
 		"doctor": "node packages/cli/dist/cli.js doctor",
-		"test:scripts": "bun test --isolate scripts/bench-v2 scripts/scenarios scripts/preflight.test.mjs scripts/test-support",
-		"test:bench-v3": "bun test --isolate scripts/bench-v3"
+		"test:scripts": "bun test --isolate scripts/test-support"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.4",
 		"@types/bun": "1.4.4",
-		"@types/node": "^22.10.2",
-		"@typescript/native-preview": "^7.0.0-dev.20260513.1",
-		"typescript": "^5.7.0"
+		"@types/node": "^22.20.7",
+		"@typescript/native-preview": "^7.0.0-dev.20260707.2",
+		"typescript": "^5.9.3"
 	},
 	"engines": {
 		"node": ">=20.0.0"

@@ -14,6 +14,13 @@ describe("#given a native cursor state response #when parsed #then it retains th
 			reducedMotion: false,
 		});
 	});
+
+	it("returns the purpose label the cursor shows and omits a null one", () => {
+		const state = '{"x":1,"y":2,"shown":true,"reducedMotion":false,"color":"ff8800","label":';
+		expect(parseCursorState(`${state}"Fill the form"}`).label).toBe("Fill the form");
+		expect(parseCursorState(`${state}null}`)).not.toHaveProperty("label");
+		expect(() => parseCursorState(`${state}7}`)).toThrow(/Invalid cursor overlay state/);
+	});
 });
 
 describe("#given a responsive overlay transport #when state is queried #then it returns daemon state", () => {

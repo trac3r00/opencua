@@ -1,5 +1,60 @@
 import { describe, expect, it } from "bun:test";
-import { type HeartbeatTimer, TimingHeartbeat, ToolUsageRegistry, mergeTiming } from "./tool-timing.js";
+import { seededTiming, seededToolResult } from "./seeded-tool-results.js";
+import { withSnapshotRefs } from "./snapshot-refs.js";
+import type { ToolContent, ToolResult } from "./tool-result.js";
+import {
+	type HeartbeatTimer,
+	TimingHeartbeat,
+	ToolUsageRegistry,
+	finishToolResult,
+	mergeTiming,
+} from "./tool-timing.js";
+
+/** Timing goes into the last text item holding a JSON object; without one, it becomes its own text item. */
+function referenceMergeTiming(result: ToolResult, timing: Record<string, number | undefined>): ToolResult {
+	const content: ToolContent[] = [...result.content];
+	const flag = result.isError === undefined ? {} : { isError: result.isError };
+	for (let index = content.length - 1; index >= 0; index--) {
+		const item = content[index];
+		if (item?.type !== "text") continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(item.text);
+		} catch {
+			continue;
+		}
+		if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) continue;
+		const existing = Object.fromEntries(Object.entries(parsed));
+		const prior = existing["timing_ms"];
+		const timing_ms = { ...(typeof prior === "object" && prior !== null ? prior : {}), ...timing };
+		content[index] = { type: "text", text: JSON.stringify({ ...existing, timing_ms }) };
+		return { content, ...flag };
+	}
+	const timingText: ToolContent = { type: "text", text: JSON.stringify({ timing_ms: timing }) };
+	if (content.some((item) => item.type === "text")) content.unshift(timingText);
+	else content.push(timingText);
+	return { content, ...flag };
+}
+
+describe("#given 400 seeded tool results #when timing and refs are applied #then the bytes equal the reference", () => {
+	it("merges timing exactly as the reference does", () => {
+		for (let seed = 1; seed <= 400; seed += 1) {
+			const result = seededToolResult(seed);
+			const timing = seededTiming(seed);
+			expect(JSON.stringify(mergeTiming(result, timing))).toBe(JSON.stringify(referenceMergeTiming(result, timing)));
+		}
+	});
+
+	it("finishes a result in one pass to the bytes of refs projected over merged timing", () => {
+		for (let seed = 1; seed <= 400; seed += 1) {
+			const result = seededToolResult(seed);
+			const timing = seededTiming(seed);
+			expect(JSON.stringify(finishToolResult(result, timing))).toBe(
+				JSON.stringify(withSnapshotRefs(referenceMergeTiming(result, timing))),
+			);
+		}
+	});
+});
 
 describe("#given a tool usage registry #when samples exceed its bounded ring #then counters remain exact", () => {
 	it("retains exact calls, errors, and bytes after eviction", () => {

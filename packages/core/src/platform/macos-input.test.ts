@@ -47,6 +47,8 @@ vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 // Attended clicks activate their app; the fake keeps that off the real desktop.
 const actualWorkspace = { ...(await import("./macos-ffi/workspace.js")) };
 vi.mock("./macos-ffi/workspace.js", () => ({ ...actualWorkspace, activateApplication: vi.fn(() => true) }));
+const actualAccessibility = { ...(await import("./macos-ffi/accessibility.js")) };
+vi.mock("./macos-ffi/accessibility.js", () => ({ ...actualAccessibility, raiseWindowInApp: vi.fn(() => true) }));
 vi.mock("./macos-ffi/skylight.js", () => ({
 	// Background gestures first ask whether the target sits behind the person's app; here it is frontmost.
 	focusGuardFor: () => null,
@@ -382,7 +384,7 @@ describe("#given MacOSInputController target routing", () => {
 		expect(displaySleep.release).toHaveBeenCalledOnce();
 	});
 
-	it("#when the screen is locked #then input is refused and no event is posted", async () => {
+	it("#when the screen is locked under attended delivery #then input is refused and no event is posted", async () => {
 		// given
 		windowMock.openWindows.mockResolvedValue([
 			{ id: 99, owner: { processId: 1234 }, bounds: { x: 10, y: 20, width: 300, height: 200 } },
@@ -392,6 +394,8 @@ describe("#given MacOSInputController target routing", () => {
 			1234,
 			{ set: vi.fn(), highlight: vi.fn(), setMode: vi.fn(), hide: vi.fn(), close: vi.fn() },
 			() => true,
+			undefined,
+			"attended",
 		);
 
 		// when/then

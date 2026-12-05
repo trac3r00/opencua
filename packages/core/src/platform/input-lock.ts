@@ -140,10 +140,6 @@ export class InputLock {
 	}
 }
 
-export function defaultInputLock(): InputLock {
-	return new InputLock();
-}
-
 export function homeStateDir(home?: string): string {
 	return resolveStateDir({}, home);
 }

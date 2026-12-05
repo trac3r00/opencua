@@ -47,7 +47,6 @@ describe("#given config.json #when settings are saved and loaded #then they roun
 			allowedApps: ["com.apple.TextEdit"],
 			delivery: "attended",
 			toolset: "lean",
-			iphone: true,
 			clients: ["omo", "codex"],
 		} as const;
 
@@ -217,7 +216,6 @@ describe("#given the server's environment variables #when settings are mapped to
 			OPENCUA_ALLOWED_BUNDLE_IDS: "com.apple.TextEdit",
 			OPENCUA_DELIVERY: "background",
 			OPENCUA_TOOLSET: "full",
-			OPENCUA_IPHONE: undefined,
 		});
 		expect(envMatchesSettings({ OPENCUA_ALLOWED_BUNDLE_IDS: "com.apple.TextEdit" }, settings)).toBe(true);
 		expect(
@@ -260,7 +258,6 @@ describe("#given registrations made before config.json existed #when settings ar
 			allowedApps: ["com.apple.finder"],
 			delivery: "background",
 			toolset: "lean",
-			iphone: false,
 			clients: ["omo"],
 		});
 	});
@@ -297,7 +294,6 @@ describe("#given a registration written before the rename #when settings are rea
 		const legacy = {
 			APPLE_CUA_ALLOWED_BUNDLE_IDS: "com.apple.TextEdit",
 			APPLE_CUA_TOOLSET: "lean",
-			APPLE_CUA_IPHONE: "1",
 			APPLE_CUA_DELIVERY: "background",
 		};
 		expect(
@@ -305,11 +301,9 @@ describe("#given a registration written before the rename #when settings are rea
 				...DEFAULT_SETTINGS,
 				allowedApps: ["com.apple.TextEdit"],
 				toolset: "lean",
-				iphone: true,
 			}),
 		).toBe(true);
-		const update = envForSettings({ ...DEFAULT_SETTINGS, allowedApps: [], toolset: "full", iphone: false });
-		expect(update["APPLE_CUA_IPHONE"]).toBeUndefined();
+		const update = envForSettings({ ...DEFAULT_SETTINGS, allowedApps: [], toolset: "full" });
 		expect(update["APPLE_CUA_ALLOWED_BUNDLE_IDS"]).toBeUndefined();
 		expect("APPLE_CUA_TOOLSET" in update).toBe(true);
 		expect(

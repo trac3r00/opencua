@@ -26,8 +26,10 @@ function purposeLabel(purpose: string): string {
 }
 
 interface CursorContext {
-	readonly identity: string;
+	readonly identity?: string;
 	readonly owner?: CursorOwner;
+	/** What the session's own cursor (no owner) is doing; an owned cursor keeps its purpose on its owner. */
+	readonly purpose?: string;
 }
 
 const cursorIdentity = new AsyncLocalStorage<CursorContext>();
@@ -54,6 +56,25 @@ export function withCursorIdentity<T>(identity: string, callback: () => T, owner
 		...(purpose === undefined || purpose === "" ? {} : { purpose }),
 	});
 	return cursorIdentity.run({ identity, owner: snapshot }, callback);
+}
+
+/**
+ * Runs `callback` with `purpose` as what the current cursor is doing, keeping its identity and owner, so a hand's
+ * intent labels the cursor that moves for it rather than starting another one. A blank purpose changes nothing.
+ */
+export function withCursorPurpose<T>(purpose: string, callback: () => T): T {
+	const label = purposeLabel(purpose);
+	if (label === "") return callback();
+	const current = cursorIdentity.getStore();
+	if (current?.identity !== undefined && current.owner !== undefined) {
+		return withCursorIdentity(current.identity, callback, { ...current.owner, purpose: label });
+	}
+	return cursorIdentity.run({ ...current, purpose: label }, callback);
+}
+
+export function currentCursorPurpose(): string | undefined {
+	const current = cursorIdentity.getStore();
+	return current?.owner?.purpose ?? current?.purpose;
 }
 
 export function currentCursorIdentity(): string | undefined {

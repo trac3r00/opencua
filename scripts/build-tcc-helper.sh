@@ -117,7 +117,7 @@ info_plist() {
 	<key>LSMinimumSystemVersion</key>
 	<string>$minimum_macos</string>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>opencua drives the apps and the iPhone Mirroring window you approve.</string>
+	<string>opencua drives the apps you approve.</string>
 </dict>
 </plist>
 PLIST
@@ -130,7 +130,6 @@ inputs_digest() {
 		printf 'launcher %s\n' "$(shasum -a 256 <"$launcher_source" | awk '{ print $1 }')"
 		printf 'launcher-flags %s\n' "${launcher_flags[*]}"
 		printf 'launcher-link %s\n' "${launcher_link[*]}"
-		printf 'history-recorder %s\n' "$(shasum -a 256 <"$repo/packages/core/native/history-recorder.m" 2>/dev/null | awk '{ print $1 }')"
 		info_plist "(any version)"
 	} | shasum -a 256 | awk '{ print $1 }'
 }
@@ -243,17 +242,6 @@ inputs_digest >"$build/$stamp"
 # The bundled Node carries the bundle's identifier and is signed before the bundle, so a grant
 # recorded for the bundle id covers the process that asks and the bundle seal covers it (and the stamp).
 codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} --identifier "$bundle_id" "$build/Contents/Resources/node"
-# The always-on cua-history watcher lives inside the bundle so it is the same app as the MCP
-# helper: one code identity, one entry in System Settings, so a single grant of Input Monitoring
-# and Accessibility covers it. Signed with the bundle id like node, before the bundle is sealed.
-history_source="$repo/packages/core/native/history-recorder.m"
-if [[ -f "$history_source" ]]; then
-	cc "${launcher_flags[@]}" -fobjc-arc \
-		-framework AppKit -framework Foundation -framework ApplicationServices \
-		-framework CoreGraphics -framework Carbon \
-		-o "$build/Contents/MacOS/history-recorder" "$history_source"
-	codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} --identifier "$bundle_id" "$build/Contents/MacOS/history-recorder"
-fi
 # Hardened runtime stays off: the executable is Node and needs its JIT pages.
 codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} "$build"
 codesign --verify --deep --strict "$build"

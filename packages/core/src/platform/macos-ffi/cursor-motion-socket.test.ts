@@ -94,6 +94,51 @@ describe("#given renderer motion defaults #when a cursor moves #then optional sa
 	);
 });
 
+describe("#given a cursor the overlay does not show yet #when the agent glides it to a target #then it enters from the pointer's last place", () => {
+	it("plays a trajectory that starts at the glide's origin and ends on the target, instead of popping up there", async () => {
+		directory = await mkdtemp(join(tmpdir(), "opencua-motion-entry-"));
+		endpoint.path = join(directory, "overlay.sock");
+		const events = new EventEmitter();
+		const commands: string[] = [];
+		server = createServer((socket) => {
+			let buffer = "";
+			socket.on("data", (chunk: Buffer) => {
+				buffer += chunk.toString("utf8");
+				let end = buffer.indexOf("\n");
+				while (end >= 0) {
+					const line = buffer.slice(0, end);
+					buffer = buffer.slice(end + 1);
+					commands.push(line);
+					if (line === "state") socket.write('{"x":0,"y":0,"shown":false,"reducedMotion":false}\n');
+					if (line.startsWith("trajectory ")) events.emit("trajectory", line);
+					end = buffer.indexOf("\n");
+				}
+			});
+		});
+		const listening = once(server, "listening", { signal: AbortSignal.timeout(5_000) });
+		server.listen(endpoint.path);
+		await listening;
+		const played = once(events, "trajectory", { signal: AbortSignal.timeout(5_000) });
+		const overlay = createCursorOverlay(endpointTransport, { style: "classic" });
+
+		const glide = overlay.glide?.({ x: 640, y: 360 }, { x: 40, y: 60 });
+		const [line] = await played;
+		await glide;
+		overlay.close();
+
+		if (typeof line !== "string") throw new Error("missing trajectory");
+		const packet: unknown = JSON.parse(line.slice("trajectory ".length));
+		if (typeof packet !== "object" || packet === null || !("samples" in packet) || !Array.isArray(packet.samples)) {
+			throw new Error("trajectory without samples");
+		}
+		const first: unknown = packet.samples[0];
+		const last: unknown = packet.samples.at(-1);
+		if (!Array.isArray(first) || !Array.isArray(last)) throw new Error("malformed samples");
+		expect(Math.hypot(Number(first[1]) - 40, Number(first[2]) - 60)).toBeLessThan(2);
+		expect(Math.hypot(Number(last[1]) - 640, Number(last[2]) - 360)).toBeLessThan(2);
+	});
+});
+
 describe("#given configured motion over a real socket #when commands arrive together #then they stay ordered", () => {
 	it("queries state before planning and finishes the trajectory before mode and hide delivery", async () => {
 		directory = await mkdtemp(join(tmpdir(), "opencua-motion-test-"));

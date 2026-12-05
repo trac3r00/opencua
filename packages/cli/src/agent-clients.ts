@@ -1,4 +1,4 @@
-// Gemini CLI, Hermes Agent, OpenClaw and the original pi coding agent. Each is handled like the plugin clients
+// Gemini CLI, Hermes Agent and OpenClaw. Each is handled like the plugin clients
 // (plugin-clients.ts): read what the client's own files say, plan the steps to the target (pure), and let the client's
 // own CLI do the work. What the sandbox experiments established about each (.omo/plans/client-integration-spikes.md):
 //
@@ -7,11 +7,9 @@
 //   hermes    `hermes mcp add` connects to the server first and asks "Enable all tools?"; it has no --yes, so Y goes
 //             to stdin, and --args must come last. A changed entry is removed and added again.
 //   openclaw  `openclaw mcp set <name> <json>` writes mcp.servers; `mcp reload` makes agents pick it up.
-//   pi        the original pi (npm @mariozechner/pi-coding-agent) has no MCP; `pi install` adds the opencua pi
-//             package, which bridges to the MCP server. On many Macs `pi` is senpi (OmO's engine), which is not it.
 
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { MCP_SERVER_NAME, PLUGIN_DIRECTORY, PLUGIN_NAME } from "./bundle.js";
 import { type DesiredRegistration, type RegisteredEntry, entryIsCurrent } from "./clients.js";
 import { canonicalPath } from "./layout.js";
@@ -391,74 +389,6 @@ export function planOpenClawRemove(state: OpenClawState, checkout: string): Plug
 			{ kind: "run", args: ["mcp", "unset", MCP_SERVER_NAME], describe: "removed the opencua MCP server" },
 			{ kind: "run", args: ["mcp", "reload"], describe: "told running OpenClaw agents to reload their MCP servers" },
 		],
-		outcome: "removed",
-	};
-}
-
-// --- pi (the original) ---------------------------------------------------------------------------------------------
-
-export const PI_PACKAGE = "@mariozechner/pi-coding-agent";
-
-export function piAgentDirOf(home: string, env: Env): string {
-	return nonEmpty(env["PI_CODING_AGENT_DIR"]) ?? join(home, ".pi/agent");
-}
-
-/** Whether `binary` is the original pi: its real path lies in the @mariozechner/pi-coding-agent package. */
-export function isOriginalPi(binary: string): boolean {
-	try {
-		return realpathSync(binary).includes(`/${PI_PACKAGE}/`);
-	} catch {
-		return false;
-	}
-}
-
-export function piPackageDir(checkout: string): string {
-	return join(checkout, "packages/pi-extension");
-}
-
-export interface PiState {
-	readonly settingsPath: string;
-	/** The installed packages, as absolute paths (pi stores local ones relative to settings.json). */
-	readonly packages: readonly string[];
-}
-
-export function readPiState(home: string, env: Env): PiState {
-	const settingsPath = join(piAgentDirOf(home, env), "settings.json");
-	const packages = field(readJson(settingsPath), "packages");
-	return {
-		settingsPath,
-		packages: Array.isArray(packages)
-			? packages
-					.filter((item): item is string => typeof item === "string")
-					.map((item) => (/^[a-z]+:/i.test(item) ? item : resolve(dirname(settingsPath), item)))
-			: [],
-	};
-}
-
-export function planPiInstall(state: PiState, checkout: string): PluginPlan {
-	const packageDir = piPackageDir(checkout);
-	if (state.packages.some((item) => samePath(item, packageDir))) {
-		return { steps: [], outcome: "unchanged" };
-	}
-	return {
-		steps: [
-			{
-				kind: "run",
-				args: ["install", packageDir],
-				describe: `installed the opencua pi package (${packageDir}); it reaches the MCP server through the bundle`,
-			},
-		],
-		outcome: "added",
-	};
-}
-
-export function planPiRemove(state: PiState, checkout: string): PluginPlan {
-	const packageDir = piPackageDir(checkout);
-	if (!state.packages.some((item) => samePath(item, packageDir))) {
-		return { steps: [], outcome: "absent" };
-	}
-	return {
-		steps: [{ kind: "run", args: ["remove", packageDir], describe: "removed the opencua pi package" }],
 		outcome: "removed",
 	};
 }

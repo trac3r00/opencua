@@ -18,6 +18,7 @@
 // restarts the child behind the same connection. Doing that here instead of in
 // a second Node process saves one Node runtime for every agent and subagent
 // session. Behavior mirrors supervisor.ts; change both together.
+#import <CommonCrypto/CommonDigest.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
 #include <errno.h>
@@ -30,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -87,6 +89,9 @@ static NSString *const kUnknownOutcome =
     @"opencua restarted while this call ran; its outcome is unknown. Observe "
     @"again before acting and never replay it.";
 static NSString *const kSupervisedChildFlag = @"--supervised-child";
+static NSString *const kEarlyInitializeId =
+    @"opencua-supervisor-early-initialize";
+static NSString *const kEarlyToolsId = @"opencua-supervisor-early-tools";
 static NSString *const kSelfCheckFlag = @"--doctor";
 static NSString *const kPermissionRequestFlag = @"--request-permissions";
 static const NSUInteger kMaxLineBytes = 32 * 1024 * 1024;
@@ -338,6 +343,87 @@ static NSString *ToolsFingerprint(NSDictionary *message) {
                                              encoding:NSUTF8StringEncoding];
 }
 
+static NSDictionary *WithListChanged(NSDictionary *result) {
+  NSMutableDictionary *capabilities =
+      [result[@"capabilities"] isKindOfClass:NSDictionary.class]
+          ? [result[@"capabilities"] mutableCopy]
+          : [NSMutableDictionary dictionary];
+  NSMutableDictionary *tools =
+      [capabilities[@"tools"] isKindOfClass:NSDictionary.class]
+          ? [capabilities[@"tools"] mutableCopy]
+          : [NSMutableDictionary dictionary];
+  tools[@"listChanged"] = @YES;
+  capabilities[@"tools"] = tools;
+  NSMutableDictionary *rewritten = [result mutableCopy];
+  rewritten[@"capabilities"] = capabilities;
+  return rewritten;
+}
+
+// The start cache: the child's last answers to initialize and tools/list, so
+// a new session is answered while its child still loads the tool modules (most
+// of a cold start). One file per client request shape, build and OPENCUA_*
+// setting set, in the per-user temporary directory, never beside the build
+// (whose changes restart the child). Mirrors fileStartCache in supervisor.ts.
+static NSString *StartCachePath(NSDictionary *params, NSString *node,
+                                NSString *script,
+                                NSArray<NSString *> *arguments) {
+  NSMutableArray *material = [NSMutableArray array];
+  NSData *request = [NSJSONSerialization
+      dataWithJSONObject:params ?: NSNull.null
+                 options:NSJSONWritingSortedKeys | NSJSONWritingFragmentsAllowed
+                   error:NULL];
+  [material addObject:request == nil ? @""
+                                     : [[NSString alloc]
+                                           initWithData:request
+                                               encoding:NSUTF8StringEncoding]];
+  NSString *directory = script.stringByDeletingLastPathComponent;
+  for (NSString *path in @[
+         script, [directory stringByAppendingPathComponent:@"mcp-server.js"],
+         [directory
+             stringByAppendingPathComponent:@"../../core/dist/index.js"]
+       ]) {
+    NSDictionary *attributes =
+        [NSFileManager.defaultManager attributesOfItemAtPath:path error:NULL];
+    if (attributes != nil) {
+      [material
+          addObject:[NSString stringWithFormat:@"%@:%f:%llu", path,
+                                               attributes.fileModificationDate
+                                                   .timeIntervalSince1970,
+                                               attributes.fileSize]];
+    }
+  }
+  NSDictionary *environment = NSProcessInfo.processInfo.environment;
+  for (NSString *name in
+       [environment.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+    if ([name hasPrefix:@"OPENCUA_"] || [name hasPrefix:@"APPLE_CUA_"]) {
+      [material addObject:[NSString stringWithFormat:@"%@=%@", name,
+                                                     environment[name]]];
+    }
+  }
+  [material addObjectsFromArray:arguments];
+  [material addObject:node];
+  NSData *joined = [[material componentsJoinedByString:@"\n"]
+      dataUsingEncoding:NSUTF8StringEncoding];
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(joined.bytes, (CC_LONG)joined.length, digest);
+  NSMutableString *name =
+      [NSMutableString stringWithString:@"opencua-start-native-"];
+  for (int index = 0; index < 16; index++) {
+    [name appendFormat:@"%02x", digest[index]];
+  }
+  [name appendString:@".json"];
+  return [NSTemporaryDirectory() stringByAppendingPathComponent:name];
+}
+
+static NSDictionary *ReadStartAnswers(NSString *path) {
+  NSData *data = [NSData dataWithContentsOfFile:path];
+  id parsed = data == nil ? nil
+                          : [NSJSONSerialization JSONObjectWithData:data
+                                                            options:0
+                                                              error:NULL];
+  return [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
+}
+
 static int64_t DrainMilliseconds(void) {
   const char *raw = getenv("OPENCUA_SUPERVISOR_DRAIN_MS");
   if (raw == NULL) {
@@ -457,6 +543,9 @@ static void Notify(NSString *title, NSString *body) {
   NSString *_internalId;
   NSString *_previousTools;
   NSDictionary *_initialization;
+  NSString *_startCachePath;
+  NSDictionary *_startAnswers;
+  NSDictionary *_earlyTools;
   NSUInteger _generation;
   NSMutableDictionary<NSString *, NSDictionary *> *_inFlight;
   NSMutableArray<NSString *> *_inFlightOrder;
@@ -495,6 +584,24 @@ static void Notify(NSString *title, NSString *body) {
 
 - (void)send:(id)message {
   [_client write:Line(message)];
+}
+
+- (void)remember:(NSDictionary *)answers {
+  if (_startCachePath == nil) {
+    return;
+  }
+  NSMutableDictionary *merged =
+      [NSMutableDictionary dictionaryWithDictionary:_startAnswers ?: @{}];
+  [merged addEntriesFromDictionary:answers];
+  _startAnswers = merged;
+  NSData *data = [NSJSONSerialization dataWithJSONObject:merged
+                                                 options:0
+                                                   error:NULL];
+  if (data == nil || ![data writeToFile:_startCachePath atomically:YES]) {
+    Log(@"opencua start cache: write failed");
+    return;
+  }
+  chmod(_startCachePath.fileSystemRepresentation, 0600);
 }
 
 - (void)error:(id)identifier message:(NSString *)message code:(NSInteger)code {
@@ -622,8 +729,45 @@ static void Notify(NSString *title, NSString *body) {
   }
   NSDictionary *message = parsed;
   NSString *method = IsMethod(message) ? message[@"method"] : nil;
+  if ([method isEqualToString:@"initialize"] && HasId(message) && !_rewritten &&
+      !_restarting && _child > 0) {
+    _initialization = message;
+    NSDictionary *params = [message[@"params"] isKindOfClass:NSDictionary.class]
+                               ? message[@"params"]
+                               : nil;
+    _startCachePath = StartCachePath(params, _node, _script, _arguments);
+    NSDictionary *cached = ReadStartAnswers(_startCachePath);
+    if ([cached[@"initialize"] isKindOfClass:NSDictionary.class]) {
+      _startAnswers = cached;
+      _earlyTools = [cached[@"tools"] isKindOfClass:NSDictionary.class]
+                        ? cached[@"tools"]
+                        : nil;
+      _rewritten = YES;
+      [self send:@{
+        @"jsonrpc" : @"2.0",
+        @"id" : message[@"id"],
+        @"result" : WithListChanged(cached[@"initialize"])
+      }];
+      NSMutableDictionary *early = [message mutableCopy];
+      early[@"id"] = kEarlyInitializeId;
+      [_childIn write:Line(early)];
+      return;
+    }
+  }
   if ([method isEqualToString:@"initialize"]) {
     _initialization = message;
+  }
+  if ([method isEqualToString:@"tools/list"] && HasId(message) &&
+      _earlyTools != nil && !_restarting && _child > 0) {
+    NSDictionary *answer =
+        @{@"jsonrpc" : @"2.0", @"id" : message[@"id"], @"result" : _earlyTools};
+    _previousTools = ToolsFingerprint(answer);
+    _earlyTools = nil;
+    [self send:answer];
+    NSMutableDictionary *early = [message mutableCopy];
+    early[@"id"] = kEarlyToolsId;
+    [_childIn write:Line(early)];
+    return;
   }
   if ([method isEqualToString:@"notifications/initialized"]) {
     _initialized = YES;
@@ -660,6 +804,31 @@ static void Notify(NSString *title, NSString *body) {
     return;
   }
   id identifier = message[@"id"];
+  if ([identifier isEqual:kEarlyInitializeId]) {
+    if (message[@"error"] != nil ||
+        ![message[@"result"] isKindOfClass:NSDictionary.class]) {
+      Log(@"opencua child initialization failed after an early answer");
+      [self failRequests:@"opencua initialization failed" includeQueued:YES];
+      [self stop:1];
+      return;
+    }
+    [self remember:@{@"initialize" : message[@"result"]}];
+    return;
+  }
+  if ([identifier isEqual:kEarlyToolsId]) {
+    NSString *fingerprint = ToolsFingerprint(message);
+    if (fingerprint != nil) {
+      [self remember:@{@"tools" : message[@"result"]}];
+      if (![fingerprint isEqualToString:_previousTools]) {
+        [self send:@{
+          @"jsonrpc" : @"2.0",
+          @"method" : @"notifications/tools/list_changed"
+        }];
+      }
+      _previousTools = fingerprint;
+    }
+    return;
+  }
   if (_internalId != nil && [identifier isEqual:_internalId]) {
     [self internalResponse:message];
     return;
@@ -670,25 +839,15 @@ static void Notify(NSString *title, NSString *body) {
     NSString *fingerprint = ToolsFingerprint(message);
     if (fingerprint != nil) {
       _previousTools = fingerprint;
+      [self remember:@{@"tools" : message[@"result"]}];
     }
   }
   NSDictionary *result = message[@"result"];
   if (!_rewritten && [request[@"method"] isEqual:@"initialize"] &&
       [result isKindOfClass:NSDictionary.class]) {
-    NSMutableDictionary *capabilities =
-        [result[@"capabilities"] isKindOfClass:NSDictionary.class]
-            ? [result[@"capabilities"] mutableCopy]
-            : [NSMutableDictionary dictionary];
-    NSMutableDictionary *tools =
-        [capabilities[@"tools"] isKindOfClass:NSDictionary.class]
-            ? [capabilities[@"tools"] mutableCopy]
-            : [NSMutableDictionary dictionary];
-    tools[@"listChanged"] = @YES;
-    capabilities[@"tools"] = tools;
-    NSMutableDictionary *rewrittenResult = [result mutableCopy];
-    rewrittenResult[@"capabilities"] = capabilities;
+    [self remember:@{@"initialize" : result}];
     NSMutableDictionary *rewritten = [message mutableCopy];
-    rewritten[@"result"] = rewrittenResult;
+    rewritten[@"result"] = WithListChanged(result);
     _rewritten = YES;
     [self send:rewritten];
   } else {

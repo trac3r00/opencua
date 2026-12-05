@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
-import { currentCursorIdentity, currentCursorOwner, withCursorIdentity } from "./cursor-scope.js";
+import { currentCursorIdentity, currentCursorOwner, currentCursorPurpose, withCursorIdentity } from "./cursor-scope.js";
 import { denyHostInteraction } from "./host-interaction-policy.js";
 
 // Load only the renderer dispatcher and its factory wrapper. Native socket,
@@ -18,6 +18,7 @@ const declarations = source.statements.filter(
 		ts.isFunctionDeclaration(statement) &&
 		(statement.name?.text === "createCursorOverlay" ||
 			statement.name?.text === "safeTransport" ||
+			statement.name?.text === "overlayLabel" ||
 			statement.name?.text === "agentPaced"),
 );
 const compiled = ts.transpileModule(declarations.map((node) => node.getText(source)).join("\n"), {
@@ -56,6 +57,7 @@ describe("#given named agents #when cursor transports are created #then ownershi
 				denyHostInteraction,
 				currentCursorIdentity,
 				currentCursorOwner,
+				currentCursorPurpose,
 				withCursorIdentity,
 				factory: (identity: unknown, owner: unknown) => {
 					const commands: string[] = [];

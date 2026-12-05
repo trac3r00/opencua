@@ -36,6 +36,27 @@ function host(front?: number): {
 	};
 }
 
+describe("#given a task holding the apps it drove #when it cleans up #then the task ends before anything is restored or quit", () => {
+	it("runs every task-end hook first, keeps going past a failing one, and stops calling a removed hook", async () => {
+		const ledger = new CleanupLedger();
+		const { deps, quit } = host();
+		const order: string[] = [];
+		ledger.noteLaunched(NOTES);
+		ledger.onTaskEnd(() => {
+			order.push(`ended before quit: ${String(quit.length === 0)}`);
+			throw new Error("overlay gone");
+		});
+		const remove = ledger.onTaskEnd(() => order.push("second hook"));
+
+		await ledger.cleanUp(deps);
+		remove();
+		ledger.endTask();
+
+		expect(order).toEqual(["ended before quit: true", "second hook", "ended before quit: false"]);
+		expect(quit).toEqual([NOTES.pid]);
+	});
+});
+
 describe("#given apps OpenCUA launched and windows it moved #when it cleans up #then the desktop is put back", () => {
 	it("restores a moved window to its frame before the first move and quits the apps it launched", async () => {
 		const ledger = new CleanupLedger();

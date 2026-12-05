@@ -1,7 +1,7 @@
 import type { AXTreeElement } from "./types.js";
 
 export function normalizeAxTree(elements: readonly AXTreeElement[]): AXTreeElement[] {
-	const byId = new Map(elements.map((element) => [element.id, element]));
+	// Only ids of listed elements are ever kept, so a kept child id always names an element of this tree.
 	const kept = new Set<number>();
 	for (let index = elements.length - 1; index >= 0; index -= 1) {
 		const element = elements[index];
@@ -17,7 +17,7 @@ export function normalizeAxTree(elements: readonly AXTreeElement[]): AXTreeEleme
 		.filter((element) => kept.has(element.id))
 		.map((element) => ({
 			...element,
-			children: element.children.filter((childId) => kept.has(childId) && byId.has(childId)),
+			children: element.children.filter((childId) => kept.has(childId)),
 		}));
 }
 

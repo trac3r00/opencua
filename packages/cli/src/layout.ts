@@ -83,19 +83,15 @@ export function homeDirectory(env: Environment = process.env): string {
 	return nonEmpty(env["HOME"]) ?? homedir();
 }
 
-export function resolveLayout(
-	env: Environment = process.env,
-	checkout: string = defaultCheckout(),
-	platform: NodeJS.Platform = process.platform,
-): Layout {
+export function resolveLayout(env: Environment = process.env, checkout: string = defaultCheckout()): Layout {
 	const home = homeDirectory(env);
 	const current = join(home, ".opencua");
 	const legacy = join(home, ".apple-cua");
 	const defaultHome = !existsSync(current) && existsSync(legacy) ? legacy : current;
 	const openCuaHome = resolve(nonEmpty(env["OPENCUA_HOME"]) ?? nonEmpty(env["APPLE_CUA_HOME"]) ?? defaultHome);
-	const defaultBin =
-		platform === "win32" ? join(env["LOCALAPPDATA"] ?? home, "opencua", "bin") : join(home, ".local/bin");
-	const binDir = resolve(nonEmpty(env["OPENCUA_BIN_DIR"]) ?? nonEmpty(env["APPLE_CUA_BIN_DIR"]) ?? defaultBin);
+	const binDir = resolve(
+		nonEmpty(env["OPENCUA_BIN_DIR"]) ?? nonEmpty(env["APPLE_CUA_BIN_DIR"]) ?? join(home, ".local/bin"),
+	);
 	const helperApp = join(checkout, "packages/mcp/dist/opencua-mcp.app");
 	const devLinkPath = join(openCuaHome, "dev-link.json");
 	const devCheckout = readDevLink(devLinkPath);
@@ -103,19 +99,19 @@ export function resolveLayout(
 		checkout,
 		nativeDir: join(checkout, "packages/core/native"),
 		helperApp,
-		helperExecutable: platform === "darwin" ? join(helperApp, "Contents/MacOS/opencua-mcp") : process.execPath,
+		helperExecutable: join(helperApp, "Contents/MacOS/opencua-mcp"),
 		server: join(devCheckout ?? checkout, "packages/mcp/dist/server.js"),
 		devLinkPath,
 		devCheckout,
 		cli: join(checkout, "packages/cli/dist/cli.js"),
-		setupScript: join(checkout, platform === "win32" ? "scripts/install.ps1" : "scripts/setup.sh"),
+		setupScript: join(checkout, "scripts/setup.sh"),
 		helperBuildScript: join(checkout, "scripts/build-tcc-helper.sh"),
 		home,
 		openCuaHome,
 		configPath: join(openCuaHome, "config.json"),
 		installMarkerPath: join(openCuaHome, "install.json"),
 		binDir,
-		launcherPath: join(binDir, platform === "win32" ? "opencua.cmd" : "opencua"),
+		launcherPath: join(binDir, "opencua"),
 		bundleDir: join(openCuaHome, "bundle"),
 		skillSource: join(checkout, "skills/opencua"),
 		serverPackage: join(checkout, "packages/mcp/package.json"),

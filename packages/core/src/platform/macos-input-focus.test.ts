@@ -57,12 +57,9 @@ vi.mock("./macos-ffi/coregraphics.js", () => ({
 }));
 
 const { InputInterrupted, runInInputScope } = await import("../computer/input-scope.js");
-const {
-	MacOSInputController,
-	setFocusedFrameSourceForTesting,
-	setKeyboardWindowFocuserForTesting,
-	setOnscreenWindowIdsSourceForTesting,
-} = await import("./macos-input.js");
+const { MacOSInputController, setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } = await import(
+	"./macos-input.js"
+);
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 // The in-process WindowServer listing is pinned away so the get-windows fixtures above stay authoritative.
 setOpenWindowsSourceForTesting(() => undefined);
@@ -102,7 +99,6 @@ describe("#given attended delivery and a target app behind the person's", () => 
 		foregroundMock.focusedWindowIdForPid.mockReturnValue(undefined);
 		setOnscreenWindowIdsSourceForTesting(() => [10, 20, 99]);
 		setKeyboardWindowFocuserForTesting(async () => undefined);
-		setFocusedFrameSourceForTesting(() => undefined);
 		windowMock.openWindows.mockResolvedValue([WINDOW]);
 	});
 

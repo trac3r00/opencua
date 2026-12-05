@@ -112,6 +112,15 @@ function targetFields(target: unknown): Record<string, unknown> {
 		return { element_index: String(target) };
 	}
 	if (isRecord(target)) {
+		// A key a query does not have ({value: ...} for value_contains) would be dropped and the rest match anything.
+		const unknown = Object.keys(target).filter(
+			(key) => key !== "index" && !QUERY_KEYS.some(([from]) => from === key),
+		);
+		if (unknown.length > 0) {
+			throw invalid(
+				`unknown target key(s) ${unknown.join(", ")}; a target takes role, label, label_contains, value_contains, text (and index)`,
+			);
+		}
 		const fields = queryFields(target);
 		if (Object.keys(fields).length === 0) {
 			throw invalid(
@@ -211,9 +220,11 @@ const stepBuilders = Object.freeze({
 		}
 		return { type: "reveal", ...fields };
 	},
-	menu: (path: unknown): StepObject => ({
+	// A title two menu items share (Finder's Go > Enclosing Folder) needs `index` to pick one, as invoke_menu takes it.
+	menu: (path: unknown, options?: unknown): StepObject => ({
 		type: "invoke_menu",
 		path: typeof path === "string" ? path.split(">").map((part) => part.trim()) : path,
+		...(isRecord(options) && typeof options["index"] === "number" ? { target_index: options["index"] } : {}),
 	}),
 	secondaryAction: (target: unknown, action: unknown, options?: unknown): StepObject => ({
 		type: "perform_secondary_action",
@@ -493,7 +504,7 @@ function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> 
 		selectText: (element: unknown, text?: unknown, options?: unknown) =>
 			act(stepBuilders.selectText(element, text, options)),
 		reveal: (element: unknown, options?: unknown) => act(stepBuilders.reveal(element, options)),
-		menu: (path: unknown) => act(stepBuilders.menu(path)),
+		menu: (path: unknown, options?: unknown) => act(stepBuilders.menu(path, options)),
 		secondaryAction: (element: unknown, action: unknown, options?: unknown) =>
 			act(stepBuilders.secondaryAction(element, action, options)),
 		waitFor: (element: unknown, options?: unknown) => act(stepBuilders.waitFor(element, options)),
@@ -507,59 +518,6 @@ function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> 
 		chain: (raws: unknown, options?: unknown) => call("chain", target, [raws, options]),
 		hands: (spec: unknown, options?: unknown) => call("hands", target, [handsSpec(spec), options]),
 		verify: (checks?: unknown, options?: unknown) => call("verify", target, [checks, options]),
-	});
-}
-
-/**
- * OpenCUA Browser from a script: each call goes to the bsk tool named, and the handle carries the latest context_id and
- * observation_id forward, so a flow reads like plain code and only what the script returns reaches the agent.
- */
-function makeBrowserHandle(options: unknown): Readonly<Record<string, unknown>> {
-	const scopeOption = pick(options, "scope");
-	const scope = typeof scopeOption === "string" && scopeOption !== "" ? scopeOption : "opencua";
-	let context: string | undefined;
-	let observation: string | undefined;
-	const remember = (answer: unknown): unknown => {
-		// bsk answers with the result object and, beside it, the page text; the ids live in the object.
-		const result = Array.isArray(answer) ? (answer.find(isRecord) ?? answer[0]) : answer;
-		const nextContext = pick(result, "context_id") ?? pick(pick(result, "post"), "context_id");
-		const nextObservation = pick(result, "observation_id") ?? pick(pick(result, "post"), "observation_id");
-		if (typeof nextContext === "string") context = nextContext;
-		if (typeof nextObservation === "string") observation = nextObservation;
-		return answer;
-	};
-	const send = async (tool: string, args: Record<string, unknown>): Promise<unknown> =>
-		remember(await call("browser", undefined, [tool, args]));
-	const guarded = (args: Record<string, unknown>) =>
-		defined({ ...args, context: args["context"] ?? context, observation: args["observation"] ?? observation, scope });
-	const record = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : {});
-	return Object.freeze({
-		open: (url: unknown, extra?: unknown) => send("bsk_session", { ...record(extra), action: "open", url, scope }),
-		sync: (extra?: unknown) => send("bsk_session", { ...record(extra), action: "sync", scope }),
-		stop: () => send("bsk_session", { action: "stop", scope }),
-		act: (action: unknown, params?: unknown, extra?: unknown) =>
-			send("bsk_interact", guarded({ ...record(extra), action, params: record(params) })),
-		plan: (steps: unknown, extra?: unknown) => send("bsk_plan", guarded({ ...record(extra), steps })),
-		read: (fields: unknown, extra?: unknown) =>
-			send("bsk_inspect", defined({ ...record(extra), action: "read", read_fields: fields, context, scope })),
-		inspect: (action: unknown, extra?: unknown) => send("bsk_inspect", { ...record(extra), action, scope }),
-		page: (action: unknown, extra?: unknown) => send("bsk_page", { ...record(extra), action, scope }),
-		tabs: (action: unknown, extra?: unknown) =>
-			send(
-				"bsk_tabs",
-				defined({
-					...record(extra),
-					action,
-					caller_scope: scope,
-					context: action === "close" ? context : undefined,
-				}),
-			),
-		help: (prompt: unknown, extra?: unknown) =>
-			send("bsk_assist", { ...record(extra), action: "request_help", prompt, scope }),
-		call: (tool: unknown, args?: unknown) => send(String(tool), { scope, ...record(args) }),
-		get context() {
-			return context;
-		},
 	});
 }
 
@@ -580,7 +538,6 @@ const apple = Object.freeze({
 	},
 	steps: stepBuilders,
 	arrange,
-	browser: (options?: unknown) => makeBrowserHandle(options),
 	cleanUp: (options?: unknown) => {
 		const keep = pick(options, "keep");
 		if (keep !== undefined && (!Array.isArray(keep) || !keep.every((entry) => typeof entry === "string"))) {

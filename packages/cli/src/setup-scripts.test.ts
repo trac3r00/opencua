@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { nodeExecutable } from "@opencua/test-support";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 
@@ -67,49 +66,95 @@ describe("#given the helper build script #when it is asked for its inputs digest
 	}, 30_000);
 });
 
-describe("#given a Linux checkout and legacy state #when setup runs #then it skips Apple tools and installs compatible launchers", () => {
-	it.each([false, true])(
-		"preserves existing data and a foreign legacy launcher=%s",
-		(foreign) => {
+describe("#given an OS other than macOS #when setup or the installer runs #then it refuses before changing anything", () => {
+	it.each(["scripts/setup.sh", "install.sh"])(
+		"%s refuses Linux",
+		(script) => {
 			const bin = join(home, "tools");
-			const launchers = join(home, "launchers");
-			const state = join(home, ".apple-cua");
 			mkdirSync(bin);
-			mkdirSync(launchers);
-			mkdirSync(state);
-			writeFileSync(join(state, "history.json"), "keep");
-			const manifest = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
-			const version = String(manifest.packageManager).split("@")[1];
-			const scripts: Record<string, string> = {
-				uname: '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo aarch64; fi\n',
-				pnpm: `#!/bin/sh\nif [ "$1" = "--version" ]; then echo '${version}'; fi\nexit 0\n`,
-				node: `#!/bin/sh\nif [ "$1" = '${join(repo, "packages/cli/dist/cli.js")}' ]; then exit 0; fi\nexec '${nodeExecutable()}' "$@"\n`,
-				"pkg-config": "#!/bin/sh\nexit 0\n",
-				// The dependency check imports AT-SPI and GdkPixbuf through Python GI, and captures with import.
-				python3: "#!/bin/sh\nexit 0\n",
-				import: "#!/bin/sh\nexit 0\n",
-				xdotool: "#!/bin/sh\nexit 0\n",
-				grim: "#!/bin/sh\nexit 0\n",
-			};
-			for (const name of ["sw_vers", "sysctl", "xcode-select", "xcrun", "otool", "lipo", "codesign"]) {
-				scripts[name] = "#!/bin/sh\necho 'unexpected macOS tool' >&2\nexit 99\n";
-			}
-			for (const [name, script] of Object.entries(scripts)) writeFileSync(join(bin, name), script, { mode: 0o755 });
-			if (foreign) writeFileSync(join(launchers, "apple-cua"), "foreign executable\n");
-			const result = run("scripts/setup.sh", ["--yes", "--no-doctor"], {
-				PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
-				OPENCUA_BIN_DIR: launchers,
-				OPENCUA_BROWSER: "off",
+			writeFileSync(join(bin, "uname"), '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Linux; else echo aarch64; fi\n', {
+				mode: 0o755,
 			});
-			expect(result.stderr).not.toContain("unexpected macOS tool");
-			expect(result.status, result.stderr).toBe(0);
-			expect(readFileSync(join(launchers, "opencua"), "utf8")).toContain(state);
-			expect(readFileSync(join(launchers, "apple-cua"), "utf8")).toBe(
-				foreign ? "foreign executable\n" : readFileSync(join(launchers, "opencua"), "utf8"),
-			);
-			expect(readFileSync(join(state, "history.json"), "utf8")).toBe("keep");
-			expect(readdirSync(home)).not.toContain(".opencua");
+
+			const result = run(script, [], { PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin` });
+
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain("unsupported OS Linux; opencua runs on macOS only");
+			expect(readdirSync(home)).toEqual(["tools"]);
 		},
 		30_000,
 	);
+});
+
+describe("#given a cua-history login service from an earlier version #when setup retires it #then only this checkout's service is stopped and removed", () => {
+	const agentText = (program: string, stateDirectory: string) =>
+		[
+			'<?xml version="1.0" encoding="UTF-8"?>',
+			'<plist version="1.0"><dict>',
+			"<key>Label</key><string>com.opencua.cua_history</string>",
+			`<key>ProgramArguments</key><array><string>${program}</string></array>`,
+			`<key>EnvironmentVariables</key><dict><key>OPENCUA_STATE_DIR</key><string>${stateDirectory}</string></dict>`,
+			"</dict></plist>",
+			"",
+		].join("\n");
+
+	function retire(checkout: string, program: string | undefined) {
+		const agents = join(home, "Library/LaunchAgents");
+		const agent = join(agents, "com.opencua.cua_history.plist");
+		const recorded = join(home, "state/cua-history/segment.jsonl");
+		const calls = join(home, "launchctl-calls");
+		const launchctl = join(home, "launchctl");
+		mkdirSync(agents, { recursive: true });
+		mkdirSync(dirname(recorded), { recursive: true });
+		writeFileSync(recorded, "recorded\n");
+		writeFileSync(launchctl, `#!/bin/sh\necho "$@" >> "${calls}"\n`, { mode: 0o755 });
+		if (program !== undefined) writeFileSync(agent, agentText(program, join(home, "state")));
+		const script = [
+			`repo=${JSON.stringify(checkout)}`,
+			'info() { printf "%s\\n" "$*"; }',
+			`eval "$(sed -n '/^retire_history_service() {$/,/^}$/p' ${JSON.stringify(join(repo, "scripts/setup.sh"))})"`,
+			"retire_history_service",
+		].join("\n");
+		const result = spawnSync("/bin/bash", ["-c", script], {
+			encoding: "utf8",
+			env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, OPENCUA_LAUNCHCTL: launchctl },
+		});
+		return {
+			result,
+			agentLeft: existsSync(agent),
+			launchctlCalls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [],
+			recordedLeft: existsSync(recorded),
+		};
+	}
+
+	it("stops and removes the service of this checkout and says where the recordings are", () => {
+		const checkout = join(home, "checkout");
+		const outcome = retire(
+			checkout,
+			join(checkout, "packages/mcp/dist/opencua-mcp.app/Contents/MacOS/history-recorder"),
+		);
+
+		expect(outcome.result.status).toBe(0);
+		expect(outcome.launchctlCalls).toEqual([`bootout gui/${process.getuid?.()}/com.opencua.cua_history`]);
+		expect(outcome.agentLeft).toBe(false);
+		expect(outcome.recordedLeft).toBe(true);
+		expect(outcome.result.stdout).toContain(`${join(home, "state")}/cua-history`);
+	});
+
+	it("leaves another installation's service alone", () => {
+		const outcome = retire(join(home, "checkout"), join(home, "other/packages/core/native/history-recorder"));
+
+		expect(outcome.result.status).toBe(0);
+		expect(outcome.launchctlCalls).toEqual([]);
+		expect(outcome.agentLeft).toBe(true);
+		expect(outcome.result.stdout).toBe("");
+	});
+
+	it("does nothing when no such service is installed", () => {
+		const outcome = retire(join(home, "checkout"), undefined);
+
+		expect(outcome.result.status).toBe(0);
+		expect(outcome.launchctlCalls).toEqual([]);
+		expect(outcome.result.stdout).toBe("");
+	});
 });

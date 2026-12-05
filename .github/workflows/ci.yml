@@ -1,124 +1,152 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+    push:
+        branches: [main]
+        paths-ignore: ['**/*.md', 'docs/**', '.omo/**']
+    pull_request:
+        paths-ignore: ['**/*.md', 'docs/**', '.omo/**']
+    workflow_dispatch:
 
 permissions:
-  contents: read
+    contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+    group: ci-${{ github.ref }}
+    cancel-in-progress: true
 
 jobs:
-  # Seconds on Linux: catches formatting, shell and workflow mistakes before four macOS runners spend minutes each.
-  preflight:
-    name: preflight (Biome, shellcheck, actionlint)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      # Takes the Biome version from pnpm-lock.yaml.
-      - uses: biomejs/setup-biome@v2
-      - name: Biome
-        run: biome ci .
-      - name: shellcheck
-        run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
-      - name: actionlint
-        run: |
-          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          ./actionlint -color
+    # Seconds on Linux: catches formatting, type, shell and workflow mistakes before four macOS runners spend minutes each.
+    preflight:
+        name: preflight (Biome, typecheck, shellcheck, actionlint)
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v4
+            # Takes the Biome version from pnpm-lock.yaml.
+            - uses: biomejs/setup-biome@v2
+            - name: Biome
+              run: biome ci .
+            - uses: pnpm/action-setup@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: pnpm
+            # Types only: no install scripts, so no native addon builds on Linux.
+            - name: Typecheck
+              run: pnpm install --frozen-lockfile --ignore-scripts && pnpm typecheck
+            - name: shellcheck
+              run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
+            - name: actionlint
+              run: |
+                  bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+                  ./actionlint -color
 
-  check:
-    name: ${{ matrix.runner }} (${{ matrix.arch }})
-    needs: preflight
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        # The supported macOS releases (the latest and the one before it), each on Apple Silicon and on Intel.
-        include:
-          - runner: macos-26
-            arch: arm64
-          - runner: macos-26-intel
-            arch: x86_64
-          - runner: macos-15
-            arch: arm64
-          - runner: macos-15-intel
-            arch: x86_64
-    env:
-      EXPECTED_ARCH: ${{ matrix.arch }}
-    steps:
-      - uses: actions/checkout@v4
-      # Reads the pnpm version from package.json's packageManager field.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.4
+    check:
+        name: ${{ matrix.runner }} (${{ matrix.arch }}, tests ${{ matrix.shard }})
+        needs: preflight
+        runs-on: ${{ matrix.runner }}
+        timeout-minutes: 45
+        strategy:
+            fail-fast: false
+            matrix:
+                # The supported macOS releases (the latest and the one before it), each on Apple Silicon and on Intel.
+                # The Intel runners test about four times slower, so their tests are split in two shards; the checks that need
+                # one run per runner go with shard 1.
+                include:
+                    - runner: macos-26
+                      arch: arm64
+                      shard: 1/1
+                    - runner: macos-26-intel
+                      arch: x86_64
+                      shard: 1/2
+                    - runner: macos-26-intel
+                      arch: x86_64
+                      shard: 2/2
+                    - runner: macos-15
+                      arch: arm64
+                      shard: 1/1
+                    - runner: macos-15-intel
+                      arch: x86_64
+                      shard: 1/2
+                    - runner: macos-15-intel
+                      arch: x86_64
+                      shard: 2/2
+        env:
+            EXPECTED_ARCH: ${{ matrix.arch }}
+        steps:
+            - uses: actions/checkout@v4
+            # Reads the pnpm version from package.json's packageManager field.
+            - uses: pnpm/action-setup@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: pnpm
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: 1.4.4
 
-      - name: Runner is the expected macOS and CPU
-        run: |
-          sw_vers
-          echo "uname -m: $(uname -m); node $(node -p 'process.version + " " + process.arch')"
-          test "$(uname -m)" = "$EXPECTED_ARCH"
+            - name: Runner is the expected macOS and CPU
+              run: |
+                  sw_vers
+                  echo "uname -m: $(uname -m); node $(node -p 'process.version + " " + process.arch')"
+                  test "$(uname -m)" = "$EXPECTED_ARCH"
 
-      - name: Setup, non-interactive, the way a user runs it
-        run: ./scripts/setup.sh --yes --no-doctor
+            - name: Setup, non-interactive, the way a user runs it
+              run: ./scripts/setup.sh --yes --no-doctor
 
-      # Biome already ran once in preflight; the macOS runners only typecheck and test.
-      - name: Typecheck and test
-        run: pnpm -r typecheck && pnpm typecheck:tests && pnpm test
+            # Biome and the typecheck already ran once in preflight; the macOS runners only test.
+            - name: Test
+              run: pnpm test --shard=${{ matrix.shard }}
 
-      - name: Native binaries are universal, target macOS 15, and build on this runner
-        run: |
-          check_natives() {
-            for binary in libsckit.dylib cursor-overlay history-recorder permission-drag; do
-              path="packages/core/native/$binary"
-              lipo "$path" -verify_arch arm64 x86_64
-              minos="$(otool -l "$path" | awk '$1 == "minos" { print $2; exit }')"
-              echo "$1 $binary: $(lipo -archs "$path"), minos $minos"
-              test "$minos" = "15.0"
-            done
-          }
-          check_natives committed
-          pnpm --filter @opencua/core build:native
-          check_natives rebuilt
+            - name: Native binaries are universal, target macOS 15, and build on this runner
+              if: matrix.shard != '2/2'
+              run: |
+                  check_natives() {
+                    for binary in libsckit.dylib cursor-overlay permission-drag; do
+                      path="packages/core/native/$binary"
+                      lipo "$path" -verify_arch arm64 x86_64
+                      minos="$(otool -l "$path" | awk '$1 == "minos" { print $2; exit }')"
+                      echo "$1 $binary: $(lipo -archs "$path"), minos $minos"
+                      test "$minos" = "15.0"
+                    done
+                  }
+                  check_natives committed
+                  # The build makes universal binaries, so building them on the Apple Silicon runners also proves the Intel
+                  # slices; the Intel runners, the slowest, only check what is committed.
+                  if [ "$EXPECTED_ARCH" = arm64 ]; then
+                    pnpm --filter @opencua/core build:native
+                    check_natives rebuilt
+                  fi
 
-      - name: Helper app is built for this Mac
-        run: |
-          app=packages/mcp/dist/opencua-mcp.app
-          codesign --verify --deep --strict "$app"
-          echo "launcher $(lipo -archs "$app/Contents/MacOS/opencua-mcp"), bundled node $(lipo -archs "$app/Contents/Resources/node"), uname -m $(uname -m)"
-          test "$(lipo -archs "$app/Contents/MacOS/opencua-mcp")" = "$(uname -m)"
-          test "$(lipo -archs "$app/Contents/Resources/node")" = "$(uname -m)"
-          test "$(lipo -archs "$app/Contents/MacOS/history-recorder")" = "$(uname -m)"
-          test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" = "15.0"
-          # shellcheck disable=SC2016 # a JavaScript template literal, not a shell expansion
-          "$app/Contents/MacOS/opencua-mcp" -e 'console.log(`helper runs node ${process.version} on ${process.arch}`)'
+            - name: Helper app is built for this Mac
+              if: matrix.shard != '2/2'
+              run: |
+                  app=packages/mcp/dist/opencua-mcp.app
+                  codesign --verify --deep --strict "$app"
+                  echo "launcher $(lipo -archs "$app/Contents/MacOS/opencua-mcp"), bundled node $(lipo -archs "$app/Contents/Resources/node"), uname -m $(uname -m)"
+                  test "$(lipo -archs "$app/Contents/MacOS/opencua-mcp")" = "$(uname -m)"
+                  test "$(lipo -archs "$app/Contents/Resources/node")" = "$(uname -m)"
+                  test "$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")" = "15.0"
+                  # shellcheck disable=SC2016 # a JavaScript template literal, not a shell expansion
+                  "$app/Contents/MacOS/opencua-mcp" -e 'console.log(`helper runs node ${process.version} on ${process.arch}`)'
 
-      - name: Doctor passes everything but the grants only a person can make
-        run: |
-          node packages/cli/dist/cli.js --json doctor > doctor.json || true
-          node <<'EOF'
-          const report = JSON.parse(require("node:fs").readFileSync("doctor.json", "utf8"));
-          for (const item of report.checks) console.log(`${item.status.padEnd(4)}  ${item.id}: ${item.summary}`);
-          // A runner never holds Screen Recording or Accessibility, and no MCP client is registered on it.
-          const expected = (id) => id.startsWith("permission:") || id === "clients";
-          const failing = report.checks.filter((item) => item.status === "fail" && !expected(item.id));
-          const required = ["macos", "node", "native:libsckit.dylib", "native:cursor-overlay", "server", "helper", "self-check"];
-          const notOk = required.filter((id) => report.checks.find((item) => item.id === id)?.status !== "ok");
-          const selfCheck = report.checks.find((item) => item.id === "self-check");
-          const archOk = selfCheck?.summary.includes(process.env.EXPECTED_ARCH) === true;
-          if (failing.length > 0 || notOk.length > 0 || !archOk) {
-            console.error(`failing: ${failing.map((item) => item.id).join(", ") || "none"}; not ok: ${notOk.join(", ") || "none"}; helper on ${process.env.EXPECTED_ARCH}: ${archOk}`);
-            process.exit(1);
-          }
-          EOF
+            - name: Doctor passes everything but the grants only a person can make
+              if: matrix.shard != '2/2'
+              run: |
+                  node packages/cli/dist/cli.js --json doctor > doctor.json || true
+                  node <<'EOF'
+                  const report = JSON.parse(require("node:fs").readFileSync("doctor.json", "utf8"));
+                  for (const item of report.checks) console.log(`${item.status.padEnd(4)}  ${item.id}: ${item.summary}`);
+                  // A runner never holds Screen Recording or Accessibility, and no MCP client is registered on it.
+                  const expected = (id) => id.startsWith("permission:") || id === "clients";
+                  const failing = report.checks.filter((item) => item.status === "fail" && !expected(item.id));
+                  const required = ["macos", "node", "native:libsckit.dylib", "native:cursor-overlay", "server", "helper", "self-check"];
+                  const notOk = required.filter((id) => report.checks.find((item) => item.id === id)?.status !== "ok");
+                  const selfCheck = report.checks.find((item) => item.id === "self-check");
+                  const archOk = selfCheck?.summary.includes(process.env.EXPECTED_ARCH) === true;
+                  if (failing.length > 0 || notOk.length > 0 || !archOk) {
+                    console.error(`failing: ${failing.map((item) => item.id).join(", ") || "none"}; not ok: ${notOk.join(", ") || "none"}; helper on ${process.env.EXPECTED_ARCH}: ${archOk}`);
+                    process.exit(1);
+                  }
+                  EOF

@@ -51,7 +51,7 @@ room full of people, without ever touching the user's mouse, screen focus or Spa
 3. Audit the CLI and MCP observation outputs so each returns the image plus element frames.
 4. Measure overlay frame time and CPU at 20, 100 and 500 markers in an owned virtual desktop;
    consolidate into per-target layers only if the measurement shows a hotspot.
-5. Drawing and aim-trainer acceptance runs in an owned guest or virtual desktop.
+5. Drawing and aim-trainer acceptance runs in an owned virtual desktop.
 
 ## QA scenarios
 
@@ -67,7 +67,7 @@ room full of people, without ever touching the user's mouse, screen focus or Spa
 | Aim trainer | Target hit rate and latency recorded from vision only |
 | 100 and 500 cursors | Overlay stays under its frame budget; numbers recorded, not assumed |
 
-All live scenarios run only in an owned virtual desktop or guest, never by posting input to the
+All live scenarios run only in an owned virtual desktop, never by posting input to the
 user's desktop.
 
 ## Status of item 1
