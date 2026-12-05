@@ -13,14 +13,13 @@
 	"scripts": {
 		"build": "pnpm -r build",
 		"dev": "pnpm --filter @opencua/core --filter @opencua/mcp --filter @opencua/cli --parallel exec tsgo -p tsconfig.build.json --watch",
-		"typecheck": "pnpm -r typecheck",
-		"typecheck:tests": "tsgo --noEmit -p tsconfig.test.json",
+		"typecheck": "tsgo --noEmit -p tsconfig.test.json",
 		"lint": "biome check .",
 		"lint:fix": "biome check . --write",
 		"pretest": "pnpm --filter @opencua/core build:ts",
 		"test": "scripts/bun-test.sh packages scripts/test-support",
 		"test:watch": "bun test --watch",
-		"check": "biome check . && pnpm -r typecheck && pnpm typecheck:tests && pnpm test",
+		"check": "biome check . && pnpm typecheck && pnpm test",
 		"setup": "./scripts/setup.sh",
 		"doctor": "node packages/cli/dist/cli.js doctor",
 		"test:scripts": "bun test --isolate scripts/test-support"

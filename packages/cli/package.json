@@ -16,8 +16,7 @@
 	},
 	"scripts": {
 		"build": "tsgo -p tsconfig.build.json",
-		"typecheck": "tsgo --noEmit",
-		"test": "bun test --isolate --parallel=4"
+		"test": "bun test --parallel"
 	},
 	"dependencies": {
 		"@opencua/core": "workspace:*",

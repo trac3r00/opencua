@@ -30,8 +30,7 @@
 		"build": "pnpm run build:native && tsgo -p tsconfig.build.json",
 		"build:ts": "tsgo -p tsconfig.build.json",
 		"build:native": "./native/build.sh",
-		"typecheck": "tsgo --noEmit",
-		"test": "bun test --isolate --parallel=4"
+		"test": "bun test --parallel"
 	},
 	"files": [
 		"dist",

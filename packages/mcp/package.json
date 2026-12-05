@@ -15,9 +15,8 @@
 		"apple-cua-mcp": "./dist/server.js"
 	},
 	"scripts": {
-		"build": "tsgo -p tsconfig.build.json",
-		"typecheck": "tsgo --noEmit",
-		"test": "bun test --isolate --parallel=4",
+		"build": "tsgo -p tsconfig.build.json && node scripts/bundle-server.mjs",
+		"test": "bun test --parallel",
 		"prepack": "node scripts/copy-skills.mjs"
 	},
 	"dependencies": {

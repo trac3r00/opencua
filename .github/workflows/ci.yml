@@ -3,7 +3,9 @@ name: CI
 on:
     push:
         branches: [main]
+        paths-ignore: ['**/*.md', 'docs/**', '.omo/**']
     pull_request:
+        paths-ignore: ['**/*.md', 'docs/**', '.omo/**']
     workflow_dispatch:
 
 permissions:
@@ -14,9 +16,9 @@ concurrency:
     cancel-in-progress: true
 
 jobs:
-    # Seconds on Linux: catches formatting, shell and workflow mistakes before four macOS runners spend minutes each.
+    # Seconds on Linux: catches formatting, type, shell and workflow mistakes before four macOS runners spend minutes each.
     preflight:
-        name: preflight (Biome, shellcheck, actionlint)
+        name: preflight (Biome, typecheck, shellcheck, actionlint)
         runs-on: ubuntu-latest
         timeout-minutes: 10
         steps:
@@ -25,6 +27,14 @@ jobs:
             - uses: biomejs/setup-biome@v2
             - name: Biome
               run: biome ci .
+            - uses: pnpm/action-setup@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: pnpm
+            # Types only: no install scripts, so no native addon builds on Linux.
+            - name: Typecheck
+              run: pnpm install --frozen-lockfile --ignore-scripts && pnpm typecheck
             - name: shellcheck
               run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
             - name: actionlint
@@ -33,7 +43,7 @@ jobs:
                   ./actionlint -color
 
     check:
-        name: ${{ matrix.runner }} (${{ matrix.arch }})
+        name: ${{ matrix.runner }} (${{ matrix.arch }}, tests ${{ matrix.shard }})
         needs: preflight
         runs-on: ${{ matrix.runner }}
         timeout-minutes: 45
@@ -41,15 +51,27 @@ jobs:
             fail-fast: false
             matrix:
                 # The supported macOS releases (the latest and the one before it), each on Apple Silicon and on Intel.
+                # The Intel runners test about four times slower, so their tests are split in two shards; the checks that need
+                # one run per runner go with shard 1.
                 include:
                     - runner: macos-26
                       arch: arm64
+                      shard: 1/1
                     - runner: macos-26-intel
                       arch: x86_64
+                      shard: 1/2
+                    - runner: macos-26-intel
+                      arch: x86_64
+                      shard: 2/2
                     - runner: macos-15
                       arch: arm64
+                      shard: 1/1
                     - runner: macos-15-intel
                       arch: x86_64
+                      shard: 1/2
+                    - runner: macos-15-intel
+                      arch: x86_64
+                      shard: 2/2
         env:
             EXPECTED_ARCH: ${{ matrix.arch }}
         steps:
@@ -73,11 +95,12 @@ jobs:
             - name: Setup, non-interactive, the way a user runs it
               run: ./scripts/setup.sh --yes --no-doctor
 
-            # Biome already ran once in preflight; the macOS runners only typecheck and test.
-            - name: Typecheck and test
-              run: pnpm -r typecheck && pnpm typecheck:tests && pnpm test
+            # Biome and the typecheck already ran once in preflight; the macOS runners only test.
+            - name: Test
+              run: pnpm test --shard=${{ matrix.shard }}
 
             - name: Native binaries are universal, target macOS 15, and build on this runner
+              if: matrix.shard != '2/2'
               run: |
                   check_natives() {
                     for binary in libsckit.dylib cursor-overlay permission-drag; do
@@ -89,10 +112,15 @@ jobs:
                     done
                   }
                   check_natives committed
-                  pnpm --filter @opencua/core build:native
-                  check_natives rebuilt
+                  # The build makes universal binaries, so building them on the Apple Silicon runners also proves the Intel
+                  # slices; the Intel runners, the slowest, only check what is committed.
+                  if [ "$EXPECTED_ARCH" = arm64 ]; then
+                    pnpm --filter @opencua/core build:native
+                    check_natives rebuilt
+                  fi
 
             - name: Helper app is built for this Mac
+              if: matrix.shard != '2/2'
               run: |
                   app=packages/mcp/dist/opencua-mcp.app
                   codesign --verify --deep --strict "$app"
@@ -104,6 +132,7 @@ jobs:
                   "$app/Contents/MacOS/opencua-mcp" -e 'console.log(`helper runs node ${process.version} on ${process.arch}`)'
 
             - name: Doctor passes everything but the grants only a person can make
+              if: matrix.shard != '2/2'
               run: |
                   node packages/cli/dist/cli.js --json doctor > doctor.json || true
                   node <<'EOF'
