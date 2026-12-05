@@ -1,36 +1,10 @@
-# OpenCUA Agent Conventions
+# OpenCUA
 
-## TypeScript Standards
-- Ultra-strict TypeScript with all strict flags enabled
-- ESM modules with `.js` import suffixes under Node16 resolution
-- Tabs for indentation (width 3 for display), line width 120 — enforced by Biome
-- No `any`, `@ts-ignore`, `@ts-expect-error`, or non-essential type assertions
-- Use `import type` for type-only imports
+| Mistake | Where it fails |
+| --- | --- |
+| explicit `any`, a value import used only as a type, tab or width drift | `biome.json`, `pnpm lint` |
+| a strict-flag violation, a relative import without `.js` | `tsconfig.json`, `pnpm typecheck` |
 
-## Project Structure
-- Monorepo with pnpm workspaces
-- `packages/core`: Platform-abstracted computer-use interfaces
-- `packages/cli`: Command-line interface
-- `packages/mcp`: Model Context Protocol server
-- `skills/`: Agent skill definitions
+Screenshot capture uses ScreenCaptureKit. The `screencapture` fallback is the command in `packages/core/src/platform/macos.ts`. Input is CGEvent through koffi. `CGEventPost` posts to the global tap. `CGEventPostToPid` posts to one process. Do not add a CLI keystroke tool. UI queries use `osascript`.
 
-## Testing
-- Bun's native test runner for all package and script tests (`bun test --isolate`)
-- Use Bun's `bun:test` APIs; shared Vitest compatibility helpers live only in
-  `scripts/test-support/bun.ts`
-- Register `mock.module` fakes before dynamically importing code that binds
-  native, process, or network dependencies
-- Never run tests that post input to the host desktop; use fake-only seams or
-  an explicitly owned virtual workspace
-- Test naming: `#given #when #then` pattern
-- Coverage: `bun test --coverage` (`--coverage-reporter=text` or `lcov`)
-
-## macOS Native APIs
-- Screenshot: ScreenCaptureKit/IOSurface (preferred) or `screencapture` CLI fallback
-- Input: koffi-bound CoreGraphics CGEvent (CGEventPost for global, CGEventPostToPid for per-PID); no CLI fallback
-- Accessibility: `osascript` for UI queries when needed
-
-## Platform Abstraction
-- Abstract `ComputerInterface` with methods: screenshot, click, doubleClick, type, key, scroll, drag, getCursorPosition
-- Implementations: `MacOSHostComputer` (native), `QemuComputer` (interface only), `CloudComputer` (interface only)
-- All unimplemented platforms should have interface stubs with `throw new Error("Not implemented")`
+A test must not post input to this desktop. Fake the native call, as `packages/core/src/computer/host-interaction-policy.test.ts` does, or use a directory the test created. Call `mock.module` before the dynamic import of the module it replaces. `packages/cli/src/lifecycle-commands.property-2.test.ts` captures the real module first, then mocks it.
