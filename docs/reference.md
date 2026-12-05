@@ -855,10 +855,8 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 |  Agent / CLI / MCP client                                |
 |  +----------------------------------------------------+  |
 |  |  @opencua/core                                   |  |
-|  |   ComputerInterface (abstract)                     |  |
-|  |   +-- HostComputer  (macOS implemented)            |  |
-|  |   +-- VMComputer    (stub: QEMU/Lume/VirtualBox)     |  |
-|  |   +-- CloudComputer (stub: cloud provider)         |  |
+|  |   ComputerInterface                                |  |
+|  |   MacOSHostComputer (the macOS implementation)     |  |
 |  +----------------------------------------------------+  |
 |                    |                                     |
 |  +-----------------+                                     |
@@ -877,7 +875,7 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 
 | Package | Path | Role |
 |---|---|---|
-| `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` + platform abstractions (`HostComputer`, `VMComputer`, `CloudComputer`) + `MacOSHostComputer` implementation |
+| `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` and its macOS implementation, `MacOSHostComputer` |
 | `@opencua/cli` | [`packages/cli`](../packages/cli) | `commander.js` binary (`opencua`) |
 | `@opencua/mcp` | [`packages/mcp`](../packages/mcp) | MCP stdio server (`opencua-mcp`) exposing Codex Computer Use tools |
 | `skills/opencua` | [`skills/opencua`](../skills/opencua) | OpenCode-style skill definition + installation reference |
@@ -899,10 +897,6 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 |---|---|---|
 | macOS host-native screenshot | Implemented | Native ScreenCaptureKit window and main-display capture, resized to the requested size |
 | macOS host-native input | Implemented | Native CoreGraphics CGEvent via koffi for global input; SkyLight/AppKit FFI for targeted app windows |
-| QEMU runtime | Interface stub | [`packages/core/src/platform/vm.ts`](../packages/core/src/platform/vm.ts) |
-| Lume runtime | Interface stub | Apple Virtualization.Framework VM |
-| VirtualBox / Parallels runtime | Interface stub | Planned |
-| Cloud provider runtime | Interface stub | [`packages/core/src/platform/cloud.ts`](../packages/core/src/platform/cloud.ts) |
 | ScreenCaptureKit capture | Implemented | Window and main-display capture through `libsckit.dylib`, with CoreGraphics and `screencapture -l` fallbacks |
 | SkyLight authenticated targeted input | Implemented | TypeScript FFI uses `SLEventPostToPid`, focus-without-raise, AppKit-backed mouse events, and keyboard auth messages |
 | Accessibility API queries | Implemented | `AXUIElement` tree extraction, `set_value`, and secondary actions |

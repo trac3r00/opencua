@@ -39,7 +39,6 @@ import { hasCursorLanes } from "./cursor-lanes.js";
 import { CursorKeyedObservations } from "./cursor-observations.js";
 import { execFileStdout, execFileStdoutBuffer } from "./exec-util.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
-import { HostComputer, type HostComputerOptions } from "./host.js";
 import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
 import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
@@ -246,7 +245,8 @@ const SCROLL_SETTLE_MAX_POLLS = 12;
 /** Element budget for settle polls: enough to see the visible tree change, far cheaper to walk. */
 const SETTLE_SIGNATURE_MAX_ELEMENTS = 250;
 
-export interface MacOSHostComputerOptions extends HostComputerOptions {
+export interface MacOSHostComputerOptions {
+	display?: number;
 	defaultTargetPid?: number;
 	overlay?: PointerOverlay;
 	/** Omit to use OPENCUA_CURSOR_MOTION; null keeps the original native glide. */
@@ -265,7 +265,7 @@ export interface MacOSHostComputerOptions extends HostComputerOptions {
 	displaySleep?: DisplaySleepAssertion;
 }
 
-export class MacOSHostComputer extends HostComputer {
+export class MacOSHostComputer implements ComputerInterface {
 	readonly capabilities: ComputerInterface["capabilities"] = Object.freeze({
 		supportsScreenshot: true,
 		supportsInput: true,
@@ -299,7 +299,6 @@ export class MacOSHostComputer extends HostComputer {
 	private readonly isLocked: () => boolean;
 
 	constructor(options: MacOSHostComputerOptions = {}) {
-		super();
 		if (options.delivery === "attended") setAttendedHostDelivery(true);
 		this.appApproval = options.appApproval;
 		this.delivery = options.delivery ?? "background";

@@ -164,8 +164,6 @@ export {
 export { isBrowserBundle } from "./permission/url-blocklist.js";
 export type { PermissionInterface, PermissionKind, PermissionStatus } from "./permission/interface.js";
 export { MacOSPermissions } from "./permission/macos.js";
-export { CloudComputer, type CloudComputerOptions } from "./platform/cloud.js";
-export { HostComputer, type HostComputerOptions } from "./platform/host.js";
 export { MacOSHostComputer, type MacOSHostComputerOptions, agentCursorEnabled } from "./platform/macos.js";
 export type { InputDelivery } from "./platform/macos-input.js";
 export { invokeMenu, type InvokeMenuOptions, type InvokeMenuResult } from "./platform/macos-menu.js";
@@ -257,7 +255,6 @@ export {
 	cursorMotionFromEnvironment,
 	parseCursorMotion,
 } from "./platform/macos-ffi/cursor-motion-config.js";
-export { VMComputer, type VMComputerOptions } from "./platform/vm.js";
 export {
 	type AxRestoreResult,
 	DEFAULT_AX_MESSAGING_TIMEOUT_SECONDS,
