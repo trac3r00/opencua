@@ -79,16 +79,13 @@ export function activityReporter(feed: ActivityFeed, agent: () => string, pid: n
 	};
 }
 
-type ToolHandler = (...args: unknown[]) => unknown;
-type RegisterToolLike = (name: string, config: { readonly inputSchema?: unknown }, callback: ToolHandler) => unknown;
-
 export function installToolActivity(server: McpServer, reporter: ActivityReporter): void {
-	const original = server.registerTool.bind(server) as unknown as RegisterToolLike;
-	server.registerTool = ((name: string, config: { readonly inputSchema?: unknown }, callback: ToolHandler) => {
-		const wrapped: ToolHandler = (...invocation: unknown[]) => {
+	const original = server.registerTool.bind(server);
+	server.registerTool = ((name, config, callback) => {
+		const wrapped = ((...invocation: unknown[]) => {
 			reporter.report(name, config.inputSchema === undefined ? undefined : invocation[0]);
 			return Reflect.apply(callback, undefined, invocation);
-		};
+		}) as typeof callback;
 		return original(name, config, wrapped);
-	}) as unknown as McpServer["registerTool"];
+	}) as McpServer["registerTool"];
 }

@@ -192,7 +192,7 @@ export function finishToolResult(result: ToolResult, timing: Timing): ToolResult
 	return resultOf(content, result.isError);
 }
 
-export type HeartbeatTimer = { unref?: () => void };
+export type HeartbeatTimer = { readonly unref?: () => unknown };
 export type HeartbeatNotification = {
 	method: "notifications/progress";
 	params: { progressToken: string | number; progress: number };
@@ -225,13 +225,8 @@ export class TimingHeartbeat {
 		this.progressToken = options.progressToken;
 		this.send = options.send;
 		this.now = options.now ?? Date.now;
-		this.schedule =
-			options.schedule ??
-			((callback, delayMs) => {
-				const timer = setInterval(callback, delayMs);
-				return timer as unknown as HeartbeatTimer;
-			});
-		this.cancel = options.cancel ?? ((timer) => clearInterval(timer as unknown as ReturnType<typeof setInterval>));
+		this.schedule = options.schedule ?? ((callback, delayMs) => setInterval(callback, delayMs));
+		this.cancel = options.cancel ?? ((timer) => clearInterval(timer as ReturnType<typeof setInterval>));
 	}
 
 	start(): void {
@@ -264,13 +259,6 @@ export class TimingHeartbeat {
 	}
 }
 
-interface ToolRegistrationConfig {
-	readonly inputSchema?: unknown;
-}
-
-type ToolHandler = (...args: unknown[]) => CallToolResult | Promise<CallToolResult>;
-type RegisterToolLike = (name: string, config: ToolRegistrationConfig, callback: ToolHandler) => unknown;
-
 type ToolInvocationExtra = RequestHandlerExtra<ServerRequest, ServerNotification> | undefined;
 
 function progressTokenFrom(extra: ToolInvocationExtra): string | number | undefined {
@@ -293,9 +281,9 @@ function resultBytes(result: CallToolResult): number {
  * shape; ordinary handler failures are recorded but not rewritten.
  */
 export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): void {
-	const original = server.registerTool.bind(server) as unknown as RegisterToolLike;
-	server.registerTool = ((name: string, config: ToolRegistrationConfig, callback: ToolHandler) => {
-		const wrapped: ToolHandler = async (...invocation: unknown[]): Promise<CallToolResult> => {
+	const original = server.registerTool.bind(server);
+	server.registerTool = ((name, config, callback) => {
+		const wrapped = (async (...invocation: unknown[]): Promise<CallToolResult> => {
 			const hasInputSchema = config.inputSchema !== undefined;
 			const input = hasInputSchema ? invocation[0] : undefined;
 			const extra = (hasInputSchema ? invocation[1] : invocation[0]) as ToolInvocationExtra;
@@ -353,7 +341,7 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 			} finally {
 				heartbeat.stop();
 			}
-		};
+		}) as typeof callback;
 		return original(name, config, wrapped);
-	}) as unknown as McpServer["registerTool"];
+	}) as McpServer["registerTool"];
 }
