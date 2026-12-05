@@ -199,59 +199,45 @@ describe("read-commands properties", () => {
 		},
 	);
 
-	it(
-		"#given a window controller list result #when windows list runs in JSON mode #then stdout is one line of valid JSON (invariant inv-204)",
-		async () => {
-			const cyclic: Record<string, unknown> = { a: 1 };
-			cyclic["self"] = cyclic;
-			const values: unknown[] = [
-				undefined,
-				() => 1,
-				Symbol("s"),
-				{ n: 1n },
-				cyclic,
-				{ a: 1 },
-				[1, "x"],
-				"str",
-				null,
-			];
-			const cases: number[] = [];
-			const results: Promise<boolean>[] = [];
-			const run = exhaustive([values.map((_, index) => index)], (index) => {
-				cases.push(index);
-				return true;
-			});
-			for (const index of cases) {
-				results.push(
-					(async () => {
-						windowsResult = values[index];
-						const sink: CommandResult[] = [];
-						const windows = quiet(new Command("windows"));
-						registerWindowsListCommand(windows, makeHost(true, {}, sink));
-						try {
-							await windows.parseAsync(["list"], { from: "user" });
-						} catch {
-							return false;
-						}
-						const stdout = sink[0]?.stdout;
-						if (stdout === undefined || !stdout.endsWith("\n") || stdout.slice(0, -1).includes("\n"))
-							return false;
-						try {
-							JSON.parse(stdout);
-							return true;
-						} catch {
-							return false;
-						}
-					})(),
-				);
-				await results[results.length - 1];
-			}
-			const outcomes = await Promise.all(results);
-			const checked = exhaustive([outcomes.map((_, index) => index)], (index) => outcomes[index] === true);
-			expect(checked.cases).toBe(values.length);
-			expect(run.cases).toBe(values.length);
-		},
-	);
+	it("#given a window controller list result #when windows list runs in JSON mode #then stdout is one line of valid JSON (invariant inv-204)", async () => {
+		const cyclic: Record<string, unknown> = { a: 1 };
+		cyclic["self"] = cyclic;
+		const values: unknown[] = [undefined, () => 1, Symbol("s"), { n: 1n }, cyclic, { a: 1 }, [1, "x"], "str", null];
+		const cases: number[] = [];
+		const results: Promise<boolean>[] = [];
+		const run = exhaustive([values.map((_, index) => index)], (index) => {
+			cases.push(index);
+			return true;
+		});
+		for (const index of cases) {
+			results.push(
+				(async () => {
+					windowsResult = values[index];
+					const sink: CommandResult[] = [];
+					const windows = quiet(new Command("windows"));
+					registerWindowsListCommand(windows, makeHost(true, {}, sink));
+					try {
+						await windows.parseAsync(["list"], { from: "user" });
+					} catch {
+						return false;
+					}
+					const stdout = sink[0]?.stdout;
+					if (stdout === undefined || !stdout.endsWith("\n") || stdout.slice(0, -1).includes("\n")) return false;
+					try {
+						JSON.parse(stdout);
+						return true;
+					} catch {
+						return false;
+					}
+				})(),
+			);
+			await results[results.length - 1];
+		}
+		const outcomes = await Promise.all(results);
+		const checked = exhaustive([outcomes.map((_, index) => index)], (index) => outcomes[index] === true);
+		expect(checked.cases).toBe(values.length);
+		expect(run.cases).toBe(values.length);
+	});
 
 	it.failing(
 		"#given apps with names and bundle ids containing tabs or newlines #when apps list prints human output #then each app is one line of 3 tab fields (invariant inv-206)",
