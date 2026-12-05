@@ -477,6 +477,11 @@ export function nodeSupervisorOptions(
 	selfCheckFlag: string,
 ): SupervisorOptions {
 	let probeAtStart: () => void = () => undefined;
+	/**
+	 * Settles once the running child has answered anything (it is handed initialize at once) or exited. The permission
+	 * probe is a second server process; started beside a loading child it took the CPU the child's first answer needed.
+	 */
+	let childAnswered: Promise<void> = Promise.resolve();
 	return {
 		startCache: fileStartCache(scriptPath, argv),
 		input: process.stdin,
@@ -487,7 +492,12 @@ export function nodeSupervisorOptions(
 				env: { ...process.env, OPENCUA_SUPERVISED: "1" },
 				stdio: ["pipe", "pipe", "inherit"],
 			});
-			probeAtStart();
+			childAnswered = new Promise((settle) => {
+				child.stdout.once("data", () => settle());
+				child.once("exit", () => settle());
+				child.once("error", () => settle());
+			});
+			void childAnswered.then(() => probeAtStart());
 			return {
 				stdin: child.stdin,
 				stdout: child.stdout,
@@ -560,7 +570,7 @@ export function nodeSupervisorOptions(
 					}),
 				);
 				// The first child starts before the subscription is installed.
-				probe();
+				void childAnswered.then(probe);
 				return () => {
 					disposed = true;
 					probeAtStart = () => undefined;
@@ -582,7 +592,12 @@ export function nodeSupervisorOptions(
 function fileStartCache(scriptPath: string, argv: readonly string[]): StartCache {
 	const directory = dirname(scriptPath);
 	const build = () =>
-		[scriptPath, join(directory, "mcp-server.js"), resolve(directory, "../../core/dist/index.js")]
+		[
+			scriptPath,
+			join(directory, "mcp-server.js"),
+			join(directory, "mcp-server.bundle.js"),
+			resolve(directory, "../../core/dist/index.js"),
+		]
 			.filter(existsSync)
 			.map((path) => {
 				const stat = statSync(path);

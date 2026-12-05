@@ -33,7 +33,8 @@ describe("#given an app with windows the agent did not open", () => {
 			arguments: { app: "Finder", observation_token: observed["observation_token"], path: ["File", "New"] },
 		});
 
-		expect(observed).toMatchObject({ windowless: true, observation_token: expect.any(String) });
+		expect(observed).toMatchObject({ appOnly: true, observation_token: expect.any(String) });
+		expect(observed).not.toHaveProperty("windowless");
 		expect(observed).not.toHaveProperty("windowId");
 		expect(created.isError).not.toBe(true);
 		expect(computer.effects).toContainEqual({ kind: "invokeMenu", pid: 1234, path: ["File", "New"] });

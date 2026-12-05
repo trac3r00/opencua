@@ -165,6 +165,7 @@ describe("run_script #given an app with two documents #when a handle is bound to
 			includeOffscreen: true,
 			withSpaces: true,
 			withStacking: true,
+			ownerPid: 1234,
 			privacyFor: [1234],
 		});
 	});

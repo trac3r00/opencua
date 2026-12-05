@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { AppState, AppStateOptions, TopLevelWindow } from "@opencua/core";
+import { windowNotAccessible } from "@opencua/core";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { type Effect, FakeGuardedComputer } from "./protocol-test-harness.js";
 
@@ -19,6 +20,7 @@ interface Dialog {
 	readonly role: string;
 	readonly title: string;
 	readonly ownerWindowId?: number;
+	readonly filePanel?: "open" | "save";
 }
 
 /**
@@ -283,7 +285,8 @@ describe("#given an agent bound to a dialog it observed directly, never followed
 
 		expect(closed).not.toHaveProperty("followed_window");
 		expect(closed["bound_window_closed"]).toEqual({ window_id: 80, reason: "dialog_closed" });
-		expect(closed).toMatchObject({ windowless: true, paused: false });
+		expect(closed).toMatchObject({ appOnly: true, paused: false });
+		expect(closed).not.toHaveProperty("windowless");
 		expect(computer.stateOptions.some((options) => options?.windowId === DOCUMENT)).toBe(false);
 	});
 });
@@ -412,6 +415,7 @@ describe("#given an agent bound to a document #when its action closes that windo
 
 		expect(closed).toMatchObject({
 			followed_window: { window_id: 83, title: "other.txt", reason: "window_closed" },
+			bound_window_closed: { window_id: DOCUMENT, reason: "window_closed" },
 			windowId: 83,
 			paused: false,
 			effect: "observed_change",
@@ -429,7 +433,8 @@ describe("#given an agent bound to a document #when its action closes that windo
 
 		expect(closed).not.toHaveProperty("followed_window");
 		expect(closed["bound_window_closed"]).toEqual({ window_id: DOCUMENT, reason: "window_closed" });
-		expect(closed).toMatchObject({ windowless: true, paused: false });
+		expect(closed).toMatchObject({ appOnly: true, paused: false });
+		expect(closed).not.toHaveProperty("windowless");
 		expect(computer.stateOptions.at(-1)).toMatchObject({ appOnly: true });
 		expect(computer.stateOptions.some((options) => options?.windowId === 83)).toBe(false);
 	});
@@ -490,9 +495,10 @@ describe("#given an agent working inside a sheet that is already open on its doc
 });
 
 /**
- * The app as read live right after a close: accessibility already has no such window (the read answers AX-unavailable
- * under the window's id), while the WindowServer still lists it on its Space, for `listings` more listings (a document
- * closed by File > Close, an Open panel after Open) or for good (a Save sheet's window that stays listed long after).
+ * The app as read live right after a close: accessibility already has no such window (the native read refuses it as
+ * not-in-ax under the window's id), while the WindowServer still lists it on its Space, for `listings` more listings (a
+ * document closed by File > Close, an Open panel after Open) or for good (a Save sheet's window that stays listed long
+ * after).
  */
 class ReleasedWindows extends DialogApp {
 	readonly released = new Map<number, number>();
@@ -507,17 +513,8 @@ class ReleasedWindows extends DialogApp {
 		if (options?.appOnly === true || !this.released.has(id)) {
 			return await super.getAppState(targetPid, options);
 		}
-		this.open.add(id);
-		try {
-			return {
-				...(await super.getAppState(targetPid, options)),
-				axAvailable: false,
-				axUnavailable: "app-not-accessible",
-				elements: [],
-			};
-		} finally {
-			this.open.delete(id);
-		}
+		this.stateOptions.push(options);
+		throw windowNotAccessible({ app: "TextEdit", windowId: id }, "not-in-ax");
 	}
 }
 
@@ -622,6 +619,98 @@ describe("#given a Save sheet's window that stays listed on its Space long after
 	});
 });
 
+describe("#given an Open panel observed by its own id, which AppKit keeps listed on the Space shown after it closes, drawn nowhere, for its next panel (read live)", () => {
+	async function startDrawn() {
+		const computer = new ReleasedWindows();
+		const listed = (id: number) => ({
+			id,
+			ownerPid: 1234,
+			ownerName: "TextEdit",
+			title: computer.titles.get(id) ?? "",
+			bounds: BOUNDS,
+			space: { spaceIds: [1], current: true },
+		});
+		const probe = async (): Promise<readonly TopLevelWindow[]> => [
+			...[...computer.open].map((id, z) => ({
+				...listed(id),
+				stacking: { z, occludedBy: [], visibleFraction: 1 },
+			})),
+			...[...computer.released.keys()].map(listed),
+		];
+		const harness = await createHarness(computer, probe);
+		closeHarness = harness.close;
+		return { harness, computer };
+	}
+
+	it("#when its Cancel closes it #then the reply says the bound panel closed, instead of failing the read after the action", async () => {
+		const { harness, computer } = await startDrawn();
+		computer.openWindow(80, "Open", { role: "AXWindow", title: "Open", filePanel: "open" });
+		const panel = await observeWindow(harness, 80);
+		computer.onKey = () => computer.release(80, DOCUMENT, Number.POSITIVE_INFINITY);
+
+		const cancelled = await pressKeys(harness, panel["observation_token"], "Escape");
+
+		expect(cancelled).not.toHaveProperty("code");
+		expect(cancelled["bound_window_closed"]).toMatchObject({ window_id: 80 });
+	});
+});
+
+describe("#given a Save sheet observed by its own id, which accessibility does not expose for one read right after its name is written (read live)", () => {
+	class BlinkingSheet extends DialogApp {
+		unexposedReads = 0;
+
+		override async setValue(pid: number, id: number, value: string): Promise<void> {
+			await super.setValue(pid, id, value);
+			this.unexposedReads = 1;
+		}
+
+		override async getAppState(targetPid = 1234, options?: AppStateOptions): Promise<AppState> {
+			if (options?.windowId === 81 && this.unexposedReads > 0) {
+				this.unexposedReads -= 1;
+				throw windowNotAccessible({ app: "TextEdit", windowId: 81 }, "not-in-ax");
+			}
+			return await super.getAppState(targetPid, options);
+		}
+	}
+
+	it("#when set_value writes the name field #then the value is read back and nothing reports a failed read", async () => {
+		const computer = new BlinkingSheet();
+		computer.valueWriteEffect = "apply";
+		const probe = async (): Promise<readonly TopLevelWindow[]> =>
+			[...computer.open].map((id) => ({
+				id,
+				ownerPid: 1234,
+				ownerName: "TextEdit",
+				title: computer.titles.get(id) ?? "",
+				bounds: BOUNDS,
+				space: { spaceIds: [1], current: true },
+			}));
+		const harness = await createHarness(computer, probe);
+		closeHarness = harness.close;
+		const observed = await observeWindow(harness, DOCUMENT);
+		computer.onKey = () =>
+			computer.openWindow(81, "Save", { role: "AXSheet", title: "Save", ownerWindowId: DOCUMENT });
+		await pressKeys(harness, observed["observation_token"], "cmd+s");
+		computer.onKey = undefined;
+		const sheet = await observeWindow(harness, 81);
+
+		const written = jsonPayload(
+			await harness.client.callTool({
+				name: "set_value",
+				arguments: {
+					app: "Finder",
+					observation_token: sheet["observation_token"],
+					element_index: "20",
+					value: "notes.pdf",
+				},
+			}),
+		);
+
+		expect(written).not.toHaveProperty("code");
+		expect(written["setValue"]).toMatchObject({ element_index: 20, requested_value: "notes.pdf" });
+	});
+});
+
 /** An app whose next window reaches the listing only `listings` listings after the key that asked for it. */
 async function startLate() {
 	const computer = new DialogApp();
@@ -709,5 +798,76 @@ describe("#given a Save sheet on the document and Go to Folder, which the panel 
 
 		expect(result).toMatchObject({ effect: "suspected_noop" });
 		expect(listings() - before).toBe(2);
+	});
+});
+
+describe("#given an Open panel the document opened, whose chosen documents reach the listing a moment after it closes (read live: about 3 s)", () => {
+	const openPanel: Dialog = { role: "AXWindow", title: "Open", filePanel: "open" };
+
+	async function panelOpenedFromDocument(started: Awaited<ReturnType<typeof startLate>>) {
+		const observed = await observeWindow(started.harness, DOCUMENT);
+		started.computer.onKey = () => started.computer.openWindow(80, "Open", openPanel);
+		const panel = await pressKeys(started.harness, observed["observation_token"], "cmd+o");
+		expect(panel).toMatchObject({ followed_window: { window_id: 80, reason: "dialog_opened" } });
+		return panel;
+	}
+
+	it("#when Open closes the panel #then the reply waits for the documents and follows the newest, not the document that opened it", async () => {
+		const started = await startLate();
+		const { harness, computer, later } = started;
+		const panel = await panelOpenedFromDocument(started);
+		computer.onKey = () => {
+			computer.closeWindow(80, DOCUMENT);
+			later(() => {
+				computer.openWindow(90, "alpha.txt");
+				computer.openWindow(91, "beta.txt");
+			}, 3);
+		};
+
+		const opened = await pressKeys(harness, panel["observation_token"], "Return");
+
+		expect(opened).toMatchObject({
+			followed_window: { window_id: 91, title: "beta.txt", reason: "dialog_closed" },
+			bound_window_closed: { window_id: 80, reason: "dialog_closed" },
+			windowId: 91,
+			new_windows: [expect.objectContaining({ window_id: 90 })],
+		});
+	});
+
+	it("#when Escape cancels the panel #then the reply returns to the document without waiting for documents", async () => {
+		const started = await startLate();
+		const { harness, computer, listings } = started;
+		const panel = await panelOpenedFromDocument(started);
+		computer.onKey = () => computer.closeWindow(80, DOCUMENT);
+		const before = listings();
+
+		const cancelled = await pressKeys(harness, panel["observation_token"], "Escape");
+
+		expect(cancelled).toMatchObject({
+			followed_window: { window_id: DOCUMENT, reason: "dialog_closed" },
+			windowId: DOCUMENT,
+		});
+		expect(listings() - before).toBeLessThan(6);
+	});
+});
+
+describe("#given an Open panel observed by its own id, with no window of this session's to return to", () => {
+	it("#when its action opens two documents and the panel closes #then the newest opened document is followed, not the app's menu bar", async () => {
+		const { harness, computer } = await start();
+		computer.openWindow(80, "Open", { role: "AXDialog", title: "Open" });
+		const panel = await observeWindow(harness, 80);
+		computer.onKey = () => {
+			computer.openWindow(90, "report.txt");
+			computer.openWindow(91, "budget.txt");
+			computer.closeWindow(80, 91);
+		};
+
+		const closed = await pressKeys(harness, panel["observation_token"], "Return");
+
+		expect(closed).toMatchObject({
+			followed_window: { window_id: 91, title: "budget.txt", reason: "dialog_closed" },
+			bound_window_closed: { window_id: 80, reason: "dialog_closed" },
+			windowId: 91,
+		});
 	});
 });

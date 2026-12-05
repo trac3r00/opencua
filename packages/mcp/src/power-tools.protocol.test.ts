@@ -144,6 +144,25 @@ describe("clipboard_read #given several native pasteboard types #when read throu
 	});
 });
 
+describe("clipboard_read #given a clipboard holding an image (a Finder file copy carries its icon) #when read through MCP", () => {
+	it("#then the image bytes are asked for only when include_image is set", async () => {
+		const asked: ({ readonly includeImage?: boolean } | undefined)[] = [];
+		const computer = Object.assign(new FakeGuardedComputer(), {
+			readClipboard: (options?: { readonly includeImage?: boolean }) => {
+				asked.push(options);
+				return { types: ["public.file-url", "public.tiff"], fileUrls: ["file:///tmp/a.txt"] };
+			},
+		});
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+
+		await harness.client.callTool({ name: "clipboard_read", arguments: {} });
+		await harness.client.callTool({ name: "clipboard_read", arguments: { include_image: true } });
+
+		expect(asked).toEqual([{ includeImage: false }, { includeImage: true }]);
+	});
+});
+
 describe("clipboard_write #given a target-app token #when replacing clipboard text #then it runs inside the mutation queue", () => {
 	it("preflights the target and reports that clipboard content was overwritten", async () => {
 		const computer = Object.assign(new FakeGuardedComputer(), {

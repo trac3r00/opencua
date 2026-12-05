@@ -234,6 +234,45 @@ describe("#given a secondary action the app carried out but answered with an err
 		expect(payload).not.toHaveProperty("escalation");
 	});
 
+	it("#when the change shows only on a later read (the opened folder's listing arrives after the action) #then the step counts as dispatched and the batch goes on", async () => {
+		/** The first read after the action still shows the old listing; the next one shows the folder opened. */
+		class ChangesLate extends FakeGuardedComputer {
+			private readsAfterAction = 0;
+
+			override async getAppState(...args: Parameters<FakeGuardedComputer["getAppState"]>) {
+				const acted = this.effects.some((effect) => effect.kind === "performAction");
+				if (acted) this.readsAfterAction += 1;
+				this.postActionSummary =
+					acted && this.readsAfterAction === 2
+						? { added: 3, removed: 31, changed: 4 }
+						: { added: 0, removed: 0, changed: 0 };
+				return await super.getAppState(...args);
+			}
+		}
+		const harness = await start(new ChangesLate());
+		const token = await observe(harness);
+		harness.computer.performActionLateAnswer = new Error(
+			"AXUIElementPerformAction(AXOpen) failed with AXError -25205",
+		);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "run_steps",
+				arguments: {
+					app: "Finder",
+					observation_token: token,
+					steps: [
+						{ type: "perform_secondary_action", element_index: "9", action: "AXOpen" },
+						{ type: "press_keys", keys: ["escape"] },
+					],
+				},
+			}),
+		);
+
+		expect(JSON.stringify(payload)).toContain('"ax_error_overruled":-25205');
+		expect(harness.computer.effects).toContainEqual({ kind: "key", key: "escape" });
+	});
+
 	it("#when a run_steps step's read-back shows nothing changed #then the step fails as before", async () => {
 		const harness = await start();
 		const token = await observe(harness);

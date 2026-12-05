@@ -65,6 +65,28 @@ export function finderRenameValue(elements: Elements): string | undefined {
 	return edit === undefined ? undefined : (edit.editor.value ?? "");
 }
 
+/** The id of Finder's inline rename editor while one is open: a field whose text reaches the file only on Return. */
+export function finderRenameEditorId(elements: Elements): number | undefined {
+	return renaming(elements)?.editor.id;
+}
+
+/**
+ * A Finder menu command that ends with a name being edited in place: File > New Folder names the folder it made, File >
+ * Rename the selected item.
+ */
+export function opensFinderNameEditor(path: readonly string[]): boolean {
+	return /^(New Folder|Rename)\b/.test(path.at(-1) ?? "");
+}
+
+/**
+ * The app File > Open With hands the selected documents to, by the name its windows are listed under: Finder notes the
+ * default app (or a version) in parentheses after the name. None for an item that asks for an app first (Other...).
+ */
+export function appOpenedWithMenu(path: readonly string[]): string | undefined {
+	const item = path.at(-1) ?? "";
+	return path.at(-2) === "Open With" && !/(\u2026|\.\.\.)$/.test(item) ? item.replace(/ \([^)]*\)$/, "") : undefined;
+}
+
 /** Return while a name is being edited commits that name: it is no command on the selection. */
 export function commitsFinderRename(command: string, elements: Elements): boolean {
 	return command === RETURN_RENAMES && renaming(elements) !== undefined;
@@ -116,17 +138,27 @@ export function finderItemOf(elements: Elements, id: number): string | undefined
 	return row === undefined ? undefined : rowName(elements, row);
 }
 
-/** The files a drag from `point` carries: the selection when it starts on a selected row, else the row under it. */
-export function draggedFinderItems(elements: Elements, point: Point): string[] {
-	const under = rows(elements).find(
+function rowAt(elements: Elements, point: Point): AXTreeElement | undefined {
+	return rows(elements).find(
 		({ frame }) =>
 			point.x >= frame.x &&
 			point.y >= frame.y &&
 			point.x < frame.x + frame.width &&
 			point.y < frame.y + frame.height,
 	);
+}
+
+/** The files a drag from `point` carries: the selection when it starts on a selected row, else the row under it. */
+export function draggedFinderItems(elements: Elements, point: Point): string[] {
+	const under = rowAt(elements, point);
 	if (under === undefined) return [];
 	return under.selected === true ? selectedFinderItems(elements) : names(elements, [under]);
+}
+
+/** The item a drop at `point` lands on: the name of the row there (a folder takes what is dropped on it). */
+export function finderDropTarget(elements: Elements, point: Point): string | undefined {
+	const under = rowAt(elements, point);
+	return under === undefined ? undefined : rowName(elements, under);
 }
 
 /** Where a Finder drag starts when it moves files; undefined for an Option drag, which copies them and leaves them listed. */
@@ -162,6 +194,19 @@ export function hasCommandChord(keys: string | readonly (string | { readonly key
 		const chord = chordOf(typeof entry === "string" ? entry : entry.key);
 		return chord?.modifiers.some((modifier) => COMMAND_MODIFIERS.has(modifier.toLowerCase())) === true;
 	});
+}
+
+/** Whether a key sequence ends on a dialog's Cancel (Escape, Command-period): a cancelled panel opens nothing. */
+export function cancelsDialog(keys: string | readonly (string | { readonly key: string })[]): boolean {
+	const last = keySequenceEntries(keys).at(-1);
+	const chord = last === undefined ? undefined : chordOf(typeof last === "string" ? last : last.key);
+	if (chord === undefined) return false;
+	const name = chord.key.toLowerCase();
+	const command = chord.modifiers.some((modifier) => COMMAND_MODIFIERS.has(modifier.toLowerCase()));
+	return (
+		(chord.modifiers.length === 0 && (name === "escape" || name === "esc")) ||
+		(command && (name === "." || name === "period"))
+	);
 }
 
 /** A malformed chord is no Finder command: the key dispatch itself refuses it and reports why. */

@@ -10,6 +10,7 @@ import {
 	listWindows,
 	probeHostCapabilities,
 	readHidModifierFlags,
+	readUserPresence,
 	restoreAxActivation,
 	setSessionCursorName,
 	spawnOpenLauncher,
@@ -292,7 +293,7 @@ export function createMcpServer(
 		"list_windows",
 		{
 			description:
-				"Windows on every Space: id, pid, app, title, bounds, space (current|other), display. Drawn: z (0=front), occluded_by ({window_id,app} in front, any layer), visible_fraction (on-screen, uncovered), frontmost. app filters. Authorizes no input.",
+				"Windows on every Space: id, pid, app, title, bounds, space (current|other), display. Drawn: z (0=front), occluded_by ({app: [window_id, ...]} in front, any layer), visible_fraction (on-screen, uncovered), frontmost. app filters. Authorizes no input.",
 			inputSchema: listWindowsSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
@@ -403,6 +404,7 @@ export function createMcpServer(
 		toolNames: toolNamesFor(toolset),
 		host,
 		toolUsage: () => toolUsage.snapshot(),
+		presence: readUserPresence,
 	});
 	registerSkillResources(server);
 	return server;

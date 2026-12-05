@@ -2,7 +2,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { HostCapabilities, InputDelivery, StopStatus, StopStatusSource } from "@opencua/core";
+import type { HostCapabilities, InputDelivery, StopStatus, StopStatusSource, UserPresence } from "@opencua/core";
 import { z } from "zod/v4";
 import { type HostInfo, detectHost, spawnGuidance } from "./host-detection.js";
 import { SERVER_INFO } from "./server-info.js";
@@ -39,6 +39,8 @@ export interface CapabilitySources {
 	readonly host?: (() => HostInfo) | undefined;
 	/** This server session's tool-call counts, bytes, and latency quantiles. */
 	readonly toolUsage?: (() => ToolUsageSnapshot) | undefined;
+	/** Whether the person is at the Mac now (see readUserPresence). */
+	readonly presence?: (() => UserPresence) | undefined;
 }
 
 type SessionMode = "console" | "remote" | "locked" | "unknown";
@@ -89,10 +91,31 @@ function adviceFor(
 	return advice;
 }
 
+/** The person's presence, compactly: at the Mac or not (and why not), idle seconds, and after how many they count as away. */
+function presenceReport(presence: UserPresence): Record<string, unknown> {
+	return {
+		present: presence.present,
+		...(presence.idleSeconds === undefined ? {} : { idle_s: Math.round(presence.idleSeconds) }),
+		away_after_s: presence.thresholdSeconds,
+		...(presence.away === undefined ? {} : { away: presence.away }),
+	};
+}
+
+/** While the person is at the Mac, background delivery refuses what would come up over their front app. */
+function presenceAdvice(presence: UserPresence | undefined, delivery: InputDelivery): string[] {
+	if (presence?.present !== true || delivery !== "background") {
+		return [];
+	}
+	return [
+		`The person is using this Mac: an action that would bring a window over their front app (Finder's rename or new-folder name editor, Get Info, a popup menu) is refused with USER_PRESENT_WOULD_RAISE until they have been idle ${presence.thresholdSeconds} s; everything else runs in the background as usual. Call ask_user if one is needed now.`,
+	];
+}
+
 export function capabilityReport(sources: CapabilitySources): Record<string, unknown> {
 	const host = sources.probeHost();
 	const mode = sessionMode(host);
 	const stop = sources.stop?.status();
+	const presence = sources.presence?.();
 	const delivery = sources.delivery ?? "background";
 	const toolNames = sources.toolNames ?? toolNamesFor("full");
 	const agentHost = sources.host?.() ?? detectHost(undefined, process.env);
@@ -113,7 +136,7 @@ export function capabilityReport(sources: CapabilitySources): Record<string, unk
 		},
 		capture: { supported: true, scope: "allowed-apps" },
 		permissions: host.permissions,
-		session: { ...host.session, mode },
+		session: { ...host.session, mode, ...(presence === undefined ? {} : { presence: presenceReport(presence) }) },
 		mainDisplay: host.mainDisplay,
 		delivery: {
 			mode: delivery,
@@ -131,7 +154,7 @@ export function capabilityReport(sources: CapabilitySources): Record<string, unk
 			chord: STOP_CHORD,
 			resume: "opencua resume",
 		},
-		advice: adviceFor(host, mode, sources.allowedBundleIds, stop),
+		advice: [...adviceFor(host, mode, sources.allowedBundleIds, stop), ...presenceAdvice(presence, delivery)],
 	};
 }
 
@@ -163,7 +186,7 @@ export function registerCapabilityTools(server: McpServer, sources: CapabilitySo
 		"get_capabilities",
 		{
 			description:
-				"Read-only, one call: what this server can do on this Mac right now, without raising a permission prompt. Reports Accessibility and Screen Recording permission, whether the screen is locked and whether the session owns the console or is reached remotely, the main display size, the input delivery mode and its focus guarantee, which apps are approved, and whether the user has pressed the stop switch. advice lists what blocks work and what to tell the user. Call it first when a task fails for an unclear reason, before retrying.",
+				"Read-only, one call: what this server can do on this Mac right now, without raising a permission prompt. Reports Accessibility and Screen Recording permission, whether the screen is locked and whether the session owns the console or is reached remotely, the main display size, the input delivery mode and its focus guarantee, which apps are approved, whether the user has pressed the stop switch, and whether the person is at the Mac (session.presence). advice lists what blocks work and what to tell the user. Call it first when a task fails for an unclear reason, before retrying.",
 			inputSchema: z.object({}),
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},

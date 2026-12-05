@@ -251,7 +251,7 @@ describe("#given selected Finder files dragged onto a folder row", () => {
 			}),
 		);
 
-		expect(payload).toMatchObject({ dragged_items: { items: ["notes.txt"], moved: true } });
+		expect(payload).toMatchObject({ dragged_items: { items: ["notes.txt"], moved: true, to: "Repairs_2026" } });
 		expect(payload["effect"]).not.toBe("no_change");
 	});
 });
@@ -348,6 +348,8 @@ class LiveFinder extends FakeGuardedComputer {
 	popupTakesReturn = false;
 	/** The selection another agent's click leaves behind right after this session's select. */
 	snapsTo: string | undefined;
+	/** File > Rename opens the selected item's editor; Finder told it is not active right after the press opens none. */
+	renameOpensEditor = true;
 
 	show(): void {
 		this.extraElements.splice(
@@ -370,7 +372,7 @@ class LiveFinder extends FakeGuardedComputer {
 	override async invokeMenu(pid: number, path: readonly string[]) {
 		const result = await super.invokeMenu(pid, path);
 		const [row] = this.selection;
-		if (path.at(-1) === "Rename" && row !== undefined) {
+		if (path.at(-1) === "Rename" && row !== undefined && this.renameOpensEditor) {
 			this.editing = { row, value: row };
 			this.show();
 		}
@@ -581,5 +583,143 @@ describe("#given a popup over Finder's name editor that takes Return, so the nam
 
 		expect(payload).not.toHaveProperty("rename_pending");
 		expect(harness.computer.names).toContain("minutes.txt");
+	});
+});
+
+/** Finder whose list rows hold their names in text fields (row 410 + 10n, its cell +1, its name field +2). */
+class RowFieldFinder extends FakeGuardedComputer {
+	async rowTextField(_pid: number, elementIndex: number): Promise<boolean> {
+		return elementIndex >= 410 && elementIndex % 10 === 2;
+	}
+}
+
+describe("#given a Finder list row whose name is a text field, which an accessibility press does not select", () => {
+	it("#when the name is clicked #then the row's own select action selects it instead of a press that does nothing", async () => {
+		const computer = new RowFieldFinder();
+		showList(computer, ["alpha.txt", "notes.txt"], []);
+		const harness = await start(computer);
+		const token = await observe(harness);
+
+		await harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: token, element_index: 422 },
+		});
+
+		expect(computer.effects.filter((effect) => effect.kind === "performAction")).toEqual([
+			{ kind: "performAction", pid: 1234, id: 422, action: "select" },
+		]);
+	});
+
+	it("#when a button outside the rows is clicked #then it is still pressed", async () => {
+		const computer = new RowFieldFinder();
+		showList(computer, ["alpha.txt"], []);
+		const harness = await start(computer);
+		const token = await observe(harness);
+
+		await harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: token, element_index: 9 },
+		});
+
+		expect(computer.effects.filter((effect) => effect.kind === "performAction")).toEqual([
+			{ kind: "performAction", pid: 1234, id: 9, action: "AXPress" },
+		]);
+	});
+});
+
+describe("#given Finder's alert about the name's extension, put up by Return over its name editor", () => {
+	it("#when press_keys sends Return #then the pending rename names that alert as what holds it, not a popup", async () => {
+		const harness = await liveFinder(["notes.txt"]);
+		harness.computer.editing = { row: "notes.txt", value: "minutes" };
+		harness.computer.popupTakesReturn = true;
+		harness.computer.show();
+		const token = await observe(harness);
+		harness.computer.stateExtras = {
+			focusedDialog: { windowId: 612, role: "AXDialog", title: "Are you sure you want to remove the extension?" },
+		};
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "press_keys",
+				arguments: { app: "Finder", observation_token: token, keys: "return" },
+			}),
+		);
+
+		expect(payload["rename_pending"]).toMatchObject({
+			name: "minutes",
+			blocked_by: { window_id: 612, role: "AXDialog" },
+		});
+	});
+});
+
+describe("#given Finder making a new folder from its toolbar's New Folder button", () => {
+	it("#when the click opens no name editor (as in the background) #then the reply says so and names File > Rename's way", async () => {
+		const harness = await liveFinder(["notes.txt"]);
+		harness.computer.elementLabelOverrides.set(9, "New Folder");
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "click",
+				arguments: { app: "Finder", observation_token: token, element_index: 9 },
+			}),
+		);
+
+		expect(payload["name_editor"]).toBe("closed");
+		expect(typeof payload["name_editor_hint"]).toBe("string");
+		expect(payload).not.toHaveProperty("rename_pending");
+	});
+
+	it("#when File > New Folder leaves the editor open #then the reply says it is open, with no pending rename (no Return was pressed)", async () => {
+		const harness = await liveFinder(["notes.txt"]);
+		const token = await observe(harness);
+		harness.computer.names = [...harness.computer.names, "untitled folder"];
+		harness.computer.editing = { row: "untitled folder", value: "untitled folder" };
+		harness.computer.show();
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "invoke_menu",
+				arguments: { app: "Finder", observation_token: token, path: ["File", "New Folder"] },
+			}),
+		);
+
+		expect(payload["name_editor"]).toBe("open");
+		expect(payload).not.toHaveProperty("rename_pending");
+	});
+});
+
+describe("#given Finder renaming its selected item with File > Rename", () => {
+	it("#when the command opens the item's name editor #then the reply says the editor is open", async () => {
+		const harness = await liveFinder(["notes.txt"]);
+		const token = await observe(harness);
+		harness.computer.editing = { row: "notes.txt", value: "notes.txt" };
+		harness.computer.show();
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "invoke_menu",
+				arguments: { app: "Finder", observation_token: token, path: ["File", "Rename"] },
+			}),
+		);
+
+		expect(payload["name_editor"]).toBe("open");
+		expect(payload["name_editor_hint"]).toContain("Return");
+	});
+
+	it("#when no editor opens #then the reply says so instead of leaving it to be guessed from no_change", async () => {
+		const harness = await liveFinder(["notes.txt"]);
+		harness.computer.renameOpensEditor = false;
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "invoke_menu",
+				arguments: { app: "Finder", observation_token: token, path: ["File", "Rename"] },
+			}),
+		);
+
+		expect(payload["name_editor"]).toBe("closed");
+		expect(payload["name_editor_hint"]).toContain("File > Rename");
 	});
 });

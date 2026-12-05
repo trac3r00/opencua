@@ -147,6 +147,34 @@ describe("#given a locked screen and no stop switch #when get_capabilities is ca
 	});
 });
 
+describe("#given whether the person is at the Mac #when get_capabilities is called #then the session says so", () => {
+	it("#when they are using it #then presence says present, and advice names the refusal actions over their app get", async () => {
+		const body = await report({
+			delivery: "background",
+			probeHost: () => GRANTED_HOST,
+			allowedBundleIds: undefined,
+			presence: () => ({ present: true, idleSeconds: 3.4, thresholdSeconds: 60 }),
+		});
+
+		expect(body.session).toMatchObject({ presence: { present: true, idle_s: 3, away_after_s: 60 } });
+		expect(body.advice.filter((line) => line.includes("USER_PRESENT_WOULD_RAISE"))).toHaveLength(1);
+	});
+
+	it("#when they are away #then presence says why, and nothing is advised", async () => {
+		const body = await report({
+			delivery: "background",
+			probeHost: () => GRANTED_HOST,
+			allowedBundleIds: undefined,
+			presence: () => ({ present: false, idleSeconds: 312.8, thresholdSeconds: 60, away: "idle" }),
+		});
+
+		expect(body.session).toMatchObject({
+			presence: { present: false, idle_s: 313, away_after_s: 60, away: "idle" },
+		});
+		expect(body.advice).toEqual([]);
+	});
+});
+
 describe("#given the repository skill #when resources are listed and read #then SKILL.md is served byte-equal", () => {
 	it("serves SKILL.md and its references", async () => {
 		const client = await connect((server) => {

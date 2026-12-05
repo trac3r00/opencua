@@ -123,6 +123,45 @@ describe("#given an observed TextEdit document #when invoke_menu runs File > New
 	});
 });
 
+describe("#given a document selected in Finder #when invoke_menu runs File > Open With > Preview (default)", () => {
+	/** Finder handing the document to Preview, whose window reaches the listing a few listings after the press. */
+	class HandsToPreview extends TextEdit {
+		listingsUntilOpen: number | undefined;
+
+		override async invokeMenu(pid: number, path: readonly string[]): Promise<InvokeMenuResult> {
+			if (path.at(-2) === "Open With") this.listingsUntilOpen = 4;
+			return await super.invokeMenu(pid, path);
+		}
+
+		readonly listing = async (): Promise<readonly TopLevelWindow[]> => {
+			const listed = await this.probe();
+			if (this.listingsUntilOpen === undefined) return listed;
+			if (this.listingsUntilOpen > 0) {
+				this.listingsUntilOpen -= 1;
+				return listed;
+			}
+			return [...listed, { id: 90, ownerPid: 4321, ownerName: "Preview", title: "photo.png", bounds: BOUNDS }];
+		};
+	}
+
+	it("#then new_windows names the window Preview opened for it", async () => {
+		const computer = new HandsToPreview();
+		computer.newWindowId = undefined;
+		const harness = await createHarness(computer, computer.listing);
+		closeHarness = harness.close;
+		const token = await observe(harness);
+
+		const opened = replyFields(
+			await harness.client.callTool({
+				name: "invoke_menu",
+				arguments: { app: "Finder", observation_token: token, path: ["File", "Open With", "Preview (default)"] },
+			}),
+		);
+
+		expect(opened["new_windows"]).toEqual([{ window_id: 90, title: "photo.png", app: "Preview" }]);
+	});
+});
+
 describe("#given Finder's File > New Folder, whose folder shows up as a row of the window", () => {
 	it("#when the menu command runs #then its outcome is read whole, comparable with the observation", async () => {
 		const computer = new TextEdit();
@@ -161,6 +200,55 @@ describe("#given Finder's File > New Folder, whose folder shows up as a row of t
 	});
 });
 
+describe("#given TextEdit observed by its window 71, with window 72 another session's", () => {
+	/** TextEdit whose sheets each sit on a window, as accessibility tells (a sheet is a child of the window it is on). */
+	class WithSheets extends TextEdit {
+		readonly owners = new Map<number, number>();
+
+		sheetOwners(): ReadonlyMap<number, number> {
+			return this.owners;
+		}
+	}
+
+	async function openDuringFileNew(owners: readonly (readonly [number, number])[]) {
+		const computer = new WithSheets();
+		computer.open.set(72, "other session's");
+		for (const [sheet, owner] of owners) computer.owners.set(sheet, owner);
+		const harness = await createHarness(computer, computer.probe);
+		closeHarness = harness.close;
+		const observed = jsonPayload(
+			await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder", window_id: DOCUMENT } }),
+		);
+		return replyFields(
+			await harness.client.callTool({
+				name: "invoke_menu",
+				arguments: { app: "Finder", observation_token: observed["observation_token"], path: ["File", "New"] },
+			}),
+		);
+	}
+
+	it("#when the window that opens is a sheet on window 72 #then new_windows leaves it out", async () => {
+		const answer = await openDuringFileNew([[82, 72]]);
+
+		expect(answer["new_windows"]).toEqual([]);
+	});
+
+	it("#when it is a sheet on the observed window #then new_windows names it", async () => {
+		const answer = await openDuringFileNew([[82, DOCUMENT]]);
+
+		expect(answer["new_windows"]).toEqual([{ window_id: 82, title: "Untitled 82", app: "TextEdit" }]);
+	});
+
+	it("#when it is a sheet on a sheet of the observed window (Go to Folder on its Save sheet) #then new_windows names it", async () => {
+		const answer = await openDuringFileNew([
+			[82, 81],
+			[81, DOCUMENT],
+		]);
+
+		expect(answer["new_windows"]).toEqual([{ window_id: 82, title: "Untitled 82", app: "TextEdit" }]);
+	});
+});
+
 describe("#given windows that appear in the listing during a File > New call", () => {
 	const current = { spaceIds: [1], current: true };
 
@@ -195,15 +283,26 @@ describe("#given windows that appear in the listing during a File > New call", (
 		...extra,
 	});
 
-	it("#when a helper surface (734x16), an ordered-out window and a hidden app's window appear #then only the standard on-screen window is new", async () => {
+	it("#when a helper surface (734x16), an ordered-out window (on no Space) and a hidden app's window appear #then only the standard window is new", async () => {
 		const computer = new TextEdit();
+		const { space: _onNoSpace, ...orderedOut } = listed(91);
 		const created = await fileNew(computer, [
 			listed(90, { bounds: { x: 0, y: 0, width: 734, height: 16 } }),
-			listed(91, { space: { spaceIds: [2], current: false } }),
+			orderedOut,
 			listed(92, { hidden: true }),
 		]);
 
 		expect(created["new_windows"]).toEqual([{ window_id: 82, title: "Untitled 82", app: "TextEdit" }]);
+	});
+
+	it("#when macOS puts the new window on a Space not shown now #then it is new all the same and marked as there", async () => {
+		const computer = new TextEdit();
+		const created = await fileNew(computer, [listed(93, { space: { spaceIds: [2], current: false } })]);
+
+		expect(created["new_windows"]).toEqual([
+			{ window_id: 82, title: "Untitled 82", app: "TextEdit" },
+			{ window_id: 93, title: "window 93", app: "TextEdit", space: "other" },
+		]);
 	});
 
 	it("#when another agent's older window merely becomes listed (shown or focused) #then it is not reported as new", async () => {

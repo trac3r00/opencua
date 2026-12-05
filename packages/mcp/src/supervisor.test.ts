@@ -629,6 +629,12 @@ function nativeFixture(): {
 	return { processes, events, close };
 }
 
+/** A child's first line on stdout, which says it has loaded and answers. */
+async function answerFrom(child: FakeProcess): Promise<void> {
+	child.stdout.write('{"jsonrpc":"2.0","method":"notifications/message","params":{}}\n');
+	await vi.advanceTimersByTimeAsync(0);
+}
+
 function processAt(processes: readonly FakeProcess[], index: number): FakeProcess {
 	const process = processes[index];
 	if (!process) throw new Error(`Missing process ${index}`);
@@ -653,6 +659,7 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 				"/repo/packages/mcp/dist",
 				"/repo/packages/core/dist",
 			]);
+			await answerFrom(processAt(f.processes, 0));
 			processAt(f.processes, 1).report({ accessibility: true, screenRecording: true });
 			for (const event of f.events) event("change", "server.js.map");
 			await vi.advanceTimersByTimeAsync(1000);
@@ -666,6 +673,7 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledTimes(1);
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledWith("SIGTERM");
 			processAt(f.processes, 0).emit("exit");
+			await answerFrom(processAt(f.processes, 2));
 			expect(f.processes).toHaveLength(4);
 		} finally {
 			input.end();
@@ -690,6 +698,7 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 			notify: notifications,
 		});
 		try {
+			await answerFrom(processAt(f.processes, 0));
 			expect(native.spawn).toHaveBeenNthCalledWith(
 				2,
 				process.execPath,
@@ -705,9 +714,40 @@ describe("node supervisor adapters with injected processes and fake timers", () 
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledTimes(1);
 			expect(processAt(f.processes, 0).kill).toHaveBeenCalledWith("SIGTERM");
 			processAt(f.processes, 0).emit("exit");
+			await answerFrom(processAt(f.processes, 3));
 			processAt(f.processes, 4).report({ accessibility: true, screenRecording: true });
 			expect(vi.getTimerCount()).toBe(0);
 			expect(f.processes).toHaveLength(5);
+		} finally {
+			input.end();
+			await handle.done;
+			vi.useRealTimers();
+		}
+	});
+
+	it("#given a child still loading #when the supervisor starts #then the permission probe waits for the child's first answer", async () => {
+		vi.useFakeTimers();
+		const f = nativeFixture();
+		const input = new PassThrough();
+		const handle = startSupervisor({
+			...nodeSupervisorOptions("/repo/packages/mcp/dist/server.js", [], SELF_CHECK_FLAG),
+			input,
+			output: new PassThrough(),
+			log: () => undefined,
+		});
+		try {
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(f.processes).toHaveLength(1);
+
+			await answerFrom(processAt(f.processes, 0));
+
+			expect(f.processes).toHaveLength(2);
+			expect(native.spawn).toHaveBeenLastCalledWith(
+				process.execPath,
+				["/repo/packages/mcp/dist/server.js", SELF_CHECK_FLAG],
+				expect.anything(),
+			);
+			processAt(f.processes, 1).report({ accessibility: true, screenRecording: true });
 		} finally {
 			input.end();
 			await handle.done;

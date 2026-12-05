@@ -5,6 +5,7 @@ import { toolNamesFor } from "./mcp-server.js";
 import { allowedBundleIdsFromEnvironment } from "./native-policy.js";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import type { FakeGuardedComputer } from "./protocol-test-harness.js";
+import { SERVER_BUNDLE, serverModuleName } from "./server.js";
 
 const MUTATION_NAMES = [
 	"click",
@@ -129,3 +130,22 @@ describe("strict observations #given an approved app #when state is requested #t
 function inputEffects(computer: FakeGuardedComputer) {
 	return computer.effects.filter((effect) => effect.kind !== "close");
 }
+
+describe("serverModuleName #given the files beside the server entry #when it picks the module to run", () => {
+	const modules = ["server.js", "mcp-server.js", "guarded-session.js", "guarded-session.d.ts"];
+
+	it("#when no bundle was built #then it runs the compiled modules", () => {
+		expect(serverModuleName(modules, () => 1)).toBe("mcp-server.js");
+	});
+
+	it("#when the bundle is newer than every compiled module #then it runs the bundle", () => {
+		expect(serverModuleName([...modules, SERVER_BUNDLE], (name) => (name === SERVER_BUNDLE ? 20 : 10))).toBe(
+			SERVER_BUNDLE,
+		);
+	});
+
+	it("#when a module was compiled after the bundle #then it runs the compiled modules", () => {
+		const modified = (name: string) => (name === "guarded-session.js" ? 30 : name === SERVER_BUNDLE ? 20 : 10);
+		expect(serverModuleName([...modules, SERVER_BUNDLE], modified)).toBe("mcp-server.js");
+	});
+});

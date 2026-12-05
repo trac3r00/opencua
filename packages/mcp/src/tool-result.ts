@@ -42,9 +42,6 @@ const NO_CHANGE_LIST_NOTE =
 const WINDOW_CONTENT_UNAVAILABLE_NOTE =
 	"this session does not own the Mac's physical screen (Screen Sharing or fast user switching), so the app's window content is not reachable over accessibility: ocrText is the window read from pixels, with screen frames. Keyboard input (type_text, press_keys) still reaches the app; pointer clicks and window-level menu items such as Save do not. Use keyboard routes, and call ask_user when a step needs a click or Save.";
 
-const HIDDEN_SPACE_NOTE =
-	"this window is on another Space and its app is inactive: macOS hides its controls from accessibility, and capture of its pixels may be refused (see screenshotNote). It was read where it is; nothing switched the person's Space. ocrText, when present, is its text with screen frames; click by coordinates inside windowBounds. Keys reach it only while it is its app's focused window. To work on its controls, ask the person to bring it to their Space.";
-
 const SCREENSHOT_UNAVAILABLE_NOTE =
 	"no image: the process running opencua lacks macOS Screen Recording permission, so no capture was attempted (it would raise a permission prompt over the person's screen). Elements and ids are complete and actions work. If pixels are needed, ask the user to grant Screen Recording to the app that launches this server and restart it.";
 
@@ -70,7 +67,14 @@ export type ActionEffect =
 	| "refused";
 export type ActionRoute = "accessibility" | "synthetic_events" | "unknown";
 export type ActionDelivery = "background" | "foreground" | "not_applicable" | "unknown";
-export type ActionEvidenceKind = "value_readback" | "ax_change" | "ax_events" | "window_change";
+export type ActionEvidenceKind =
+	| "value_readback"
+	| "selection_readback"
+	| "clipboard_change"
+	| "file_saved"
+	| "ax_change"
+	| "ax_events"
+	| "window_change";
 export type EscalationTarget = "pixel" | "foreground" | "page" | "session" | "human";
 export type EscalationReason =
 	| "route_unavailable"
@@ -94,8 +98,17 @@ export interface ActionDispatch {
 	readonly delivery: ActionDelivery;
 	/** Set when the first route failed and the action completed through the reported one instead. */
 	readonly fallback?: ActionFallback;
-	/** A paste of a clipboard this session never wrote: the person's content, or another agent's. */
-	readonly clipboard?: "not_written_by_this_session";
+	/**
+	 * `not_written_by_this_session`: a paste of a clipboard this session never wrote (the person's content, or another
+	 * agent's). `not_from_bound_window`: a Copy or Cut changed the clipboard, but not with what the bound window had
+	 * selected (the command reached another window), so it is not confirmed.
+	 */
+	readonly clipboard?: "not_written_by_this_session" | "not_from_bound_window";
+	/**
+	 * What the action itself read back that proves it took effect where the window's tree shows nothing: the selection
+	 * it set (select_text), the pasteboard's change count moving (Edit > Copy), the document's file written (File > Save).
+	 */
+	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved";
 }
 
 export interface ActionFallback {
@@ -150,6 +163,8 @@ export interface WindowEvent {
 	readonly ownerPid: number;
 	readonly ownerName: string;
 	readonly title: string;
+	/** macOS put the window on a Space not shown now: it opened, but it may be out of reach (see list_windows). */
+	readonly space?: "other";
 }
 
 /**
@@ -166,18 +181,39 @@ export interface FollowedWindow {
 }
 
 /**
- * The bound window (or sheet, or dialog) closed and no window of this session's was left to follow: the read is
- * app-level (the menu bar, a token for menu commands only), and the agent observes a window by its id to go on.
+ * The bound window (or sheet, or dialog) closed. It is reported whenever that happens, so the token never moves to
+ * another window silently: with a followed_window beside it, reads went on in that window of this session's;
+ * without one, the read is app-level (the menu bar, a token for menu commands only), and the agent observes a window
+ * by its id to go on.
  */
 export interface BoundWindowClosed {
 	readonly window_id: number;
 	readonly reason: "dialog_closed" | "window_closed";
 }
 
+/**
+ * A window of the driven app that a background action left drawn over the front window of the person's front app,
+ * which it did not cover before the action. Background delivery never raises a window; this names one the app put
+ * there itself, so the agent can say so instead of leaving it over the person's work.
+ */
+export interface RaisedOverUser {
+	readonly window_id: number;
+	readonly title: string;
+	readonly app: string;
+}
+
 /** A post-action read, naming the window it followed when it left the observed one, or that the bound one closed. */
 export type OutcomeState = AppState & {
 	readonly followed_window?: FollowedWindow;
 	readonly bound_window_closed?: BoundWindowClosed;
+	readonly raised_over_user?: readonly RaisedOverUser[];
+	/**
+	 * The action told the app it is active in a way that can bring its windows over the person's front app (keys for a
+	 * native window, an inline name editor, a window a command opens in its press, a menu), allowed because the person
+	 * was away from the Mac. While they are at it, such a command is refused instead (USER_PRESENT_WOULD_RAISE) and keys
+	 * go without telling the app.
+	 */
+	readonly user_away?: true;
 };
 
 /** A window opened, closed or followed: evidence the action took effect. */
@@ -201,7 +237,14 @@ function windowEventFields(windowEvents: readonly WindowEvent[], state: OutcomeS
 export function newWindowsField(opened: readonly WindowEvent[]): { readonly new_windows?: readonly unknown[] } {
 	return opened.length === 0
 		? {}
-		: { new_windows: opened.map((event) => ({ window_id: event.id, title: event.title, app: event.ownerName })) };
+		: {
+				new_windows: opened.map((event) => ({
+					window_id: event.id,
+					title: event.title,
+					app: event.ownerName,
+					...(event.space === undefined ? {} : { space: event.space }),
+				})),
+			};
 }
 
 export interface VerificationCheck {
@@ -308,6 +351,8 @@ export interface RunStepReport {
 	readonly delivery?: ActionDelivery;
 	readonly fallback?: ActionFallback;
 	readonly clipboard?: ActionDispatch["clipboard"];
+	/** What the step read back itself that proves it took effect (see ActionDispatch.confirmed). */
+	readonly evidence?: NonNullable<ActionDispatch["confirmed"]>;
 	/** The app answered the step with this AX error, yet the read after it shows the step took effect. */
 	readonly ax_error_overruled?: number;
 	/** The element a `target` step resolved to in the fresh read, so the caller can see what was acted on. */
@@ -335,6 +380,8 @@ export interface RunStepsReport {
 	/** The refusal reason when the batch was halted by a refusal (`user-stopped`) rather than a step failure. */
 	readonly refused?: string;
 	readonly uiChanged?: boolean;
+	/** Windows of the app the batch closed (a sheet its Return answered): evidence it took effect, as one opening is. */
+	readonly closed_windows?: readonly { readonly window_id: number; readonly title: string }[];
 	readonly steps: readonly RunStepReport[];
 }
 
@@ -497,11 +544,19 @@ export function observedActionResult(
 	menuCommand = false,
 ): ToolResult {
 	const observationStatus = contextUnchanged ? axObservationStatus(state) : "context-changed";
+	const setValue = extra["setValue"];
 	const envelope = actionEnvelope({
 		dispatch,
 		observationStatus,
 		menuCommand,
-		windowChanged: windowChanged(windowEvents, state),
+		windowChanged:
+			windowChanged(windowEvents, state) ||
+			(Array.isArray(extra["closed_windows"]) && extra["closed_windows"].length > 0),
+		commitNeeded:
+			typeof setValue === "object" &&
+			setValue !== null &&
+			"commit_needed" in setValue &&
+			setValue.commit_needed === true,
 		itemsStayed:
 			typeof extra["dragged_items"] === "object" &&
 			extra["dragged_items"] !== null &&
@@ -539,24 +594,35 @@ function actionEnvelope(input: {
 	readonly menuCommand?: boolean;
 	/** A Finder drag whose files are all still listed where they were: whatever else changed, nothing moved. */
 	readonly itemsStayed?: boolean;
+	/**
+	 * The value was written into a field whose content takes effect only once confirmed (a name Finder shows, or its
+	 * inline editor before Return): the field changing on screen is no change to the file, so it is never called one.
+	 */
+	readonly commitNeeded?: boolean;
 }): ActionEnvelope {
+	const confirmedByAction = input.dispatch?.confirmed;
 	const effect: ActionEffect =
-		input.readbackConfirmed === true
-			? "confirmed"
-			: input.itemsStayed === true
-				? "no_change"
-				: input.windowChanged
-					? "observed_change"
-					: input.menuCommand === true && input.observationStatus === "unchanged"
-						? "no_change"
-						: input.observationStatus === "unchanged"
-							? "suspected_noop"
-							: input.observationStatus === "changed"
-								? "observed_change"
-								: "unverifiable";
+		input.commitNeeded === true
+			? "unverifiable"
+			: input.readbackConfirmed === true || confirmedByAction !== undefined
+				? "confirmed"
+				: input.itemsStayed === true
+					? "no_change"
+					: input.windowChanged
+						? "observed_change"
+						: input.menuCommand === true && input.observationStatus === "unchanged"
+							? "no_change"
+							: input.observationStatus === "unchanged"
+								? "suspected_noop"
+								: input.observationStatus === "changed"
+									? "observed_change"
+									: "unverifiable";
 	const evidence: ActionEvidence[] = [];
-	if (input.readbackConfirmed === true) {
+	if (input.readbackConfirmed === true && input.commitNeeded !== true) {
 		evidence.push({ kind: "value_readback" });
+	}
+	if (confirmedByAction !== undefined && effect === "confirmed") {
+		evidence.push({ kind: confirmedByAction });
 	}
 	if (effect === "observed_change" && input.observationStatus === "changed") {
 		evidence.push({ kind: "ax_change" });
@@ -751,14 +817,21 @@ export function observedRunStepsResult(
 	// The final read is compared with the batch's own last read (a wait, a step's read-back), so "unchanged" there only
 	// says nothing changed since: a change the batch's reads already saw (the folder its AXOpen opened) is its effect.
 	const seen = observationStatus === "unchanged" && report.uiChanged === true ? "changed" : observationStatus;
+	// What steps read back themselves (a selection set, the pasteboard changed) shows in no tree: it is evidence too.
+	const readBack = [...new Set(report.steps.flatMap((step) => (step.evidence === undefined ? [] : [step.evidence])))];
+	// A step confirmed by its own read-back is confirmed here as the same tool call alone is: a batch whose every step
+	// that sent input was is confirmed.
+	const selfConfirmed =
+		dispatched > 0 && report.steps.every((step) => !step.input_dispatched || step.evidence !== undefined);
+	const windowsChanged = windowChanged(windowEvents, state) || (report.closed_windows?.length ?? 0) > 0;
 	const effect: ActionEffect =
-		verification?.verified === true || waitedOnly
+		verification?.verified === true || waitedOnly || (selfConfirmed && !report.stoppedEarly)
 			? "confirmed"
 			: dispatched > 0 && report.stoppedEarly
 				? "partial"
 				: dispatched === 0
 					? "refused"
-					: windowChanged(windowEvents, state)
+					: windowsChanged || readBack.length > 0
 						? "observed_change"
 						: seen === "unchanged"
 							? "suspected_noop"
@@ -777,9 +850,20 @@ export function observedRunStepsResult(
 			delivery: deliveries.size === 1 ? ([...deliveries][0] ?? "unknown") : "unknown",
 		},
 		observationStatus: seen,
-		windowChanged: windowChanged(windowEvents, state),
+		windowChanged: windowsChanged,
 		readbackConfirmed: verification?.verified === true,
 	});
+	// With evidence of its own the batch is no suspected no-op, so the envelope's escalation for one does not apply.
+	const answered: ActionEnvelope =
+		readBack.length === 0
+			? { ...envelope, effect }
+			: {
+					effect,
+					route: envelope.route,
+					delivery: envelope.delivery,
+					evidence: [...envelope.evidence, ...readBack.map((kind) => ({ kind }))],
+					...(envelope.fallback === undefined ? {} : { fallback: envelope.fallback }),
+				};
 	return stateToolResult(
 		state,
 		{
@@ -790,7 +874,7 @@ export function observedRunStepsResult(
 			runSteps: report,
 			...(timing === undefined ? {} : { timing_ms: timing }),
 			...(verification === undefined ? {} : { verification }),
-			...envelopeFields({ ...envelope, effect }),
+			...envelopeFields(answered),
 			...windowEventFields(windowEvents, state),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},
@@ -872,6 +956,9 @@ const SCREEN_LOCKED_SCREENSHOT_NOTE =
 const WINDOWLESS_NOTE =
 	"this app has no window, so this is its menu bar with no image. Menu commands (invoke_menu, a script's menu()) work with this token; other input is refused until a window is open and observed. A command such as File > New Window opens one.";
 
+const APP_ONLY_NOTE =
+	"this is an app-level read (app_only): the app's menu bar, bound to none of its windows, with no image; the app does have windows (list_windows names them). Menu commands (invoke_menu, a script's menu()) work with this token; observe a window with window_id for any other input.";
+
 const WINDOW_MINIMIZED_SCREENSHOT_NOTE =
 	"no image: the window is minimized, so it has no current pixels and no capture was attempted. Elements and ids are complete.";
 
@@ -895,6 +982,21 @@ function untrustedContentWarning(
 		elements: [...flagged].sort((left, right) => left - right),
 		note: UNTRUSTED_CONTENT_NOTE,
 	};
+}
+
+/** The fields of an observation that say how element frames and image pixels map to the screen. */
+const COORDINATE_SPACE_FIELDS = [
+	"display",
+	"displays",
+	"screenshotWidth",
+	"screenshotHeight",
+	"screenshotMimeType",
+	"visual_context",
+	"element_columns",
+] as const;
+
+function listsNoChange(changes: AppState["axChanges"]): boolean {
+	return changes === undefined || changes.added.length + changes.removed.length + changes.changed.length === 0;
 }
 
 function stateToolResult(
@@ -986,16 +1088,17 @@ function stateToolResult(
 	if (state.windowOffscreen !== undefined) {
 		payload["windowOffscreen"] = state.windowOffscreen;
 	}
-	if (state.windowOnHiddenSpace === true || state.windowOffscreen === "other-space") {
+	if (state.windowOffscreen === "other-space") {
 		payload["windowSpace"] = "other";
 	}
-	if (state.windowOnHiddenSpace === true) {
-		payload["windowSpaceNote"] = HIDDEN_SPACE_NOTE;
-	} else if (state.windowOffscreen !== undefined) {
+	if (state.windowOffscreen !== undefined) {
 		payload["windowOffscreenNote"] = OFFSCREEN_WINDOW_NOTES[state.windowOffscreen];
 	}
 	if (state.windowless === true) {
 		payload["windowlessNote"] = WINDOWLESS_NOTE;
+	}
+	if (state.appOnly === true) {
+		payload["appOnlyNote"] = APP_ONLY_NOTE;
 	}
 	if (state.axUnavailable !== undefined) {
 		payload["axNote"] = axUnavailableNote(state.axUnavailable, process.execPath);
@@ -1033,6 +1136,16 @@ function stateToolResult(
 		...(state.axChanges?.changed.flatMap((entry) => [entry.before, entry.after]) ?? []),
 	]);
 	if (warning !== undefined) payload["untrusted_content_warning"] = warning;
+	if (options.boundDiff !== true && state.treeOmitted === true && !imageAvailable && listsNoChange(state.axChanges)) {
+		// Nothing in this answer has coordinates, so what only says how coordinates map is left out; the read the
+		// changes are measured against said it, and a later change brings it back with the rows it is about.
+		for (const field of COORDINATE_SPACE_FIELDS) {
+			payload[field] = undefined;
+		}
+		if (state.windowDisplayIds?.length === 1 && state.windowDisplayIds[0] === state.windowDisplayId) {
+			payload["windowDisplayIds"] = undefined;
+		}
+	}
 	// Unindented: an observation is read by a model, and indentation alone was about 45% of its size.
 	const text: ToolContent = { type: "text", text: JSON.stringify({ ...payload, ...extra }) };
 	const images: ToolContent[] = state.screenshotBase64.length === 0 ? [] : [stateImage(state)];

@@ -25,6 +25,7 @@ import type {
 	Rect,
 	ScrollOptions,
 } from "@opencua/core";
+import { FINDER_BUNDLE_ID } from "./finder-items.js";
 import { observedPointToScreen, validateElement, validatePoint } from "./guarded-session.js";
 import type { ActionDelivery, ActionDispatch } from "./tool-result.js";
 import { keySequenceEntries } from "./tool-schemas.js";
@@ -89,6 +90,23 @@ export async function click(
 			// A background browser spends a click into a page that lacks keyboard focus on focusing it.
 			await computer.focusWebPage?.(targetPid, index);
 			return await clickScreenPoint(computer, targetPid, centre, button, pressCount, modifiers, false);
+		}
+		if (
+			pressCount === 1 &&
+			(await computer.rowTextField?.(targetPid, index)) === true &&
+			(observation.bundleId === FINDER_BUNDLE_ID || (await computer.filePanelRow?.(targetPid, index)) === true)
+		) {
+			// A row's name field selects nothing when pressed (Finder's list, an Open panel's): a click on it selects the row.
+			await computer.performAction(targetPid, index, "select");
+			return { route: "accessibility", delivery: "background" };
+		}
+		if (pressCount === 1 && (await computer.filePanelDefaultButton?.(targetPid, index)) === true) {
+			// The panel service draws the button: an accessibility press can leave the app waiting on that service past the
+			// messaging timeout, while Return presses it with no reply to wait for.
+			await withTargetedApp(computer, targetPid, async () => {
+				await pressKeySequence(computer, [{ key: "return" }]);
+			});
+			return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
 		}
 		try {
 			await pressElement(computer, targetPid, index);
@@ -469,13 +487,17 @@ export async function selectText(
 	elementIndex: number,
 	input: SelectTextActionInput,
 ): Promise<ActionDispatch> {
-	await computer.selectText(targetPid, elementIndex, {
+	const selected = await computer.selectText(targetPid, elementIndex, {
 		selection: input.selection ?? "text",
 		...(input.text !== undefined ? { text: input.text } : {}),
 		...(input.prefix !== undefined ? { prefix: input.prefix } : {}),
 		...(input.suffix !== undefined ? { suffix: input.suffix } : {}),
 	});
-	return { route: "accessibility", delivery: "background" };
+	return {
+		route: "accessibility",
+		delivery: "background",
+		...(selected?.verified === true ? { confirmed: "selection_readback" as const } : {}),
+	};
 }
 
 export async function pressKeys(

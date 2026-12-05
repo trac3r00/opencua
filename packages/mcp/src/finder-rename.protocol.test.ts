@@ -78,6 +78,24 @@ describe("#given the name field of a Finder file row, which only changes what Fi
 		expect(harness.computer.effects.some((effect) => effect.kind === "setValue")).toBe(false);
 	});
 
+	it("#when the field is Get Info's name field (its window titled after the item it names) #then the written name is not called verified, since Finder renames the file only once it commits the field", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		harness.computer.fieldValues.set(20, "notes.txt");
+		harness.computer.stateExtras = { windowTitle: "notes.txt Info" };
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "set_value",
+				arguments: { app: "Finder", observation_token: token, element_index: "20", value: "minutes.txt" },
+			}),
+		);
+
+		expect(payload["setValue"]).toMatchObject({ verified: false, commit_needed: true });
+		expect(payload["effect"]).not.toBe("confirmed");
+	});
+
 	it("#when the field is no file row's (a toolbar field) #then the read-back verifies it as before", async () => {
 		const harness = await createHarness();
 		closeHarness = harness.close;

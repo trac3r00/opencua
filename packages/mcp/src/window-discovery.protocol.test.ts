@@ -204,7 +204,7 @@ describe("window discovery #given a machine with on-screen windows #when the age
 				title: "front",
 				...placement,
 				z: 0,
-				occluded_by: [],
+				occluded_by: {},
 				visible_fraction: 1,
 				frontmost: true,
 			},
@@ -216,7 +216,7 @@ describe("window discovery #given a machine with on-screen windows #when the age
 				title: "buried",
 				...placement,
 				z: 1,
-				occluded_by: [{ window_id: 1, app: "Finder" }],
+				occluded_by: { Finder: [1] },
 				visible_fraction: 0,
 			},
 			{
@@ -233,7 +233,7 @@ describe("window discovery #given a machine with on-screen windows #when the age
 		]);
 	});
 
-	it("names each cover by window id and app, also when app filters the cover's own app out", async () => {
+	it("names each cover by window id under its app, also when app filters the cover's own app out", async () => {
 		const here = { spaceIds: [3], current: true, display: "main" };
 		const harness = await createHarness(
 			undefined,
@@ -259,6 +259,7 @@ describe("window discovery #given a machine with on-screen windows #when the age
 						occludedBy: [
 							{ id: 8566, app: "Window Server" },
 							{ id: 2, app: "Slack" },
+							{ id: 3, app: "Slack" },
 						],
 						visibleFraction: 0,
 					},
@@ -275,10 +276,7 @@ describe("window discovery #given a machine with on-screen windows #when the age
 			expect.objectContaining({
 				window_id: 1,
 				z: 1,
-				occluded_by: [
-					{ window_id: 8566, app: "Window Server" },
-					{ window_id: 2, app: "Slack" },
-				],
+				occluded_by: { "Window Server": [8566], Slack: [2, 3] },
 				visible_fraction: 0,
 			}),
 		]);
@@ -447,10 +445,10 @@ describe("list_apps #given running apps #when the agent lists them #then each en
 	});
 });
 
-describe("get_app_state #given an inactive app whose window is on a Space no display shows #when it is observed #then the agent is told where it is and what works", () => {
+describe("get_app_state #given a window on a Space no display shows that its app still exposes over accessibility #when it is observed #then the agent is told where it is and what works", () => {
 	it("marks the window as on another Space and says how to act on it", async () => {
 		const computer = new FakeGuardedComputer();
-		computer.stateExtras = { windowOnHiddenSpace: true };
+		computer.stateExtras = { windowOffscreen: "other-space" };
 		const harness = await createHarness(computer);
 		closeHarness = harness.close;
 
@@ -459,7 +457,7 @@ describe("get_app_state #given an inactive app whose window is on a Space no dis
 		);
 
 		expect(payload["windowSpace"]).toBe("other");
-		expect(typeof payload["windowSpaceNote"]).toBe("string");
+		expect(typeof payload["windowOffscreenNote"]).toBe("string");
 		expect(typeof payload["observation_token"]).toBe("string");
 	});
 });

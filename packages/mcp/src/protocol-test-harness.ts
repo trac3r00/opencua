@@ -278,7 +278,11 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			screenshotHeight: 400,
 			screenshotMimeType: "image/png",
 			display: { width: 1920, height: 1080, scaleFactor: 2 },
-			...(windowless ? { windowless: true as const } : { windowBounds: { ...this.windowBounds } }),
+			...(!windowless
+				? { windowBounds: { ...this.windowBounds } }
+				: this.windowless
+					? { windowless: true as const }
+					: { appOnly: true as const }),
 			...(treeOmitted ? { treeOmitted: true } : {}),
 			...(this.elementsTruncated ? { elementsTruncated: true } : {}),
 			...(this.screenCaptureDenied && options?.includeScreenshot !== false
@@ -413,8 +417,16 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			this.fieldValues.set(id, value);
 		}
 	}
-	async selectText(pid: number, id: number, _options: SelectTextOptions): Promise<void> {
+	/** What the driver's read-back of the selection says; undefined models a driver that does not read it back. */
+	selectionVerified: boolean | undefined;
+
+	async selectText(
+		pid: number,
+		id: number,
+		_options: SelectTextOptions,
+	): Promise<{ readonly verified: boolean } | undefined> {
 		this.dispatch({ kind: "selectText", pid, id });
+		return this.selectionVerified === undefined ? undefined : { verified: this.selectionVerified };
 	}
 	async pressAtPosition(_pid: number, _position: Point): Promise<boolean> {
 		return false;
@@ -437,7 +449,25 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	}
 	async invokeMenu(pid: number, path: readonly string[]): Promise<InvokeMenuResult> {
 		this.dispatch({ kind: "invokeMenu", pid, path });
+		if (this.menuCopies && path.at(-1) === "Copy") {
+			this.clipboardChanges += 1;
+			return {
+				resolvedPath: path,
+				action: "AXPress",
+				...(this.copiedFrom === undefined ? {} : { copied: this.copiedFrom }),
+			};
+		}
 		return { resolvedPath: path, action: "AXPress" };
+	}
+
+	/** Whether Edit > Copy writes the clipboard, as it does when something is selected. */
+	menuCopies = false;
+	/** Whose selection that copy put on the clipboard, as the driver read it (see InvokeMenuResult.copied). */
+	copiedFrom: InvokeMenuResult["copied"];
+	clipboardChanges = 0;
+
+	clipboardChangeCount(): number {
+		return this.clipboardChanges;
 	}
 
 	/** Whether the session's own write is what the clipboard holds; false models a paste of the person's content. */

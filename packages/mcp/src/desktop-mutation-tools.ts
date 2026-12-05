@@ -3,7 +3,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import { parseElementIndex } from "@opencua/core";
 import type { ElementQuery, GuardedComputerInterface } from "@opencua/core";
-import { hasCommandChord, selectionCommandOfKeys } from "./finder-items.js";
+import { cancelsDialog, hasCommandChord, selectionCommandOfKeys } from "./finder-items.js";
 import type { GuardedSession, RunControl } from "./guarded-session.js";
 import { assertEditableElement, validateElement, validateKeyboardTarget } from "./guarded-session.js";
 import {
@@ -78,6 +78,16 @@ function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotifica
 	};
 }
 
+/** The element a click names, for what the outcome should look for; a malformed id names none (validation refuses it). */
+function targetElementOf(elementIndex: string | undefined): { readonly targetElement?: number } {
+	if (elementIndex === undefined) return {};
+	try {
+		return { targetElement: parseElementIndex(elementIndex) };
+	} catch {
+		return {};
+	}
+}
+
 function mutationDescription(specific: string): string {
 	return `${specific} ${MUTATION_CONTRACT}`;
 }
@@ -114,7 +124,11 @@ export function registerDesktopMutationTools(
 							? undefined
 							: elements?.get(parseElementIndex(input.element_index))?.actions,
 					),
-				{ ...outcomeOptions(input), screenPoints: input.element_index === undefined },
+				{
+					...outcomeOptions(input),
+					screenPoints: input.element_index === undefined,
+					...targetElementOf(input.element_index),
+				},
 			),
 	);
 
@@ -331,6 +345,7 @@ export function registerDesktopMutationTools(
 					...outcomeOptions(input),
 					...(selectionCommand === undefined ? {} : { selectionCommand }),
 					...(hasCommandChord(input.keys) ? { shortcut: true } : {}),
+					...(cancelsDialog(input.keys) ? { dismissesDialog: true } : {}),
 				},
 			);
 		},
