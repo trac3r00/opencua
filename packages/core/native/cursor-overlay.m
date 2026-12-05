@@ -206,20 +206,9 @@ static BOOL stop_engaged(void) {
   return [NSFileManager.defaultManager fileExistsAtPath:stop_file_path()];
 }
 
-// The buddy's menu items run `<node> <cli.js> buddy settings`, given by
-// --buddy-cli; without it the items are not shown.
-static NSString *gBuddyNode = nil;
-static NSString *gBuddyCli = nil;
-
-extern char **environ;
-extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attributes,
-                                                 int disclaim);
-
 @interface StopMenuTarget : NSObject
 - (void)stopAll:(id)sender;
 - (void)resumeAll:(id)sender;
-- (void)stopBuddyTalking:(id)sender;
-- (void)openBuddySettings:(id)sender;
 @end
 
 static void update_status_item(void);
@@ -245,37 +234,6 @@ static void update_status_item(void);
                                                    error:nil];
   [data writeToFile:path atomically:YES];
   update_status_item();
-}
-- (void)stopBuddyTalking:(id)sender {
-  (void)sender;
-  // The same contract as stopSpeaking in buddy-voice.ts: the speaking process
-  // records its pid and ends its speech and caption on SIGUSR2 (SIGTERM would
-  // quit `buddy listen`, which speaks in its own process).
-  NSString *path = [stop_file_path().stringByDeletingLastPathComponent
-      stringByAppendingPathComponent:@"buddy/speaking.pid"];
-  NSString *text = [NSString stringWithContentsOfFile:path
-                                             encoding:NSUTF8StringEncoding
-                                                error:nil];
-  [NSFileManager.defaultManager removeItemAtPath:path error:nil];
-  int pid = text.intValue;
-  if (pid > 1)
-    kill(pid, SIGUSR2);
-}
-- (void)openBuddySettings:(id)sender {
-  (void)sender;
-  if (gBuddyNode == nil || gBuddyCli == nil)
-    return;
-  // Disclaimed, so the settings page is not charged to this helper: processes
-  // started under the opencua-mcp helper could not reach the network.
-  posix_spawnattr_t attributes;
-  posix_spawnattr_init(&attributes);
-  responsibility_spawnattrs_setdisclaim(&attributes, 1);
-  char *args[] = {(char *)gBuddyNode.fileSystemRepresentation,
-                  (char *)gBuddyCli.fileSystemRepresentation, "buddy",
-                  "settings", NULL};
-  pid_t pid;
-  posix_spawn(&pid, args[0], NULL, &attributes, args, environ);
-  posix_spawnattr_destroy(&attributes);
 }
 - (void)resumeAll:(id)sender {
   (void)sender;
@@ -315,21 +273,6 @@ static NSMenu *control_menu(NSMenu *menu, NSArray<NSString *> *lines,
                                              keyEquivalent:@""];
     resume.target = gStopTarget;
     [menu addItem:resume];
-    if (gBuddyCli != nil) {
-      [menu addItem:[NSMenuItem separatorItem]];
-      NSMenuItem *quiet =
-          [[NSMenuItem alloc] initWithTitle:@"Stop buddy talking"
-                                     action:@selector(stopBuddyTalking:)
-                              keyEquivalent:@""];
-      quiet.target = gStopTarget;
-      [menu addItem:quiet];
-      NSMenuItem *settings =
-          [[NSMenuItem alloc] initWithTitle:@"Buddy settings…"
-                                     action:@selector(openBuddySettings:)
-                              keyEquivalent:@""];
-      settings.target = gStopTarget;
-      [menu addItem:settings];
-    }
   }
   for (NSUInteger index = 0; index < lines.count; index++) {
     [menu itemAtIndex:index].title = lines[index];
@@ -2480,9 +2423,6 @@ int main(int argc, const char *argv[]) {
       gStatusOnly = YES;
     } else if (strcmp(argv[i], "--parent") == 0 && i + 1 < argc) {
       parent = (pid_t)strtol(argv[++i], NULL, 10);
-    } else if (strcmp(argv[i], "--buddy-cli") == 0 && i + 2 < argc) {
-      gBuddyNode = @(argv[++i]);
-      gBuddyCli = @(argv[++i]);
     }
   }
   signal(SIGPIPE, SIG_IGN);
