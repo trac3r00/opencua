@@ -29,8 +29,3 @@
 - Screenshot: ScreenCaptureKit/IOSurface (preferred) or `screencapture` CLI fallback
 - Input: koffi-bound CoreGraphics CGEvent (CGEventPost for global, CGEventPostToPid for per-PID); no CLI fallback
 - Accessibility: `osascript` for UI queries when needed
-
-## Platform Abstraction
-- Abstract `ComputerInterface` with methods: screenshot, click, doubleClick, type, key, scroll, drag, getCursorPosition
-- Implementations: `MacOSHostComputer` (native), `QemuComputer` (interface only), `CloudComputer` (interface only)
-- All unimplemented platforms should have interface stubs with `throw new Error("Not implemented")`

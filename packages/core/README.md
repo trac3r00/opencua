@@ -6,9 +6,9 @@ This package is the engine the other surfaces wrap. It provides:
 
 - `ComputerInterface` — screenshot, click, type, key, scroll, drag, cursor, app state, app list,
   and the accessibility operations (set value, secondary actions, selected text).
-- `MacOSHostComputer` — the native macOS implementation for the shared host: Accessibility
-  observation only. Capture, input, clipboard, focus, window geometry and overlays refuse with
-  `HostInteractionDenied`. `QemuComputer` and `CloudComputer` are interface stubs.
+- `MacOSHostComputer` — the native macOS implementation of `ComputerInterface` for the shared host:
+  Accessibility observation only. Capture, input, clipboard, focus, window geometry and overlays refuse with
+  `HostInteractionDenied`.
 - The guarded layer — `GuardedComputerInterface`, observation tokens, preflight, and the
   per-app input lanes that stop an action naming an observation it no longer holds.
 - Targeting — `matchElements` / `suggestNearMisses` (describe a control by role, label or text)
