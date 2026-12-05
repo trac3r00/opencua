@@ -617,7 +617,13 @@ target window (the front app does not change and nothing is raised), which also 
 Save and New Folder there. The first click after that is spent on the activation, so a primer click goes to the
 target window at a point inside no display and no window; when the display and window layout cannot be read the
 primer is skipped, the server logs that on stderr, and the click may be spent instead. The app is told otherwise
-2 s after the last background action, or when the server exits. That release is the deactivation AppKit gets
+as soon as that action's input is out (a menu the agent opened stays until its next action on the app picks from
+it), or when the server exits: an app that believes it is active orders every sheet, panel and window it opens in
+front of yours, and when one of its windows closes it brings the next one forward over yours. So menu commands that
+open or close windows run with the app told active only for the press itself, a window's own Close presses its close
+button with the app not told anything, and keys for a sheet, dialog or Save/Open panel (Return, Escape, Go to
+Folder) never tell it. If a window of the driven app still ends up over your front window after an action, the
+reply names it in `raised_over_user`. That release is the deactivation AppKit gets
 whenever you switch away from an app, and apps whose documents autosave in place (TextEdit, Preview, Pages) answer
 it the same way: every document of the app with unsaved changes is written to its file (TextEdit, measured: within
 about 120 ms of the release). AppKit does this on every deactivation, so documents you edited in the app yourself
@@ -626,6 +632,19 @@ unsaved, for example by the agent. No release avoids it. Set `OPENCUA_BACKGROUND
 background app it is active: OpenCUA then autosaves nothing, but a first-mouse app such as Finder may spend a
 background click on activating its window, and window commands that need the app active are refused with nothing
 sent.
+
+While you are using the Mac, nothing comes up over your work. OpenCUA reads how long ago you last used the keyboard,
+mouse or trackpad (the HID system's idle time for those kinds of input; activity no device made, such as keys an agent
+posts to a Save panel, does not count, and neither does global input any OpenCUA process posts); a locked screen or a
+running screen saver counts as away, and so does idle time past `OPENCUA_USER_IDLE_SECONDS` (60 by default; 0 counts
+you as away at once). While you are present, an action whose only way is to tell its app it is active while that app
+shows something (Finder's rename or new-folder name editor, Get Info, a window or panel a command opens in its press,
+a popup menu) is refused before anything is sent, with `USER_PRESENT_WOULD_RAISE`, and keys for a native window go
+without telling the app it is active, so nothing they open lands over your window. While you are away those actions
+run as before and the reply says `user_away: true`; while an app is kept active for a name editor, that session keeps
+the app's input turn, so other agents' input to the app waits until the edit ends. If you come back meanwhile, the app
+is let go as soon as the current step ends and the editor closes, committing the name it held; the next keys are
+refused once, naming the item's name. `get_capabilities` shows the current state under `session.presence`.
 
 Some apps bring themselves forward when background input reaches them. A watcher on its own thread checks
 every 10 ms and hands the front back to your app, stopping if you switch apps yourself. Restoration does not
@@ -734,7 +753,7 @@ targetable top-level windows (including other Spaces in background delivery) wit
 app, title and bounds, plus `space` (`current` or `other`), `space_ids` and `display` when the WindowServer
 places the window on a Space, so an agent can pick its target and its route before observing instead of guessing.
 Every window drawn now also says where it stands: `z` counts from 0 for the frontmost listed window, `occluded_by`
-names the windows in front that cover part of it on a display as `{window_id, app}`, and `visible_fraction` is the
+names the windows in front that cover part of it on a display, grouped by app as `{app: [window_id, ...]}`, and `visible_fraction` is the
 share of its area that is on a display and that none of them covers (exact, to two decimals); the active app's front
 window carries `frontmost: true`. Covers include windows above the app layer (menu bar, status items, floating
 panels, other apps' always-on-top windows, the lock screen) and windows of apps an `app` filter leaves out, which is

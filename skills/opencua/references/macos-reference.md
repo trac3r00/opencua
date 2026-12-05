@@ -72,7 +72,7 @@ Keep one controller for the desktop.
    task needs is not running, `open_app` activates it in place or launches it and waits until it
    is observable — opening an app is not authorization either, so observe it before acting.
    `list_windows` reads the whole screen in one call: each window drawn now has `z` (0 is in
-   front), `occluded_by` (`{window_id, app}` of each window in front covering it, menu bar and
+   front), `occluded_by` (`{app: [window_id, ...]}`: the windows in front covering it, by app, menu bar and
    floating panels included) and `visible_fraction` (how much of it is on a display and uncovered), and the active app's front window has `frontmost: true`. Windows on
    another Space, minimized or hidden have no `z`.
 2. **Observe the chosen app.** Call `get_app_state` and read its screenshot, accessibility
@@ -98,6 +98,12 @@ Keep one controller for the desktop.
    shortcut is pressed as its menu item, and anything else (Cmd+S, Cmd+W) is refused with the
    reason instead of silently doing nothing. Replace a field's text with `set_value`, and call
    `ask_user` when a window command such as Save genuinely needs the app in front.
+   While the person is using the Mac, an action that can only work by bringing the app's window
+   over theirs (Finder's rename or new-folder name editor, Get Info, a popup menu) is refused with
+   `USER_PRESENT_WOULD_RAISE`: nothing was sent, and it runs once they have been idle for
+   `session.presence.away_after_s` seconds (see `get_capabilities`). Do other work meanwhile, retry
+   later, or call `ask_user`. When such an action runs because they were away, its reply carries
+   `user_away: true`, next to `raised_over_user` when a window did come up over their app.
 3. **Use the actual observation.** Every mutating MCP call requires the returned
    `observation_token`. `element_index` is an element's returned **`id`**, never its array
    position. IDs/tokens from earlier observations, other apps or previous sessions are invalid.
