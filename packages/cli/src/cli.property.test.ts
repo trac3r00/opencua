@@ -85,7 +85,12 @@ mock.module("./helper-route.js", () => ({
 	IN_HELPER_ENV: "OPENCUA_PROPERTY_TEST_IN_HELPER",
 	needsHelperPermissions: () => false,
 }));
-mock.module("./host-computer.js", () => ({ deliveryFromEnv: () => undefined }));
+mock.module("./host-computer.js", () => ({
+	deliveryFromEnv: () => undefined,
+	approvalFromEnv: () => ({}),
+	createHostComputer: async () => new FakeHostComputer(),
+	resolveTargetPid: async () => undefined,
+}));
 mock.module("./hud-commands.js", () => ({ registerHudCommands: noop }));
 mock.module("./layout.js", () => ({
 	resolveLayout: () => ({ configPath: join(scratch, "config.json"), helperExecutable: join(scratch, "none") }),
