@@ -42,8 +42,6 @@ type AppStateCommandOptions = {
 	menuBar?: boolean;
 };
 
-type Constructor = new () => unknown;
-
 /** The program-level options; the daemon parses each request with these same definitions. */
 export function addGlobalOptions(program: Command): Command {
 	return program
@@ -101,7 +99,8 @@ export function registerWindowsListCommand(windows: Command, host: ReadCommandHo
 		.command("list")
 		.description("Print all windows")
 		.action(async () => {
-			const windowList = await callFirstMethod(await loadWindows(), ["list", "listWindows", "all"]);
+			const { MacOSWindows } = await import("@opencua/core");
+			const windowList = await new MacOSWindows().list();
 			host.emit(output(host, windowList, formatUnknown(windowList)));
 		});
 }
@@ -253,33 +252,6 @@ function toJson(value: unknown, space?: number): string {
 			space,
 		) ?? "null"
 	);
-}
-
-export async function loadWindows(): Promise<unknown> {
-	const coreExports = Object.fromEntries(Object.entries(await import("@opencua/core")));
-	const windowsConstructor = coreExports["MacOSWindows"];
-	if (!isConstructor(windowsConstructor)) {
-		throw new Error("MacOSWindows is not available in @opencua/core yet");
-	}
-	return new windowsConstructor();
-}
-
-function isConstructor(value: unknown): value is Constructor {
-	return typeof value === "function";
-}
-
-export async function callFirstMethod(instance: unknown, methodNames: string[]): Promise<unknown> {
-	if (typeof instance !== "object" || instance === null) {
-		throw new Error("window controller is not an object");
-	}
-	const methods = instance as Record<string, unknown>;
-	for (const methodName of methodNames) {
-		const method = methods[methodName];
-		if (typeof method === "function") {
-			return await method.call(instance);
-		}
-	}
-	throw new Error(`window controller is missing one of: ${methodNames.join(", ")}`);
 }
 
 export function formatUnknown(value: unknown): string {
