@@ -8,6 +8,7 @@
 // round by round (ABBA), so drift on the machine lands on both alike. With none, this checkout runs.
 // Prints the median per call for every stage and size, the growth exponent between sizes, and with
 // two builds the baseline/candidate ratio. Inputs are deterministic (seeded) and never touch the host.
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -206,7 +207,7 @@ function fixture(build, count) {
 	const current = normalizeAxTree(raw);
 	const axChangeSummary = diffAxTreesByKey(previous, current);
 	const axChanges = diffAxTreeChanges(previous, current);
-	const token = "3f0c2a8e-1b7d-4c55-9a51-0d6c1e2b7a90";
+	const token = randomUUID();
 	const full = appState(current, { axChangeSummary, axChanges });
 	const diffOnly = appState([], { axChangeSummary, axChanges, treeOmitted: true });
 	const targetLabel = current.find((element) => element.role === "AXButton" && element.label)?.label ?? "Save";
