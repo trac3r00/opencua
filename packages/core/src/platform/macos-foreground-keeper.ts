@@ -3,18 +3,14 @@ import { spawn } from "node:child_process";
 import { onInputTarget } from "../computer/input-scope.js";
 import { ForegroundKeeper } from "./foreground-keeper.js";
 import { getCurrentCursorPosition } from "./macos-ffi/coregraphics.js";
-import { frontProcessPid, setFrontProcessOfWindowNoWindows } from "./macos-ffi/skylight.js";
+import { setFrontProcessOfWindowNoWindows } from "./macos-ffi/skylight.js";
 import { listWindows } from "./macos-ffi/window-list.js";
 import { getRunningApplications } from "./macos-ffi/workspace.js";
+import { frontmostPid } from "./macos-frontmost.js";
 import { hidPhysicalInputProbe } from "./macos-physical-intent.js";
 
 const FAST_RESTORE_ATTEMPTS = 24;
 const FAST_RESTORE_POLL_MILLISECONDS = 25;
-
-/** The WindowServer's front process: a launching app holds the front before AppKit reports any app active. */
-function frontmostPid(): number | undefined {
-	return frontProcessPid() ?? getRunningApplications().find((application) => application.isActive)?.pid;
-}
 
 /** The owner of the topmost app window under the physical pointer, which a press there would have hit. */
 function pidUnderPointer(): number | undefined {

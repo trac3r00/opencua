@@ -31,7 +31,25 @@ const fixture = vi.hoisted(() => ({
 	),
 	minimizedById: new Map<number, boolean | undefined>(),
 	focusedWindowId: undefined as number | undefined,
-	extractAccessibilityTree: vi.fn((_pid: number, _options?: { readonly windowId?: number }) => ({
+	/** What the next walk answers instead of the fixture tree: an AX timeout, or a window the app does not expose. */
+	walkAnswer: undefined as "timeout" | "unresolved" | undefined,
+	extractAccessibilityTree: vi.fn((_pid: number, _options?: { readonly windowId?: number }) => {
+		if (fixture.walkAnswer === "timeout") {
+			throw new Error("AXUIElementCopyAttributeValue failed with AXError -25204");
+		}
+		if (fixture.walkAnswer === "unresolved") {
+			return {
+				axAvailable: false,
+				axUnavailable: "app-not-accessible" as const,
+				truncated: false,
+				walkKey: "unavailable",
+				elements: [],
+				windowUnresolved: true as const,
+			};
+		}
+		return fixture.walkedTree();
+	}),
+	walkedTree: () => ({
 		axAvailable: true,
 		truncated: false,
 		walkKey: "offscreen-fixture",
@@ -55,7 +73,7 @@ const fixture = vi.hoisted(() => ({
 				children: [],
 			},
 		],
-	})),
+	}),
 	captureWindowImage: vi.fn((..._args: unknown[]) => ({ data: fakePng(800, 600), width: 800, height: 600 })),
 	recognizeTextInImage: vi.fn((..._args: unknown[]) => [
 		{ text: "pixels", confidence: 0.9, box: { x: 0, y: 0, width: 10, height: 10 } },
@@ -75,6 +93,10 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 	accessibilitySnapshotPids: vi.fn<() => readonly number[]>(() => []),
 	releaseSnapshotsForExitedPids: vi.fn<() => number>(() => 0),
 	elementFrameByIndex: vi.fn(),
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: fixture.extractAccessibilityTree,
 	focusedElementFrame: vi.fn(),
 	focusedWindowIdForPid: vi.fn(() => fixture.focusedWindowId),
@@ -179,6 +201,7 @@ beforeEach(() => {
 	fixture.raiseWindowInApp.mockClear();
 	fixture.currentWindows = [];
 	fixture.focusedWindowId = undefined;
+	fixture.walkAnswer = undefined;
 	fixture.minimizedById = new Map([
 		[MINIMIZED_ID, true],
 		[OFFSPACE_ID, false],
@@ -267,7 +290,6 @@ describe("#given a window on another Space #when the background host observes it
 
 			expect(state.windowId).toBe(OFFSPACE_ID);
 			expect(state.windowOffscreen).toBe("other-space");
-			expect(state.windowOnHiddenSpace).toBeUndefined();
 			expect(walkedWindowIds()).toEqual([OFFSPACE_ID]);
 			expect(state.elements.length).toBe(2);
 			expect(fixture.recognizeTextInImage).not.toHaveBeenCalled();
@@ -292,17 +314,139 @@ describe("#given a window on another Space #when the background host observes it
 		}
 	});
 
-	it("#then reads the app root and the window's pixels when accessibility hides the window", async () => {
+	it("#then refuses it as out of reach on another Space when accessibility hides it, and walks nothing in its place", async () => {
 		const computer = backgroundComputer();
 		try {
 			fixture.minimizedById.delete(OFFSPACE_ID);
+
+			await expect(
+				computer.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: OFFSPACE_ID }),
+			).rejects.toMatchObject({
+				code: "WINDOW_NOT_ACCESSIBLE",
+				delivery: "not_sent",
+				evidence: { window_id: OFFSPACE_ID, reason: "other-space" },
+			});
+			expect(walkedWindowIds()).toEqual([]);
+			expect(computer.getInputObservation(PID)).toBeUndefined();
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("#then names the Space, not a busy app, when the app does not answer for that window in time", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.walkAnswer = "timeout";
+
+			await expect(
+				computer.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: OFFSPACE_ID }),
+			).rejects.toMatchObject({
+				code: "WINDOW_NOT_ACCESSIBLE",
+				evidence: { window_id: OFFSPACE_ID, reason: "other-space" },
+			});
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given an app observed app-level (app_only), bound to none of its windows", () => {
+	it("#when the app has windows #then the read says it is app-level, not that the app has no window", async () => {
+		const computer = backgroundComputer();
+		try {
+			const state = await computer.getAppState(PID, { settleMs: 0, appOnly: true });
+
+			expect(state.windowless).toBeUndefined();
+			expect(state.appOnly).toBe(true);
+			expect(computer.getInputObservation(PID)?.windowless).toBe(true);
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("#when the app has no window at all #then the read says it is windowless", async () => {
+		const computer = backgroundComputer();
+		const listed = fixture.allSpaceWindows;
+		try {
+			fixture.allSpaceWindows = [];
+
+			const state = await computer.getAppState(PID, { settleMs: 0, appOnly: true });
+
+			expect(state.windowless).toBe(true);
+			expect(state.appOnly).toBeUndefined();
+		} finally {
+			fixture.allSpaceWindows = listed;
+			await computer.close();
+		}
+	});
+});
+
+describe("#given a window that reads as on no shown Space only for a moment (just opened, or its listing late)", () => {
+	/** The first listing of the shown Space misses the window (its Space read says hidden); every later one lists it. */
+	const placedLate = (): void => {
+		const [late] = fixture.allSpaceWindows.filter((window) => window.id === OFFSPACE_ID);
+		if (late === undefined) throw new Error("fixture lost the window");
+		fixture.openWindowsForTargeting.mockImplementation(async (_sources, options) => {
+			if (options?.includeOffscreen === true) return fixture.allSpaceWindows;
+			return currentSpaceListings() > 1 ? [late] : [];
+		});
+	};
+
+	afterEach(() => {
+		fixture.openWindowsForTargeting.mockImplementation(async (_sources, options) =>
+			options?.includeOffscreen === true ? fixture.allSpaceWindows : fixture.currentWindows,
+		);
+	});
+
+	it("#when accessibility hides it on that first read #then it is read again and walked, not refused as on another Space", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.minimizedById.delete(OFFSPACE_ID);
+			placedLate();
+
 			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: OFFSPACE_ID });
 
 			expect(state.windowId).toBe(OFFSPACE_ID);
-			expect(state.windowOnHiddenSpace).toBe(true);
-			expect(state.windowOffscreen).toBe("other-space");
-			expect(walkedWindowIds()).toEqual([undefined]);
-			expect(state.ocrText?.map((entry) => entry.text)).toEqual(["pixels"]);
+			expect(state.windowOffscreen).not.toBe("other-space");
+			expect(walkedWindowIds()).toEqual([OFFSPACE_ID]);
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("#when the app does not answer in time #then the timeout is reported as it is, not as another Space", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.walkAnswer = "timeout";
+			placedLate();
+
+			const refusal = await computer
+				.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: OFFSPACE_ID })
+				.catch((error: unknown) => error);
+
+			expect(refusal).toBeInstanceOf(Error);
+			expect((refusal as Error).message).toContain("-25204");
+			expect(refusal).not.toMatchObject({ code: "WINDOW_NOT_ACCESSIBLE" });
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given a window on the shown Space that its app does not expose over accessibility", () => {
+	it("#when it is observed by id #then the read is refused as not-in-ax instead of answering with another window's content", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.walkAnswer = "unresolved";
+
+			await expect(
+				computer.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: MINIMIZED_ID }),
+			).rejects.toMatchObject({
+				code: "WINDOW_NOT_ACCESSIBLE",
+				retry: "safe",
+				evidence: { window_id: MINIMIZED_ID, reason: "not-in-ax" },
+			});
+			expect(walkedWindowIds()).toEqual([MINIMIZED_ID]);
 		} finally {
 			await computer.close();
 		}

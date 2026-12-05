@@ -240,7 +240,12 @@ describe("#given the same Save sheet while the app is the person's own front app
 		try {
 			const refusal = await boundTo(B_TXT, () => controller.pressKey("Return")).catch((error: unknown) => error);
 
-			expect(refusal).toBeInstanceOf(Error);
+			expect(refusal).toMatchObject({
+				code: "KEY_FOCUS_NOT_OWNED",
+				delivery: "not_sent",
+				retry: "safe",
+				evidence: { focus_window_id: A_TXT.id, focus_session: "agent-a" },
+			});
 			const message = (refusal as Error).message;
 			expect(message).toContain("not the verified focused window");
 			expect(message).toContain('window 71 ("a.txt")');
@@ -265,7 +270,11 @@ describe("#given an app-modal Open panel holds the app's focus behind the person
 		try {
 			const refusal = await boundTo(B_TXT, () => controller.pressKey("Return")).catch((error: unknown) => error);
 
-			expect(refusal).toBeInstanceOf(Error);
+			expect(refusal).toMatchObject({
+				code: "KEY_FOCUS_NOT_OWNED",
+				delivery: "not_sent",
+				evidence: { focus_window_id: OPEN_PANEL },
+			});
 			expect((refusal as Error).message).toContain(`window ${OPEN_PANEL}`);
 			expect((refusal as Error).message).toContain('"Open"');
 			expect(namedKey(B_TXT)).toBe(0);

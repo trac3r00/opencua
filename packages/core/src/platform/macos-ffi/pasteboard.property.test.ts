@@ -67,6 +67,8 @@ function modelPasteboard(initial: readonly [string, string][], buildable: boolea
 				if (type === "public.file-url") return urls[0] ?? null;
 				return entries.find(([t]) => t === type)?.[1] ?? null;
 			},
+			itemStringsForType: (type) =>
+				type === "public.file-url" ? [...urls] : entries.filter(([t]) => t === type).map(([, value]) => value),
 			dataForType: () => null,
 			clear: () => {
 				entries = [];
@@ -120,21 +122,18 @@ describe("pasteboard properties", () => {
 		expect(run.cases).toBe(50);
 	});
 
-	it.failing(
-		"#given N existing files written as file urls #when reading the clipboard back #then fileUrls has N entries (invariant inv-712)",
-		() => {
-			const run = forAll(
-				pickFiles(),
-				(paths) => {
-					const model = modelPasteboard([], true);
-					writeClipboard({ type: "file-url", paths }, model.access);
-					expect(readClipboard(model.access).fileUrls.length).toBe(paths.length);
-				},
-				{ cases: 50 },
-			);
-			expect(run.cases).toBe(50);
-		},
-	);
+	it("#given N existing files written as file urls #when reading the clipboard back #then fileUrls has N entries (invariant inv-712)", () => {
+		const run = forAll(
+			pickFiles(),
+			(paths) => {
+				const model = modelPasteboard([], true);
+				writeClipboard({ type: "file-url", paths }, model.access);
+				expect(readClipboard(model.access).fileUrls.length).toBe(paths.length);
+			},
+			{ cases: 50 },
+		);
+		expect(run.cases).toBe(50);
+	});
 
 	it("#given absolute existing file paths with dot segments and duplicates #when writing file urls #then the native write gets normalized existing files in the same order (invariant inv-715)", () => {
 		const variant = gen.tuple<[number, number]>(gen.int(0, 3), gen.int(0, 3));
@@ -168,18 +167,19 @@ describe("pasteboard properties", () => {
 
 	it("#given any subset of known types and null or present accessor values #when reading the clipboard #then optional keys follow listing and priority rules (invariant inv-716)", () => {
 		const masks = Array.from({ length: 64 }, (_, i) => i);
-		const run = exhaustive<[number, boolean, boolean]>(
-			[masks, [true, false], [true, false]],
-			(mask, strNull, dataNull) => {
+		const run = exhaustive<[number, boolean, boolean, boolean]>(
+			[masks, [true, false], [true, false], [true, false]],
+			(mask, strNull, dataNull, includeImage) => {
 				const types = KNOWN_TYPES.filter((_, i) => (mask & (1 << i)) !== 0);
 				const access: PasteboardAccess = {
 					types: () => [...types],
 					stringForType: () => (strNull ? null : "s"),
+					itemStringsForType: () => (strNull ? [] : ["s"]),
 					dataForType: () => (dataNull ? null : Buffer.from([7])),
 					clear: () => {},
 					prepare: () => () => true,
 				};
-				const result = readClipboard(access);
+				const result = readClipboard(access, { includeImage });
 				const hasText = types.some((t) => t === "public.utf8-plain-text" || t === "NSStringPboardType");
 				expect("text" in result).toBe(hasText && !strNull);
 				const order = ["public.png", "public.jpeg", "public.tiff"] as const;
@@ -189,13 +189,15 @@ describe("pasteboard properties", () => {
 					"public.tiff": "image/tiff",
 				} as const;
 				const first = order.find((t) => types.some((x) => x === t));
-				expect("image" in result).toBe(first !== undefined && !dataNull);
-				if (first !== undefined && !dataNull) {
+				// An image's bytes are read only when asked for; otherwise only its type is named.
+				expect("image" in result).toBe(includeImage && first !== undefined && !dataNull);
+				expect(result.imageType).toBe(includeImage ? undefined : first);
+				if (includeImage && first !== undefined && !dataNull) {
 					expect(result.image?.pasteboardType).toBe(first);
 					expect(result.image?.mimeType).toBe(mimes[first]);
 				}
 			},
 		);
-		expect(run.cases).toBe(256);
+		expect(run.cases).toBe(512);
 	});
 });

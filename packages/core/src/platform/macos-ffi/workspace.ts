@@ -130,6 +130,19 @@ export function applicationIsHidden(pid: number): boolean {
 }
 
 /**
+ * Whether an app with bundle id `bundleId` is running, by AppKit's own index alone: no enumeration of every app, so it
+ * costs about what the per-app reads above cost. The index can answer empty on a loaded machine (see
+ * resolveBundleIdentifier), so false means "not seen", not proof that the app is not running.
+ */
+export function applicationRunning(bundleId: string): boolean {
+	deliverWorkspaceUpdates();
+	return withAutoreleasePool(() => {
+		const matches = runningApplicationsWithBundleIdentifier(bundleId);
+		return matches !== null && msgUnsignedInteger(matches, countSelector) > 0;
+	});
+}
+
+/**
  * Ask an app to quit the way Quit in its menu does: it saves or asks about unsaved work itself, so nothing is lost,
  * and it may decline. False when the app is not running or refused the request.
  */

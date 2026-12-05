@@ -54,9 +54,13 @@ describe("#given a session's clipboard ownership", () => {
 			ownership.guard("paste", "Edit > Move Item Here", async () => {
 				ran = true;
 			}),
-		).rejects.toThrow(
-			"Edit > Move Item Here refused: the clipboard was changed by another session or app since your copy; copy again",
-		);
+		).rejects.toMatchObject({
+			message: expect.stringContaining(
+				"Edit > Move Item Here refused: the clipboard was changed by another session or app since your copy; copy again",
+			),
+			delivery: "not_sent",
+			retry: "safe",
+		});
 		expect(ran).toBe(false);
 	});
 

@@ -37,6 +37,10 @@ const childProcessMock = vi.hoisted(() => ({ execFile: vi.fn<ExecFileMock>() }))
 const windowMock = vi.hoisted(() => ({ openWindows: vi.fn<() => Promise<readonly TestWindow[]>>() }));
 const windowListMock = vi.hoisted(() => ({ listWindows: vi.fn<() => readonly object[]>() }));
 const accessibilityMock = vi.hoisted(() => ({
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: vi.fn(),
 	focusedWindowIdForPid: vi.fn(() => undefined),
 	focusedWindowIdsForObservationPid: vi.fn(() => ({

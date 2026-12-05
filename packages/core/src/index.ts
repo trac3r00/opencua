@@ -25,6 +25,7 @@ export {
 	resolveAppPid,
 	resolvePointForElement,
 	scrollElement,
+	stillNamesApp,
 	withTargetedApp,
 	type ComputerUseMouseButton,
 } from "./computer/actions.js";
@@ -83,7 +84,9 @@ export {
 	listTopLevelWindows,
 	markPrivateWindows,
 	placeOnSpaces,
+	readFrontWindowCovers,
 } from "./platform/macos-top-level-windows.js";
+export { type FrontWindowCover, type FrontWindowCovers, frontWindowCovers } from "./platform/window-stacking.js";
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
 export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
 export { applicationIsHidden, getRunningApplications, terminateApplication } from "./platform/macos-ffi/workspace.js";
@@ -229,7 +232,9 @@ export {
 	startStopChordDetector,
 } from "./platform/stop-chord.js";
 export { readHidModifierFlags } from "./platform/macos-ffi/event-flags.js";
+export { type UserPresence, readUserPresence, userPresentWouldRaise } from "./platform/user-presence.js";
 export {
+	type ClipboardReadResult,
 	type ClipboardWriteInput,
 	type ClipboardWriteResult,
 	readClipboard,
@@ -280,8 +285,10 @@ export {
 	type FailureDelivery,
 	type FailureRetry,
 	type ToolFailureFields,
+	type WindowNotAccessibleReason,
 	appNotRunning,
 	ToolFailure,
+	windowNotAccessible,
 } from "./computer/tool-failure.js";
 export {
 	type OwnedSurface,

@@ -114,6 +114,7 @@ function fakeNativeWrapper(
 			processSerialNumberForWindow: () => Buffer.alloc(8),
 			SLPSSetFrontProcessWithOptions: effect,
 			SLPSPostEventRecordTo: effect,
+			postOwnInput: (post: () => unknown) => post(),
 			withAutoreleasePool: (operation: () => unknown) => operation(),
 			msgPointerProcessIdentifier: () => ({}),
 			runningApplicationClass: {},

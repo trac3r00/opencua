@@ -59,20 +59,39 @@ function hitTestBindings(): HitTestBindings {
  * or popover of its own below that point, while the target has one, is content `beneath` the target's own overlay:
  * the hit test looked under the overlay (a Save panel's content under its Go to Folder sheet), so it does not say
  * what is on top. Anything else, a sheet, popover or overlay in another branch of the tree, covers the target.
+ *
+ * The two trees of a file panel (see sameSurface) hold one copy of each control: where they meet with no overlay on
+ * either side, a hit that is the other tree's copy (`twin`) of the target or of one of its containers, or that lies
+ * inside the other copy of the target, is the target as it would be in one tree.
  */
 function hitRelation<T>(
 	hitChain: readonly T[],
 	targetChain: readonly T[],
 	same: (left: T, right: T) => boolean,
 	covering: (element: T) => boolean,
+	twin: (left: T, right: T) => boolean,
 ): "target" | "covered" | "beneath" {
 	if (hitChain.length === 0 || targetChain.length === 0) return "target";
 	for (const [hitIndex, hit] of hitChain.entries()) {
 		const targetIndex = targetChain.findIndex((element) => same(hit, element));
 		if (targetIndex === -1) continue;
 		if (hitIndex === 0 || targetIndex === 0) return "target";
-		const hitOverlay = hitChain.slice(0, hitIndex).some(covering);
-		const targetOverlay = targetChain.slice(0, targetIndex).some(covering);
+		const hitBelow = hitChain.slice(0, hitIndex);
+		const targetBelow = targetChain.slice(0, targetIndex);
+		const hitOverlay = hitBelow.some(covering);
+		const targetOverlay = targetBelow.some(covering);
+		const [hitElement] = hitChain;
+		const [targetElement] = targetChain;
+		if (
+			!hitOverlay &&
+			!targetOverlay &&
+			hitElement !== undefined &&
+			targetElement !== undefined &&
+			(targetBelow.some((element) => twin(hitElement, element)) ||
+				hitBelow.some((element) => twin(element, targetElement)))
+		) {
+			return "target";
+		}
 		return !hitOverlay && targetOverlay ? "beneath" : "covered";
 	}
 	return "covered";
@@ -119,6 +138,35 @@ function sameSurface(left: AXUIElementRef, right: AXUIElementRef): boolean {
 		first.frame.width === second.frame.width &&
 		first.frame.height === second.frame.height
 	);
+}
+
+/** One control as the two trees of a file panel each hold it: the same role at the same frame. */
+function sameControl(left: AXUIElementRef, right: AXUIElementRef): boolean {
+	const role = stringAttribute(left, "AXRole");
+	if (role === undefined || role !== stringAttribute(right, "AXRole")) return false;
+	const first = elementFrame(left);
+	const second = elementFrame(right);
+	return (
+		first !== undefined &&
+		second !== undefined &&
+		first.width > 0 &&
+		first.height > 0 &&
+		first.x === second.x &&
+		first.y === second.y &&
+		first.width === second.width &&
+		first.height === second.height
+	);
+}
+
+/**
+ * One element of one window under two references: the same control (role and frame) in the same window. Accessibility
+ * hands out a new reference for an item of a list on every query (a Finder row's cell), and the references of one
+ * element then compare unequal: without this the target's own cell, answering the hit test, read as covering it.
+ */
+function sameElementOfWindow(left: AXUIElementRef, right: AXUIElementRef): boolean {
+	if (!sameControl(left, right)) return false;
+	const windowId = windowIdOf(left);
+	return windowId !== undefined && windowId === windowIdOf(right);
 }
 
 /** The element followed by up to MAX_ANCESTORS ancestors, each retained; release with releaseChain. */
@@ -173,8 +221,9 @@ export function elementHitAtPoint(pid: number, elementIndex: number, point: Poin
 			const relation = hitRelation(
 				hitChain,
 				targetChain,
-				(left, right) => equal(left, right) || sameSurface(left, right),
+				(left, right) => equal(left, right) || sameSurface(left, right) || sameElementOfWindow(left, right),
 				(element) => COVERING_ROLES.has(stringAttribute(element, "AXRole") ?? ""),
+				sameControl,
 			);
 			if (relation === "target") return { hit: "target" };
 			if (relation === "beneath") return { hit: "unknown" };

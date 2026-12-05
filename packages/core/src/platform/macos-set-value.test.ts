@@ -2,6 +2,10 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
 const accessibilityMock = vi.hoisted(() => ({
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: vi.fn(),
 	focusedWindowIdForPid: vi.fn(() => undefined),
 	performActionByIndex: vi.fn(),
@@ -89,9 +93,11 @@ describe("#given background delivery #when AXRaise is requested #then no window 
 	it("refuses before accessibility dispatch or keyboard feedback", async () => {
 		const computer = new MacOSHostComputer();
 		try {
-			await expect(computer.performAction(1234, 7, "AXRaise")).rejects.toThrow(
-				/AXRaise requires foreground delivery/,
-			);
+			await expect(computer.performAction(1234, 7, "AXRaise")).rejects.toMatchObject({
+				message: expect.stringMatching(/AXRaise requires foreground delivery/),
+				delivery: "not_sent",
+				retry: "safe",
+			});
 			expect(accessibilityMock.performActionByIndex).not.toHaveBeenCalled();
 			expect(firstInputController().showKeyboard).not.toHaveBeenCalled();
 		} finally {

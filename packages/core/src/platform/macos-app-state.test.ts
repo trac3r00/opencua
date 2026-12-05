@@ -39,6 +39,8 @@ vi.mock("./macos-ffi/window-list.js", () => windowListMock);
 
 const accessibilityMock = vi.hoisted(() => ({
 	extractAccessibilityTree: vi.fn(),
+	// The off-thread reader answers what the test set up for the walk, and counts its own calls.
+	readAccessibilityTree: vi.fn((...args: unknown[]): unknown => accessibilityMock.extractAccessibilityTree(...args)),
 	focusedWindowIdsForObservationPid: vi.fn<
 		() => {
 			readonly focusedWindowId: number | undefined;
@@ -56,6 +58,7 @@ const accessibilityMock = vi.hoisted(() => ({
 	setValueByIndex: vi.fn(),
 	typeIntoFocusedAXElement: vi.fn(),
 	windowTitlesForPid: vi.fn<() => ReadonlyMap<number, string>>(() => new Map()),
+	windowMinimizedForPid: vi.fn<(pid: number, windowId: number) => boolean | undefined>(() => false),
 }));
 
 const screenshotMock = vi.hoisted(() => ({
@@ -211,6 +214,25 @@ describe("#given one observation #when the driver resolves its target window and
 		expect(state.overlays).toEqual([{ elementId: 0, role: "AXSheet", title: "Save", frame: sheet.frame }]);
 	});
 
+	it("#given a read without an image #when it observes #then the tree is read off this thread", async () => {
+		const computer = new MacOSHostComputer();
+		accessibilityMock.readAccessibilityTree.mockClear();
+
+		await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+		expect(accessibilityMock.readAccessibilityTree.mock.calls.length).toBe(1);
+	});
+
+	it("#given a read with an image #when it observes #then the tree is walked on this thread beside the capture", async () => {
+		const computer = new MacOSHostComputer();
+		accessibilityMock.readAccessibilityTree.mockClear();
+
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		expect(accessibilityMock.readAccessibilityTree.mock.calls.length).toBe(0);
+		expect(accessibilityMock.extractAccessibilityTree.mock.calls.length).toBe(1);
+	});
+
 	it("calls the window enumeration once per observation instead of once per consumer", async () => {
 		windowMock.openWindows.mockClear();
 		windowMock.openWindows.mockResolvedValue([
@@ -228,6 +250,32 @@ describe("#given one observation #when the driver resolves its target window and
 
 		expect(state.windowId).toBe(99);
 		expect(windowMock.openWindows.mock.calls.length).toBe(1);
+	});
+
+	it("#given a window on another Space #when it is observed in the background #then every Space is listed once, for that app alone", async () => {
+		const asked: (number | undefined)[] = [];
+		setOpenWindowsSourceForTesting(
+			() => [],
+			(ownerPid) => {
+				asked.push(ownerPid);
+				return [
+					{ id: 77, title: "Parked", owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+					{ id: 78, title: "Another app", owner: { processId: 4321 }, bounds: WINDOW_BOUNDS },
+				];
+			},
+		);
+		const computer = new MacOSHostComputer();
+
+		const state = await computer.getAppState(TARGET_PID, {
+			settleMs: 0,
+			includeScreenshot: false,
+			requireWindow: true,
+			windowId: 77,
+		});
+
+		expect(state.windowId).toBe(77);
+		expect(state.windowTitle).toBe("Parked");
+		expect(asked).toEqual([TARGET_PID]);
 	});
 
 	it("associates a global-bounds window with its display without changing its bounds", async () => {
@@ -596,7 +644,10 @@ describe("#given an app with several windows #when the observation resolves a ta
 
 		expect(state.windowId).toBe(99);
 		expect(state.windowBounds).toEqual(WINDOW_BOUNDS);
-		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, { windowId: 99 });
+		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, {
+			windowId: 99,
+			helperWindowHost: expect.any(Function),
+		});
 		expect(screenshotMock.captureWindowImage.mock.calls[0]?.[0]).toBe(99);
 	});
 
@@ -642,7 +693,10 @@ describe("#given an app with several windows #when the observation resolves a ta
 
 		expect(state.windowId).toBe(42);
 		expect(state.focusedDialog).toBeUndefined();
-		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, { windowId: 42 });
+		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledWith(TARGET_PID, {
+			windowId: 42,
+			helperWindowHost: expect.any(Function),
+		});
 		expect(screenshotMock.captureWindowImage.mock.calls[0]?.[0]).toBe(42);
 	});
 
@@ -1194,6 +1248,7 @@ describe("#given an inactive observed app #when opening a native menu #then the 
 				{ id: 99, bounds: WINDOW_BOUNDS },
 				expect.any(Function),
 				expect.any(Function),
+				"menu",
 			);
 			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, action);
 			expect(held).toBe(false);

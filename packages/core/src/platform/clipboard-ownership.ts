@@ -3,6 +3,8 @@
  * copied, not what another agent copied in between (Finder's Move Item Here once took another agent's files that
  * way), so the clipboard's change count the session's own write produced is kept and compared before each paste.
  */
+import { ToolFailure } from "../computer/tool-failure.js";
+
 export type ClipboardUse = "write" | "paste";
 
 const COMMAND_MODIFIERS: ReadonlySet<string> = new Set(["cmd", "command", "meta", "super"]);
@@ -47,8 +49,14 @@ export class ClipboardOwnership {
 	/** Throws, before anything is sent, when another process wrote the clipboard after this session's last write. */
 	assertPaste(command: string): void {
 		if (this.written !== undefined && this.changeCount() !== this.written) {
-			throw new Error(
+			throw new ToolFailure(
 				`${command} refused: the clipboard was changed by another session or app since your copy; copy again. Nothing was sent.`,
+				{
+					code: "CLIPBOARD_CHANGED",
+					delivery: "not_sent",
+					retry: "safe",
+					hint: "Nothing was sent. Copy again from your own source, then paste.",
+				},
 			);
 		}
 	}

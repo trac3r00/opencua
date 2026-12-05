@@ -106,6 +106,60 @@ export function stackWindows(
 	return stacking;
 }
 
+/** A window drawn in front of the person's front window that covers part of it. */
+export interface FrontWindowCover {
+	readonly id: number;
+	/** The app it belongs to: its owner, or the app a helper process draws it for (a Save panel's service). */
+	readonly pid: number;
+	readonly app: string;
+	readonly title: string;
+}
+
+/** The front window of the person's front app, and the windows drawn over it. */
+export interface FrontWindowCovers {
+	readonly frontPid: number;
+	readonly windowId: number;
+	readonly covers: readonly FrontWindowCover[];
+}
+
+/**
+ * What is drawn over the front window of the person's front app, given every on-screen window front to back: the
+ * windows before it in that order that overlap it, of any layer (a sheet, a panel, a menu). OpenCUA's own overlays,
+ * the pointer and fully transparent windows hide nothing. `appOf` names the app a covering window belongs to when
+ * its owner is a helper process. Undefined when no app is known to be in front or it shows no ordinary window.
+ */
+export function frontWindowCovers(
+	drawnFrontToBack: readonly (DrawnWindow & { readonly title?: string })[],
+	frontmostPid: number | undefined,
+	appOf: (ownerPid: number) => number = (ownerPid) => ownerPid,
+): FrontWindowCovers | undefined {
+	if (frontmostPid === undefined) {
+		return undefined;
+	}
+	const inFront: (DrawnWindow & { readonly title?: string })[] = [];
+	for (const window of drawnFrontToBack) {
+		if (window.ownerPid === frontmostPid && window.layer === 0) {
+			const front = boxOf(window.bounds);
+			return {
+				frontPid: frontmostPid,
+				windowId: window.id,
+				covers: inFront
+					.filter((cover) => intersection(boxOf(cover.bounds), front) !== undefined)
+					.map((cover) => ({
+						id: cover.id,
+						pid: appOf(cover.ownerPid),
+						app: cover.ownerName,
+						title: cover.title ?? "",
+					})),
+			};
+		}
+		if (!OWN_OVERLAY_OWNERS.has(window.ownerName) && window.layer !== CURSOR_LAYER && window.alpha !== 0) {
+			inFront.push(window);
+		}
+	}
+	return undefined;
+}
+
 function coversAsUnlisted(window: DrawnWindow, box: Box, displays: readonly Box[]): boolean {
 	return (
 		window.layer > 0 &&

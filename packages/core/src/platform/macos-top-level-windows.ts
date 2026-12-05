@@ -1,11 +1,37 @@
 import { maskedCaptureWindows } from "./capture-mask.js";
 import { windowTitlesForPid } from "./macos-ffi/accessibility.js";
 import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
+import { filePanelServiceClient } from "./macos-ffi/file-panel-service.js";
+import { screenCaptureAllowed } from "./macos-ffi/screenshot.js";
 import { type ManagedDisplaySpaces, managedDisplaySpaces, spacesForWindows } from "./macos-ffi/sls-spaces.js";
 import { listWindows } from "./macos-ffi/window-list.js";
-import { applicationIsHidden, findRunningApplication, getRunningApplications } from "./macos-ffi/workspace.js";
+import { applicationIsHidden, findRunningApplication } from "./macos-ffi/workspace.js";
+import { frontmostPid } from "./macos-frontmost.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
-import { type DrawnWindow, type StackingBounds, type WindowStacking, stackWindows } from "./window-stacking.js";
+import {
+	type DrawnWindow,
+	type FrontWindowCovers,
+	type StackingBounds,
+	type WindowStacking,
+	frontWindowCovers,
+	stackWindows,
+} from "./window-stacking.js";
+
+/**
+ * What is drawn over the front window of the person's front app now, or of app `frontPid` when given (the app that was
+ * in front before an action brought another forward), read from the WindowServer (see frontWindowCovers). A window of
+ * a Save or Open panel's service counts as its app's. Undefined when the listing cannot be read.
+ */
+export function readFrontWindowCovers(frontPid?: number): FrontWindowCovers | undefined {
+	const drawn = listWindows({ onScreenOnly: true });
+	return drawn === undefined
+		? undefined
+		: frontWindowCovers(
+				drawn,
+				frontPid ?? frontmostPid(),
+				(ownerPid) => filePanelServiceClient(ownerPid) ?? ownerPid,
+			);
+}
 
 export interface TopLevelWindow {
 	readonly id: number;
@@ -98,7 +124,8 @@ export interface TopLevelWindowOptions {
 	 * Apps (by pid, or "all") whose untitled windows get their titles from the apps themselves over
 	 * accessibility. The WindowServer hides every window title from a process without Screen Recording,
 	 * while each app still names its own windows. It costs one accessibility request per app asked, so a
-	 * caller that only compares window ids leaves it out.
+	 * caller that only compares window ids leaves it out. With Screen Recording the apps are not asked: the
+	 * WindowServer's titles are then complete.
 	 */
 	readonly titlesFor?: "all" | readonly number[];
 	/** Say which Space and display each window is on, whether that Space is the one shown now, and whether its app is hidden. */
@@ -110,6 +137,11 @@ export interface TopLevelWindowOptions {
 	 * it is on a display and uncovered, and which is the frontmost app's front window.
 	 */
 	readonly withStacking?: boolean;
+	/**
+	 * Only this app's windows. Titles, privacy, Spaces and hidden state are then asked for its windows alone (each costs
+	 * a request per window or per app), while stacking still counts every window of the listing.
+	 */
+	readonly ownerPid?: number;
 }
 
 /** A source of on-screen top-level windows, as the MCP session consumes it. */
@@ -138,8 +170,14 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 			},
 		});
 	}
+	const wanted =
+		options.ownerPid === undefined ? summaries : summaries.filter((window) => window.ownerPid === options.ownerPid);
+	// With Screen Recording the WindowServer already names every window that has a title (measured: asking 26 apps about
+	// 90 untitled windows found none), and asking them cost up to 1.6 s, so the apps are asked only without it.
 	const filled =
-		options.titlesFor === undefined ? summaries : fillWindowTitles(summaries, options.titlesFor, windowTitlesForPid);
+		options.titlesFor === undefined || screenCaptureAllowed()
+			? wanted
+			: fillWindowTitles(wanted, options.titlesFor, windowTitlesForPid);
 	const titled = markMaskedWindows(
 		options.privacyFor === undefined ? filled : markPrivateWindows(filled, options.privacyFor, windowTitlesForPid),
 		(pid) => findRunningApplication(pid)?.bundleId,
@@ -155,8 +193,9 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 		? markStacking(
 				placed,
 				drawnFrontToBack,
-				getRunningApplications().find((app) => app.isActive)?.pid,
+				frontmostPid(),
 				onlineDisplayBounds() ?? [],
+				new Set(summaries.map((window) => window.id)),
 			)
 		: placed;
 }
@@ -164,15 +203,17 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 /**
  * Give each listed window that is drawn its stacking. Order and covers come from `drawnFrontToBack`, the on-screen
  * listing with every layer: only that listing is in drawing order (the all-windows one a caller with off-Space windows
- * reads is not), and only it holds the menu bar, Dock and floating panels that cover app windows.
+ * reads is not), and only it holds the menu bar, Dock and floating panels that cover app windows. `listed` names every
+ * window of the listing when `windows` is a part of it: a window's z and covers do not depend on which part was asked.
  */
 export function markStacking(
 	windows: readonly TopLevelWindow[],
 	drawnFrontToBack: readonly DrawnWindow[],
 	frontmostPid: number | undefined,
 	displays: readonly StackingBounds[],
+	listed: ReadonlySet<number> = new Set(windows.map((window) => window.id)),
 ): readonly TopLevelWindow[] {
-	const stacking = stackWindows(drawnFrontToBack, new Set(windows.map((window) => window.id)), frontmostPid, displays);
+	const stacking = stackWindows(drawnFrontToBack, listed, frontmostPid, displays);
 	return windows.map((window) => {
 		const place = stacking.get(window.id);
 		return place === undefined ? window : { ...window, stacking: place };

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
-import type { AppState } from "../accessibility/types.js";
-import { observeAction } from "./actions.js";
+import type { AppInfo, AppState } from "../accessibility/types.js";
+import { observeAction, stillNamesApp } from "./actions.js";
 import type { ComputerInterface } from "./interface.js";
 
 function fakeAppState(label: string): AppState {
@@ -90,5 +90,24 @@ describe("#given an action #when observed #then it runs the action and returns t
 
 		expect(computer.getAppState).toHaveBeenCalledWith(1234);
 		expect(state.pid).toBe(1234);
+	});
+});
+
+describe("#given a pid an app name resolved to earlier #when stillNamesApp asks about that process #then only an exact name or bundle id confirms it", () => {
+	const notes: AppInfo = { name: "Notes", bundleId: "com.apple.Notes", pid: 41, isRunning: true };
+	const hostWith = (identity: AppInfo | undefined): ComputerInterface => ({
+		...fakeComputer(),
+		appWithPid: async () => identity,
+	});
+
+	it("confirms the exact name and the exact bundle id, whatever the letter case", async () => {
+		expect(await stillNamesApp(hostWith(notes), " notes ", 41)).toBe(true);
+		expect(await stillNamesApp(hostWith(notes), "COM.APPLE.NOTES", 41)).toBe(true);
+	});
+
+	it("does not confirm a partial name, a process that is gone, or a host that cannot be asked", async () => {
+		expect(await stillNamesApp(hostWith(notes), "note", 41)).toBe(false);
+		expect(await stillNamesApp(hostWith(undefined), "Notes", 41)).toBe(false);
+		expect(await stillNamesApp(fakeComputer(), "Notes", 41)).toBe(false);
 	});
 });

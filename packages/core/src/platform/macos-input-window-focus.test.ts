@@ -341,7 +341,12 @@ describe("#given an app behind the person's whose key window is another document
 				layer: 0,
 			}));
 
-		async function pressReturnWithEditorAt(editorBounds: typeof EDITOR.bounds) {
+		// The editor is a child window of the one it edits in, stacked directly above it: `order` is front to back.
+		async function pressReturnWithEditorAt(
+			editorBounds: typeof EDITOR.bounds,
+			order: readonly number[] = [EDITOR.id, B_TXT.id, A_TXT.id],
+		) {
+			setOnscreenWindowIdsSourceForTesting(() => order);
 			setOpenWindowsSourceForTesting(() => listed(editorBounds));
 			accessibilityMock.focusedWindowIdForPid.mockReturnValue(undefined);
 			accessibilityMock.focusedWindowIdsForObservationPid.mockReturnValue({
@@ -376,6 +381,12 @@ describe("#given an app behind the person's whose key window is another document
 
 		it("#then an editor that lies outside b.txt is another window's, and b.txt is named key as before", async () => {
 			await pressReturnWithEditorAt({ x: 900, y: 700, width: 74, height: 23 });
+
+			expect(skyLightMock.setProcessAppActive).toHaveBeenCalledWith(behind.targetPsn, B_TXT.id, true);
+		});
+
+		it("#then an editor stacked over a.txt is a.txt's although it lies inside b.txt's frame too, and b.txt is named key", async () => {
+			await pressReturnWithEditorAt(EDITOR.bounds, [EDITOR.id, A_TXT.id, B_TXT.id]);
 
 			expect(skyLightMock.setProcessAppActive).toHaveBeenCalledWith(behind.targetPsn, B_TXT.id, true);
 		});
@@ -502,7 +513,11 @@ describe("#given a pointer target outside every display (a hidden app's window p
 		setDisplayBoundsSourceForTesting(() => [{ x: 0, y: 0, width: 1440, height: 900 }]);
 		const controller = await controllerOnB();
 		try {
-			await expect(controller.click({ x: 5052, y: -3947 })).rejects.toThrow("outside every display");
+			await expect(controller.click({ x: 5052, y: -3947 })).rejects.toMatchObject({
+				message: expect.stringContaining("outside every display"),
+				delivery: "not_sent",
+				retry: "safe",
+			});
 			expect(coreGraphicsMock.postMouseEvent).not.toHaveBeenCalled();
 		} finally {
 			controller.close();

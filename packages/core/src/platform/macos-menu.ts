@@ -1,5 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { KoffiFunc } from "koffi";
+import { ToolFailure } from "../computer/tool-failure.js";
 import {
 	type AXUIElementRef,
 	copyAttributeValue,
@@ -65,6 +66,13 @@ export interface InvokeMenuResult {
 	readonly action: string;
 	/** An Edit command run on a bound window's own text field through accessibility, with what was read back. */
 	readonly edit?: WindowEditReport;
+	/**
+	 * Whose selection a command that writes the clipboard (Copy, Cut) put there: the window it is for (`bound_window`:
+	 * the clipboard holds that window's selected items or text, read before the command ran), or another window's
+	 * (`other_window`: AppKit sends the command to the app's key window). Absent when the clipboard did not change or the
+	 * window's selection could not be read.
+	 */
+	readonly copied?: "bound_window" | "other_window";
 }
 
 /** `index` picks one of several items sharing the last segment's title, counted from 0 in menu order. */
@@ -379,19 +387,6 @@ export function pressMenuItem(
 	}
 }
 
-/** Whether the app is the active one, which is what makes its window commands available. */
-export function applicationIsFrontmost(
-	pid: number,
-	accessibility: MenuAccessibility = nativeMenuAccessibility,
-): boolean {
-	const application = accessibility.createApplication(pid);
-	try {
-		return accessibility.booleanAttribute(application, "AXFrontmost") === true;
-	} finally {
-		accessibility.release(application);
-	}
-}
-
 /**
  * Whether the item at `path` is enabled, read without opening any menu; undefined when it cannot be
  * resolved that way (a submenu that only fills while it is shown).
@@ -524,9 +519,15 @@ export function menuCommandIsWindowIndependent(
 ): boolean {
 	const [menu, item] = path;
 	if (menu === "File") {
-		return path.length === 2
-			? item !== undefined && DOCUMENT_CONTROLLER_COMMANDS.has(item)
-			: path.length === 3 && item === "Open Recent";
+		if (path.length !== 2 || item === undefined) {
+			return path.length === 3 && item === "Open Recent";
+		}
+		// A path can name an item without the ellipsis its menu shows (File > Open for TextEdit's Open…), as invoke_menu
+		// resolves it: the item the menu shows decides, since Finder's own Open, with none, opens its key window's selection.
+		return (
+			DOCUMENT_CONTROLLER_COMMANDS.has(item) ||
+			DOCUMENT_CONTROLLER_COMMANDS.has(fileMenuTitleFor(pid, item, accessibility) ?? "")
+		);
 	}
 	const application = accessibility.createApplication(pid);
 	try {
@@ -546,6 +547,197 @@ export function menuCommandIsWindowIndependent(
 	} finally {
 		accessibility.release(application);
 	}
+}
+
+/** The title the File menu shows for `item`: `item` itself, else the item it names without its ellipsis. */
+function fileMenuTitleFor(pid: number, item: string, accessibility: MenuAccessibility): string | undefined {
+	const application = accessibility.createApplication(pid);
+	try {
+		const menuBar = accessibility.elementAttribute(application, "AXMenuBar");
+		if (menuBar === null) {
+			return undefined;
+		}
+		const barItems = accessibility.copyChildren(menuBar);
+		try {
+			const file = barItems.find((own) => accessibility.stringAttribute(own, "AXTitle") === "File");
+			const titles = file === undefined ? [] : menuItemTitles(file, accessibility);
+			return (
+				titles.find((title) => title === item) ?? titles.find((title) => withoutTrailingEllipsis(title) === item)
+			);
+		} finally {
+			for (const own of barItems) {
+				accessibility.release(own);
+			}
+			accessibility.release(menuBar);
+		}
+	} finally {
+		accessibility.release(application);
+	}
+}
+
+/** The titles of a menu bar item's items, read through the menu that holds them. */
+function menuItemTitles(barItem: AXUIElementRef, accessibility: MenuAccessibility): string[] {
+	const menus = accessibility.copyChildren(barItem);
+	try {
+		return menus.flatMap((menu) => {
+			const items = accessibility.copyChildren(menu);
+			try {
+				return items.map((own) => accessibility.stringAttribute(own, "AXTitle") ?? "");
+			} finally {
+				for (const own of items) {
+					accessibility.release(own);
+				}
+			}
+		});
+	} finally {
+		for (const menu of menus) {
+			accessibility.release(menu);
+		}
+	}
+}
+
+/** The File-menu titles of a window's own close, for an app whose menu items name no action. */
+const WINDOW_CLOSE_TITLES: ReadonlySet<string> = new Set(["Close", "Close Window"]);
+
+/**
+ * Whether the item at `path` is the window's own close. AppKit names a menu item after the action it sends
+ * (AXIdentifier), the same in every language, and `performClose:` is the press of the window's close button; an item
+ * that names no action is told by its title in the File menu. A tab's close and Close All send other actions.
+ */
+export function menuCommandClosesWindow(
+	pid: number,
+	path: readonly string[],
+	accessibility: MenuAccessibility = nativeMenuAccessibility,
+): boolean {
+	const item = menuItemNames(pid, path, accessibility);
+	if (item === undefined) {
+		return false;
+	}
+	if (item.action !== undefined) {
+		return item.action === "performClose:";
+	}
+	return path.length === 2 && path[0] === "File" && WINDOW_CLOSE_TITLES.has(item.title);
+}
+
+/**
+ * What the item at `path` is named after: the AppKit action it sends (AXIdentifier, the same in every language;
+ * undefined when it names none) and its title. Undefined when no item is there.
+ */
+function menuItemNames(
+	pid: number,
+	path: readonly string[],
+	accessibility: MenuAccessibility,
+): { readonly action: string | undefined; readonly title: string } | undefined {
+	const application = accessibility.createApplication(pid);
+	try {
+		let item: AXUIElementRef;
+		try {
+			item = resolvePrefix(application, path, accessibility);
+		} catch {
+			return undefined;
+		}
+		try {
+			const action = accessibility.stringAttribute(item, "AXIdentifier");
+			return {
+				action: action !== null && action.length > 0 ? action : undefined,
+				title: accessibility.stringAttribute(item, "AXTitle") ?? "",
+			};
+		} finally {
+			accessibility.release(item);
+		}
+	} finally {
+		accessibility.release(application);
+	}
+}
+
+const FINDER_BUNDLE_ID = "com.apple.finder";
+/** Finder's File commands that open its inline name editor, which Finder shows only while it is told it is active. */
+const FINDER_EDITOR_COMMAND = /^(Rename|New Folder)\b/;
+/** Finder's commands that open a window of their own in their press: an Info window, a new browser window. */
+const FINDER_WINDOW_COMMANDS: ReadonlySet<string> = new Set(["Get Info", "Show Inspector", "New Finder Window"]);
+
+/** AppKit actions that order a window or panel front in their press (Show Fonts, Show Colors, Spelling and Grammar). */
+function ordersWindowFront(action: string): boolean {
+	return action.startsWith("orderFront") || action === "makeKeyAndOrderFront:" || action === "showGuessPanel:";
+}
+
+/**
+ * What a window command shows over the person's front app while its app is told it is active (see
+ * MacOSInputController.withWindowCommand): Finder's inline name editor for Rename and New Folder; a window for Finder's
+ * Get Info, Show Inspector and New Finder Window, and for any item whose AppKit action orders a window or panel front;
+ * otherwise nothing that outlasts the press (a sheet arrives after it, once the app is told it is not active again).
+ */
+export function windowCommandShows(
+	pid: number,
+	path: readonly string[],
+	bundleId: string | undefined,
+	accessibility: MenuAccessibility = nativeMenuAccessibility,
+): "command" | "window" | "editor" {
+	const title = path.at(-1) ?? "";
+	if (bundleId === FINDER_BUNDLE_ID) {
+		if (FINDER_EDITOR_COMMAND.test(title)) {
+			return "editor";
+		}
+		if (FINDER_WINDOW_COMMANDS.has(withoutTrailingEllipsis(title))) {
+			return "window";
+		}
+	}
+	const action = menuItemNames(pid, path, accessibility)?.action;
+	return action !== undefined && ordersWindowFront(action) ? "window" : "command";
+}
+
+/**
+ * Close window `windowId` by pressing its own close button through accessibility: what the window's Close command
+ * does, without the active app that command needs. An app that believes it is active makes its next window key and
+ * orders it front when a window closes, over the person's app; one that does not leaves its windows where they are.
+ * False, with nothing pressed, when the window or its button is not reachable, or the window shows several tabs: the
+ * button closes them all, the command only one.
+ */
+export function closeWindowByButton(
+	pid: number,
+	windowId: number,
+	accessibility: MenuAccessibility = nativeMenuAccessibility,
+): boolean {
+	const application = accessibility.createApplication(pid);
+	try {
+		let pressed = false;
+		for (const window of accessibility.windows(application)) {
+			try {
+				if (pressed || accessibility.windowId(window) !== windowId || showsSeveralTabs(window, accessibility)) {
+					continue;
+				}
+				const button = accessibility.elementAttribute(window, "AXCloseButton");
+				if (button !== null) {
+					try {
+						accessibility.perform(button, "AXPress");
+						pressed = true;
+					} finally {
+						accessibility.release(button);
+					}
+				}
+			} finally {
+				accessibility.release(window);
+			}
+		}
+		return pressed;
+	} finally {
+		accessibility.release(application);
+	}
+}
+
+function showsSeveralTabs(window: AXUIElementRef, accessibility: MenuAccessibility): boolean {
+	let several = false;
+	for (const child of accessibility.copyChildren(window)) {
+		if (!several && accessibility.stringAttribute(child, "AXRole") === "AXTabGroup") {
+			const tabs = accessibility.copyChildren(child);
+			several = tabs.filter((tab) => accessibility.stringAttribute(tab, "AXRole") === "AXRadioButton").length > 1;
+			for (const tab of tabs) {
+				accessibility.release(tab);
+			}
+		}
+		accessibility.release(child);
+	}
+	return several;
 }
 
 /**
@@ -579,12 +771,18 @@ export async function ensureMainWindow(
 			}
 		}
 		const current = mainWindowId(application, accessibility) ?? main;
-		throw new Error(
+		throw new ToolFailure(
 			`Menu command refused: window ${windowId} is not the app's main window (window ${current} is), and macOS runs menu commands and their shortcuts on the main window, so it would act on that window instead. Nothing was sent. ${
 				mayChange
 					? "The app did not make the bound window main."
 					: "The app is the person's front app, so its main window is left as they have it."
 			} Use the window's own controls, or call ask_user.`,
+			{
+				code: "WINDOW_NOT_MAIN",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Nothing was sent. Use the window's own controls, or retry once the window is main.",
+			},
 		);
 	} finally {
 		accessibility.release(application);
@@ -708,7 +906,15 @@ function resolvePrefix(
 			const segment = prefix[depth] ?? "";
 			const alternate = segment.length > OPTION_ALTERNATE_MARK.length && segment.startsWith(OPTION_ALTERNATE_MARK);
 			const title = alternate ? segment.slice(OPTION_ALTERNATE_MARK.length) : segment;
-			const matches = children.filter((child) => accessibility.stringAttribute(child, "AXTitle") === title);
+			const titled = (wanted: (itemTitle: string) => boolean) =>
+				children.filter((child) => wanted(accessibility.stringAttribute(child, "AXTitle") ?? ""));
+			const exact = titled((itemTitle) => itemTitle === title);
+			// An app retitles an item as the main window changes (TextEdit's Save is "Save…" for a document never
+			// saved), so the title observed before the window was made main can differ by the ellipsis alone.
+			const matches =
+				exact.length > 0
+					? exact
+					: titled((itemTitle) => withoutTrailingEllipsis(itemTitle) === withoutTrailingEllipsis(title));
 			const atLeaf = leaf !== undefined && depth + 1 === prefix.length;
 			const index = atLeaf ? leaf.index : undefined;
 			const base = index === undefined ? (matches.length === 1 ? matches[0] : undefined) : matches[index];
@@ -722,6 +928,13 @@ function resolvePrefix(
 							: depth + 1 === prefix.length && !alternate
 								? `was not found (for an item shown only while Option is held, prefix its base item with "${OPTION_ALTERNATE_MARK}", e.g. "${OPTION_ALTERNATE_MARK}Paste Item")`
 								: "was not found";
+					if (matches.length === 0) {
+						const near = nearMenuTitles(
+							title,
+							children.map((child) => accessibility.stringAttribute(child, "AXTitle") ?? ""),
+						);
+						reason += near.length === 0 ? "" : `; items here: ${near.map((item) => `"${item}"`).join(", ")}`;
+					}
 				}
 				for (const child of children) {
 					accessibility.release(child);
@@ -784,12 +997,33 @@ function semanticChildren(parent: AXUIElementRef, accessibility: MenuAccessibili
 	return result;
 }
 
-class MenuPathError extends Error {
+function withoutTrailingEllipsis(title: string): string {
+	return title.replace(/\s*(?:…|\.\.\.)$/u, "");
+}
+
+const MAX_NEAR_MENU_TITLES = 8;
+
+/** The titles beside a missing item, those sharing a word with it first: what the caller most likely meant. */
+function nearMenuTitles(wanted: string, titles: readonly string[]): string[] {
+	const words = wanted.toLowerCase().split(/\s+/u).filter(Boolean);
+	const listed = [...new Set(titles.filter((title) => title.trim().length > 0))];
+	const shares = (title: string) => words.some((word) => title.toLowerCase().includes(word));
+	return [...listed.filter(shares), ...listed.filter((title) => !shares(title))].slice(0, MAX_NEAR_MENU_TITLES);
+}
+
+/** A menu path that named no single item. It fails while the path is still being read, so nothing was pressed. */
+class MenuPathError extends ToolFailure {
 	constructor(
 		message: string,
 		readonly kind: "not-found" | "ambiguous" | "other",
 	) {
-		super(message);
+		super(`${message}. Nothing was sent.`, {
+			code:
+				kind === "not-found" ? "MENU_ITEM_NOT_FOUND" : kind === "ambiguous" ? "MENU_ITEM_AMBIGUOUS" : "MENU_PATH",
+			delivery: "not_sent",
+			retry: "safe",
+			hint: "Nothing was sent: the menu path named no single item. Correct the path (titles are matched as the menu shows them now; get_app_state with include_menu_bar lists them) and retry.",
+		});
 	}
 }
 

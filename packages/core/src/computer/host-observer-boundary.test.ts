@@ -2,8 +2,10 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
+import { UnansweredAccessibility } from "../platform/ax-unanswered.js";
 import { ClipboardOwnership } from "../platform/clipboard-ownership.js";
 import { CursorKeyedObservations } from "../platform/cursor-observations.js";
+import { isPathLike, savePanelPathRefused } from "../platform/save-panel-name.js";
 
 // Evaluate the actual class, but not its imports or module initializers. Every dependency
 // capable of desktop input is absent or replaced with a counter. This test cannot load FFI.
@@ -38,6 +40,7 @@ function fixture() {
 		{
 			exports,
 			ClipboardOwnership,
+			UnansweredAccessibility,
 			pasteboardChangeCount: () => 0,
 			CursorKeyedObservations,
 			HostComputer: Object,
@@ -73,6 +76,9 @@ function fixture() {
 			createDisplaySleepAssertion: () => ({ acquire: () => undefined, release: () => undefined }),
 			processStartTime: () => undefined,
 			isScreenLocked: () => false,
+			isPathLike,
+			savePanelPathRefused,
+			savePanelNameFieldFocused: () => false,
 		},
 		{ timeout: 5_000 },
 	);

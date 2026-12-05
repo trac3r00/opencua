@@ -1,5 +1,5 @@
 import { describe, expect, it, mock } from "bun:test";
-import { exhaustive, forAll, gen } from "@opencua/test-support";
+import { exhaustive, forAll, forAllAsync, gen, withOffThreadForm } from "@opencua/test-support";
 import type { Gen } from "@opencua/test-support";
 import type { AXElementFrame } from "./accessibility.js";
 
@@ -33,6 +33,11 @@ interface FakeState {
 	op: string;
 	target: AxNode | null;
 	timeouts: number;
+	/** Off-thread calls sent and not answered yet, and the most there were at once. */
+	inFlight: number;
+	mostInFlight: number;
+	/** Calls that ran on an element nothing held any more. */
+	ranOnReleased: number;
 }
 
 const NULL_REF: NullRef = { kind: "null" };
@@ -77,6 +82,9 @@ const fake: FakeState = {
 	op: "",
 	target: null,
 	timeouts: 0,
+	inFlight: 0,
+	mostInFlight: 0,
+	ranOnReleased: 0,
 };
 
 function bump(map: Map<Ref, number>, ref: Ref | null): void {
@@ -211,7 +219,27 @@ function lookup(path: string, name: string | number): (...args: never[]) => unkn
 		: path.includes("CoreFoundation")
 			? cfFunctions
 			: {};
-	return table[key] ?? (() => 0);
+	const native = table[key] ?? (() => 0);
+	const offThread = withOffThreadForm((...args: never[]) => {
+		const [element] = args as readonly unknown[] as readonly (Ref | undefined)[];
+		if (element?.kind === "ax" && (fake.retains.get(element) ?? 0) <= (fake.releases.get(element) ?? 0)) {
+			fake.ranOnReleased += 1;
+		}
+		return native(...args);
+	});
+	const send = offThread.async;
+	return Object.assign(native, {
+		async(...args: unknown[]): void {
+			const done = args.pop();
+			if (typeof done !== "function") throw new Error("no callback");
+			fake.inFlight += 1;
+			fake.mostInFlight = Math.max(fake.mostInFlight, fake.inFlight);
+			send(...args, (failure: unknown, result: unknown) => {
+				fake.inFlight -= 1;
+				done(failure, result);
+			});
+		},
+	});
 }
 
 const koffiModule = {
@@ -275,6 +303,9 @@ function install(world: World): void {
 	fake.op = "";
 	fake.target = null;
 	fake.timeouts = 0;
+	fake.inFlight = 0;
+	fake.mostInFlight = 0;
+	fake.ranOnReleased = 0;
 }
 
 function assertBalanced(world: World): void {
@@ -353,6 +384,71 @@ describe("accessibility properties", () => {
 			},
 		);
 		expect(run.cases).toBe(200);
+	});
+
+	it("#given a fake AX tree, walk limits and one read that keeps timing out #when readAccessibilityTree reads it #then it answers what extractAccessibilityTree answers, runs no call on an element it let go of, leaves no call out and balances every retain", async () => {
+		const run = await forAllAsync(
+			gen.tuple(
+				worldGen,
+				gen.pick(["", ...OPS] as const),
+				gen.int(0, 5),
+				gen.int(1, 200),
+				gen.bool(),
+				gen.bool(),
+				gen.bool(),
+				gen.bool(),
+			),
+			async ([world, op, maxDepth, maxElements, useWindow, visible, includeMenuBar, targetHasChild]) => {
+				if (targetHasChild) world.target.children = [makeNode(world.all, "AXStaticText")];
+				const options = {
+					maxDepth,
+					maxElements,
+					includeMenuBar,
+					windowId: op === "scope" || useWindow ? 41 : undefined,
+					visibleOnly: op === "visible" || visible,
+					readBudgetMs: BUDGET,
+				};
+				const outcome = async (read: () => unknown): Promise<unknown> => {
+					install(world);
+					fake.op = op;
+					fake.target = world.target;
+					try {
+						return { tree: await read() };
+					} catch (error) {
+						return { failed: error instanceof Error ? error.message : String(error) };
+					} finally {
+						fake.op = "";
+						ax.releaseAccessibilitySnapshot(PID);
+					}
+				};
+				const walked = await outcome(() => ax.extractAccessibilityTree(PID, options));
+				const read = await outcome(() => ax.readAccessibilityTree(PID, options));
+
+				expect(read).toEqual(walked);
+				expect(fake.inFlight).toBe(0);
+				expect(fake.ranOnReleased).toBe(0);
+				assertBalanced(world);
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
+
+	it("#given a window with two controls #when readAccessibilityTree reads it #then an element's facts and action names are out together and the next element is asked before the walk reaches it", async () => {
+		const all: AxNode[] = [];
+		const controls = [makeNode(all, "AXButton"), makeNode(all, "AXButton")];
+		const window = makeNode(all, "AXWindow", controls, 41);
+		const app = makeNode(all, "AXApplication", [window]);
+		app.windows = [window];
+		const world: World = { app, all, target: window };
+		install(world);
+
+		const tree = await ax.readAccessibilityTree(PID, { windowId: 41, readBudgetMs: BUDGET });
+
+		expect(tree.elements.map((element) => element.label)).toEqual([window, ...controls].map((node) => node.name));
+		// Two calls per element, and both controls asked while the walk waits for the first.
+		expect(fake.mostInFlight).toBe(4);
+		ax.releaseAccessibilitySnapshot(PID);
+		assertBalanced(world);
 	});
 
 	it("#given random extract, refetch and relocate sequences #when the snapshot is finally released #then every AX reference is balanced (fix 40f9b90)", () => {

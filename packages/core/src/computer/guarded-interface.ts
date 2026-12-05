@@ -1,4 +1,5 @@
 import type { InputTurnKeeper } from "../platform/app-turn.js";
+import type { FrontWindowCovers } from "../platform/window-stacking.js";
 import type { Rect } from "../types/index.js";
 import type { ComputerInterface } from "./interface.js";
 import type { LeaseRefusalCode } from "./window-lease.js";
@@ -63,4 +64,17 @@ export interface GuardedComputerInterface extends ComputerInterface {
 	 * computer without the method takes no turns.
 	 */
 	keepInputTurns?(): InputTurnKeeper;
+	/**
+	 * What is drawn over the front window of the person's front app now, read before and after a background action so
+	 * that a window of the driven app ending up over the person's work is reported (raised_over_user); given `frontPid`,
+	 * over the front window of that app instead (the person's, after the action brought the driven app forward). A
+	 * computer without the method reports none.
+	 */
+	frontWindowCovers?(frontPid?: number): FrontWindowCovers | undefined;
+	/**
+	 * Whether an action on `pid` took a path that can bring a window of the app over the person's front app since this
+	 * was last asked, allowed because the person was away from the Mac (user_away in the reply). Asking clears it. A
+	 * computer without the method reports none.
+	 */
+	takeUserAway?(pid: number): boolean;
 }

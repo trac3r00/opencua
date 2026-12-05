@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 
-import { type DrawnWindow, type StackingBounds, stackWindows } from "./window-stacking.js";
+import { type DrawnWindow, type StackingBounds, frontWindowCovers, stackWindows } from "./window-stacking.js";
 
 function window(id: number, x: number, y: number, width: number, height: number, ownerPid = id * 10): DrawnWindow {
 	return { id, ownerPid, ownerName: `app ${ownerPid}`, layer: 0, alpha: 1, bounds: { x, y, width, height } };
@@ -227,5 +227,52 @@ describe("stackWindows #given the frontmost app's pid", () => {
 		const stacking = stack([panel, window(1, 0, 0, 100, 100, 7)], { listed: [1], frontmostPid: 9 });
 
 		expect(stacking.get(1)?.frontmost).toBeUndefined();
+	});
+});
+
+describe("frontWindowCovers #given every on-screen window front to back and the person's front app", () => {
+	const browser = window(1, 0, 0, 800, 600, 10);
+
+	it("#when no window lies in front of the front app's front window #then it has no covers", () => {
+		expect(frontWindowCovers([browser, window(2, 0, 0, 800, 600, 20)], 10)).toEqual({
+			frontPid: 10,
+			windowId: 1,
+			covers: [],
+		});
+	});
+
+	it("#when another app's window lies in front and overlaps it #then that window is a cover, named with its app", () => {
+		const sheet = { ...window(7, 100, 100, 400, 300, 20), title: "Save" };
+
+		expect(frontWindowCovers([sheet, browser], 10)).toEqual({
+			frontPid: 10,
+			windowId: 1,
+			covers: [{ id: 7, pid: 20, app: "app 20", title: "Save" }],
+		});
+	});
+
+	it("#when a window in front does not overlap it #then it is no cover", () => {
+		expect(frontWindowCovers([window(7, 900, 0, 100, 100, 20), browser], 10)?.covers).toEqual([]);
+	});
+
+	it("#when the window in front belongs to a helper process of an app (its Save panel service) #then the cover names that app", () => {
+		const panel = window(8, 100, 100, 400, 300, 77);
+
+		expect(frontWindowCovers([panel, browser], 10, (pid) => (pid === 77 ? 20 : pid))?.covers).toEqual([
+			{ id: 8, pid: 20, app: "app 77", title: "" },
+		]);
+	});
+
+	it("#when the windows in front are OpenCUA's own overlay, the pointer or fully transparent #then none is a cover", () => {
+		const overlay = { ...window(3, 0, 0, 800, 600, 30), ownerName: "cursor-overlay", layer: 25 };
+		const pointer = { ...window(4, 10, 10, 20, 20, 40), layer: 2147483630 };
+		const clear = { ...window(5, 0, 0, 800, 600, 50), alpha: 0 };
+
+		expect(frontWindowCovers([overlay, pointer, clear, browser], 10)?.covers).toEqual([]);
+	});
+
+	it("#when the front app shows no ordinary window, or no app is known to be in front #then nothing is answered", () => {
+		expect(frontWindowCovers([window(2, 0, 0, 800, 600, 20)], 10)).toBeUndefined();
+		expect(frontWindowCovers([browser], undefined)).toBeUndefined();
 	});
 });

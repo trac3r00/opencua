@@ -30,6 +30,8 @@ const menuBar: ListedWindow = {
 const native = vi.hoisted(() => ({
 	onScreenFrontToBack: [] as readonly ListedWindow[],
 	allWindows: [] as readonly ListedWindow[],
+	spacesAskedFor: [] as number[],
+	hiddenAskedFor: [] as number[],
 }));
 native.onScreenFrontToBack = [menuBar, front, middle, back];
 native.allWindows = [back, parked, middle, front];
@@ -44,7 +46,24 @@ const actualWorkspace = { ...(await import("./macos-ffi/workspace.js")) };
 vi.mock("./macos-ffi/workspace.js", () => ({
 	...actualWorkspace,
 	findRunningApplication: () => undefined,
-	getRunningApplications: () => [{ pid: 10, isActive: true }],
+	applicationIsHidden: (pid: number) => {
+		native.hiddenAskedFor.push(pid);
+		return false;
+	},
+}));
+const actualSpaces = { ...(await import("./macos-ffi/sls-spaces.js")) };
+vi.mock("./macos-ffi/sls-spaces.js", () => ({
+	...actualSpaces,
+	spacesForWindows: (ids: readonly number[]) => {
+		native.spacesAskedFor.push(...ids);
+		return new Map<number, number[]>();
+	},
+	managedDisplaySpaces: () => [],
+}));
+const actualSkyLight = { ...(await import("./macos-ffi/skylight.js")) };
+vi.mock("./macos-ffi/skylight.js", () => ({
+	...actualSkyLight,
+	frontProcessPid: () => 10,
 }));
 const actualDisplays = { ...(await import("./macos-ffi/display-list.js")) };
 vi.mock("./macos-ffi/display-list.js", () => ({
@@ -55,12 +74,13 @@ vi.mock("./macos-ffi/display-list.js", () => ({
 const { listTopLevelWindows } = await import("./macos-top-level-windows.js");
 
 describe("listTopLevelWindows #given an all-windows listing whose order differs from the on-screen front-to-back order", () => {
+	const bar = { id: 5, app: "Window Server" };
+	const byFront = { id: 1, app: "app 10" };
+	const byMiddle = { id: 2, app: "app 20" };
+
 	it("#when stacking is asked with off-Space windows #then z, covers and the on-display share follow the on-screen order, menu bar included", async () => {
 		const windows = await listTopLevelWindows({ includeOffscreen: true, withStacking: true });
 
-		const bar = { id: 5, app: "Window Server" };
-		const byFront = { id: 1, app: "app 10" };
-		const byMiddle = { id: 2, app: "app 20" };
 		expect(new Map(windows.map((window) => [window.id, window.stacking]))).toEqual(
 			new Map([
 				[1, { z: 0, occludedBy: [bar], visibleFraction: 0.9, frontmost: true }],
@@ -69,5 +89,22 @@ describe("listTopLevelWindows #given an all-windows listing whose order differs 
 				[4, undefined],
 			]),
 		);
+	});
+
+	it("#when one app is asked for #then its windows come back alone with the stacking they have in the whole listing, and nothing is asked about other apps", async () => {
+		native.spacesAskedFor.length = 0;
+		native.hiddenAskedFor.length = 0;
+
+		const windows = await listTopLevelWindows({
+			includeOffscreen: true,
+			withSpaces: true,
+			withStacking: true,
+			ownerPid: 20,
+		});
+
+		expect(windows.map((window) => window.id)).toEqual([2]);
+		expect(windows[0]?.stacking).toEqual({ z: 1, occludedBy: [bar, byFront], visibleFraction: 0.45 });
+		expect(native.spacesAskedFor).toEqual([2]);
+		expect(native.hiddenAskedFor).toEqual([20]);
 	});
 });

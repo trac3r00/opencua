@@ -46,7 +46,10 @@ export interface ClipboardImage {
 export interface ClipboardReadResult {
 	readonly types: readonly string[];
 	readonly text?: string;
+	/** The image's bytes, read only when asked for: a file copied in Finder carries its icon as megabytes of TIFF. */
 	readonly image?: ClipboardImage;
+	/** The pasteboard type of an image left unread (not asked for); ask again with the image to get its bytes. */
+	readonly imageType?: string;
 	readonly fileUrls: readonly string[];
 }
 
@@ -63,7 +66,10 @@ export interface ClipboardWriteResult {
 
 export interface PasteboardAccess {
 	types(): string[];
+	/** The first item's string for `type`: a copy of several files holds one item per file. */
 	stringForType(type: string): string | null;
+	/** Every item's string for `type`, in item order. */
+	itemStringsForType(type: string): string[];
 	dataForType(type: string): Buffer | null;
 	clear(): void;
 	/**
@@ -73,7 +79,10 @@ export interface PasteboardAccess {
 	prepare(input: ClipboardWriteInput): (() => boolean) | undefined;
 }
 
-export function readClipboard(access: PasteboardAccess = nativePasteboard): ClipboardReadResult {
+export function readClipboard(
+	access: PasteboardAccess = nativePasteboard,
+	options: { readonly includeImage?: boolean } = {},
+): ClipboardReadResult {
 	const types = access.types();
 	const textType = types.includes(TEXT_TYPE)
 		? TEXT_TYPE
@@ -82,8 +91,8 @@ export function readClipboard(access: PasteboardAccess = nativePasteboard): Clip
 			: undefined;
 	const text = textType === undefined ? null : access.stringForType(textType);
 	const imageType = IMAGE_TYPES.find((candidate) => types.includes(candidate));
-	const imageData = imageType === undefined ? null : access.dataForType(imageType);
-	const fileUrl = types.includes(FILE_URL_TYPE) ? access.stringForType(FILE_URL_TYPE) : null;
+	const imageData = imageType === undefined || options.includeImage !== true ? null : access.dataForType(imageType);
+	const fileUrls = types.includes(FILE_URL_TYPE) ? access.itemStringsForType(FILE_URL_TYPE) : [];
 	let image: ClipboardImage | undefined;
 	if (imageType !== undefined && imageData !== null) {
 		image = {
@@ -96,7 +105,8 @@ export function readClipboard(access: PasteboardAccess = nativePasteboard): Clip
 		types,
 		...(text === null ? {} : { text }),
 		...(image === undefined ? {} : { image }),
-		fileUrls: fileUrl === null ? [] : [fileUrl],
+		...(imageType === undefined || options.includeImage === true ? {} : { imageType }),
+		fileUrls,
 	};
 }
 
@@ -185,6 +195,29 @@ function nativeStringForType(type: string): string | null {
 	try {
 		const value = msgPointerObject(generalPasteboard(), requireSelector("stringForType:"), typeReference);
 		return value === null ? null : msgCString(value, requireSelector("UTF8String"));
+	} finally {
+		cfRelease(typeReference);
+	}
+}
+
+function nativeItemStringsForType(type: string): string[] {
+	const items = msgPointer(generalPasteboard(), requireSelector("pasteboardItems"));
+	if (items === null) {
+		return [];
+	}
+	const typeReference = toCFString(type);
+	try {
+		const strings: string[] = [];
+		const count = msgInteger(items, requireSelector("count"));
+		for (let index = 0; index < count; index += 1) {
+			const item = msgPointerInteger(items, requireSelector("objectAtIndex:"), index);
+			const value = item === null ? null : msgPointerObject(item, requireSelector("stringForType:"), typeReference);
+			const text = value === null ? null : msgCString(value, requireSelector("UTF8String"));
+			if (text !== null) {
+				strings.push(text);
+			}
+		}
+		return strings;
 	} finally {
 		cfRelease(typeReference);
 	}
@@ -322,6 +355,7 @@ function requireSelector(name: string): object {
 const nativePasteboard: PasteboardAccess = {
 	types: nativeTypes,
 	stringForType: nativeStringForType,
+	itemStringsForType: nativeItemStringsForType,
 	dataForType: nativeDataForType,
 	clear: () => {
 		msgInteger(generalPasteboard(), requireSelector("clearContents"));

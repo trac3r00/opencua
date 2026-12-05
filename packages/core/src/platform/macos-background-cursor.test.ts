@@ -62,6 +62,7 @@ const { runInInputScope } = await import("../computer/input-scope.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const {
 	MacOSInputController,
+	setDropWindowAtForTesting,
 	setFocusStealWatcherForTesting,
 	setKeyboardWindowFocuserForTesting,
 	setOnscreenWindowIdsSourceForTesting,
@@ -79,11 +80,14 @@ beforeEach(() => {
 	}));
 	setKeyboardWindowFocuserForTesting(async () => undefined);
 	setFocusStealWatcherForTesting(() => undefined);
+	// The target window is on top wherever the drag goes: the WindowServer hands the drop to it.
+	setDropWindowAtForTesting(() => ({ id: 31, ownerPid: PID, ownerName: "Target", title: "", bounds: WINDOW.bounds }));
 });
 
 afterEach(() => {
 	setOpenWindowsSourceForTesting(undefined);
 	setOnscreenWindowIdsSourceForTesting(() => []);
+	setDropWindowAtForTesting(undefined);
 });
 
 describe("#given background delivery #when the agent clicks, drags and scrolls a target app #then the real cursor is never touched", () => {

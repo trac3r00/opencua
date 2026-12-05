@@ -44,6 +44,66 @@ export function windowFocusIsListSelection(pid: number, windowId: number): boole
 	}
 }
 
+/** Roles whose text names an item of a list (a Finder row's name field). */
+const ITEM_NAME_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXStaticText"]);
+
+/**
+ * The names of the items selected in window `windowId`'s focused list of items (a Finder window's files), each the
+ * first text in its row: what Edit > Copy there copies. Undefined when the window's focus is no list of items.
+ */
+export function selectedListItemNames(pid: number, windowId: number): string[] | undefined {
+	const window = copyWindowElementForPid(pid, windowId);
+	if (window === null) {
+		return undefined;
+	}
+	const lists: AXUIElementRef[] = [];
+	try {
+		collectElements(window, ITEM_LIST_ROLES, lists);
+		const list = lists.find((candidate) => copyStringAttribute(candidate, "AXFocused") === "true");
+		if (list === undefined) {
+			return undefined;
+		}
+		const selected =
+			copyOptionalAttributeValue(list, "AXSelectedRows") ?? copyOptionalAttributeValue(list, "AXSelectedChildren");
+		if (selected === null) {
+			return [];
+		}
+		try {
+			if (!isCFArray(selected)) {
+				return [];
+			}
+			const names: string[] = [];
+			for (let index = 0; index < cfArrayLength(selected); index += 1) {
+				const item = cfArrayValueAt(selected, index);
+				const name = item === null ? undefined : itemName(item);
+				if (name !== undefined) names.push(name);
+			}
+			return names;
+		} finally {
+			cfRelease(selected);
+		}
+	} finally {
+		for (const list of lists) releaseAXElement(list);
+		releaseAXElement(window);
+	}
+}
+
+/** The first text of an item (its name), breadth-first among its first few descendants. */
+function itemName(item: AXUIElementRef): string | undefined {
+	const found: AXUIElementRef[] = [];
+	try {
+		collectElements(item, ITEM_NAME_ROLES, found, 64);
+		for (const element of found) {
+			const name =
+				copyStringAttribute(element, K_AX_VALUE_ATTRIBUTE) || copyStringAttribute(element, "AXTitle") || undefined;
+			if (name !== undefined) return name;
+		}
+		return undefined;
+	} finally {
+		for (const element of found) releaseAXElement(element);
+	}
+}
+
 /**
  * Run `use` on the native text field of window `windowId` that an Edit command in that window would act on: the app's
  * focused field when it lies in that window, else the window's field that reports AXFocused (its first responder),
@@ -95,12 +155,17 @@ function only<T>(items: readonly T[]): T | undefined {
 	return items.length === 1 ? items[0] : undefined;
 }
 
-/** Breadth-first over the window's elements, retaining every element of one of `roles` into `found`. */
-function collectElements(window: AXUIElementRef, roles: ReadonlySet<string>, found: AXUIElementRef[]): void {
-	const queue: AXUIElementRef[] = [cfRetain(window)];
+/** Breadth-first over the elements under `root`, retaining every element of one of `roles` into `found`. */
+function collectElements(
+	root: AXUIElementRef,
+	roles: ReadonlySet<string>,
+	found: AXUIElementRef[],
+	limit = MAX_WINDOW_ELEMENTS,
+): void {
+	const queue: AXUIElementRef[] = [cfRetain(root)];
 	let visited = 0;
 	try {
-		while (queue.length > 0 && visited < MAX_WINDOW_ELEMENTS) {
+		while (queue.length > 0 && visited < limit) {
 			const element = queue.shift();
 			if (element === undefined) break;
 			visited += 1;

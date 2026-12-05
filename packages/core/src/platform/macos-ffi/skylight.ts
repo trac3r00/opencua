@@ -1,5 +1,6 @@
 import type { KoffiFunc } from "koffi";
 import { requireAttendedHostDelivery } from "../../computer/host-interaction-policy.js";
+import { postOwnInput } from "../own-input.js";
 import type { CGEventRef, CGPoint } from "./coregraphics-types.js";
 import { koffi } from "./koffi.js";
 
@@ -51,6 +52,45 @@ const CGEventSetWindowLocation = skyLight.func("CGEventSetWindowLocation", "void
 >;
 
 const CGSMainConnectionID = skyLight.func("CGSMainConnectionID", "uint32_t", []) as KoffiFunc<() => number>;
+
+type FindWindowAndOwner = (
+	connection: number,
+	filterWindowId: number,
+	one: number,
+	zero: number,
+	point: CGPoint,
+	windowPoint: object[],
+	windowId: number[],
+	ownerConnection: number[],
+) => number;
+let findWindowAndOwner: FindWindowAndOwner | undefined;
+
+/** Bound on first use, so importing this module binds no hit-test symbol. */
+function findWindowAndOwnerBinding(): FindWindowAndOwner {
+	findWindowAndOwner ??= skyLight.func("SLSFindWindowAndOwner", "int32_t", [
+		"int32_t",
+		"int32_t",
+		"int32_t",
+		"int32_t",
+		koffi.pointer(CG_POINT),
+		koffi.out(koffi.pointer(CG_POINT)),
+		koffi.out(koffi.pointer("uint32_t")),
+		koffi.out(koffi.pointer("int32_t")),
+	]) as KoffiFunc<FindWindowAndOwner>;
+	return findWindowAndOwner;
+}
+
+/**
+ * The window the WindowServer hands a click at `point` (global points) to: the front window there that takes events,
+ * of any app, skipping windows that let clicks through (overlays, the Dock's full-screen layers). Undefined when the
+ * WindowServer does not answer.
+ */
+export function windowAtScreenPoint(point: CGPoint): number | undefined {
+	const windowId = [0];
+	const error = findWindowAndOwnerBinding()(CGSMainConnectionID(), 0, 1, 0, point, [{}], windowId, [0]);
+	const [found] = windowId;
+	return error === 0 && found !== undefined && found > 0 ? found : undefined;
+}
 
 const SLPSPostEventRecordTo = skyLight.func("SLPSPostEventRecordTo", "int32_t", ["void *", "void *"]) as KoffiFunc<
 	(psn: Buffer, eventRecord: object) => number
@@ -144,9 +184,9 @@ export function activateWindowWithoutRaise(window: SkyLightTargetWindow): boolea
 	record.writeUInt32LE(window.id, 0x3c);
 
 	record[0x8a] = 0x02;
-	const defocused = SLPSPostEventRecordTo(previousPsn, record) === 0;
+	const defocused = postOwnInput(() => SLPSPostEventRecordTo(previousPsn, record)) === 0;
 	record[0x8a] = 0x01;
-	const focused = SLPSPostEventRecordTo(targetPsn, record) === 0;
+	const focused = postOwnInput(() => SLPSPostEventRecordTo(targetPsn, record)) === 0;
 	return defocused && focused;
 }
 
@@ -155,7 +195,8 @@ export function activateWindowWithoutRaise(window: SkyLightTargetWindow): boolea
  * background click instead of spending it on activating its window. Telling it active also makes `windowId` the
  * app's key window, the window its keys and window commands go to: the activation record alone leaves the key window
  * where the app had it (measured with two TextEdit documents). The front app, window order and the person's focus do
- * not change: the records go to that process only.
+ * not change: the records go to that process only. The records are OpenCUA's own input like its events (see
+ * own-input.ts): every process's presence reading leaves them out.
  */
 export function setProcessAppActive(psn: Buffer, windowId: number, active: boolean): boolean {
 	const record = Buffer.alloc(0xf8);
@@ -163,7 +204,7 @@ export function setProcessAppActive(psn: Buffer, windowId: number, active: boole
 	record[0x08] = 0x0d;
 	record.writeUInt32LE(windowId, 0x3c);
 	record[0x8a] = active ? 0x01 : 0x02;
-	const told = SLPSPostEventRecordTo(psn, record) === 0;
+	const told = postOwnInput(() => SLPSPostEventRecordTo(psn, record)) === 0;
 	return active ? told && makeKeyWindowInProcess(psn, windowId) : told;
 }
 
@@ -180,7 +221,7 @@ function makeKeyWindowInProcess(psn: Buffer, windowId: number): boolean {
 		record[0x3a] = 0x10;
 		record.fill(0xff, 0x20, 0x30);
 		record.writeUInt32LE(windowId, 0x3c);
-		posted = SLPSPostEventRecordTo(psn, record) === 0 && posted;
+		posted = postOwnInput(() => SLPSPostEventRecordTo(psn, record)) === 0 && posted;
 	}
 	return posted;
 }
@@ -203,9 +244,9 @@ export function beginFocusWithoutRaise(window: SkyLightTargetWindow): FocusResto
 	record[0x08] = 0x0d;
 	record.writeUInt32LE(window.id, 0x3c);
 	record[0x8a] = 0x02;
-	const defocused = SLPSPostEventRecordTo(previousPsn, record) === 0;
+	const defocused = postOwnInput(() => SLPSPostEventRecordTo(previousPsn, record)) === 0;
 	record[0x8a] = 0x01;
-	const focused = SLPSPostEventRecordTo(targetPsn, record) === 0;
+	const focused = postOwnInput(() => SLPSPostEventRecordTo(targetPsn, record)) === 0;
 	return defocused && focused ? { previousPsn, targetPsn } : null;
 }
 
@@ -248,7 +289,7 @@ export function processSerialNumbersMatch(left: Buffer, right: Buffer): boolean 
  * only ever undoes a steal: the token names the app that was frontmost before opencua's input.
  */
 export function restoreFrontProcessNoWindows(token: FocusRestoreToken): boolean {
-	return SLPSSetFrontProcessWithOptions(token.previousPsn, 0, K_CPS_NO_WINDOWS) === 0;
+	return postOwnInput(() => SLPSSetFrontProcessWithOptions(token.previousPsn, 0, K_CPS_NO_WINDOWS)) === 0;
 }
 
 /**
@@ -259,7 +300,10 @@ export function setFrontProcessOfWindowNoWindows(windowId: number): boolean {
 	const psn = processSerialNumberForWindow(windowId);
 	// User-generated makes it a real activation, so the app shows itself active at once; without it the app went on
 	// drawing its windows inactive for over a second after it was back in front.
-	return psn !== null && SLPSSetFrontProcessWithOptions(psn, 0, K_CPS_NO_WINDOWS | K_CPS_USER_GENERATED) === 0;
+	return (
+		psn !== null &&
+		postOwnInput(() => SLPSSetFrontProcessWithOptions(psn, 0, K_CPS_NO_WINDOWS | K_CPS_USER_GENERATED)) === 0
+	);
 }
 
 export function postCoreGraphicsEventToWindowOwner(window: SkyLightTargetWindow, event: CGEventRef): boolean {
@@ -287,7 +331,7 @@ export function postBackgroundEventRecordToWindowOwner(window: SkyLightTargetWin
 	) {
 		return false;
 	}
-	return SLPSPostEventRecordTo(targetPsn, record) === 0;
+	return postOwnInput(() => SLPSPostEventRecordTo(targetPsn, record)) === 0;
 }
 
 function processSerialNumberForWindow(windowId: number): Buffer | null {

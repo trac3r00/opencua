@@ -183,7 +183,11 @@ describe("#given TextEdit's standalone Open panel as read live: the app's main w
 	it("#when the focused window is read for an observation #then the panel is named as a dialog to follow", () => {
 		livePanel();
 
-		expect(focusedWindowIdsForObservationPid(process.pid).dialog).toEqual({ role: "AXWindow", title: "Open" });
+		expect(focusedWindowIdsForObservationPid(process.pid).dialog).toEqual({
+			role: "AXWindow",
+			title: "Open",
+			filePanel: "open",
+		});
 	});
 
 	it("#when a document is the main window #then it is neither a file panel nor a dialog", () => {
@@ -322,6 +326,28 @@ describe("#given a file row of TextEdit's Open panel as read live: name field in
 		selectRowElement(field, true);
 
 		expect(fake.sets).toEqual([[outline, "AXSelectedRows", fake.array([other, row])]]);
+	});
+
+	it("#when the list does not answer for its selection but its rows say which are selected #then the row joins those rows", () => {
+		panelWith("open-panel");
+		fake.attributes.set(outline, {
+			AXRole: fake.text("AXOutline"),
+			AXParent: panel,
+			AXRows: fake.array([other, row]),
+		});
+		fake.attributes.set(other, { AXRole: fake.text("AXRow"), AXParent: outline, AXSelected: fake.text("true") });
+
+		selectRowElement(field, true);
+
+		expect(fake.sets).toEqual([[outline, "AXSelectedRows", fake.array([other, row])]]);
+	});
+
+	it("#when the current selection cannot be read at all #then select_add is refused and nothing is set, instead of replacing the selection", () => {
+		panelWith("open-panel");
+		fake.attributes.set(outline, { AXRole: fake.text("AXOutline"), AXParent: panel });
+
+		expect(() => selectRowElement(field, true)).toThrow("select_add refused");
+		expect(fake.sets).toEqual([]);
 	});
 });
 

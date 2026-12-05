@@ -16,6 +16,7 @@ import {
 	toCFString,
 } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
+import { inWindowListSnapshot, snapshottedList } from "./window-list-snapshot.js";
 
 export interface OnscreenWindow {
 	readonly id: number;
@@ -97,8 +98,22 @@ export interface ListedWindow {
  * full-screen app, or minimised. That is the difference between "the app is not running a window"
  * and "the window is not where the user is looking", and it is only safe for input paths that
  * address the window directly rather than posting at global coordinates.
+ *
+ * `ownerPid` answers one app's windows only. The WindowServer always hands over every window, so the saving is in
+ * what is read out of its answer: a window of another app costs one field instead of eight.
  */
-export function listWindows(options: { readonly onScreenOnly?: boolean } = {}): readonly ListedWindow[] | undefined {
+export function listWindows(
+	options: { readonly onScreenOnly?: boolean; readonly ownerPid?: number } = {},
+): readonly ListedWindow[] | undefined {
+	// One app's windows are read on their own: parsing only them is the point of asking for one app.
+	return options.ownerPid === undefined
+		? snapshottedList(options.onScreenOnly ?? true, () => readListedWindows(options))
+		: readListedWindows(options);
+}
+
+function readListedWindows(options: { readonly onScreenOnly?: boolean; readonly ownerPid?: number }):
+	| readonly ListedWindow[]
+	| undefined {
 	try {
 		const infos = copyWindowInfo(onScreen(options.onScreenOnly ?? true));
 		if (infos === null) {
@@ -112,9 +127,12 @@ export function listWindows(options: { readonly onScreenOnly?: boolean } = {}): 
 				if (info === null) {
 					continue;
 				}
-				const id = readInteger(info, WINDOW_NUMBER_KEY);
 				const ownerPid = readInteger(info, WINDOW_OWNER_PID_KEY);
-				if (id === undefined || ownerPid === undefined) {
+				if (ownerPid === undefined || (options.ownerPid !== undefined && ownerPid !== options.ownerPid)) {
+					continue;
+				}
+				const id = readInteger(info, WINDOW_NUMBER_KEY);
+				if (id === undefined) {
 					continue;
 				}
 				const alpha = readInteger(info, WINDOW_ALPHA_KEY);
@@ -198,6 +216,9 @@ function readDictionaryNumber(dictionary: CFTypeRef, key: string): number | unde
  * rather than as "nothing is on screen".
  */
 export function listOnscreenWindows(): readonly OnscreenWindow[] | undefined {
+	if (inWindowListSnapshot()) {
+		return listWindows({ onScreenOnly: true })?.map(({ id, ownerPid, layer }) => ({ id, ownerPid, layer }));
+	}
 	try {
 		return readOnscreenWindows() ?? undefined;
 	} catch {

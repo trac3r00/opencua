@@ -150,7 +150,7 @@ describe("#given a nonactivating notification host #when clicking in background 
 describe("#given a background controller holding modifiers across a pointer gesture", () => {
 	beforeEach(resetDesktop);
 
-	it("#when command-clicking #then the app is activated, primed, the key goes down, the click carries the flag, and the key goes up", async () => {
+	it("#when command-clicking #then the app is activated, primed, the key goes down, the click carries the flag, the key goes up and the app is told otherwise", async () => {
 		const controller = await backgroundController();
 
 		await controller.click({ x: 50, y: 70 }, "left", ["cmd"]);
@@ -162,6 +162,7 @@ describe("#given a background controller holding modifiers across a pointer gest
 			"mouse:down:50,70:100000",
 			"mouse:up:50,70:100000",
 			"key:55:up:0",
+			"active:false:99",
 		]);
 		expect(coreGraphicsMock.postKeyboardEvent).toHaveBeenCalledWith(
 			expect.objectContaining({ targetPid: 1234, targetWindow: WINDOW, flagsChanged: true }),
@@ -202,7 +203,13 @@ describe("#given a background controller holding modifiers across a pointer gest
 		await controller.click({ x: 50, y: 70 });
 
 		expect(coreGraphicsMock.postKeyboardEvent).not.toHaveBeenCalled();
-		expect(log.events).toEqual(["active:true:99", ...PRIMER, "mouse:down:50,70:0", "mouse:up:50,70:0"]);
+		expect(log.events).toEqual([
+			"active:true:99",
+			...PRIMER,
+			"mouse:down:50,70:0",
+			"mouse:up:50,70:0",
+			"active:false:99",
+		]);
 		expect(coreGraphicsMock.postMouseEvent.mock.calls.at(-1)?.[0].flags).toBeUndefined();
 		controller.close();
 	});
@@ -218,6 +225,7 @@ describe("#given a background controller holding modifiers across a pointer gest
 			"mouse:up:50,70:0",
 			"mouse:down:50,70:0",
 			"mouse:up:50,70:0",
+			"active:false:99",
 		]);
 		clicker.close();
 		log.events.length = 0;
@@ -226,7 +234,7 @@ describe("#given a background controller holding modifiers across a pointer gest
 		await dragger.drag({ from: { x: 20, y: 30 }, to: { x: 60, y: 30 } });
 
 		expect(log.events.slice(0, 3)).toEqual(["active:true:99", ...PRIMER]);
-		expect(log.events.at(-1)).toBe("mouse:up:60,30:0");
+		expect(log.events.slice(-2)).toEqual(["mouse:up:60,30:0", "active:false:99"]);
 		dragger.close();
 	});
 
@@ -249,15 +257,22 @@ describe("#given a background controller holding modifiers across a pointer gest
 		controller.close();
 	});
 
-	it("#when a held app is clicked in another of its windows #then it is told again, naming that window, and primed again", async () => {
+	it("#when the app is clicked again and in another of its windows #then each click tells it, naming the clicked window, primes it and tells it otherwise", async () => {
 		const controller = await backgroundController();
 
 		await controller.click({ x: 50, y: 70 });
 		await controller.click({ x: 60, y: 70 });
 		await controller.click({ x: 450, y: 70 });
 
-		expect(log.events.filter((event) => event.startsWith("active:"))).toEqual(["active:true:99", "active:true:98"]);
-		expect(log.events.filter((event) => event === PRIMER[0]).length).toBe(2);
+		expect(log.events.filter((event) => event.startsWith("active:"))).toEqual([
+			"active:true:99",
+			"active:false:99",
+			"active:true:99",
+			"active:false:99",
+			"active:true:98",
+			"active:false:98",
+		]);
+		expect(log.events.filter((event) => event === PRIMER[0]).length).toBe(3);
 		controller.close();
 	});
 
@@ -317,7 +332,13 @@ describe("#given a background controller holding modifiers across a pointer gest
 
 	it("#when the controller closes #then apps it told were active are told otherwise", async () => {
 		const controller = await backgroundController();
-		await controller.click({ x: 50, y: 70 }, "left", ["command"]);
+		await controller.withWindowCommand(
+			1234,
+			WINDOW,
+			() => true,
+			async () => undefined,
+			"menu",
+		);
 		skyLightMock.setProcessAppActive.mockClear();
 
 		controller.close();
@@ -359,6 +380,7 @@ describe("#given an app behind the person's told it is active for a click (where
 			"mouse:up:-2561,-1441:0",
 			"mouse:down:50,70:0",
 			"mouse:up:50,70:0",
+			"active:false:99",
 		]);
 		expect(coreGraphicsMock.postMouseEvent).toHaveBeenCalledWith(
 			expect.objectContaining({
@@ -380,9 +402,9 @@ describe("#given an app behind the person's told it is active for a click (where
 		try {
 			await controller.click({ x: 50, y: 70 });
 
-			expect(log.events).toEqual(["active:true:99", "mouse:down:50,70:0", "mouse:up:50,70:0"]);
+			expect(log.events).toEqual(["active:true:99", "mouse:down:50,70:0", "mouse:up:50,70:0", "active:false:99"]);
 			expect(stderr).toHaveBeenCalledWith(expect.stringContaining("activation primer skipped"));
-			expect(controller.holdsActivation(1234)).toBe(true);
+			expect(controller.holdsActivation(1234)).toBe(false);
 		} finally {
 			stderr.mockRestore();
 			controller.close();
@@ -439,7 +461,7 @@ describe("#given background activation turned off (OPENCUA_BACKGROUND_ACTIVATION
 describe("#given a window command (a menu item or key equivalent) for one window of an app behind the person's", () => {
 	beforeEach(resetDesktop);
 
-	it("#when the command wants the app active #then that window is focused first, the app is told it is active for it and primed, and the command runs held", async () => {
+	it("#when the command wants the app active #then that window is focused first, the app is told it is active for it with no primer (no click follows), the command runs held and the app is told otherwise right after it", async () => {
 		const controller = await backgroundController();
 
 		const answer = await controller.withWindowCommand(
@@ -453,8 +475,8 @@ describe("#given a window command (a menu item or key equivalent) for one window
 		);
 
 		expect(answer).toBe("done");
-		expect(log.events).toEqual(["focus:1234:98", "active:true:98", ...PRIMER, "command:true"]);
-		expect(controller.holdsActivation(1234)).toBe(true);
+		expect(log.events).toEqual(["focus:1234:98", "active:true:98", "command:true", "active:false:98"]);
+		expect(controller.holdsActivation(1234)).toBe(false);
 		controller.close();
 	});
 
@@ -492,9 +514,15 @@ describe("#given a window command (a menu item or key equivalent) for one window
 		controller.close();
 	});
 
-	it("#when the app is already held for that window #then the command runs held without another activation", async () => {
+	it("#when the app is held for a menu it opened in that window #then the command runs held without another activation, and ends the hold", async () => {
 		const controller = await backgroundController();
-		await controller.click({ x: 50, y: 70 });
+		await controller.withWindowCommand(
+			1234,
+			WINDOW,
+			() => true,
+			async () => undefined,
+			"menu",
+		);
 		log.events.length = 0;
 		const wantsActivation = vi.fn(() => false);
 
@@ -503,7 +531,7 @@ describe("#given a window command (a menu item or key equivalent) for one window
 		});
 
 		expect(wantsActivation).not.toHaveBeenCalled();
-		expect(log.events).toEqual(["focus:1234:99", "command:true"]);
+		expect(log.events).toEqual(["focus:1234:99", "command:true", "active:false:99"]);
 		controller.close();
 	});
 
@@ -524,7 +552,7 @@ describe("#given a window command (a menu item or key equivalent) for one window
 	});
 });
 
-describe("#given an app behind the person's that background input told it is active (idle release)", () => {
+describe("#given an app behind the person's that background input told it is active (release)", () => {
 	beforeEach(async () => {
 		await resetDesktop();
 		vi.useFakeTimers();
@@ -536,14 +564,13 @@ describe("#given an app behind the person's that background input told it is act
 
 	const releases = (): number => log.events.filter((event) => event.startsWith("active:false")).length;
 
-	it("#when no further action arrives #then the app is told it is inactive once the idle period passes", async () => {
+	it("#when the click is out #then the app is told it is inactive at once, and nothing fires later", async () => {
 		const { BACKGROUND_ACTIVATION_IDLE_MILLISECONDS } = await import("./macos-input.js");
 		const controller = await backgroundController();
 
 		await controller.click({ x: 50, y: 70 });
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 1);
-		expect(releases()).toBe(0);
-		vi.advanceTimersByTime(1);
+		expect(releases()).toBe(1);
+		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS);
 
 		expect(releases()).toBe(1);
 		expect(skyLightMock.setProcessAppActive).toHaveBeenLastCalledWith(skyLightMock.targetPsn, 99, false);
@@ -551,38 +578,29 @@ describe("#given an app behind the person's that background input told it is act
 		expect(releases()).toBe(1);
 	});
 
-	it("#when another gesture arrives inside the idle period #then the release is postponed", async () => {
-		const { BACKGROUND_ACTIVATION_IDLE_MILLISECONDS } = await import("./macos-input.js");
+	it("#when another gesture follows #then each gesture tells the app it is active and releases it when it ends", async () => {
 		const controller = await backgroundController();
 
 		await controller.click({ x: 50, y: 70 }, "left", ["cmd"]);
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 500);
 		await controller.click({ x: 60, y: 70 });
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 500);
-		expect(releases()).toBe(0);
-		vi.advanceTimersByTime(500);
 
-		expect(releases()).toBe(1);
+		expect(releases()).toBe(2);
+		expect(log.events.at(-1)).toBe("active:false:99");
 		controller.close();
 	});
 
-	it("#when keys reach the held app inside the idle period #then they keep it active too", async () => {
-		const { BACKGROUND_ACTIVATION_IDLE_MILLISECONDS } = await import("./macos-input.js");
+	it("#when keys follow a click #then the app is released after the click and again after the keys", async () => {
 		const controller = await backgroundController();
 
 		await controller.click({ x: 50, y: 70 });
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 500);
 		await controller.pressKey("Return");
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS - 500);
-		expect(releases()).toBe(0);
-		vi.advanceTimersByTime(500);
 
-		expect(releases()).toBe(1);
+		expect(releases()).toBe(2);
+		expect(log.events.slice(-3)).toEqual(["key:36:down:0", "key:36:up:0", "active:false:99"]);
 		controller.close();
 	});
 
-	it("#when a window command ran held #then the app is released once the idle period after it passes", async () => {
-		const { BACKGROUND_ACTIVATION_IDLE_MILLISECONDS } = await import("./macos-input.js");
+	it("#when a window command ran held #then the app is released as soon as it returns", async () => {
 		const controller = await backgroundController();
 
 		await controller.withWindowCommand(
@@ -591,7 +609,6 @@ describe("#given an app behind the person's that background input told it is act
 			() => true,
 			async () => undefined,
 		);
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS);
 
 		expect(releases()).toBe(1);
 		expect(controller.holdsActivation(1234)).toBe(false);
@@ -599,12 +616,16 @@ describe("#given an app behind the person's that background input told it is act
 	});
 
 	it("#when the person brings the app forward meanwhile #then it is not told it is inactive", async () => {
-		const { BACKGROUND_ACTIVATION_IDLE_MILLISECONDS } = await import("./macos-input.js");
 		const controller = await backgroundController();
 
-		await controller.click({ x: 50, y: 70 });
-		skyLightMock.state.front = skyLightMock.targetPsn;
-		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS);
+		await controller.withWindowCommand(
+			1234,
+			WINDOW,
+			() => true,
+			async () => {
+				skyLightMock.state.front = skyLightMock.targetPsn;
+			},
+		);
 
 		expect(releases()).toBe(0);
 		expect(controller.holdsActivation(1234)).toBe(false);
@@ -617,8 +638,15 @@ describe("#given an app behind the person's that background input told it is act
 		const added = () => process.listeners("exit").filter((listener) => !before.includes(listener));
 		const controller = await backgroundController();
 
-		await controller.click({ x: 50, y: 70 });
+		await controller.withWindowCommand(
+			1234,
+			WINDOW,
+			() => true,
+			async () => undefined,
+			"menu",
+		);
 		const [hook, ...others] = added();
+		expect(hook).toBeDefined();
 		expect(others).toEqual([]);
 		hook?.(0);
 
@@ -629,11 +657,17 @@ describe("#given an app behind the person's that background input told it is act
 		expect(releases()).toBe(1);
 	});
 
-	it("#when the controller closes before the idle period #then the app is released once and no timer fires later", async () => {
+	it("#when the controller closes while an open menu keeps the app told active #then the app is released once and no timer fires later", async () => {
 		const { BACKGROUND_ACTIVATION_IDLE_MILLISECONDS } = await import("./macos-input.js");
 		const controller = await backgroundController();
 
-		await controller.click({ x: 50, y: 70 }, "left", ["cmd"]);
+		await controller.withWindowCommand(
+			1234,
+			WINDOW,
+			() => true,
+			async () => undefined,
+			"menu",
+		);
 		controller.close();
 		vi.advanceTimersByTime(BACKGROUND_ACTIVATION_IDLE_MILLISECONDS * 2);
 

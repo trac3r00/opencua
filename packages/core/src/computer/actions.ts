@@ -51,11 +51,7 @@ export async function scrollElement(
  */
 export function findMatchingApp(apps: readonly AppInfo[], app: string): AppInfo | undefined {
 	const normalizedApp = app.trim().toLowerCase();
-	const exactMatch = apps.find((candidate) => {
-		const name = candidate.name.toLowerCase();
-		const bundleId = candidate.bundleId.toLowerCase();
-		return name === normalizedApp || bundleId === normalizedApp;
-	});
+	const exactMatch = apps.find((candidate) => namesAppExactly(candidate, app));
 	if (exactMatch !== undefined) {
 		return exactMatch;
 	}
@@ -64,6 +60,21 @@ export function findMatchingApp(apps: readonly AppInfo[], app: string): AppInfo 
 		const bundleId = candidate.bundleId.toLowerCase();
 		return name.includes(normalizedApp) || bundleId.includes(normalizedApp);
 	});
+}
+
+function namesAppExactly(candidate: Pick<AppInfo, "name" | "bundleId">, app: string): boolean {
+	const wanted = app.trim().toLowerCase();
+	return candidate.name.toLowerCase() === wanted || candidate.bundleId.toLowerCase() === wanted;
+}
+
+/**
+ * Whether `pid`, which `app` resolved to before, still is the app `app` names exactly. It asks about that one
+ * process, where resolving the name again enumerates every running app. A partial name is never confirmed this way:
+ * an app that matches it better may have started since.
+ */
+export async function stillNamesApp(computer: ComputerInterface, app: string, pid: number): Promise<boolean> {
+	const identity = await computer.appWithPid?.(pid);
+	return identity !== undefined && namesAppExactly(identity, app);
 }
 
 export async function resolveAppPid(computer: ComputerInterface, app: string): Promise<number> {

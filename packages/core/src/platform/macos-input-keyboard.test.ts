@@ -41,6 +41,8 @@ vi.mock("./macos-ffi/skylight.js", () => ({
 const actualAccessibility = { ...(await import("./macos-ffi/accessibility.js")) };
 vi.mock("./macos-ffi/accessibility.js", () => ({
 	...actualAccessibility,
+	// Attended keys raise their window first; the fake keeps that off the real desktop.
+	raiseWindowInApp: vi.fn(() => true),
 	focusedWindowIdForPid: (pid: number) =>
 		pid === FAKE_APP && activated.has(FAKE_APP) ? FAKE_WINDOW : actualAccessibility.focusedWindowIdForPid(pid),
 }));

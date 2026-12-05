@@ -74,12 +74,17 @@ export interface WindowInventoryEntry {
 	readonly displayId?: number;
 }
 
+/** AppKit's Open or Save panel. */
+export type FilePanelKind = "open" | "save";
+
 export interface FocusedDialog {
 	readonly windowId: number;
 	/** AXSheet, the dialog subrole (AXDialog, AXSystemDialog), or AXWindow for an app-modal window. */
 	readonly role: string;
 	readonly title?: string;
 	readonly ownerWindowId?: number;
+	/** The dialog is AppKit's Open or Save panel; an Open panel that closes may have opened documents. */
+	readonly filePanel?: FilePanelKind;
 }
 
 export interface AppState {
@@ -192,14 +197,10 @@ export interface AppState {
 	 */
 	windowContentUnavailable?: boolean;
 	/**
-	 * The window sits on a Space no display shows, and its app is inactive: macOS hides it from accessibility, so the
-	 * observation is its pixels and {@link ocrText}, read where it is without switching the person's Space.
-	 */
-	windowOnHiddenSpace?: boolean;
-	/**
 	 * The observed window is not on screen: on a Space no display shows, minimized into the Dock, or hidden with its
-	 * app. Background delivery reads it where it is, through its own accessibility window when the app exposes it;
-	 * nothing raised, restored or moved it, and the person's Space did not change.
+	 * app. Background delivery reads it where it is, through its own accessibility window, which the app must expose:
+	 * a window it keeps out of accessibility is refused (WINDOW_NOT_ACCESSIBLE), never read through the app's root.
+	 * Nothing raised, restored or moved it, and the person's Space did not change.
 	 */
 	windowOffscreen?: "other-space" | "minimized" | "hidden";
 	/**
@@ -207,6 +208,11 @@ export interface AppState {
 	 * menu bar, with no image. Menu commands work on it; input that needs a window is refused.
 	 */
 	windowless?: true;
+	/**
+	 * An app-level read (app_only) of an app that has windows: its menu bar, bound to none of them, with no image. Menu
+	 * commands work on it as on a windowless app's; input that needs a window is refused.
+	 */
+	appOnly?: true;
 	/** Text recognized in the window image with its screen frame, present when window content is unavailable. */
 	ocrText?: readonly OcrTextEntry[];
 	/**

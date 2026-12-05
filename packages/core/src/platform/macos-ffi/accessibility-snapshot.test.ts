@@ -612,7 +612,28 @@ describe("#given an app with a focused window", () => {
 		expect(focusedWindowIdsForObservationPid(process.pid)).toEqual({
 			focusedWindowId: 430,
 			sheetOwnerWindowId: undefined,
-			dialog: { role: "AXDialog", title: "Alert" },
+			dialog: { role: "AXDialog", title: "Alert", appModal: true },
+		});
+	});
+
+	it("#when focus is an Open panel standing alone, which is not modal #then it is described without being called modal for the app", async () => {
+		const { focusedWindowIdsForObservationPid } = await import("./accessibility.js");
+		koffiMock.applicationElement.focusedWindow = {
+			type: "ax",
+			attributes: {
+				AXRole: "AXWindow",
+				AXSubrole: "AXStandardWindow",
+				AXTitle: "Open",
+				AXIdentifier: "open-panel",
+				AXWindowId: "431",
+			},
+			children: [],
+		};
+
+		expect(focusedWindowIdsForObservationPid(process.pid)).toEqual({
+			focusedWindowId: 431,
+			sheetOwnerWindowId: undefined,
+			dialog: { role: "AXWindow", title: "Open", filePanel: "open" },
 		});
 	});
 
@@ -715,32 +736,41 @@ describe("#given Finder as read live: its desktop is a scroll area among the app
 		expect(labels).not.toContain("Documents, 2 items");
 	});
 
-	it("#when the walked window is the app's main window #then the name editor over its row is part of it", async () => {
-		const { extractAccessibilityTree } = await import("./accessibility.js");
-		finderWith([finderWindow("482", "r7", true), finderWindow("483", "work-w6c", false)]);
+	/** The stacking as read from the WindowServer: the editor's window (507) is drawn over `host`. */
+	const editorOver = (host: number | undefined) => (helperWindowId: number) =>
+		helperWindowId === 507 ? host : undefined;
 
-		const scoped = extractAccessibilityTree(process.pid, { windowId: 482 });
+	it("#when the stacking shows the name editor drawn over the walked window #then it is part of that window", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		finderWith([finderWindow("482", "r7", false), finderWindow("483", "work-w6c", true)]);
+
+		const scoped = extractAccessibilityTree(process.pid, { windowId: 482, helperWindowHost: editorOver(482) });
 
 		expect(scoped.elements.map((element) => element.value)).toContain("notes.txt");
 	});
 
-	it("#when another window is the app's main window #then the editor is that window's and is left out", async () => {
+	it("#when the walked window is main but the editor is drawn over another session's window #then it is left out", async () => {
 		const { extractAccessibilityTree } = await import("./accessibility.js");
-		finderWith([finderWindow("482", "r7", false), finderWindow("483", "work-w6c", true)]);
+		finderWith([finderWindow("482", "r7", true), finderWindow("483", "work-w6c", false)]);
 
-		const scoped = extractAccessibilityTree(process.pid, { windowId: 482 });
+		const scoped = extractAccessibilityTree(process.pid, { windowId: 482, helperWindowHost: editorOver(483) });
 
 		expect(scoped.elements.map((element) => element.label)).toContain("r7");
 		expect(scoped.elements.map((element) => element.value)).not.toContain("notes.txt");
 	});
 
-	it("#when no window says it is main #then the editor is kept, as nothing shows it is another window's", async () => {
+	it("#when nothing tells which window the editor is drawn over #then it is left out, as it may be another window's", async () => {
 		const { extractAccessibilityTree } = await import("./accessibility.js");
 		finderWith([finderWindow("482", "r7", false)]);
 
-		const scoped = extractAccessibilityTree(process.pid, { windowId: 482 });
+		const unknownHost = extractAccessibilityTree(process.pid, {
+			windowId: 482,
+			helperWindowHost: editorOver(undefined),
+		});
+		const noStacking = extractAccessibilityTree(process.pid, { windowId: 482 });
 
-		expect(scoped.elements.map((element) => element.value)).toContain("notes.txt");
+		expect(unknownHost.elements.map((element) => element.value)).not.toContain("notes.txt");
+		expect(noStacking.elements.map((element) => element.value)).not.toContain("notes.txt");
 	});
 });
 
@@ -752,6 +782,73 @@ describe("#given an app-level read of an app with a window", () => {
 		const appLevel = extractAccessibilityTree(process.pid, { menuBarOnly: true, windowId: 42 });
 
 		expect(appLevel.elements.map((element) => element.role)).toEqual(["AXMenuBar"]);
+	});
+});
+
+describe("#given Go to Folder open on a Save sheet, taking the sheet's input as it takes a person's", () => {
+	function saveSheetUnderGoToFolder() {
+		type Element = typeof koffiMock.windowElement;
+		const saveButton: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXButton", AXTitle: "Save" },
+			actions: ["AXPress"],
+			children: [],
+		};
+		const goButton: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXButton", AXTitle: "Go" },
+			actions: ["AXPress"],
+			children: [],
+		};
+		const goToFolder: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXSheet", AXTitle: "Go to Folder", AXWindowId: "86" },
+			children: [goButton],
+		};
+		const saveSheet: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXSheet", AXTitle: "Save", AXWindowId: "81" },
+			children: [saveButton, goToFolder],
+		};
+		saveButton.parent = saveSheet;
+		goToFolder.parent = saveSheet;
+		goButton.parent = goToFolder;
+		saveSheet.parent = koffiMock.windowElement;
+		koffiMock.windowElement.children = [koffiMock.textField, saveSheet];
+	}
+
+	it("#when the Save button under it is pressed #then it is refused before anything is sent, naming Go to Folder", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		saveSheetUnderGoToFolder();
+		const tree = extractAccessibilityTree(process.pid, { windowId: 42 });
+		const save = tree.elements.find((element) => element.role === "AXButton" && element.label === "Save");
+		if (save === undefined) throw new Error("the Save button was not observed");
+
+		let refusal: unknown;
+		try {
+			performActionByIndex(process.pid, save.id, "AXPress");
+		} catch (error) {
+			refusal = error;
+		}
+
+		expect(refusal).toMatchObject({
+			code: "TARGET_COVERED",
+			delivery: "not_sent",
+			evidence: { covering: { role: "AXSheet", title: "Go to Folder" } },
+		});
+		expect(koffiMock.observableState.pressedTitles).toEqual([]);
+	});
+
+	it("#when Go to Folder's own button is pressed #then it is pressed", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		saveSheetUnderGoToFolder();
+		const tree = extractAccessibilityTree(process.pid, { windowId: 42 });
+		const go = tree.elements.find((element) => element.label === "Go");
+		if (go === undefined) throw new Error("Go to Folder's button was not observed");
+
+		performActionByIndex(process.pid, go.id, "AXPress");
+
+		expect(koffiMock.observableState.pressedTitles).toEqual(["Go"]);
 	});
 });
 
@@ -806,34 +903,47 @@ describe("#given a window-scoped accessibility walk", () => {
 		expect(state.axUnavailable).toBe("app-not-accessible");
 		expect(state.windowTitle).toBeUndefined();
 	});
-	it.each([42, 999])(
-		"#when a popup menu is a top-level child and window id is %s #then its items remain observed without the menu bar",
-		async (windowId) => {
-			const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
-			const menuItem = {
-				type: "ax",
-				attributes: { AXRole: "AXMenuItem", AXTitle: "Choose" },
-				actions: ["AXPress"],
-				children: [],
-			};
-			const menu = {
-				type: "ax",
-				attributes: { AXRole: "AXMenu", AXTitle: "Context" },
-				children: [menuItem],
-			};
-			koffiMock.applicationElement.children = [koffiMock.windowElement, koffiMock.menuBarElement, menu];
+	it("#when a popup menu is a top-level child and the requested window is not the app's #then nothing is walked and the window is unresolved", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		const menu = {
+			type: "ax",
+			attributes: { AXRole: "AXMenu", AXTitle: "Context" },
+			children: [{ type: "ax", attributes: { AXRole: "AXMenuItem", AXTitle: "Choose" }, children: [] }],
+		};
+		koffiMock.applicationElement.children = [koffiMock.windowElement, koffiMock.menuBarElement, menu];
 
-			const scoped = extractAccessibilityTree(process.pid, { windowId });
-			const item = scoped.elements.find((element) => element.label === "Choose");
+		const scoped = extractAccessibilityTree(process.pid, { windowId: 999 });
 
-			expect(scoped.elements.map((element) => element.role)).toContain("AXMenu");
-			expect(scoped.elements.map((element) => element.role)).not.toContain("AXMenuBar");
-			expect(item).toMatchObject({ role: "AXMenuItem", actions: ["AXPress"] });
-			if (item === undefined) throw new Error("menu item was not observed");
-			performActionByIndex(process.pid, item.id, "AXPress");
-			expect(koffiMock.observableState.pressedTitles).toEqual(["Choose"]);
-		},
-	);
+		expect(scoped.elements).toEqual([]);
+		expect(scoped.windowUnresolved).toBe(true);
+		expect(scoped.windowTitle).toBeUndefined();
+	});
+
+	it("#when a popup menu is a top-level child of the app whose window is walked #then its items remain observed without the menu bar", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		const menuItem = {
+			type: "ax",
+			attributes: { AXRole: "AXMenuItem", AXTitle: "Choose" },
+			actions: ["AXPress"],
+			children: [],
+		};
+		const menu = {
+			type: "ax",
+			attributes: { AXRole: "AXMenu", AXTitle: "Context" },
+			children: [menuItem],
+		};
+		koffiMock.applicationElement.children = [koffiMock.windowElement, koffiMock.menuBarElement, menu];
+
+		const scoped = extractAccessibilityTree(process.pid, { windowId: 42 });
+		const item = scoped.elements.find((element) => element.label === "Choose");
+
+		expect(scoped.elements.map((element) => element.role)).toContain("AXMenu");
+		expect(scoped.elements.map((element) => element.role)).not.toContain("AXMenuBar");
+		expect(item).toMatchObject({ role: "AXMenuItem", actions: ["AXPress"] });
+		if (item === undefined) throw new Error("menu item was not observed");
+		performActionByIndex(process.pid, item.id, "AXPress");
+		expect(koffiMock.observableState.pressedTitles).toEqual(["Choose"]);
+	});
 
 	it("#when the requested window matches #then its observed title is returned with the tree", async () => {
 		const { extractAccessibilityTree } = await import("./accessibility.js");
@@ -1674,7 +1784,7 @@ describe("#given TextEdit's window as read live: a zoom button whose glyph group
 		};
 		const nameField: Fixture = {
 			type: "ax",
-			attributes: { AXRole: "AXTextField", AXValue: "Untitled.rtf" },
+			attributes: { AXRole: "AXTextField", AXIdentifier: "saveAsNameTextField", AXValue: "Untitled.rtf" },
 			actions: ["AXConfirm"],
 			children: [],
 		};
@@ -1709,6 +1819,28 @@ describe("#given TextEdit's window as read live: a zoom button whose glyph group
 		expect(active).toBe(idle);
 	});
 
+	it("#when set_value gives the name field a path #then it is refused with nothing written: the panel would save one colon-named file in the folder it shows", async () => {
+		const { extractAccessibilityTree, setValueByIndex } = await import("./accessibility.js");
+		saveSheetWindow();
+		const field = extractAccessibilityTree(process.pid, { windowId: 42 }).elements.find(
+			(element) => element.value === "Untitled.rtf",
+		);
+		if (field === undefined) throw new Error("the name field was not walked");
+		koffiMock.accessibilityFunctions.AXUIElementSetAttributeValue.mockClear();
+
+		const refusal: unknown = (() => {
+			try {
+				setValueByIndex(process.pid, field.id, "~/Documents/notes.txt");
+				return undefined;
+			} catch (error) {
+				return error;
+			}
+		})();
+
+		expect(refusal).toMatchObject({ code: "SAVE_NAME_IS_PATH", delivery: "not_sent" });
+		expect(koffiMock.accessibilityFunctions.AXUIElementSetAttributeValue).not.toHaveBeenCalled();
+	});
+
 	it("#when an id is looked up again by walking #then the walk skips the same title-bar glyphs and finds the field", async () => {
 		const { extractAccessibilityTree, refetchElement } = await import("./accessibility.js");
 		const fixture = saveSheetWindow();
@@ -1718,6 +1850,123 @@ describe("#given TextEdit's window as read live: a zoom button whose glyph group
 		if (field === undefined) throw new Error("the name field was not walked");
 
 		expect(refetchElement(process.pid, field.id, 30, 5_000)).toBe(fixture.nameField);
+	});
+});
+
+describe("#given the Go to Folder sheet as read live: a path field and a Close button that first clears the path, then closes", () => {
+	type Element = typeof koffiMock.windowElement;
+	const presses = { close: 0 };
+	const performAction = koffiMock.accessibilityFunctions.AXUIElementPerformAction;
+	const recordingPress = performAction.getMockImplementation();
+
+	function goToFolder(path: string): { readonly close: Element; readonly field: Element } {
+		const field: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXTextField", AXIdentifier: "PathTextField", AXValue: path },
+			actions: ["AXShowMenu", "AXConfirm"],
+			children: [],
+		};
+		const close: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXButton", AXIdentifier: "CloseButton", AXTitle: "", AXDescription: "Close" },
+			actions: ["AXPress"],
+			children: [],
+		};
+		const sheet: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXSheet", AXIdentifier: "GoToWindow", AXWindowId: "86" },
+			children: [close, field],
+		};
+		close.parent = sheet;
+		field.parent = sheet;
+		sheet.parent = koffiMock.windowElement;
+		koffiMock.windowElement.children = [sheet];
+		presses.close = 0;
+		performAction.mockImplementation((element, action) => {
+			if (element === close && action.value === "AXPress") {
+				presses.close += 1;
+				if (field.attributes !== undefined) field.attributes["AXValue"] = "";
+				return 0;
+			}
+			return element.actions?.includes(action.value ?? "") === true ? 0 : -25206;
+		});
+		return { close, field };
+	}
+
+	afterEach(() => {
+		if (recordingPress !== undefined) performAction.mockImplementation(recordingPress);
+	});
+
+	const observedId = async (
+		matches: (element: { role: string; label: string | null; value: string | null }) => boolean,
+	) => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		const found = extractAccessibilityTree(process.pid, { windowId: 42 }).elements.find(matches);
+		if (found === undefined) throw new Error("the Go to Folder control was not observed");
+		return found.id;
+	};
+
+	it("#when Close is pressed while the field holds a path #then it is pressed again once the path is cleared, which closes the sheet", async () => {
+		const { performActionByIndex } = await import("./accessibility.js");
+		goToFolder("/Users/someone/Documents");
+		const close = await observedId((element) => element.role === "AXButton" && element.label === "Close");
+
+		performActionByIndex(process.pid, close, "AXPress");
+
+		expect(presses.close).toBe(2);
+	});
+
+	it("#when Close is pressed with the field empty #then one press closes the sheet", async () => {
+		const { performActionByIndex } = await import("./accessibility.js");
+		goToFolder("");
+		const close = await observedId((element) => element.role === "AXButton" && element.label === "Close");
+
+		performActionByIndex(process.pid, close, "AXPress");
+
+		expect(presses.close).toBe(1);
+	});
+
+	it("#when AXConfirm is asked of its path field #then it is refused with nothing sent, since it leaves the sheet open and Return then does nothing", async () => {
+		const { performActionByIndex } = await import("./accessibility.js");
+		goToFolder("/Users/someone/Documents");
+		const field = await observedId((element) => element.role === "AXTextField");
+		koffiMock.accessibilityFunctions.AXUIElementPerformAction.mockClear();
+
+		let refusal: unknown;
+		try {
+			performActionByIndex(process.pid, field, "AXConfirm");
+		} catch (error) {
+			refusal = error;
+		}
+
+		expect(refusal).toMatchObject({ delivery: "not_sent", retry: "safe" });
+		expect(koffiMock.accessibilityFunctions.AXUIElementPerformAction).not.toHaveBeenCalled();
+	});
+});
+
+describe("#given the Go to Folder sheet as read live: its close button has an empty title and says Close in its description", () => {
+	it("#when the sheet is walked #then the button is labelled Close", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		koffiMock.windowElement.children = [
+			{
+				type: "ax",
+				attributes: { AXRole: "AXSheet", AXIdentifier: "GoToWindow" },
+				children: [
+					{
+						type: "ax",
+						attributes: { AXRole: "AXButton", AXTitle: "", AXDescription: "Close" },
+						actions: ["AXPress"],
+						children: [],
+					},
+				],
+			},
+		];
+
+		const buttons = extractAccessibilityTree(process.pid, { windowId: 42 }).elements.filter(
+			(element) => element.role === "AXButton",
+		);
+
+		expect(buttons.map((element) => element.label)).toEqual(["Close"]);
 	});
 });
 

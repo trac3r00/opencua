@@ -13,7 +13,11 @@ const pasteboard = vi.hoisted(() => ({
 	writeClipboard: vi.fn((_input: { text: string }) => {
 		pasteboardChanges.count += 1;
 	}),
-	readClipboard: vi.fn(() => ({ types: ["public.utf8-plain-text"], text: "from clipboard", fileUrls: [] })),
+	readClipboard: vi.fn<() => { types: string[]; text: string; fileUrls: string[] }>(() => ({
+		types: ["public.utf8-plain-text"],
+		text: "from clipboard",
+		fileUrls: [],
+	})),
 	pasteboardChangeCount: () => pasteboardChanges.count,
 }));
 const menu = vi.hoisted(() => ({
@@ -38,22 +42,36 @@ const menu = vi.hoisted(() => ({
 	normalizeMenuPath: (path: readonly string[]) => path.map((segment) => segment.trim()),
 	commandChordMask: vi.fn<() => number | undefined>(() => undefined),
 	findMenuKeyEquivalent: vi.fn<() => MenuKeyEquivalent | undefined>(() => undefined),
-	applicationIsFrontmost: () => true,
 	planBackgroundKeyEquivalent: () => ({ kind: "keys" }),
 	pressMenuItem: vi.fn(),
 	ensureMainWindow: vi.fn(async (_pid: number, _windowId: number, _mayChange: boolean) => false),
 	menuCommandIsWindowIndependent: vi.fn((_pid: number, path: readonly string[]) => path.join(" > ") === "File > New"),
+	menuCommandClosesWindow: vi.fn((_pid: number, _path: readonly string[]) => false),
+	windowCommandShows: vi.fn(() => "command"),
+	closeWindowByButton: vi.fn((_pid: number, _windowId: number) => false),
 }));
 const accessibility = vi.hoisted(() => ({
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: vi.fn(),
 	focusedWindowIdForPid: vi.fn(() => undefined),
 	focusedWindowIdsForObservationPid: vi.fn<
-		(pid: number) => { readonly focusedWindowId: number | undefined; readonly sheetOwnerWindowId: number | undefined }
+		(pid: number) => {
+			readonly focusedWindowId: number | undefined;
+			readonly sheetOwnerWindowId: number | undefined;
+			readonly focusedElementWindowId?: number;
+		}
 	>(() => ({ focusedWindowId: undefined, sheetOwnerWindowId: undefined })),
 	focusedWindowIsModal: vi.fn(() => false),
 	focusedWindowShowsFilePanel: vi.fn((_pid: number, _servicePid?: number) => false),
+	panelWindowsForPid: vi.fn<
+		(pid: number) => { readonly windowId: number; readonly appModal: boolean; readonly filePanel?: true }[]
+	>(() => []),
 	focusedElementFrame: vi.fn(() => undefined),
 	typeIntoFocusedAXElement: vi.fn(() => true),
+	savePanelNameFieldFocused: vi.fn((_pid: number) => false),
 	performActionByIndex: vi.fn(),
 	setValueByIndex: vi.fn(),
 	releaseAccessibilitySnapshot: vi.fn(),
@@ -72,6 +90,7 @@ const windowField = vi.hoisted(() => ({
 }));
 const windowTextField = vi.hoisted(() => ({
 	windowFocusIsListSelection: vi.fn<(pid: number, windowId: number) => boolean>(() => false),
+	selectedListItemNames: vi.fn<(pid: number, windowId: number) => string[] | undefined>(() => undefined),
 	withWindowTextField: vi.fn(
 		<T>(
 			_pid: number,
@@ -112,9 +131,14 @@ vi.mock("./macos-ffi/ax-observer.js", () => ({
 }));
 vi.mock("./keyboard-fence.js", () => keyboardFence);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
+/** The app the WindowServer has in front; the driven app (4242) unless a test puts the person's own app there. */
+const front = vi.hoisted(() => ({ pid: 4242 }));
+vi.mock("./macos-frontmost.js", () => ({ frontmostPid: () => front.pid }));
 
 const { runInInputScope } = await import("../computer/input-scope.js");
-const { MacOSInputController, setFocusStealWatcherForTesting } = await import("./macos-input.js");
+const { MacOSInputController, setFocusStealWatcherForTesting, setOnscreenWindowIdsSourceForTesting } = await import(
+	"./macos-input.js"
+);
 const { MacOSHostComputer } = await import("./macos.js");
 
 setFocusStealWatcherForTesting(() => undefined);
@@ -136,7 +160,9 @@ describe("#given a background Save panel #when its shortcut overlaps the app men
 		menu.commandChordMask.mockReturnValue(1);
 		menu.findMenuKeyEquivalent.mockReturnValue({ path: ["Edit", "Find", "Find Previous"], enabled: false });
 		accessibility.focusedWindowShowsFilePanel.mockReturnValue(true);
-		const prepare = vi.spyOn(MacOSInputController.prototype, "prepareKeyboardTarget").mockResolvedValue();
+		const prepare = vi
+			.spyOn(MacOSInputController.prototype, "withKeyboardTarget")
+			.mockImplementation(async (work) => await work());
 		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 
@@ -154,7 +180,7 @@ describe("#given a standalone Open panel #when Go to Folder is pressed", () => {
 	const goToFolder = async () => {
 		menu.commandChordMask.mockReturnValue(1);
 		menu.findMenuKeyEquivalent.mockReturnValue({ path: ["Edit", "Find", "Find Previous"], enabled: false });
-		vi.spyOn(MacOSInputController.prototype, "prepareKeyboardTarget").mockResolvedValue();
+		vi.spyOn(MacOSInputController.prototype, "withKeyboardTarget").mockImplementation(async (work) => await work());
 		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 		try {
@@ -196,6 +222,28 @@ describe("#given a standalone Open panel #when Go to Folder is pressed", () => {
 		expect(menu.findMenuKeyEquivalent).not.toHaveBeenCalled();
 		expect(press).toHaveBeenCalledWith("g", { modifiers: ["command", "shift"] });
 		accessibility.focusedWindowShowsFilePanel.mockImplementation(() => false);
+	});
+
+	it("#when the app names no key window while the call observed that Open panel #then the chord goes to the panel as keys, never to the app's menu", async () => {
+		accessibility.panelWindowsForPid.mockReturnValue([{ windowId: 7700, appModal: false, filePanel: true }]);
+		menu.commandChordMask.mockReturnValue(1);
+		menu.findMenuKeyEquivalent.mockReturnValue({ path: ["Edit", "Find", "Find Previous"], enabled: false });
+		vi.spyOn(MacOSInputController.prototype, "withKeyboardTarget").mockImplementation(async (work) => await work());
+		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
+		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+		Reflect.get(computer, "inputObservations").set(PID, {
+			windowId: 7700,
+			windowBounds: { x: 0, y: 0, width: 880, height: 448 },
+		});
+		try {
+			await computer.key("g", { modifiers: ["command", "shift"] });
+		} finally {
+			await computer.close();
+			accessibility.panelWindowsForPid.mockReturnValue([]);
+		}
+
+		expect(menu.findMenuKeyEquivalent).not.toHaveBeenCalled();
+		expect(press).toHaveBeenCalledWith("g", { modifiers: ["command", "shift"] });
 	});
 
 	it("#when a document reports the dialog subrole while a lingering service shows no window #then the chord is judged against the app menu", async () => {
@@ -412,11 +460,29 @@ describe("#given a menu command bound to an observed document while another docu
 		await computer.close();
 	});
 
+	it("#when the app reports itself frontmost because a session told it it is active, while the person's own app (Brave) is in front #then the bound document is made main instead of refused as the person's front app", async () => {
+		front.pid = 5828;
+		menu.commandChordMask.mockReturnValue(0);
+		menu.findMenuKeyEquivalent.mockReturnValue({ path: ["File", "Save"], enabled: true });
+		vi.spyOn(MacOSInputController.prototype, "withKeyboardTarget").mockImplementation(async (work) => await work());
+		vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
+		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+		observe(computer);
+		try {
+			await computer.key("s", { modifiers: ["cmd"] }).catch(() => undefined);
+		} finally {
+			front.pid = PID;
+			await computer.close();
+		}
+
+		expect(menu.ensureMainWindow).toHaveBeenCalledWith(PID, 7505, true);
+	});
+
 	it("#when its shortcut would run as posted keys #then a document that is not main refuses it and no key is sent", async () => {
 		menu.commandChordMask.mockReturnValue(0);
 		menu.findMenuKeyEquivalent.mockReturnValue({ path: ["File", "Save"], enabled: true });
 		menu.ensureMainWindow.mockRejectedValueOnce(new Error("window 7505 is not the app's main window"));
-		vi.spyOn(MacOSInputController.prototype, "prepareKeyboardTarget").mockResolvedValue();
+		vi.spyOn(MacOSInputController.prototype, "withKeyboardTarget").mockImplementation(async (work) => await work());
 		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 		observe(computer);
@@ -428,9 +494,64 @@ describe("#given a menu command bound to an observed document while another docu
 	});
 });
 
+describe("#given File > Close Window for a bound window that fades out after its close button is pressed (Finder's Info window)", () => {
+	const INFO_WINDOW = 7600;
+	const boundComputer = () => {
+		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+		Reflect.get(computer, "inputObservations").set(PID, {
+			windowId: INFO_WINDOW,
+			windowBounds: { x: 0, y: 0, width: 260, height: 500 },
+		});
+		return computer;
+	};
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		menu.menuCommandClosesWindow.mockReturnValue(true);
+		menu.closeWindowByButton.mockReturnValue(true);
+	});
+
+	afterEach(() => {
+		menu.menuCommandClosesWindow.mockReturnValue(false);
+		menu.closeWindowByButton.mockReturnValue(false);
+		setOnscreenWindowIdsSourceForTesting(() => []);
+	});
+
+	it("#when the command runs #then it returns once the window has left the screen, so the read after it finds it closed", async () => {
+		let reads = 0;
+		setOnscreenWindowIdsSourceForTesting(() => {
+			reads += 1;
+			return reads <= 3 ? [INFO_WINDOW] : [];
+		});
+		const computer = boundComputer();
+
+		await computer.invokeMenu(PID, ["File", "Close Window"]);
+
+		expect(menu.closeWindowByButton).toHaveBeenCalledWith(PID, INFO_WINDOW);
+		expect(reads).toBeGreaterThan(3);
+		await computer.close();
+	});
+
+	it("#when the app answers the close with a sheet (unsaved changes) #then it returns without waiting for the window", async () => {
+		let reads = 0;
+		setOnscreenWindowIdsSourceForTesting(() => {
+			reads += 1;
+			return [INFO_WINDOW];
+		});
+		accessibility.focusedWindowIsModal.mockReturnValue(true);
+		const computer = boundComputer();
+
+		await computer.invokeMenu(PID, ["File", "Close Window"]);
+
+		expect(reads).toBeLessThanOrEqual(2);
+		await computer.close();
+	});
+});
+
 describe("#given an Edit command for a bound window while another window of the app holds key focus", () => {
 	const BOUND = 7505;
 	const OTHER_SESSIONS_WINDOW = 9000;
+	const EDITOR_WINDOW = 9001;
 	const clipboard = { text: undefined as string | undefined };
 	const boundComputer = () => {
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
@@ -514,7 +635,9 @@ describe("#given an Edit command for a bound window while another window of the 
 
 	it("#when Cmd-C is pressed #then it is the same accessibility Copy and no key is posted to the key window", async () => {
 		menu.commandChordMask.mockReturnValue(0);
-		const prepare = vi.spyOn(MacOSInputController.prototype, "prepareKeyboardTarget").mockResolvedValue();
+		const prepare = vi
+			.spyOn(MacOSInputController.prototype, "withKeyboardTarget")
+			.mockImplementation(async (work) => await work());
 		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
 		const computer = boundComputer();
 
@@ -532,9 +655,13 @@ describe("#given an Edit command for a bound window while another window of the 
 		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
 		const computer = boundComputer();
 
-		await expect(computer.invokeMenu(PID, ["Edit", "Paste"])).rejects.toThrow(
-			`window ${BOUND} is not the app's key window (window ${OTHER_SESSIONS_WINDOW} is)`,
-		);
+		await expect(computer.invokeMenu(PID, ["Edit", "Paste"])).rejects.toMatchObject({
+			message: expect.stringContaining(
+				`window ${BOUND} is not the app's key window (window ${OTHER_SESSIONS_WINDOW} is)`,
+			),
+			delivery: "not_sent",
+			retry: "safe",
+		});
 		await expect(computer.key("v", { modifiers: ["cmd"] })).rejects.toThrow("No key or menu item was sent");
 		expect(menu.invokeMenu).not.toHaveBeenCalled();
 		expect(press).not.toHaveBeenCalled();
@@ -555,6 +682,25 @@ describe("#given an Edit command for a bound window while another window of the 
 		expect(clipboard.text).toBe("chosen words");
 		await computer.close();
 	});
+
+	it("#when another session's inline name editor holds the keys and the app names no key window #then the bound window's own field is copied, never the editor's text", async () => {
+		accessibility.focusedWindowIdsForObservationPid.mockReturnValue({
+			focusedWindowId: undefined,
+			sheetOwnerWindowId: undefined,
+			focusedElementWindowId: EDITOR_WINDOW,
+		});
+		selectText.selectedTextOfFocusedElement.mockReturnValue("untitled folder");
+		const computer = boundComputer();
+
+		const result = await runInInputScope({ target: { pid: PID, windowId: BOUND } }, () =>
+			computer.invokeMenu(PID, ["Edit", "Copy"]),
+		);
+
+		expect(result.edit).toMatchObject({ command: "Copy", windowId: BOUND });
+		expect(clipboard.text).toBe("world");
+		expect(selectText.selectedTextOfFocusedElement).not.toHaveBeenCalled();
+		await computer.close();
+	});
 });
 
 describe("#given a bound Finder window whose focus is its file list, not a text field, while another window holds key focus", () => {
@@ -571,6 +717,12 @@ describe("#given a bound Finder window whose focus is its file list, not a text 
 	beforeEach(() => {
 		vi.clearAllMocks();
 		windowTextField.windowFocusIsListSelection.mockReturnValue(true);
+		windowTextField.selectedListItemNames.mockReturnValue(["a.txt", "b.txt"]);
+		pasteboard.readClipboard.mockReturnValue({
+			types: ["public.file-url", "public.utf8-plain-text"],
+			text: "a.txt",
+			fileUrls: ["file:///tmp/work/a.txt", "file:///tmp/work/b.txt"],
+		});
 		menu.findMenuKeyEquivalent.mockReturnValue({ path: ["Edit", "Copy 2 Items"], enabled: false });
 		accessibility.focusedWindowIdsForObservationPid.mockReturnValue({
 			focusedWindowId: 9000,
@@ -583,6 +735,12 @@ describe("#given a bound Finder window whose focus is its file list, not a text 
 
 	afterEach(() => {
 		windowTextField.windowFocusIsListSelection.mockReturnValue(false);
+		windowTextField.selectedListItemNames.mockReturnValue(undefined);
+		pasteboard.readClipboard.mockReturnValue({
+			types: ["public.utf8-plain-text"],
+			text: "from clipboard",
+			fileUrls: [],
+		});
 		accessibility.focusedWindowIdsForObservationPid.mockReturnValue({
 			focusedWindowId: undefined,
 			sheetOwnerWindowId: undefined,
@@ -594,7 +752,7 @@ describe("#given a bound Finder window whose focus is its file list, not a text 
 
 		const result = await computer.invokeMenu(PID, ["Edit", "Copy"]);
 
-		expect(result).toEqual({ resolvedPath: ["Edit", "Copy 2 Items"], action: "AXPress" });
+		expect(result).toEqual({ resolvedPath: ["Edit", "Copy 2 Items"], action: "AXPress", copied: "bound_window" });
 		expect(menu.findMenuKeyEquivalent).toHaveBeenCalledWith(PID, "c", ["cmd"]);
 		expect(menu.ensureMainWindow).toHaveBeenCalledWith(PID, BOUND, expect.any(Boolean));
 		expect(windowTextField.withWindowTextField).not.toHaveBeenCalled();
@@ -614,6 +772,53 @@ describe("#given a bound Finder window whose focus is its file list, not a text 
 		expect(windowTextField.withWindowTextField).not.toHaveBeenCalled();
 		expect(pasteboard.writeClipboard).not.toHaveBeenCalled();
 		expect(press).not.toHaveBeenCalled();
+		await computer.close();
+	});
+
+	it("#when Copy 2 Items leaves the clipboard holding another window's text instead of the two selected files #then the result says another window's selection was copied", async () => {
+		pasteboard.readClipboard.mockReturnValue({
+			types: ["public.utf8-plain-text"],
+			text: "untitled folder",
+			fileUrls: [],
+		});
+		const computer = boundComputer();
+
+		const result = await runInInputScope({ target: { pid: PID, windowId: BOUND } }, () =>
+			computer.invokeMenu(PID, ["Edit", "Copy 2 Items"]),
+		);
+
+		expect(result.copied).toBe("other_window");
+		await computer.close();
+	});
+
+	it("#when the clipboard then holds the files of both selected rows #then the result says the bound window's selection was copied", async () => {
+		const computer = boundComputer();
+
+		const result = await runInInputScope({ target: { pid: PID, windowId: BOUND } }, () =>
+			computer.invokeMenu(PID, ["Edit", "Copy 2 Items"]),
+		);
+
+		expect(result.copied).toBe("bound_window");
+		await computer.close();
+	});
+
+	it("#when another session's inline editor holds Finder's keys and Finder names no key window (wave 10: the clipboard got its 'untitled folder') #then the editor's text is not copied: the bound window's Copy item is pressed, made key first", async () => {
+		accessibility.focusedWindowIdsForObservationPid.mockReturnValue({
+			focusedWindowId: undefined,
+			sheetOwnerWindowId: undefined,
+			focusedElementWindowId: 9001,
+		});
+		selectText.selectedTextOfFocusedElement.mockReturnValue("untitled folder");
+		const computer = boundComputer();
+
+		const result = await runInInputScope({ target: { pid: PID, windowId: BOUND } }, () =>
+			computer.invokeMenu(PID, ["Edit", "Copy"]),
+		);
+
+		expect(result).toEqual({ resolvedPath: ["Edit", "Copy 2 Items"], action: "AXPress", copied: "bound_window" });
+		expect(MacOSInputController.prototype.withWindowCommand).toHaveBeenCalled();
+		expect(selectText.selectedTextOfFocusedElement).not.toHaveBeenCalled();
+		expect(pasteboard.writeClipboard).not.toHaveBeenCalled();
 		await computer.close();
 	});
 });
@@ -698,6 +903,42 @@ describe("#given one system clipboard shared by every agent", () => {
 
 		await expect(computer.invokeMenu(PID, ["Edit", "Paste and Match Style"])).rejects.toThrow("copy again");
 		await computer.close();
+	});
+});
+
+describe("#given a Save panel's name field holding the keys", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		accessibility.savePanelNameFieldFocused.mockReturnValue(true);
+	});
+
+	afterEach(() => {
+		accessibility.savePanelNameFieldFocused.mockReturnValue(false);
+	});
+
+	it("#when a path is typed into it #then it is refused with nothing sent, since the panel would save one colon-named file", async () => {
+		const typed = vi.spyOn(MacOSInputController.prototype, "typeText").mockResolvedValue();
+		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+		try {
+			await expect(computer.type("~/Documents/notes.txt")).rejects.toMatchObject({
+				code: "SAVE_NAME_IS_PATH",
+				delivery: "not_sent",
+			});
+			expect(typed).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("#when a lone slash is typed, which opens Go to Folder #then it is sent", async () => {
+		const typed = vi.spyOn(MacOSInputController.prototype, "typeText").mockResolvedValue();
+		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+		try {
+			await computer.type("/");
+			expect(typed).toHaveBeenCalledWith("/");
+		} finally {
+			await computer.close();
+		}
 	});
 });
 

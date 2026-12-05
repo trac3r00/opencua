@@ -323,3 +323,80 @@ describe("#given a keeper that keeps each app's turn until it is released (one s
 		expect(existsSync(appTurnQueuePath(stateDir, APP))).toBe(false);
 	});
 });
+
+describe("#given an action whose work keeps the app's turn past its end (an inline name editor left open for the next step)", () => {
+	it("#when another agent asks for the app meanwhile #then it waits until the turn is let go, and then runs", async () => {
+		const turns = processTurns(AGENT_A);
+		const order: string[] = [];
+		await act(turns, APP, async () => {
+			order.push("rename opens the editor");
+			expect(turns.keep(APP)).toBe(true);
+		});
+		expect(queued().map((ticket) => ticket.pid)).toEqual([AGENT_A]);
+		const other = act(processTurns(AGENT_B), APP, async () => {
+			order.push("other agent");
+		});
+		clock.onSleep = (sleeps) => {
+			if (sleeps === 3) turns.letGo(APP);
+		};
+
+		await other;
+
+		expect(order).toEqual(["rename opens the editor", "other agent"]);
+		expect(clock.sleeps).toBeGreaterThanOrEqual(3);
+		expect(existsSync(appTurnQueuePath(stateDir, APP))).toBe(false);
+	});
+
+	it("#when the same process's next step on the app comes #then it runs at once in the kept turn, with no new ticket and no new start", async () => {
+		const turns = processTurns(AGENT_A);
+		const starts: number[] = [];
+		const keeper = () => turns.keeper({ taken: async (pid) => void starts.push(pid) });
+		const step = async <T>(work: () => Promise<T>): Promise<T> => {
+			const stepTurns = keeper();
+			try {
+				return await stepTurns.turn(APP, work);
+			} finally {
+				await stepTurns.release();
+			}
+		};
+		await step(async () => {
+			turns.keep(APP);
+		});
+		const kept = queued().map((ticket) => ticket.id);
+
+		const during = await step(async () => queued().map((ticket) => ticket.id));
+
+		expect(during).toEqual(kept);
+		expect(starts).toEqual([APP]);
+		expect(clock.sleeps).toBe(0);
+		expect(existsSync(appTurnQueuePath(stateDir, APP))).toBe(false);
+	});
+
+	it("#when a call of the same process is already waiting behind the kept turn #then it takes the kept turn over instead of waiting it out", async () => {
+		const turns = processTurns(AGENT_A);
+		const holding = gate();
+		const first = act(turns, APP, async () => {
+			turns.keep(APP);
+			await holding.opened;
+		});
+		const second = act(turns, APP, async () => queued().length);
+		clock.onSleep = (sleeps) => {
+			if (sleeps === 2) holding.open();
+		};
+
+		await first;
+		const ticketsDuringSecond = await second;
+
+		expect(ticketsDuringSecond).toBe(1);
+		expect(existsSync(appTurnQueuePath(stateDir, APP))).toBe(false);
+	});
+
+	it("#when the flow asking holds no turn on the app #then nothing is kept", async () => {
+		const turns = processTurns(AGENT_A);
+
+		expect(turns.keep(APP)).toBe(false);
+		await act(turns, APP, async () => undefined);
+
+		expect(existsSync(appTurnQueuePath(stateDir, APP))).toBe(false);
+	});
+});

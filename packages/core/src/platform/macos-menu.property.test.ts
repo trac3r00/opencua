@@ -32,8 +32,9 @@ mock.module("./macos-ffi/corefoundation.js", () => ({
 	isCFString: unavailable,
 }));
 
-const { applicationIsFrontmost, findMenuKeyEquivalent, invokeMenu, pressMenuItem, waitForKeyEquivalentEnabled } =
-	await import("./macos-menu.js");
+const { findMenuKeyEquivalent, invokeMenu, pressMenuItem, waitForKeyEquivalentEnabled } = await import(
+	"./macos-menu.js"
+);
 
 interface MenuNode {
 	readonly role: string;
@@ -305,7 +306,7 @@ it.failing(
 	},
 );
 
-type Operation = "invoke" | "press" | "find" | "frontmost" | "wait";
+type Operation = "invoke" | "press" | "find" | "wait";
 
 interface LeakSpec {
 	readonly tree: TreeSpec;
@@ -317,7 +318,7 @@ interface LeakSpec {
 
 const leakSpec: Gen<LeakSpec> = (random, size) => ({
 	tree: treeSpec(random, size),
-	operation: random.pick<Operation>(["invoke", "press", "find", "frontmost", "wait"]),
+	operation: random.pick<Operation>(["invoke", "press", "find", "wait"]),
 	path: random.pick<readonly string[]>([
 		["File", "Open"],
 		["Edit", "Save"],
@@ -341,7 +342,6 @@ it.failing(
 					if (spec.operation === "invoke") return await invokeMenu(1, spec.path, fake.accessibility);
 					if (spec.operation === "press") return pressMenuItem(1, spec.path, fake.accessibility);
 					if (spec.operation === "find") return findMenuKeyEquivalent(1, "k", ["cmd"], fake.accessibility);
-					if (spec.operation === "frontmost") return applicationIsFrontmost(1, fake.accessibility);
 					return await waitForKeyEquivalentEnabled(1, "k", ["cmd"], fake.accessibility);
 				};
 				await call().catch(() => undefined);

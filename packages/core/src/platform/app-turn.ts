@@ -64,12 +64,23 @@ export class AppTurnBusy extends ToolFailure {
  * Takes input turns on apps for one caller. `turn` runs `work` while the caller holds app `pid`'s turn, waiting (first
  * come, first served, for a bounded time) while another agent holds it. A turn once taken is kept, so the caller's
  * later calls run in it without queueing again, until `release` lets go of every turn it keeps: one action or batch
- * makes a keeper, takes its turn and releases, and a script keeps one for its whole run.
+ * makes a keeper, takes its turn and releases, and a script keeps one for its whole run. A turn its work asked to keep
+ * (AppTurns.keep) outlasts the release.
  */
 export interface InputTurnKeeper {
 	turn<T>(pid: number, work: () => Promise<T>, signal?: AbortSignal): Promise<T>;
 	/** Resolves once every kept turn is let go, which waits for the work still running in one. */
 	release(): Promise<void>;
+}
+
+/**
+ * What a keeper's owner does at the two ends of a turn it holds on an app, both while no other agent can send that app
+ * input: `taken` once the turn is the keeper's and before its first work runs, `leaving` after its last work settled
+ * and before the turn is let go. A call that joins a turn already held by its flow takes none, so it runs neither.
+ */
+export interface InputTurnWatch {
+	taken?(pid: number): Promise<void>;
+	leaving?(pid: number): Promise<void>;
 }
 
 export interface AppTurnOptions {
@@ -113,6 +124,10 @@ export class AppTurns {
 	private readonly describeFocus: ((appPid: number) => string | undefined) | undefined;
 	/** The apps whose turn the calling async flow holds: an action inside a batch joins the batch's turn. */
 	private readonly held = new AsyncLocalStorage<ReadonlySet<number>>();
+	/** Apps whose turn the flow holding it asked to keep past its keeper's release (see keep). */
+	private readonly keeping = new Set<number>();
+	/** Turns kept past their keeper, by app pid: what ends each when it is let go (see letGo). */
+	private readonly keptTurns = new Map<number, KeptTurn>();
 
 	constructor(options: AppTurnOptions = {}) {
 		this.stateDir = options.stateDir ?? (() => resolveStateDir());
@@ -127,13 +142,44 @@ export class AppTurns {
 		this.describeFocus = options.describeFocus;
 	}
 
-	keeper(): InputTurnKeeper {
+	/**
+	 * Keep app `pid`'s turn, which the calling flow holds, past its keeper's release: no other agent's input reaches the
+	 * app until `letGo(pid)`, and this process's next call on the app runs in it without queueing. An app kept told it is
+	 * active between calls (an inline name editor its call opened) is that call's to finish: another agent's input in
+	 * between would end the edit and take the app over. False when the calling flow holds no turn on the app.
+	 */
+	keep(pid: number): boolean {
+		if (this.held.getStore()?.has(pid) !== true) return false;
+		this.keeping.add(pid);
+		return true;
+	}
+
+	/** Let go of app `pid`'s kept turn (see keep): the agent queued next for the app takes it. */
+	letGo(pid: number): void {
+		this.keeping.delete(pid);
+		const kept = this.keptTurns.get(pid);
+		if (kept === undefined) return;
+		this.keptTurns.delete(pid);
+		void kept.end();
+	}
+
+	keeper(watch: InputTurnWatch = {}): InputTurnKeeper {
 		const kept = new Map<number, Promise<() => void>>();
 		const calls = new Set<Promise<unknown>>();
 		const inTurn = async <T>(pid: number, work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> => {
 			let grant = kept.get(pid);
 			if (grant === undefined) {
-				grant = this.take(pid, signal);
+				grant = this.take(pid, signal).then(async ({ leave, adopted }) => {
+					// A kept turn goes on as it was: its start was watched when it was first taken.
+					if (adopted) return leave;
+					try {
+						await watch.taken?.(pid);
+					} catch (error) {
+						leave();
+						throw error;
+					}
+					return leave;
+				});
 				kept.set(pid, grant);
 			}
 			try {
@@ -156,12 +202,25 @@ export class AppTurns {
 				}
 			},
 			release: async () => {
-				const grants = [...kept.values()];
+				const grants = [...kept];
 				kept.clear();
 				await Promise.allSettled([...calls]);
-				for (const grant of grants) {
+				for (const [pid, grant] of grants) {
 					await grant.then(
-						(leave) => leave(),
+						async (leave) => {
+							const end = async (): Promise<void> => {
+								try {
+									await watch.leaving?.(pid);
+								} finally {
+									leave();
+								}
+							};
+							if (this.keeping.delete(pid)) {
+								this.keptTurns.set(pid, { leave, end });
+								return;
+							}
+							await end();
+						},
 						() => undefined,
 					);
 				}
@@ -169,14 +228,22 @@ export class AppTurns {
 		};
 	}
 
-	/** Queue for app `appPid`'s turn and wait until it is this call's; resolves to what lets the turn go. */
-	private async take(appPid: number, signal: AbortSignal | undefined): Promise<() => void> {
+	/**
+	 * Queue for app `appPid`'s turn and wait until it is this call's; resolves to what lets the turn go, `adopted` when it
+	 * is a turn this process kept (see keep), there already or kept while this call waited behind it.
+	 */
+	private async take(
+		appPid: number,
+		signal: AbortSignal | undefined,
+	): Promise<{ readonly leave: () => void; readonly adopted: boolean }> {
+		const kept = this.adopt(appPid);
+		if (kept !== undefined) return { leave: kept, adopted: true };
 		const file = appTurnQueuePath(this.stateDir(), appPid);
 		try {
 			mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
 		} catch {
 			// With no state directory to share, there is no other opencua process to take turns with through it.
-			return () => undefined;
+			return { leave: () => undefined, adopted: false };
 		}
 		const started = this.clock.now();
 		const session = this.session();
@@ -188,6 +255,11 @@ export class AppTurns {
 			queuedAt: started,
 		};
 		for (;;) {
+			const keptMeanwhile = this.adopt(appPid);
+			if (keptMeanwhile !== undefined) {
+				this.leave(file, ticket.id);
+				return { leave: keptMeanwhile, adopted: true };
+			}
 			let head: Ticket | undefined;
 			withFileLock(file, () => {
 				const queue = this.read(file);
@@ -201,7 +273,7 @@ export class AppTurns {
 				}
 				if (!queued || granted) writeQueue(file, queue);
 			});
-			if (head?.id === ticket.id) return () => this.leave(file, ticket.id);
+			if (head?.id === ticket.id) return { leave: () => this.leave(file, ticket.id), adopted: false };
 			const waited = this.clock.now() - started;
 			if (waited >= this.waitMs || signal?.aborted === true) {
 				this.leave(file, ticket.id);
@@ -209,6 +281,14 @@ export class AppTurns {
 			}
 			await this.clock.sleep(Math.min(TURN_POLL_MILLISECONDS, this.waitMs - waited));
 		}
+	}
+
+	/** The turn on `pid` this process kept past its keeper (see keep), now the calling keeper's; undefined when none is. */
+	private adopt(pid: number): (() => void) | undefined {
+		const kept = this.keptTurns.get(pid);
+		if (kept === undefined) return undefined;
+		this.keptTurns.delete(pid);
+		return kept.leave;
 	}
 
 	/** Take a ticket out of its queue. A ticket left standing would hold the app against every other agent. */
@@ -255,6 +335,12 @@ export class AppTurns {
 			return identities.get(ticket.pid) === ticket.startedAt ? [ticket] : [];
 		});
 	}
+}
+
+/** A turn kept past its keeper (see AppTurns.keep): `leave` frees the queue, `end` runs the keeper's leaving watch first. */
+interface KeptTurn {
+	readonly leave: () => void;
+	readonly end: () => Promise<void>;
 }
 
 function parseTicket(value: unknown): Ticket | undefined {

@@ -47,6 +47,8 @@ vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 // Attended clicks activate their app; the fake keeps that off the real desktop.
 const actualWorkspace = { ...(await import("./macos-ffi/workspace.js")) };
 vi.mock("./macos-ffi/workspace.js", () => ({ ...actualWorkspace, activateApplication: vi.fn(() => true) }));
+const actualAccessibility = { ...(await import("./macos-ffi/accessibility.js")) };
+vi.mock("./macos-ffi/accessibility.js", () => ({ ...actualAccessibility, raiseWindowInApp: vi.fn(() => true) }));
 vi.mock("./macos-ffi/skylight.js", () => ({
 	// Background gestures first ask whether the target sits behind the person's app; here it is frontmost.
 	focusGuardFor: () => null,

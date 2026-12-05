@@ -4,6 +4,7 @@ import {
 	currentCursorPurpose,
 	inContextClick,
 } from "../../computer/cursor-scope.js";
+import { postOwnInput } from "../own-input.js";
 import {
 	isOwnedSurfacePid,
 	nameSurfaceCursor,
@@ -74,12 +75,13 @@ export function postMouseEvent(options: MouseEventOptions): void {
 		if (options.flags !== undefined) {
 			setFlags(event, options.flags);
 		}
-		if (options.targetPid === undefined) {
-			postMouse(event, undefined, options.targetWindow);
+		const targetPid = options.targetPid;
+		if (targetPid === undefined) {
+			postOwnInput(() => postMouse(event, undefined, options.targetWindow));
 			return;
 		}
-		stampTargetedMouseEvent(event, options.targetPid, options.position, options.targetWindow);
-		postMouse(event, options.targetPid, options.targetWindow);
+		stampTargetedMouseEvent(event, targetPid, options.position, options.targetWindow);
+		postMouse(event, targetPid, options.targetWindow);
 	} finally {
 		cfRelease(event);
 	}
@@ -96,7 +98,7 @@ export function postKeyboardEvent(options: KeyboardEventOptions): void {
 		if (options.text !== undefined) {
 			setUnicodeString(event, options.text);
 		}
-		postKeyboard(event, options.targetPid, options.targetWindow);
+		postThroughHidWhenGlobal(options.targetPid, () => postKeyboard(event, options.targetPid, options.targetWindow));
 	} finally {
 		cfRelease(event);
 	}
@@ -124,7 +126,7 @@ export function postScrollEvent(options: ScrollEventOptions): void {
 		if (options.position !== undefined) {
 			stampScrollLocation(event, options.position, options.targetPid, options.targetWindow);
 		}
-		postScroll(event, options.targetPid, options.targetWindow);
+		postThroughHidWhenGlobal(options.targetPid, () => postScroll(event, options.targetPid, options.targetWindow));
 	} finally {
 		cfRelease(event);
 	}
@@ -140,7 +142,21 @@ export function getCurrentCursorPosition(): CGPoint {
 }
 
 export function warpCursorPosition(position: CGPoint): void {
-	warpCursorPositionBinding(position);
+	postOwnInput(() => warpCursorPositionBinding(position));
+}
+
+/**
+ * Global input goes through the HID system, whose idle counter the person's presence is read from, so it is OpenCUA's
+ * own input there (see own-input.ts). An event posted to one process does not reach that counter: measured with keys,
+ * modifier changes, moves and clicks posted to a background TextEdit and Finder, before and while the app was told it
+ * is active, the counter never moved.
+ */
+function postThroughHidWhenGlobal(targetPid: number | undefined, post: () => void): void {
+	if (targetPid === undefined) {
+		postOwnInput(post);
+	} else {
+		post();
+	}
 }
 
 function makeMouseEvent(

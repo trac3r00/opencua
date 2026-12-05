@@ -42,6 +42,7 @@ const accessibility = await import("./macos-ffi/accessibility.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const {
 	MacOSInputController,
+	setDropWindowAtForTesting,
 	setFocusStealWatcherForTesting,
 	setKeyboardPidResolverForTesting,
 	setKeyboardWindowFocuserForTesting,
@@ -114,11 +115,68 @@ beforeEach(() => {
 	setKeyboardPidResolverForTesting((pid) => pid);
 	setFocusStealWatcherForTesting(() => undefined);
 	setPointWindowIdsForTesting(() => undefined);
+	setDropWindowAtForTesting(() => undefined);
 });
 
 afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
+});
+
+describe("#given window 12 of app 42 bound, with its other window 11 in front of it where the two overlap", () => {
+	/** The WindowServer's hit test of a point: window 11 where it lies over window 12, else window 12. */
+	const stacked = (): void =>
+		setDropWindowAtForTesting((point) =>
+			[
+				{ id: 11, ownerPid: 42, ownerName: "Finder", title: "other session's", bounds: FRONT.bounds },
+				{ id: 12, ownerPid: 42, ownerName: "Finder", title: "mine", bounds: BEHIND.bounds },
+			].find(
+				({ bounds }) =>
+					point.x >= bounds.x &&
+					point.y >= bounds.y &&
+					point.x < bounds.x + bounds.width &&
+					point.y < bounds.y + bounds.height,
+			),
+		);
+
+	it("#when the drop point lies under window 11 #then the drag is refused before the button goes down, naming that window", async () => {
+		stacked();
+		const controller = backgroundController();
+
+		const refusal = await runInInputScope(boundTo(42, 12), () =>
+			controller.drag({ from: { x: 450, y: 350 }, to: { x: 350, y: 250 }, duration: 0 }),
+		).catch((error: unknown) => error);
+
+		expect(refusal).toBeInstanceOf(Error);
+		expect((refusal as Error).message).toContain("window 11");
+		expect(coreGraphicsMock.postMouseEvent).not.toHaveBeenCalled();
+		controller.close();
+	});
+
+	it("#when the start point lies under window 11 #then the drag is refused before the button goes down", async () => {
+		stacked();
+		const controller = backgroundController();
+
+		await expect(
+			runInInputScope(boundTo(42, 12), () =>
+				controller.drag({ from: { x: 350, y: 250 }, to: { x: 450, y: 350 }, duration: 0 }),
+			),
+		).rejects.toThrow("window 11");
+		expect(coreGraphicsMock.postMouseEvent).not.toHaveBeenCalled();
+		controller.close();
+	});
+
+	it("#when both points lie where window 12 is on top #then the drag goes out", async () => {
+		stacked();
+		const controller = backgroundController();
+
+		await runInInputScope(boundTo(42, 12), () =>
+			controller.drag({ from: { x: 450, y: 350 }, to: { x: 480, y: 380 }, duration: 0 }),
+		);
+
+		expect(coreGraphicsMock.postMouseEvent.mock.calls.map(([event]) => event.kind)).toContain("up");
+		controller.close();
+	});
 });
 
 describe("#given a pointer bound to an observed window #when moving or dragging #then its path stays spatially scoped", () => {

@@ -62,6 +62,10 @@ vi.mock("./macos-ffi/screenshot.js", () => ({
 }));
 vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedCaretFrame: () => undefined,
+	// The off-thread reader answers what the test set up for the walk.
+	get readAccessibilityTree() {
+		return this.extractAccessibilityTree;
+	},
 	extractAccessibilityTree: () => ({
 		axAvailable: true,
 		truncated: false,
