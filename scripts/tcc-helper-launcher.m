@@ -97,6 +97,9 @@ static NSString *const kPermissionRequestFlag = @"--request-permissions";
 static const NSUInteger kMaxLineBytes = 32 * 1024 * 1024;
 static const int64_t kDefaultDrainMs = 15000;
 static const int64_t kToolsProbeMs = 5000;
+// A permission probe that has not answered by then is killed: its Automation
+// read (AEDeterminePermissionToAutomateTarget) can block for good.
+static const int64_t kPermissionProbeMs = 20000;
 static const NSUInteger kMaxCrashes = 5;
 static const NSTimeInterval kCrashWindow = 60;
 static const NSTimeInterval kNotifyDedupe = 10;
@@ -551,6 +554,7 @@ static void Notify(NSString *title, NSString *body) {
   NSMutableArray<NSString *> *_inFlightOrder;
   NSMutableArray<NSArray *> *_queued;
   NSMutableArray<NSDate *> *_crashes;
+  dispatch_source_t _permissionDeadline;
   dispatch_source_t _drainTimer;
   dispatch_source_t _toolsProbeTimer;
 
@@ -1194,6 +1198,7 @@ static void WatchCallback(ConstFSEventStreamRef stream, void *info,
 // permission lookup that never answers was sampled so) runs no handler: it is
 // killed outright and waited for, up to two seconds like the server.
 - (void)endPermissionProbe {
+  Cancel(&_permissionDeadline);
   NSTask *probe = _permissionProbe;
   _permissionProbe = nil;
   if (probe == nil || !probe.running) {
@@ -1233,11 +1238,25 @@ static void WatchCallback(ConstFSEventStreamRef stream, void *info,
     return;
   }
   _permissionProbe = task;
+  // A probe that never answers (an Apple Events permission lookup was sampled
+  // blocked for good) is killed, so the next check can run.
+  pid_t probe = task.processIdentifier;
+  _permissionDeadline = After(kPermissionProbeMs, ^{
+    Supervisor *strongSelf = weakSelf;
+    if (strongSelf != nil) {
+      strongSelf->_permissionDeadline = nil;
+    }
+    if (task.running) {
+      Log(@"opencua permission probe timed out");
+      kill(probe, SIGKILL);
+    }
+  });
 }
 
 - (void)permissionReport:(NSData *)data code:(int)code {
   _permissionProbing = NO;
   _permissionProbe = nil;
+  Cancel(&_permissionDeadline);
   if (_stopped) {
     return;
   }

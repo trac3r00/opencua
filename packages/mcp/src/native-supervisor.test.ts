@@ -21,7 +21,7 @@ if (process.argv.includes("--doctor")) {
 	}
 	process.stdout.write(JSON.stringify({ permissions: {} }) + "\\n");
 	process.exit(0);
-}
+} else {
 fs.appendFileSync(log, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }) + "\\n");
 const reply = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 let buffer = "";
@@ -45,6 +45,7 @@ process.stdin.on("data", (chunk) => {
 		}
 	}
 });
+}
 `;
 
 let scratch: string;
