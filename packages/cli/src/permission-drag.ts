@@ -42,8 +42,9 @@ export interface DragPanelLauncher {
 export const PANEL_HOST_SCRIPT = [
 	'const { spawn } = require("node:child_process");',
 	"const [binary, ...args] = process.argv.slice(1);",
-	'const panel = spawn(binary, args, { stdio: "inherit" });',
-	'for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => panel.kill(signal));',
+	"let panel;",
+	'for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => panel?.kill(signal));',
+	'panel = spawn(binary, args, { stdio: "inherit" });',
 	'panel.on("error", () => process.exit(1));',
 	'panel.on("exit", (code) => process.exit(code ?? 0));',
 ].join("\n");

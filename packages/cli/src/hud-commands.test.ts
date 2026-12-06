@@ -20,7 +20,7 @@ describe("opencua hud #given a feed folder", () => {
 
 	it("#when a hook sets and clears Claude Code's line #then the pill shows it and then goes idle", async () => {
 		root = mkdtempSync(join(tmpdir(), "hud-commands-"));
-		const feed = new ActivityFeed(join(root, "hud"));
+		const feed = new ActivityFeed(join(root, "hud"), { now: () => 1_800_000_000_000 });
 		const output = spyOn(process.stdout, "write").mockImplementation(() => true);
 		try {
 			await program(feed).parseAsync(

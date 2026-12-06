@@ -27,6 +27,8 @@ const actualMacosMenu = { ...(await import("./macos-menu.js")) };
 vi.mock("./macos-menu.js", () => ({
 	...actualMacosMenu,
 	findMenuKeyEquivalent: () => (state.itemVisible ? { path: state.path, enabled: true } : undefined),
+	// Read from the real menu bar of pid 4242 otherwise: on a CI runner that pid can be a live process that never answers.
+	menuCommandIsWindowIndependent: () => false,
 	pressMenuItem: menu.pressMenuItem,
 	invokeMenu: menu.invokeMenu,
 }));

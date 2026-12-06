@@ -78,7 +78,8 @@ describe("#given a panel started through the helper #when the guide closes it #t
 				panel,
 				[
 					"#!/bin/sh",
-					"sleep 30 &",
+					// Off the host's pipe, so a host that died early shows as a closed stream, not a 30 s hang.
+					"sleep 30 >/dev/null 2>&1 &",
 					"waiting=$!",
 					`trap 'kill "$waiting"; echo ended; exit 0' TERM`,
 					'echo "started $*"',
