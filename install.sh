@@ -57,7 +57,8 @@ Options are passed to scripts/setup.sh, for example:
   --register <client>   register the MCP server with omo, claude, codex, gemini, cursor, hermes, openclaw, or
                         json (prints a block to paste); repeatable or comma-separated
   --allow <apps>        optionally restrict agents to these apps, by name or bundle id (e.g. TextEdit)
-  -y, --yes             do not ask; download Node.js when needed
+  -y, --yes             do not ask and wait for no permission switch; download Node.js when needed (the helper
+                        still asks macOS to list "opencua-mcp", which shows macOS's own dialog once)
 
 See scripts/setup.sh --help for every option.
 EOF

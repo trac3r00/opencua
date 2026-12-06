@@ -13,6 +13,7 @@ export OPENCUA_CURSOR=off
 # Unit tests run on fakes, so the gesture pacing meant for real apps only spends wall-clock time; a focus wait that
 # polls a fake for its full bound took a second per case. Each test that checks pacing sets its own values.
 export OPENCUA_GESTURE_FOCUS_SETTLE_MS=1 OPENCUA_GESTURE_HOVER_MS=1 OPENCUA_GESTURE_PRIMER_TO_CLICK_MS=1 OPENCUA_GESTURE_CLICK_DRAIN_MS=1
+export OPENCUA_GESTURE_PRIMER_SETTLE_MS=1
 # Whether the person is at the Mac is read from the real keyboard and mouse, so a unit test would follow whoever uses
 # this desktop. 0 counts them as away, as before the presence check; the tests of that check set their own source.
 export OPENCUA_USER_IDLE_SECONDS=0

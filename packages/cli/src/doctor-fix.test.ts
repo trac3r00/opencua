@@ -99,6 +99,9 @@ function fakeMac(answers: readonly boolean[] = []) {
 			calls.push("grant permissions");
 			return { missing: [], optionalMissing: [] };
 		},
+		registerPermissions: async () => {
+			calls.push("register permissions");
+		},
 		ask: async (question) => {
 			calls.push(`ask ${question}`);
 			return queue.shift() ?? false;
@@ -133,7 +136,12 @@ describe("#given broken pieces and nobody to ask #when --fix runs #then it repai
 
 		const outcome = await runDoctorFix(UNATTENDED, mac.deps);
 
-		expect(mac.calls).toEqual(["rebuild native", "reapply registrations", `open ${PRIVACY_PANES.accessibility}`]);
+		expect(mac.calls).toEqual([
+			"rebuild native",
+			"reapply registrations",
+			"register permissions",
+			`open ${PRIVACY_PANES.accessibility}`,
+		]);
 		expect(outcome.fixed).toEqual([
 			"rebuild the universal native binaries",
 			"register opencua again with the saved MCP clients",
@@ -151,7 +159,7 @@ describe("#given broken pieces and nobody to ask #when --fix runs #then it repai
 
 		await runDoctorFix({ ...UNATTENDED, rebuildHelper: true, openPanes: false }, mac.deps);
 
-		expect(mac.calls).toEqual(["rebuild native", "rebuild helper", "reapply registrations"]);
+		expect(mac.calls).toEqual(["rebuild native", "rebuild helper", "reapply registrations", "register permissions"]);
 		expect(mac.printed()).toContain(`open Accessibility with: open "${PRIVACY_PANES.accessibility}"`);
 	});
 });
@@ -186,6 +194,7 @@ describe("#given an agent running --fix with no terminal #when a person is at th
 		const outcome = await runDoctorFix({ ...UNATTENDED, guidePermissions: true }, mac.deps);
 
 		expect(mac.calls).toEqual(["rebuild native", "reapply registrations", "grant permissions"]);
+		expect(mac.calls).not.toContain("register permissions");
 		expect(mac.calls.some((call) => call.startsWith("ask "))).toBe(false);
 		expect(outcome.fixed).toContain(`grant the missing permissions to "${HELPER_DISPLAY_NAME}"`);
 	});

@@ -7,6 +7,7 @@ import { Command } from "commander";
 import {
 	askForChanges,
 	asksToSkip,
+	chooseGrantMode,
 	parseClients,
 	registerLifecycleCommands,
 	requestedChange,
@@ -47,7 +48,7 @@ describe("#given a person at the terminal #when opencua config asks #then Enter 
 			register: ["omo", "codex"],
 			unregister: [],
 		});
-		expect(session.said).toContain("  please answer full or lean");
+		expect(session.said).toContain("  please answer standard or full or lean");
 		expect(session.said.some((line) => line.includes("unknown MCP client windsurf"))).toBe(true);
 		expect(session.questions.some((question) => question.startsWith("  Remove apps"))).toBe(false);
 	});
@@ -144,6 +145,28 @@ describe("#given saved and environment cursor motion #when the low-level command
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("#given who can be reached #when the permission guide picks its mode #then it shows a dialog only where someone can answer it and waits only where someone waits", () => {
+	const at = (situation: Partial<Parameters<typeof chooseGrantMode>[0]>) =>
+		chooseGrantMode({ wait: true, terminal: false, onCi: false, screenLocked: false, ...situation });
+
+	it("walks a person at the terminal through, and watches the switches for an agent", () => {
+		expect(at({ terminal: true })).toBe("terminal");
+		expect(at({})).toBe("watch");
+	});
+
+	it("only has the helper listed with --no-wait, also in a terminal, as setup --yes runs it", () => {
+		expect(at({ wait: false })).toBe("register");
+		expect(at({ wait: false, terminal: true })).toBe("register");
+	});
+
+	it("shows no dialog on CI or on a locked screen, with or without --no-wait", () => {
+		expect(at({ onCi: true })).toBe("report");
+		expect(at({ screenLocked: true })).toBe("report");
+		expect(at({ wait: false, onCi: true })).toBe("report");
+		expect(at({ wait: false, terminal: true, screenLocked: true })).toBe("report");
 	});
 });
 

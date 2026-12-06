@@ -42,7 +42,7 @@ function fakeGit(): Git {
 	};
 }
 
-const WARNING = "macOS will ask for Screen Recording and Accessibility again";
+const WARNING = /^warning: /m;
 const NOTE = "its permission grants stay";
 
 describe("runUpdate grants message", () => {
@@ -71,9 +71,9 @@ describe("runUpdate grants message", () => {
 				expect(status).toBe(0);
 				if (keeps) {
 					expect(output).toContain(NOTE);
-					expect(output).not.toContain(WARNING);
+					expect(output).not.toMatch(WARNING);
 				} else {
-					expect(output).toContain(WARNING);
+					expect(output).toMatch(WARNING);
 				}
 			},
 			{ cases: 100 },

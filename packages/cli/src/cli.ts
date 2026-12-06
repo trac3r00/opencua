@@ -21,6 +21,7 @@ import { forwardToDaemon } from "./daemon.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
 import { deliveryFromEnv } from "./host-computer.js";
 import { registerHudCommands } from "./hud-commands.js";
+import { registerKnowledgeCommands } from "./knowledge-commands.js";
 import { resolveLayout } from "./layout.js";
 import { registerLeaseCommands } from "./lease-commands.js";
 import { registerLifecycleCommands, resolveCursorMotion } from "./lifecycle-commands.js";
@@ -416,7 +417,8 @@ appsCommand
 	.action(async (app: string, elementIndex: string, value: string) => {
 		await withComputer(async (computer) => {
 			const pid = await resolveAppPidForCli(computer, app);
-			await computer.setValue(pid, parseElementIndexForCli(elementIndex), value);
+			const { setElementValue } = await import("@opencua/core");
+			await setElementValue(computer, pid, parseElementIndexForCli(elementIndex), value);
 			writeOutput({ ok: true, app, pid, elementIndex: Number(elementIndex) }, "ok");
 		});
 	});
@@ -492,6 +494,7 @@ program
 
 registerLifecycleCommands(program, { isJsonOutput });
 registerHudCommands(program, { isJsonOutput });
+registerKnowledgeCommands(program, { isJsonOutput });
 registerLeaseCommands(program, { isJsonOutput });
 registerSkillsCommands(program);
 

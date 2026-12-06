@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { AutomationStatus } from "@opencua/core";
 import { forAllAsync, gen } from "@opencua/test-support";
 import type { DragPanelLauncher } from "./permission-drag.js";
+import type { CodeIdentity, EntryNotes, TccService } from "./permission-entries.js";
 import { type GrantDependencies, type GrantMode, type GrantOptions, grantPermissions } from "./permission-guide.js";
 
 interface MutableState {
@@ -9,8 +10,6 @@ interface MutableState {
 	screenRecording: boolean;
 	automation: Record<string, AutomationStatus>;
 }
-
-const STATUSES: readonly AutomationStatus[] = ["granted", "denied", "not-determined", "not-running"];
 
 function noPanel(): DragPanelLauncher {
 	return {
@@ -44,65 +43,135 @@ function baseDeps(state: MutableState, switches: boolean[], calls: string[]): Gr
 			}
 			return granted();
 		},
+		identity: () => THIS_BUILD,
+		notes: { read: () => ({}), write: () => {} },
+		settingsRunning: () => false,
+		quitSettings: async () => true,
+		confirm: async () => false,
 		print: () => {},
 		dragPanel: noPanel(),
 	};
 }
 
+const OLD_BUILD: CodeIdentity = { cdhash: "56e55346", requirement: 'cdhash H"56e55346"' };
+const THIS_BUILD: CodeIdentity = { cdhash: "9f34b353", requirement: 'cdhash H"9f34b353"' };
+const SERVICE_OF_KIND: Readonly<Record<string, TccService>> = {
+	accessibility: "Accessibility",
+	"screen-recording": "ScreenCapture",
+};
+
+type Entry = "none" | "old-on" | "this-off";
+
+/** What macOS holds per service, as the helper would read it: a missing entry, an earlier build's, or this build's. */
+function entriesMac(start: Readonly<Record<TccService, Entry>>, startNotes: EntryNotes, settingsOpen: boolean) {
+	const entries: Record<TccService, Entry> = { ...start };
+	let notes = startNotes;
+	let open = settingsOpen;
+	const calls: string[] = [];
+	const decision = (service: TccService) => (entries[service] === "none" ? "none" : "denied");
+	const deps: GrantDependencies = {
+		read: () => ({
+			accessibility: false,
+			screenRecording: false,
+			automation: {},
+			decisions: { accessibility: decision("Accessibility"), screenRecording: decision("ScreenCapture") },
+		}),
+		request: (kinds) => {
+			calls.push(`request ${kinds.join(",")} ${open ? "open" : "closed"}`);
+			for (const kind of kinds) {
+				const service = SERVICE_OF_KIND[kind];
+				if (service !== undefined) entries[service] = "this-off";
+			}
+			return {};
+		},
+		openUrl: async () => {
+			open = true;
+			return true;
+		},
+		resetDecision: (service) => {
+			calls.push(`reset ${service} ${open ? "open" : "closed"}`);
+			entries[service] = "none";
+		},
+		identity: () => THIS_BUILD,
+		notes: {
+			read: () => notes,
+			write: (next) => {
+				notes = next;
+			},
+		},
+		settingsRunning: () => open,
+		quitSettings: async () => {
+			calls.push("quit");
+			open = false;
+			return true;
+		},
+		confirm: async () => false,
+		waitFor: async (granted) => granted(),
+		print: () => {},
+		dragPanel: noPanel(),
+	};
+	return {
+		deps,
+		calls,
+		notes: () => notes,
+		quitByPerson: () => {
+			open = false;
+		},
+	};
+}
+
+const entryGen = gen.pick<Entry>(["none", "old-on", "this-off"]);
+const noteGen = gen.pick<"none" | "old" | "this">(["none", "old", "this"]);
+
+function notesOf(accessibility: "none" | "old" | "this", screenCapture: "none" | "old" | "this"): EntryNotes {
+	const of = (kind: "none" | "old" | "this") =>
+		kind === "none" ? undefined : { ...(kind === "old" ? OLD_BUILD : THIS_BUILD), granted: kind === "old" };
+	const accessibilityNote = of(accessibility);
+	const screenCaptureNote = of(screenCapture);
+	return {
+		...(accessibilityNote === undefined ? {} : { Accessibility: accessibilityNote }),
+		...(screenCaptureNote === undefined ? {} : { ScreenCapture: screenCaptureNote }),
+	};
+}
+
 describe("permission guide properties", () => {
-	it("#given random reports some unreadable #when the guide asks each grant #then a fresh off report resets that service right before its request and an unreadable one never resets (fix 96306f4)", async () => {
+	it("#given any entries, notes and System Settings state #when the guide runs for an agent #then it clears nothing under an open System Settings, never quits it, and clears an entry at most once right before asking again (issue #70)", async () => {
 		const run = await forAllAsync(
 			gen.record({
-				acc: gen.bool(),
-				sr: gen.bool(),
-				mode: gen.pick<GrantMode>(["terminal", "watch", "report"]),
-				openPanes: gen.bool(),
-				reads: gen.array(gen.bool(0.7), { max: 12 }),
-				switches: gen.array(gen.bool(), { max: 6 }),
+				accessibility: entryGen,
+				screenCapture: entryGen,
+				accessibilityNote: noteGen,
+				screenCaptureNote: noteGen,
+				settingsOpen: gen.bool(),
+				mode: gen.pick<GrantMode>(["terminal", "watch", "register", "report"]),
 			}),
 			async (v) => {
-				const state: MutableState = { accessibility: v.acc, screenRecording: v.sr, automation: {} };
-				const calls: string[] = [];
-				let readIndex = 0;
-				const deps = baseDeps(state, [...v.switches], calls);
-				const read = () => {
-					const ok = v.reads[readIndex] ?? true;
-					readIndex += 1;
-					if (!ok) {
-						calls.push("read none");
-						return undefined;
-					}
-					calls.push("read ok");
-					return { ...state, automation: {} };
-				};
-				await grantPermissions(
-					{ mode: v.mode, openPanes: v.openPanes, extraAutomationTargets: [] },
-					{ ...deps, read, resetDecision: (s) => calls.push(`reset ${s}`) },
+				const mac = entriesMac(
+					{ Accessibility: v.accessibility, ScreenCapture: v.screenCapture },
+					notesOf(v.accessibilityNote, v.screenCaptureNote),
+					v.settingsOpen,
 				);
-				const services: Record<string, string> = {
-					accessibility: "Accessibility",
-					"screen-recording": "ScreenCapture",
-				};
-				let expected = 0;
-				for (let i = 0; i < calls.length; i += 1) {
-					const call = calls[i] ?? "";
-					if (!call.startsWith("request ")) continue;
-					const service = services[call.slice(8)];
-					let j = i - 1;
-					while (j >= 0 && !(calls[j] ?? "").startsWith("read")) j -= 1;
-					const between = calls.slice(j + 1, i);
-					if (calls[j] === "read ok") {
-						expect(between).toEqual([`reset ${service ?? ""}`]);
-						expected += 1;
-					} else {
-						expect(between).toEqual([]);
-					}
+				await grantPermissions({ mode: v.mode, openPanes: true, extraAutomationTargets: [] }, mac.deps);
+
+				const resets = mac.calls.filter((call) => call.startsWith("reset "));
+				expect(mac.calls).not.toContain("quit");
+				expect(mac.calls.filter((call) => call.endsWith(" open") && call.startsWith("reset "))).toEqual([]);
+				expect(new Set(resets).size).toBe(resets.length);
+				if (v.settingsOpen || v.mode === "register" || v.mode === "report") {
+					expect(resets).toEqual([]);
 				}
-				expect(calls.filter((c) => c.startsWith("reset")).length).toBe(expected);
+				const requests = mac.calls.filter((call) => call.startsWith("request "));
+				expect(requests.length).toBeLessThanOrEqual(1);
+				const asked = (requests[0] ?? "").split(" ")[1]?.split(",") ?? [];
+				for (const reset of resets) {
+					const service = reset.split(" ")[1];
+					expect(asked.map((kind) => String(SERVICE_OF_KIND[kind]))).toContain(service ?? "");
+					expect(mac.calls.indexOf(reset)).toBeLessThan(mac.calls.indexOf(requests[0] ?? ""));
+				}
 			},
-			{ cases: 200 },
+			{ cases: 300 },
 		);
-		expect(run.cases).toBe(200);
+		expect(run.cases).toBe(300);
 	});
 
 	it("#given Screen Recording off and any helper path #when the guide asks without a drag panel #then it prints the paste path line exactly when helperApp is set (fix b711633)", async () => {
@@ -139,112 +208,103 @@ describe("permission guide properties", () => {
 		expect(run.cases).toBe(150);
 	});
 
-	it("#given any start state and options #when the guide runs #then reset ScreenCapture comes right before request screen-recording if off and never if on (fix 85d1fcf)", async () => {
-		const ids = ["com.apple.finder", "com.apple.systemevents", "com.apple.Safari", "com.google.chrome"];
+	it("#given any entries and notes #when the guide runs again with the switches left off #then the second run clears nothing and asks macOS nothing (issue #70: no loop)", async () => {
 		const run = await forAllAsync(
 			gen.record({
-				acc: gen.bool(),
-				sr: gen.bool(),
-				mode: gen.pick<GrantMode>(["terminal", "watch"]),
-				openPanes: gen.bool(),
-				automation: gen.array(gen.tuple(gen.pick(ids), gen.pick(STATUSES)), { max: 4 }),
-				extra: gen.array(gen.pick(ids), { max: 3 }),
-				switches: gen.array(gen.bool(), { max: 6 }),
+				accessibility: entryGen,
+				screenCapture: entryGen,
+				accessibilityNote: noteGen,
+				screenCaptureNote: noteGen,
+				mode: gen.pick<GrantMode>(["terminal", "watch", "register"]),
+				secondMode: gen.pick<GrantMode>(["terminal", "watch", "register"]),
 			}),
 			async (v) => {
-				const state: MutableState = {
-					accessibility: v.acc,
-					screenRecording: v.sr,
-					automation: Object.fromEntries(v.automation),
-				};
-				const calls: string[] = [];
-				const deps = baseDeps(state, [...v.switches], calls);
-				await grantPermissions(
-					{ mode: v.mode, openPanes: v.openPanes, extraAutomationTargets: v.extra },
-					{ ...deps, resetDecision: (s) => calls.push(`reset ${s}`) },
+				const mac = entriesMac(
+					{ Accessibility: v.accessibility, ScreenCapture: v.screenCapture },
+					notesOf(v.accessibilityNote, v.screenCaptureNote),
+					false,
 				);
-				if (v.sr) {
-					expect(calls).not.toContain("reset ScreenCapture");
-				} else {
-					const idx = calls.indexOf("request screen-recording");
-					expect(idx).toBeGreaterThan(0);
-					expect(calls[idx - 1]).toBe("reset ScreenCapture");
+				await grantPermissions({ mode: v.mode, openPanes: true, extraAutomationTargets: [] }, mac.deps);
+				const first = mac.calls.length;
+				// A first run that walked the panes cleared every entry that was not this build's; one that only
+				// registered left those for a person, so the second run is compared in that same mode.
+				const again = v.mode === "register" ? "register" : v.secondMode;
+				mac.quitByPerson();
+				await grantPermissions({ mode: again, openPanes: true, extraAutomationTargets: [] }, mac.deps);
+
+				expect(mac.calls.slice(first)).toEqual([]);
+			},
+			{ cases: 300 },
+		);
+		expect(run.cases).toBe(300);
+	});
+
+	it("#given a shown drag panel #when waiting resolves rejects or print or read throws #then every shown panel is closed exactly once (invariant inv-186)", async () => {
+		const run = await forAllAsync(
+			gen.record({
+				wait: gen.pick(["true", "false", "reject", "readThrows"]),
+				printThrows: gen.bool(),
+				acc: gen.bool(),
+				mode: gen.pick<GrantMode>(["terminal", "watch"]),
+			}),
+			async (v) => {
+				let shows = 0;
+				let closes = 0;
+				let throwing = false;
+				const state: MutableState = { accessibility: v.acc, screenRecording: false, automation: {} };
+				const deps: GrantDependencies = {
+					...baseDeps(state, [], []),
+					read: () => {
+						if (throwing) throw new Error("read failed");
+						return { ...state, automation: {} };
+					},
+					openUrl: async () => true,
+					waitFor: async (granted) => {
+						if (v.wait === "reject") throw new Error("wait failed");
+						if (v.wait === "readThrows") {
+							throwing = true;
+							try {
+								return granted();
+							} finally {
+								throwing = false;
+							}
+						}
+						return v.wait === "true";
+					},
+					print: (t) => {
+						if (v.printThrows && (t.startsWith("  Waiting") || t.startsWith("  Watching")))
+							throw new Error("EPIPE");
+					},
+					dragPanel: {
+						show: () => {
+							shows += 1;
+							return {
+								close: () => {
+									closes += 1;
+								},
+							};
+						},
+						reveal: () => {},
+					},
+				};
+				try {
+					await grantPermissions(
+						{
+							mode: v.mode,
+							openPanes: true,
+							extraAutomationTargets: [],
+							helperApp: "/Applications/opencua-mcp.app",
+						},
+						deps,
+					);
+				} catch {
+					// settled by rejection
 				}
+				expect(shows).toBeGreaterThan(0);
+				expect(closes).toBe(shows);
 			},
 			{ cases: 200 },
 		);
 		expect(run.cases).toBe(200);
 	});
-
-	it.failing(
-		"#given a shown drag panel #when waiting resolves rejects or print or read throws #then every shown panel is closed exactly once (invariant inv-186)",
-		async () => {
-			const run = await forAllAsync(
-				gen.record({
-					wait: gen.pick(["true", "false", "reject", "readThrows"]),
-					printThrows: gen.bool(),
-					acc: gen.bool(),
-					mode: gen.pick<GrantMode>(["terminal", "watch"]),
-				}),
-				async (v) => {
-					let shows = 0;
-					let closes = 0;
-					let throwing = false;
-					const state: MutableState = { accessibility: v.acc, screenRecording: false, automation: {} };
-					const deps: GrantDependencies = {
-						...baseDeps(state, [], []),
-						read: () => {
-							if (throwing) throw new Error("read failed");
-							return { ...state, automation: {} };
-						},
-						openUrl: async () => true,
-						waitFor: async (granted) => {
-							if (v.wait === "reject") throw new Error("wait failed");
-							if (v.wait === "readThrows") {
-								throwing = true;
-								try {
-									return granted();
-								} finally {
-									throwing = false;
-								}
-							}
-							return v.wait === "true";
-						},
-						print: (t) => {
-							if (v.printThrows && (t.startsWith("  Waiting") || t.startsWith("  Watching")))
-								throw new Error("EPIPE");
-						},
-						dragPanel: {
-							show: () => {
-								shows += 1;
-								return {
-									close: () => {
-										closes += 1;
-									},
-								};
-							},
-							reveal: () => {},
-						},
-					};
-					try {
-						await grantPermissions(
-							{
-								mode: v.mode,
-								openPanes: true,
-								extraAutomationTargets: [],
-								helperApp: "/Applications/opencua-mcp.app",
-							},
-							deps,
-						);
-					} catch {
-						// settled by rejection
-					}
-					expect(shows).toBeGreaterThan(0);
-					expect(closes).toBe(shows);
-				},
-				{ cases: 200 },
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
 });

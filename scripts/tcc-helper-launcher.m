@@ -557,6 +557,7 @@ static void Notify(NSString *title, NSString *body) {
   FSEventStreamRef _watch;
   dispatch_source_t _debounce;
   BOOL _permissionProbing;
+  NSTask *_permissionProbe;
   dispatch_source_t _permissionInterval;
   NSDictionary *_permissions;
   NSMutableArray<dispatch_source_t> *_signals;
@@ -639,6 +640,7 @@ static void Notify(NSString *title, NSString *body) {
   Cancel(&_drainTimer);
   [self unsubscribe];
   [self detach];
+  [self endPermissionProbe];
   if (_inputSource != nil) {
     dispatch_source_cancel(_inputSource);
   }
@@ -1187,6 +1189,22 @@ static void WatchCallback(ConstFSEventStreamRef stream, void *info,
   Cancel(&_permissionInterval);
 }
 
+// The session ends with its permission probe too. The probe only reads, so it
+// has nothing to finish, and one stuck in a native call (an Apple Events
+// permission lookup that never answers was sampled so) runs no handler: it is
+// killed outright and waited for, up to two seconds like the server.
+- (void)endPermissionProbe {
+  NSTask *probe = _permissionProbe;
+  _permissionProbe = nil;
+  if (probe == nil || !probe.running) {
+    return;
+  }
+  kill(probe.processIdentifier, SIGKILL);
+  for (int tick = 0; tick < 200 && probe.running; tick += 1) {
+    usleep(10000);
+  }
+}
+
 // Runs `server.js --doctor` and restarts the child when a permission that was
 // missing is now granted; while one is missing, checks again every 15 s.
 - (void)probePermissions {
@@ -1212,11 +1230,14 @@ static void WatchCallback(ConstFSEventStreamRef stream, void *info,
   };
   if (![task launchAndReturnError:NULL]) {
     _permissionProbing = NO;
+    return;
   }
+  _permissionProbe = task;
 }
 
 - (void)permissionReport:(NSData *)data code:(int)code {
   _permissionProbing = NO;
+  _permissionProbe = nil;
   if (_stopped) {
     return;
   }

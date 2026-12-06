@@ -13,6 +13,7 @@ import {
 	type UninstallFacts,
 	executeUninstall,
 	formatPlan,
+	ownedStateEntries,
 	planUninstall,
 	processesOfCheckout,
 } from "./uninstall.js";
@@ -33,6 +34,14 @@ beforeEach(() => {
 
 afterEach(() => {
 	rmSync(root, { recursive: true, force: true });
+});
+
+describe("#given the state opencua writes #when uninstall lists what it owns #then the permission entry notes are among it", () => {
+	it("owns permission-entries.json, so the state directory is not kept for a file opencua wrote", () => {
+		expect(ownedStateEntries(layout, join(home, ".opencua/stop.json"))).toContain(
+			join(home, ".opencua/permission-entries.json"),
+		);
+	});
 });
 
 /** The LaunchAgent a version with cua-history wrote for its login service. */

@@ -185,6 +185,80 @@ describe("#given a fresh helper identity without grants #when the doctor evaluat
 	});
 });
 
+describe("#given a permission that reads off #when the doctor evaluates it #then it says whether the helper is missing from the list, left over from an earlier build, or switched off", () => {
+	const OLD_BUILD = { cdhash: "56e55346aaaa", requirement: 'cdhash H"56e55346aaaa"' };
+	const THIS_BUILD = { cdhash: "9f34b353bbbb", requirement: 'cdhash H"9f34b353bbbb"' };
+	const helperApp = "/Users/someone/.opencua/app/packages/mcp/dist/opencua-mcp.app";
+
+	function screenRecordingCheck(
+		decision: "denied" | "none" | undefined,
+		noted: { readonly cdhash: string; readonly requirement: string } | undefined,
+	) {
+		const facts = readyFacts();
+		const report = evaluateDoctor({
+			...facts,
+			helper: { ...facts.helper, app: helperApp, identity: THIS_BUILD },
+			entryNotes: noted === undefined ? {} : { ScreenCapture: { ...noted, granted: true } },
+			showPath: (path) => path.replace("/Users/someone", "~"),
+			selfCheck: {
+				ok: true,
+				report: {
+					permissions: { accessibility: true, screenRecording: false },
+					sessionMode: "console",
+					processArch: "arm64",
+					processNode: "v22.23.2",
+					nativeCapture: { available: true, error: "" },
+					automation: {},
+					...(decision === undefined
+						? {}
+						: { decisions: { accessibility: "granted" as const, screenRecording: decision } }),
+				},
+			},
+		});
+		const found = report.checks.find((item) => item.id === "permission:screen-recording");
+		if (found === undefined) throw new Error("the Screen Recording check should exist");
+		return { check: found, report };
+	}
+
+	it("calls a helper macOS never listed not-listed and gives the path to add with + (issue #69)", () => {
+		const { check, report } = screenRecordingCheck("none", undefined);
+
+		expect(check.entry).toBe("not-listed");
+		expect(check.status).toBe("fail");
+		expect(check.manual).toBe(true);
+		expect(check.fix).toContain("paste ~/.opencua/app/packages/mcp/dist/opencua-mcp.app, choose Open");
+		expect(report.onlyManualStepsRemain).toBe(true);
+	});
+
+	it("calls an entry noted for another CDHash earlier-build and names both builds (issue #70)", () => {
+		const { check } = screenRecordingCheck("denied", OLD_BUILD);
+
+		expect(check.entry).toBe("earlier-build");
+		expect(check.summary).toContain("CDHash 56e55346, now 9f34b353");
+		expect(check.manual).toBe(true);
+	});
+
+	it("calls an entry of this build off, and an entry of unknown origin unverified", () => {
+		expect(screenRecordingCheck("denied", THIS_BUILD).check.entry).toBe("off");
+		expect(screenRecordingCheck("denied", undefined).check.entry).toBe("unverified");
+		expect(screenRecordingCheck(undefined, undefined).check.entry).toBe("unverified");
+	});
+
+	it("reads the decisions from the helper's report, and an unknown word as unknown", () => {
+		const line = JSON.stringify({
+			permissions: { accessibility: true, screenRecording: false },
+			tccDecisions: { accessibility: "granted", screenRecording: "none" },
+		});
+		const odd = JSON.stringify({
+			permissions: { accessibility: true, screenRecording: false },
+			tccDecisions: { accessibility: "granted", screenRecording: "limited" },
+		});
+
+		expect(parseSelfCheckOutput(line)?.decisions).toEqual({ accessibility: "granted", screenRecording: "none" });
+		expect(parseSelfCheckOutput(odd)?.decisions).toEqual({ accessibility: "granted", screenRecording: "unknown" });
+	});
+});
+
 describe("#given a permission check that threw in the helper #when the doctor reports it #then it prints the error, not a missing grant", () => {
 	it("fails Accessibility with the binding error and a rebuild fix instead of a manual grant", () => {
 		const report = parseSelfCheckOutput(

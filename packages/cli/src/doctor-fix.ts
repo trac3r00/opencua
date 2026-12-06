@@ -60,7 +60,8 @@ export interface FixOptions {
 	readonly interactive: boolean;
 	/**
 	 * Someone is at the Mac to switch permissions on, with or without a terminal: the permission guide runs and moves on
-	 * by itself as each switch turns on. False on CI, on a locked screen and with --no-wait: the pane is only opened.
+	 * by itself as each switch turns on. False on CI, on a locked screen and with --no-wait: the helper is listed where
+	 * a dialog can be shown, and the pane is only opened.
 	 */
 	readonly guidePermissions: boolean;
 }
@@ -77,6 +78,11 @@ export interface FixDependencies {
 		readonly missing: readonly string[];
 		readonly optionalMissing: readonly string[];
 	}>;
+	/**
+	 * Has the helper ask macOS to list it for each permission macOS has no entry for, without opening a pane or
+	 * waiting; called when not guidePermissions, before the pane opens, so the helper is in the list the person sees.
+	 */
+	readonly registerPermissions: () => Promise<void>;
 	/** Asks a yes/no question; called only when interactive. Defaults to no. */
 	readonly ask: (question: string) => Promise<boolean>;
 	readonly print: (text: string) => void;
@@ -200,6 +206,7 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 					return pane === undefined ? [] : [pane];
 				});
 				const missing = panes.filter((pane, index) => panes.findIndex((other) => other.url === pane.url) === index);
+				await deps.registerPermissions();
 				// One pane at a time: opening a second one only replaces the first in System Settings.
 				let opened = false;
 				for (const pane of missing) {

@@ -33,7 +33,7 @@ const LAYOUT = {
 	helperExecutable: "/checkout/packages/mcp/dist/opencua-mcp.app/Contents/MacOS/opencua-mcp",
 	server: "/checkout/packages/mcp/dist/server.js",
 };
-const DEFAULT_ENV = { OPENCUA_DELIVERY: "background", OPENCUA_TOOLSET: "full" };
+const DEFAULT_ENV = { OPENCUA_DELIVERY: "background", OPENCUA_TOOLSET: "standard" };
 const NOW = new Date(2026, 9, 6, 12, 0, 0);
 const LATER = new Date(2026, 9, 6, 12, 0, 5);
 
@@ -374,7 +374,7 @@ describe("#given a Codex config.toml #when opencua is registered and unregistere
 				"[mcp_servers.opencua.env]",
 				'OPENCUA_ALLOWED_BUNDLE_IDS = "com.apple.TextEdit"',
 				'OPENCUA_DELIVERY = "background"',
-				'OPENCUA_TOOLSET = "full"',
+				'OPENCUA_TOOLSET = "standard"',
 				"",
 			].join("\n"),
 		);
@@ -501,7 +501,7 @@ describe("#given Claude Code #when opencua is registered or unregistered #then t
 
 		expect(readFileSync(env.CLAUDE_LOG, "utf8").trim().split("\n")).toEqual([
 			"mcp remove opencua --scope user",
-			`mcp add --scope user opencua -e OPENCUA_ALLOWED_BUNDLE_IDS=com.apple.finder -e OPENCUA_DELIVERY=background -e OPENCUA_TOOLSET=full -- ${LAYOUT.helperExecutable} ${LAYOUT.server}`,
+			`mcp add --scope user opencua -e OPENCUA_ALLOWED_BUNDLE_IDS=com.apple.finder -e OPENCUA_DELIVERY=background -e OPENCUA_TOOLSET=standard -- ${LAYOUT.helperExecutable} ${LAYOUT.server}`,
 		]);
 		expect(JSON.parse(readFileSync(change.backup ?? "", "utf8"))).toEqual(config);
 	});

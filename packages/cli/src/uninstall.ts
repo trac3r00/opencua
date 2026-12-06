@@ -574,6 +574,21 @@ function listProcesses(): ProcessRow[] {
 	});
 }
 
+/**
+ * What opencua writes into its state directory. Uninstall removes those that exist; anything else there keeps the
+ * directory, as something opencua did not create.
+ */
+export function ownedStateEntries(layout: Layout, stopFile: string): string[] {
+	return [
+		layout.configPath,
+		layout.installMarkerPath,
+		layout.permissionEntriesPath,
+		stopFile,
+		join(layout.openCuaHome, "node"),
+		layout.bundleDir,
+	];
+}
+
 export function gatherUninstallFacts(layout: Layout, env: Environment): UninstallFacts {
 	const marker = readInstallMarker(layout.installMarkerPath);
 	let trackedClients: readonly ClientName[];
@@ -625,13 +640,7 @@ export function gatherUninstallFacts(layout: Layout, env: Environment): Uninstal
 				return [];
 			}
 		}),
-		stateEntries: [
-			layout.configPath,
-			layout.installMarkerPath,
-			stopFile,
-			join(layout.openCuaHome, "node"),
-			layout.bundleDir,
-		].filter((path) => existsSync(path)),
+		stateEntries: ownedStateEntries(layout, stopFile).filter((path) => existsSync(path)),
 		stateDirectories: [...new Set([layout.openCuaHome, dirname(stopFile)])],
 		stopPath: stopFile,
 		historyService,

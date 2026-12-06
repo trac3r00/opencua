@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type { AutomationStatus } from "@opencua/core";
 import { PRIVACY_PANES } from "./doctor.js";
 import type { DragPanelLauncher } from "./permission-drag.js";
+import type { EntryNotes } from "./permission-entries.js";
 import { type GrantDependencies, type HelperPermissions, grantPermissions } from "./permission-guide.js";
 
 interface FakeMac {
@@ -14,6 +15,19 @@ interface FakeMac {
 	readonly onRequest: Record<string, () => void>;
 	/** Whether the person switches it on while the guide waits, per wait. */
 	readonly switchesOn: boolean[];
+	/** The pane the guide opened last. */
+	pane?: string;
+}
+
+/** The person switches on what the pane the guide opened last is for. */
+function switchOnOpenedPane(mac: FakeMac): void {
+	if (mac.pane === PRIVACY_PANES.accessibility) {
+		mac.state.accessibility = true;
+	} else if (mac.pane === PRIVACY_PANES.screenRecording) {
+		mac.state.screenRecording = true;
+	} else if (mac.pane === PRIVACY_PANES.automation) {
+		mac.state.automation["com.apple.finder"] = "granted";
+	}
 }
 
 /** A drag panel launcher that records what it shows; `available: false` acts as a missing native binary. */
@@ -39,6 +53,7 @@ function fakeDragPanel(calls: string[], available: boolean): DragPanelLauncher {
 function fake(mac: FakeMac) {
 	const calls: string[] = [];
 	const printed: string[] = [];
+	let notes: EntryNotes = {};
 	const read = (): HelperPermissions => ({ ...mac.state, automation: { ...mac.state.automation } });
 	const deps: GrantDependencies = {
 		read,
@@ -59,8 +74,19 @@ function fake(mac: FakeMac) {
 		},
 		openUrl: async (url) => {
 			calls.push(`open ${url}`);
+			mac.pane = url;
 			return true;
 		},
+		identity: () => ({ cdhash: "9f34b353", requirement: 'cdhash H"9f34b353"' }),
+		notes: {
+			read: () => notes,
+			write: (next) => {
+				notes = next;
+			},
+		},
+		settingsRunning: () => false,
+		quitSettings: async () => true,
+		confirm: async () => false,
 		waitFor: async (granted) => {
 			calls.push("wait");
 			if (mac.switchesOn.shift() === true) {
@@ -75,9 +101,8 @@ function fake(mac: FakeMac) {
 	return { deps, calls, printed: () => printed.join("\n") };
 }
 
-describe("#given a fresh helper with nothing granted #when a person runs the guide #then each macOS dialog is shown and the guide waits for the switch", () => {
-	it("asks Accessibility, then Screen Recording, then each Automation target, and reports what is granted", async () => {
-		let pending: "accessibility" | "screenRecording" | undefined;
+describe("#given a fresh helper with nothing granted #when a person runs the guide #then the helper asks macOS once and the guide waits for each switch", () => {
+	it("asks for Accessibility and Screen Recording together, walks both panes, then each Automation target, and reports what is granted", async () => {
 		const mac: FakeMac = {
 			state: {
 				accessibility: false,
@@ -85,23 +110,10 @@ describe("#given a fresh helper with nothing granted #when a person runs the gui
 				automation: { "com.apple.systemevents": "not-determined", "com.apple.finder": "denied" },
 			},
 			onRequest: {
-				accessibility: () => {
-					pending = "accessibility";
-				},
-				"screen-recording": () => {
-					pending = "screenRecording";
-				},
 				"automation:com.apple.systemevents": () => {
 					mac.state.automation["com.apple.systemevents"] = "granted";
 				},
-				"switch-on": () => {
-					if (pending !== undefined) {
-						mac.state[pending] = true;
-						pending = undefined;
-					} else {
-						mac.state.automation["com.apple.finder"] = "granted";
-					}
-				},
+				"switch-on": () => switchOnOpenedPane(mac),
 			},
 			switchesOn: [true, true, true],
 		};
@@ -113,10 +125,9 @@ describe("#given a fresh helper with nothing granted #when a person runs the gui
 		);
 
 		expect(calls).toEqual([
-			"request accessibility",
+			"request accessibility,screen-recording",
 			`open ${PRIVACY_PANES.accessibility}`,
 			"wait",
-			"request screen-recording",
 			`open ${PRIVACY_PANES.screenRecording}`,
 			"wait",
 			"request automation:com.apple.systemevents",
@@ -148,7 +159,6 @@ describe("#given a fresh helper with nothing granted #when a person runs the gui
 		expect(outcome.missing).toEqual(["Screen Recording"]);
 		expect(printed()).toContain(`open "${PRIVACY_PANES.screenRecording}"`);
 		expect(printed()).toContain("opencua permissions grant");
-		expect(printed()).toContain("tccutil reset ScreenCapture dev.opencua.mcp");
 	});
 });
 
@@ -200,23 +210,10 @@ describe("#given nobody who can switch anything on #when the guide reports #then
 });
 
 describe("#given an agent running the guide with no terminal #when a person is at the Mac #then it watches each switch and moves on", () => {
-	it("shows each dialog, opens each pane and watches, and names a switch left off as not switched on in time", async () => {
-		let pending: "accessibility" | "screenRecording" | undefined;
+	it("asks macOS once, opens each pane and watches, and names a switch left off as not switched on in time", async () => {
 		const mac: FakeMac = {
 			state: { accessibility: false, screenRecording: false, automation: {} },
-			onRequest: {
-				accessibility: () => {
-					pending = "accessibility";
-				},
-				"screen-recording": () => {
-					pending = "screenRecording";
-				},
-				"switch-on": () => {
-					if (pending !== undefined) {
-						mac.state[pending] = true;
-					}
-				},
-			},
+			onRequest: { "switch-on": () => switchOnOpenedPane(mac) },
 			switchesOn: [true, false],
 		};
 		const { deps, calls, printed } = fake(mac);
@@ -224,10 +221,9 @@ describe("#given an agent running the guide with no terminal #when a person is a
 		const outcome = await grantPermissions({ mode: "watch", openPanes: true, extraAutomationTargets: [] }, deps);
 
 		expect(calls).toEqual([
-			"request accessibility",
+			"request accessibility,screen-recording",
 			`open ${PRIVACY_PANES.accessibility}`,
 			"wait",
-			"request screen-recording",
 			`open ${PRIVACY_PANES.screenRecording}`,
 			"wait",
 		]);
@@ -240,11 +236,11 @@ describe("#given an agent running the guide with no terminal #when a person is a
 });
 
 describe("#given a permission changes while the guide is open #when the next pane is considered #then it uses a fresh helper report", () => {
-	it("does not prompt for Screen Recording after a fresh report says it was granted during Accessibility", async () => {
+	it("opens no Screen Recording pane after a fresh report says it was switched on during the Accessibility wait", async () => {
 		const mac: FakeMac = {
 			state: { accessibility: false, screenRecording: false, automation: {} },
 			onRequest: {
-				accessibility: () => {
+				"switch-on": () => {
 					mac.state.accessibility = true;
 					mac.state.screenRecording = true;
 				},
@@ -255,8 +251,13 @@ describe("#given a permission changes while the guide is open #when the next pan
 
 		const outcome = await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
 
-		expect(calls).toEqual(["request accessibility", `open ${PRIVACY_PANES.accessibility}`, "wait"]);
-		expect(outcome).toEqual({ granted: ["Accessibility"], missing: [], optionalMissing: [], notAsked: [] });
+		expect(calls).toEqual(["request accessibility,screen-recording", `open ${PRIVACY_PANES.accessibility}`, "wait"]);
+		expect(outcome).toEqual({
+			granted: ["Accessibility", "Screen Recording"],
+			missing: [],
+			optionalMissing: [],
+			notAsked: [],
+		});
 	});
 
 	it("reports an unreadable final check separately from a permission still reported off", async () => {
@@ -459,23 +460,9 @@ describe("#given a helper missing from the privacy lists #when the guide opens e
 	const helperApp = "/Users/someone/src/opencua/packages/mcp/dist/opencua-mcp.app";
 
 	function missingBoth(switchesOn: boolean[]): FakeMac {
-		let pending: "accessibility" | "screenRecording" | undefined;
 		const mac: FakeMac = {
 			state: { accessibility: false, screenRecording: false, automation: {} },
-			onRequest: {
-				accessibility: () => {
-					pending = "accessibility";
-				},
-				"screen-recording": () => {
-					pending = "screenRecording";
-				},
-				"switch-on": () => {
-					if (pending !== undefined) {
-						mac.state[pending] = true;
-						pending = undefined;
-					}
-				},
-			},
+			onRequest: { "switch-on": () => switchOnOpenedPane(mac) },
 			switchesOn,
 		};
 		return mac;

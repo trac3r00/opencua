@@ -34,6 +34,7 @@ import {
 import { linkDevCheckout, unlinkDevCheckout } from "./dev-link.js";
 import { runDoctorFix } from "./doctor-fix.js";
 import {
+	type DoctorFacts,
 	HELPER_DISPLAY_NAME,
 	evaluateDoctor,
 	formatDoctorReport,
@@ -42,6 +43,13 @@ import {
 	runSelfCheck,
 } from "./doctor.js";
 import { type Layout, displayPath, readInstallMarker, resolveLayout } from "./layout.js";
+import {
+	type EntryNotes,
+	readCodeIdentity,
+	readEntryNotes,
+	withEntryNote,
+	writeEntryNotes,
+} from "./permission-entries.js";
 import {
 	type GrantDependencies,
 	type GrantMode,
@@ -202,10 +210,10 @@ function parseDelivery(value: string): Delivery {
 }
 
 function parseToolset(value: string): Toolset {
-	if (value === "full" || value === "lean") {
+	if (value === "standard" || value === "full" || value === "lean") {
 		return value;
 	}
-	throw new Error("--toolset must be full or lean");
+	throw new Error("--toolset must be standard, full or lean");
 }
 
 function parseCursorMotionFlag(value: string): CursorMotionConfig | "off" {
@@ -367,7 +375,7 @@ export async function askForChanges(
 			? ""
 			: (await ask('  Remove apps (comma-separated, "all" empties the list; Enter skips): ')).trim();
 	const delivery = await askChoice(ask, say, "Delivery", ["background", "attended"] as const, settings.delivery);
-	const toolset = await askChoice(ask, say, "Toolset", ["full", "lean"] as const, settings.toolset);
+	const toolset = await askChoice(ask, say, "Toolset", ["standard", "full", "lean"] as const, settings.toolset);
 	say(`MCP clients: ${CLIENT_NAMES.join(", ")}; registered with: ${settings.clients.join(", ") || "none yet"}`);
 	const suggested = settings.clients.length === 0 ? installed : [];
 	const register = await askClients(
@@ -673,18 +681,32 @@ async function watchUntilGranted(granted: () => boolean, say: Say): Promise<bool
 
 /**
  * Who the permission guide can reach: a person at the terminal, a person at the Mac with no terminal (an agent ran the
- * command), or nobody (CI, a locked screen, or --no-wait).
+ * command), nobody who waits for a switch (--no-wait, as setup --yes runs it), or nobody who could even answer a
+ * dialog (CI, a locked screen).
  */
-async function grantMode(wait: boolean, terminalAllowed: boolean): Promise<GrantMode> {
-	if (terminalAllowed && isInteractive()) {
+export function chooseGrantMode(situation: {
+	readonly wait: boolean;
+	readonly terminal: boolean;
+	readonly onCi: boolean;
+	readonly screenLocked: boolean;
+}): GrantMode {
+	if (situation.wait && situation.terminal) {
 		return "terminal";
 	}
-	const ci = process.env["CI"];
-	if (!wait || (ci !== undefined && ci !== "" && ci !== "false")) {
+	if (situation.onCi || situation.screenLocked) {
 		return "report";
 	}
-	const { probeHostCapabilities } = await import("@opencua/core");
-	return probeHostCapabilities().session.screenLocked ? "report" : "watch";
+	return situation.wait ? "watch" : "register";
+}
+
+async function grantMode(wait: boolean, terminalAllowed: boolean): Promise<GrantMode> {
+	const terminal = terminalAllowed && isInteractive();
+	const ci = process.env["CI"];
+	const onCi = ci !== undefined && ci !== "" && ci !== "false";
+	// Reading the lock state loads the native core, so it is read only where it can change the answer.
+	const screenLocked =
+		(wait && terminal) || onCi ? false : (await import("@opencua/core")).probeHostCapabilities().session.screenLocked;
+	return chooseGrantMode({ wait, terminal, onCi, screenLocked });
 }
 
 /** Re-checks until `granted` holds, the person types s and Enter, or ten minutes pass. */
@@ -735,11 +757,29 @@ function automationAnswer(value: unknown): Record<string, AutomationStatus> | un
 	);
 }
 
+/**
+ * Saves opencua's notes of the helper build each permission entry belongs to. A failed save is reported and not fatal:
+ * it costs a later run the knowledge that an entry was already cleared for this build.
+ */
+function saveEntryNotes(layout: Layout, notes: EntryNotes): void {
+	try {
+		writeEntryNotes(layout.permissionEntriesPath, notes);
+	} catch (error) {
+		process.stderr.write(`opencua: could not save ${layout.permissionEntriesPath}: ${errorMessage(error)}\n`);
+	}
+}
+
 function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantMode): GrantDependencies {
 	return {
 		read: () => {
 			const result = runSelfCheck(layout);
-			return result.ok ? { ...result.report.permissions, automation: result.report.automation } : undefined;
+			return result.ok
+				? {
+						...result.report.permissions,
+						automation: result.report.automation,
+						decisions: result.report.decisions,
+					}
+				: undefined;
 		},
 		request: (kinds): PermissionRequestAnswer | undefined => {
 			const answer = requestHelperPermissions(layout, kinds);
@@ -757,12 +797,22 @@ function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantM
 		},
 		openUrl: async (url) => open && (await openPrivacyPane(url)),
 		resetDecision: (service) => {
-			// Only this helper's own decision, and the guide calls it only while the permission is off.
+			// Only this helper's own entry; the guide decides when (System Settings closed, once per build).
 			const bundleId = findAppBundleId(layout.helperApp, layout.home);
 			if (bundleId !== undefined) {
 				spawnSync("/usr/bin/tccutil", ["reset", service, bundleId], { stdio: "ignore" });
 			}
 		},
+		identity: () => readCodeIdentity(layout.helperApp),
+		notes: {
+			read: () => readEntryNotes(layout.permissionEntriesPath),
+			write: (notes) => {
+				saveEntryNotes(layout, notes);
+			},
+		},
+		settingsRunning: systemSettingsRunning,
+		quitSettings: quitSystemSettings,
+		confirm,
 		waitFor: mode === "terminal" ? waitUntilGranted : (granted) => watchUntilGranted(granted, say),
 		print: say,
 	};
@@ -771,19 +821,26 @@ function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantM
 const SETTINGS_QUIT_WAIT_MS = 5_000;
 const OPEN_ATTEMPTS = 4;
 
+function systemSettingsRunning(): boolean {
+	return spawnSync("/usr/bin/pgrep", ["-x", "System Settings"], { stdio: "ignore" }).status === 0;
+}
+
+/** Quits System Settings the way its own Quit does; true once it is gone. Only the guide's question leads here. */
+async function quitSystemSettings(): Promise<boolean> {
+	spawnSync("/usr/bin/osascript", ["-e", 'quit app "System Settings"'], { stdio: "ignore" });
+	const deadline = Date.now() + SETTINGS_QUIT_WAIT_MS;
+	while (systemSettingsRunning() && Date.now() < deadline) {
+		await sleep(200);
+	}
+	return !systemSettingsRunning();
+}
+
 /**
- * Opens a System Settings pane. A running System Settings keeps showing the app list it read when it opened, so an
- * entry macOS added a moment ago would not be there to switch on: it is quit first, and the pane opens fresh.
+ * Shows a System Settings pane: a running System Settings goes to it, else a new one opens on it. It never quits
+ * System Settings, which is the person's window; the guide settles the helper's entries before the first pane opens,
+ * so a System Settings this starts lists them.
  */
 async function openPrivacyPane(url: string): Promise<boolean> {
-	const running = () => spawnSync("/usr/bin/pgrep", ["-x", "System Settings"], { stdio: "ignore" }).status === 0;
-	if (running()) {
-		spawnSync("/usr/bin/osascript", ["-e", 'quit app "System Settings"'], { stdio: "ignore" });
-		const deadline = Date.now() + SETTINGS_QUIT_WAIT_MS;
-		while (running() && Date.now() < deadline) {
-			await sleep(200);
-		}
-	}
 	// Right after a quit, LaunchServices can still refuse to start System Settings for a moment.
 	for (let attempt = 0; attempt < OPEN_ATTEMPTS; attempt += 1) {
 		if (spawnSync("/usr/bin/open", [url], { stdio: "ignore" }).status === 0) {
@@ -878,10 +935,37 @@ interface DoctorCommandOptions {
 	readonly wait: boolean;
 }
 
+/**
+ * Notes the helper build every granted permission was read under, and returns the facts with those notes. This is
+ * the doctor's one write, into opencua's own state: it is what later tells an entry left over from an earlier build
+ * from a switch that is simply off, also for a grant made by hand in System Settings.
+ */
+function gatherAndNote(layout: Layout): DoctorFacts {
+	const facts = gatherDoctorFacts(layout);
+	const identity = facts.helper.identity;
+	if (identity === undefined || facts.selfCheck?.ok !== true) {
+		return facts;
+	}
+	const { accessibility, screenRecording } = facts.selfCheck.report.permissions;
+	const before = facts.entryNotes ?? {};
+	let notes = before;
+	if (accessibility) {
+		notes = withEntryNote(notes, "Accessibility", identity, true);
+	}
+	if (screenRecording) {
+		notes = withEntryNote(notes, "ScreenCapture", identity, true);
+	}
+	if (notes === before) {
+		return facts;
+	}
+	saveEntryNotes(layout, notes);
+	return { ...facts, entryNotes: notes };
+}
+
 async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): Promise<number> {
 	const layout = resolveLayout();
 	if (options.fix !== true) {
-		const report = evaluateDoctor(gatherDoctorFacts(layout));
+		const report = evaluateDoctor(gatherAndNote(layout));
 		print(json ? JSON.stringify(report) : formatDoctorReport(report));
 		return report.ready ? 0 : 1;
 	}
@@ -893,10 +977,10 @@ async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): P
 			rebuildHelper: options.rebuildHelper === true,
 			openPanes: options.open,
 			interactive: !json && isInteractive(),
-			guidePermissions: mode !== "report",
+			guidePermissions: mode === "terminal" || mode === "watch",
 		},
 		{
-			gather: () => gatherDoctorFacts(layout),
+			gather: () => gatherAndNote(layout),
 			rebuildNative: () => spawnSync("/bin/bash", [join(layout.nativeDir, "build.sh")], { stdio }).status === 0,
 			rebuildHelper: () =>
 				spawnSync("/bin/bash", [layout.setupScript, "--yes", "--rebuild-helper", "--no-doctor"], { stdio })
@@ -907,6 +991,11 @@ async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): P
 			},
 			openUrl: (url) => spawnSync("/usr/bin/open", [url], { stdio: "ignore" }).status === 0,
 			grantPermissions: () => runGrant(layout, say, options.open, mode),
+			registerPermissions: async () => {
+				if (mode === "register") {
+					await runGrant(layout, say, false, mode);
+				}
+			},
 			ask: confirm,
 			print: say,
 		},
@@ -1111,7 +1200,7 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 		)
 		.option("--disallow <apps>", 'remove apps from the restriction; "all" clears the restriction', collect)
 		.option("--delivery <mode>", "background (default) or attended", parseDelivery)
-		.option("--toolset <profile>", "full (default) or lean", parseToolset)
+		.option("--toolset <profile>", "standard (default), full or lean", parseToolset)
 		.option(
 			"--cursor-motion <style|off|json>",
 			"Cua Cursor Motion style, off, or a JSON object",
@@ -1149,12 +1238,12 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 	permissions
 		.command("grant")
 		.description(
-			'Walk through granting "opencua-mcp" Accessibility, Screen Recording and Automation: shows macOS\'s dialogs, opens System Settings and moves on as soon as each is on (also without a terminal, as when an agent runs it); exits 0 when everything opencua needs is granted (Automation is optional)',
+			'Walk through granting "opencua-mcp" Accessibility, Screen Recording and Automation: has the helper ask macOS to list it, opens System Settings and moves on as soon as each is on (also without a terminal, as when an agent runs it). It clears an entry left by an earlier helper build only while System Settings is closed, and never quits System Settings unasked; exits 0 when everything opencua needs is granted (Automation is optional)',
 		)
 		.option("--no-open", "print how to open System Settings instead of opening it")
 		.option(
 			"--no-wait",
-			"without a terminal: only list what is missing instead of opening each pane and watching for the switch",
+			'open no pane and wait for no switch: only have the helper ask macOS to list "opencua-mcp" where it is missing, then list what is left (what setup --yes runs)',
 		)
 		.action(async (commandOptions: { readonly open: boolean; readonly wait: boolean }) => {
 			process.exitCode = await runPermissionsGrantCommand(commandOptions, options.isJsonOutput());
@@ -1176,7 +1265,7 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 		)
 		.option(
 			"--no-wait",
-			"with --fix and no terminal: open a missing permission's pane without watching for the switch",
+			'with --fix: have the helper ask macOS to list "opencua-mcp" and open a missing permission\'s pane, without waiting for the switch',
 		)
 		.action(async (commandOptions: DoctorCommandOptions) => {
 			process.exitCode = await runDoctorCommand(commandOptions, options.isJsonOutput());

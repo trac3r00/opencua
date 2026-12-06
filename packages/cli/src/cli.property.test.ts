@@ -72,6 +72,10 @@ mock.module("@opencua/core", () => ({
 	NOOP_POINTER_OVERLAY: { setMode: noop },
 	agentCursorEnabled: () => false,
 	getAppStateForApp: async () => ({ pid: 4242 }),
+	setElementValue: async (computer: FakeHostComputer, pid: number, index: number) => {
+		await computer.setValue(pid, index);
+		return { typed: false };
+	},
 	createCursorOverlay: () => ({ setMode: noop }),
 }));
 mock.module("@opencua/core/light", () => ({
@@ -87,6 +91,7 @@ mock.module("./helper-route.js", () => ({
 }));
 mock.module("./host-computer.js", () => ({ deliveryFromEnv: () => undefined }));
 mock.module("./hud-commands.js", () => ({ registerHudCommands: noop }));
+mock.module("./knowledge-commands.js", () => ({ registerKnowledgeCommands: noop }));
 mock.module("./layout.js", () => ({
 	resolveLayout: () => ({ configPath: join(scratch, "config.json"), helperExecutable: join(scratch, "none") }),
 }));

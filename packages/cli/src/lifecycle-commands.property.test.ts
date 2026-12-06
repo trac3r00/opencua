@@ -158,7 +158,7 @@ describe("#given scripted answers #when askForChanges asks #then the change is v
 					expect(names.includes(name)).toBe(true);
 				}
 				expect(["background", "attended"]).toContain(change.delivery ?? "");
-				expect(["full", "lean"]).toContain(change.toolset ?? "");
+				expect(["standard", "full", "lean"]).toContain(change.toolset ?? "");
 				if (allEmpty) {
 					expect(change.allow).toEqual([]);
 					expect(change.disallow).toEqual([]);
