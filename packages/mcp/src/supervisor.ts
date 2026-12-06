@@ -534,10 +534,11 @@ export function nodeSupervisorOptions(
 					});
 					probing = processProbe;
 					// Its Automation read can block for good: a probe that has not answered by then is killed.
-					const deadline = (probeDeadline = setTimeout(() => {
+					const deadline = setTimeout(() => {
 						process.stderr.write("opencua permission probe timed out\n");
 						processProbe.kill("SIGTERM");
-					}, PERMISSION_PROBE_MS));
+					}, PERMISSION_PROBE_MS);
+					probeDeadline = deadline;
 					let text = "";
 					processProbe.stdout.on("data", (chunk: Buffer) => {
 						text += chunk.toString("utf8");
