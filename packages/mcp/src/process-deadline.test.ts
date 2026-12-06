@@ -8,7 +8,8 @@ function stuckProcess(deadlineMs: number) {
 	const script = `
 		const { armProcessDeadline } = await import(${JSON.stringify(moduleUrl)});
 		armProcessDeadline(${deadlineMs});
-		process.stdout.write("armed\\n");
+		// Written synchronously: a buffered write to the pipe would never flush once the thread blocks.
+		require("node:fs").writeSync(1, "armed\\n");
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 	`;
 	return Bun.spawn([process.execPath, "-e", script], {

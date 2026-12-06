@@ -31,7 +31,7 @@ import type {
 	SystemPrompt,
 	WindowProbe,
 } from "@opencua/core";
-import { defaultActivityFeed } from "@opencua/core/light";
+import { activityHudDisabled, defaultActivityFeed } from "@opencua/core/light";
 import { resolveStateDir } from "@opencua/core/stop";
 import { AppleScriptGuardSession } from "./applescript-session.js";
 import { registerCapabilityTools, registerSkillResources } from "./capability-tools.js";
@@ -317,8 +317,9 @@ export function createMcpServer(
 	}
 	// The harness is known only after initialize, so read it on demand rather than at construction.
 	const host = () => detectHost(server.server.getClientVersion(), process.env);
-	// Agents driving the real Mac show on the person's status pill; servers built around a test computer do not.
-	if (computer === undefined) {
+	// Agents driving the real Mac show on the person's status pill; servers built around a test computer do not,
+	// nor does a server started with OPENCUA_HUD=off, whose work must not reach a pill another agent keeps up.
+	if (computer === undefined && !activityHudDisabled(process.env)) {
 		const reporter = activityReporter(defaultActivityFeed(resolveStateDir()), () => agentLabel(host()));
 		installToolActivity(server, reporter);
 		process.once("exit", reporter.clear);
