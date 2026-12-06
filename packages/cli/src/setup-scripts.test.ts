@@ -59,9 +59,10 @@ describe("#given the helper build script #when it is asked for its inputs digest
 		const digest = (bundleId: string) =>
 			run("scripts/build-tcc-helper.sh", ["--inputs-digest"], { OPENCUA_BUNDLE_ID: bundleId }).stdout.trim();
 
-		expect(digest("dev.applecua.mcp.a")).toMatch(/^[0-9a-f]{64}$/);
-		expect(digest("dev.applecua.mcp.a")).toBe(digest("dev.applecua.mcp.a"));
-		expect(digest("dev.applecua.mcp.b")).not.toBe(digest("dev.applecua.mcp.a"));
+		const first = digest("dev.applecua.mcp.a");
+		expect(first).toMatch(/^[0-9a-f]{64}$/);
+		expect(digest("dev.applecua.mcp.a")).toBe(first);
+		expect(digest("dev.applecua.mcp.b")).not.toBe(first);
 		expect(readdirSync(home)).toEqual([]);
 	}, 30_000);
 });
@@ -84,6 +85,74 @@ describe("#given an OS other than macOS #when setup or the installer runs #then 
 		},
 		30_000,
 	);
+});
+
+describe("#given setup's permission steps #when they run #then no entry is cleared under an open System Settings and --yes still has the helper listed", () => {
+	const setupScript = join(repo, "scripts/setup.sh");
+
+	/** Runs functions cut out of setup.sh with stand-ins for pgrep, tccutil and node that record their calls. */
+	function runSetupFunctions(names: readonly string[], body: string, settingsRunning: boolean) {
+		const calls = join(home, "calls");
+		const tool = (name: string, status: number) => {
+			const path = join(home, name);
+			writeFileSync(path, `#!/bin/sh\necho "${name} $*" >> "${calls}"\nexit ${status}\n`, { mode: 0o755 });
+			return path;
+		};
+		const script = [
+			'ok() { printf "ok %s\\n" "$*"; }',
+			'info() { printf "info %s\\n" "$*"; }',
+			'warn() { printf "warn %s\\n" "$*"; }',
+			"can_ask() { return 1; }",
+			`node() { echo "node $*" >> ${JSON.stringify(calls)}; return 1; }`,
+			"cli_js=cli.js cua=opencua",
+			...names.map((name) => `eval "$(sed -n '/^${name}() {$/,/^}$/p' ${JSON.stringify(setupScript)})"`),
+			body,
+		].join("\n");
+		const result = spawnSync("/bin/bash", ["-c", script], {
+			encoding: "utf8",
+			env: {
+				PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+				HOME: home,
+				OPENCUA_PGREP: tool("pgrep", settingsRunning ? 0 : 1),
+				OPENCUA_TCCUTIL: tool("tccutil", 0),
+			},
+		});
+		return { result, calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [] };
+	}
+
+	it("clears the old bundle id's entries only while System Settings is closed", () => {
+		const functions = ["system_settings_running", "clear_legacy_entries"];
+
+		const closed = runSetupFunctions(functions, "clear_legacy_entries", false);
+		expect(closed.result.status).toBe(0);
+		expect(closed.calls).toEqual(["pgrep -x System Settings", "tccutil reset All dev.applecua.mcp"]);
+
+		rmSync(join(home, "calls"));
+		const open = runSetupFunctions(functions, "clear_legacy_entries", true);
+		expect(open.result.status).toBe(0);
+		expect(open.calls).toEqual(["pgrep -x System Settings"]);
+	});
+
+	it("runs tccutil nowhere else, so a rebuilt helper's entries are left to the permission guide", () => {
+		const commands = readFileSync(setupScript, "utf8")
+			.split("\n")
+			.filter((line) => !line.trim().startsWith("#") && /tccutil/.test(line))
+			.map((line) => line.trim());
+
+		expect(commands).toHaveLength(1);
+		expect(commands[0]).toMatch(/^elif \S+ reset All dev\.applecua\.mcp /);
+	});
+
+	it("has the helper ask macOS without waiting under --yes, and runs the walk-through without it", () => {
+		const unattended = runSetupFunctions(["grant_permissions"], "assume_yes=1; grant_permissions", false);
+		expect(unattended.result.status).toBe(0);
+		expect(unattended.calls).toEqual(["node cli.js permissions grant --no-wait"]);
+
+		rmSync(join(home, "calls"));
+		const attended = runSetupFunctions(["grant_permissions"], "assume_yes=0; grant_permissions", false);
+		expect(attended.result.status).toBe(0);
+		expect(attended.calls).toEqual(["node cli.js permissions grant"]);
+	});
 });
 
 describe("#given a cua-history login service from an earlier version #when setup retires it #then only this checkout's service is stopped and removed", () => {

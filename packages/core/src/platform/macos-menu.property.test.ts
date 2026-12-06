@@ -31,6 +31,7 @@ mock.module("./macos-ffi/corefoundation.js", () => ({
 	isCFNumber: unavailable,
 	isCFString: unavailable,
 }));
+mock.module("./stale-file-panels.js", () => ({ staleFilePanels: () => [] }));
 
 const { findMenuKeyEquivalent, invokeMenu, pressMenuItem, waitForKeyEquivalentEnabled } = await import(
 	"./macos-menu.js"

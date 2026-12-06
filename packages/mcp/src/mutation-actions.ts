@@ -11,6 +11,7 @@ import {
 	pressElement,
 	pressKeySequence,
 	scrollElement,
+	setElementValue,
 	typingRhythm,
 	withTargetedApp,
 } from "@opencua/core";
@@ -65,10 +66,12 @@ export async function click(
 			pressCount === 1 &&
 			modifiers.length === 1 &&
 			modifiers[0] === "command" &&
-			(await computer.filePanelRow?.(targetPid, index)) === true
+			((await computer.filePanelRow?.(targetPid, index)) === true ||
+				(observation.bundleId === FINDER_BUNDLE_ID && (await computer.rowTextField?.(targetPid, index)) === true))
 		) {
 			// An Open or Save panel's file list is drawn by the panel service in a window of its own: a command-click sent
-			// to the app selects nothing there, so the row joins the selection through the list's own accessibility.
+			// to the app selects nothing there. A background Finder took one on a row's name as a plain click and replaced
+			// its selection (read live). Either way the row joins the selection through the list's own accessibility.
 			await computer.performAction(targetPid, index, "select_add");
 			return { route: "accessibility", delivery: "background" };
 		}
@@ -108,6 +111,12 @@ export async function click(
 			});
 			return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
 		}
+		if (input.hover_first === true) {
+			const centre = await elementCentre(computer, targetPid, index, "hover");
+			await withTargetedApp(computer, targetPid, async () => {
+				await computer.move(centre);
+			});
+		}
 		try {
 			await pressElement(computer, targetPid, index);
 		} catch (error: unknown) {
@@ -127,6 +136,14 @@ export async function click(
 		return { route: "accessibility", delivery: "background" };
 	}
 	const point = observedPointToScreen(observation, clickPointInput(input.x, input.y));
+	if (input.hover_first === true && computer.delivery !== "attended") {
+		// A control an app shows only under the pointer (a row's details button) is not there to press until the pointer
+		// is: it arrives first, as a person's does, and the press then takes what is at the point by then. Attended
+		// delivery moves the real pointer there itself.
+		await withTargetedApp(computer, targetPid, async () => {
+			await computer.move(point);
+		});
+	}
 	return await clickScreenPoint(computer, targetPid, point, button, pressCount, modifiers);
 }
 
@@ -450,6 +467,45 @@ export async function scroll(
 	}
 	await scrollElement(computer, targetPid, elementIndex, input.direction, input.pages ?? 1);
 	return { route: "accessibility", delivery: "background" };
+}
+
+const CONFIRM_ACTIONS: ReadonlySet<string> = new Set(["AXConfirm", "Confirm"]);
+
+/**
+ * An element's secondary action. Confirm on the path field of Go to Folder is sent as Return to its sheet: the field's
+ * own AXConfirm only ends its editing and leaves the sheet open, so the action a caller reaches for after writing the
+ * path used to be refused, and now does what Return does there, which is go to the folder.
+ */
+export async function performSecondaryAction(
+	computer: ComputerInterface,
+	targetPid: number,
+	elementIndex: number,
+	action: string,
+): Promise<ActionDispatch> {
+	if (CONFIRM_ACTIONS.has(action) && (await computer.goToFolderPathField?.(targetPid, elementIndex)) === true) {
+		await withTargetedApp(computer, targetPid, async () => {
+			await pressKeySequence(computer, [{ key: "return" }]);
+		});
+		return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+	}
+	await computer.performAction(targetPid, elementIndex, action);
+	return { route: "accessibility", delivery: "background" };
+}
+
+/**
+ * Set an observed element's value. It is an accessibility write for every control but a date picker that takes no
+ * value that way, whose value is typed to its app instead; the route in the answer says which was done.
+ */
+export async function setValue(
+	computer: ComputerInterface,
+	targetPid: number,
+	elementIndex: number,
+	value: string,
+): Promise<ActionDispatch> {
+	const written = await setElementValue(computer, targetPid, elementIndex, value);
+	return written.typed
+		? { route: "synthetic_events", delivery: syntheticDelivery(computer) }
+		: { route: "accessibility", delivery: "background" };
 }
 
 export async function typeText(

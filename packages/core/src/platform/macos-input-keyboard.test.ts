@@ -259,6 +259,37 @@ describe("#given MacOSInputController keyboard input", () => {
 		attended.close();
 	});
 
+	it("#given attended delivery to an app #when a key is pressed #then the keyboard cue goes to the field and the pointer model stays with the real pointer", async () => {
+		// given
+		const {
+			MacOSInputController,
+			setCaretFrameSourceForTesting,
+			setKeyboardWindowFocuserForTesting,
+			setOnscreenWindowIdsSourceForTesting,
+		} = await import("./macos-input.js");
+		setKeyboardWindowFocuserForTesting(async () => undefined);
+		setOnscreenWindowIdsSourceForTesting(() => [FAKE_WINDOW]);
+		setCaretFrameSourceForTesting(() => ({ x: 120, y: 80, width: 1, height: 16 }));
+		const overlay = { ...overlayMock };
+		const noSleep = { acquire: () => undefined, release: () => undefined };
+		const controller = new MacOSInputController(FAKE_APP, overlay, () => false, noSleep, "attended");
+		await controller.rememberTargetWindow(FAKE_APP, FAKE_WINDOW, [
+			{ id: FAKE_WINDOW, bounds: { x: 0, y: 0, width: 400, height: 300 }, owner: { processId: FAKE_APP } },
+		]);
+
+		// when
+		try {
+			await controller.pressKey("a", { modifiers: ["cmd"] });
+
+			// then: the real pointer was read at (1, 2) and no key moves it
+			expect(overlay.set).toHaveBeenCalledWith({ x: 120, y: 88 }, FAKE_APP);
+			expect(controller.getCursorPosition()).toEqual({ x: 1, y: 2 });
+		} finally {
+			setCaretFrameSourceForTesting(undefined);
+			controller.close();
+		}
+	});
+
 	it("#when a key is posted to a target app #then the controller remembers when, so typing can wait for it", async () => {
 		// given
 		const { MacOSInputController, setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } =

@@ -5,11 +5,14 @@ import { join } from "node:path";
 import { vi } from "@opencua/test-support";
 import { FileOwnInputLedger, type OwnInputLedger } from "./own-input-ledger.js";
 import {
+	AWAY_SETTLE_SECONDS,
 	UserPresenceReader,
 	readUserPresence,
 	setUserPresenceSourceForTesting,
 	userIdleThresholdSeconds,
+	userPresentWouldRaise,
 } from "./user-presence.js";
+import type { Watching } from "./watching.js";
 
 const THRESHOLD_SECONDS = 60;
 const THIS_PROCESS = 501;
@@ -31,7 +34,16 @@ afterEach(() => {
  * can move it). Each process keeps its own ledger file in one state directory.
  */
 function fakeMac(ownPostsMoveIt: boolean) {
-	const mac = { now: 1_800_000_000_000, lastInputAt: 0, locked: false, screenSaver: false, readable: true };
+	const mac = {
+		now: 1_800_000_000_000,
+		lastInputAt: 0,
+		locked: false,
+		screenSaver: false,
+		readable: true,
+		/** What the Mac shows of a person watching without input (a player, a call, a full-screen app). */
+		watching: undefined as Watching | undefined,
+		watchingReads: 0,
+	};
 	const running = new Map<number, string>();
 	const openCua = (pid: number) => {
 		running.set(pid, `started-${pid}`);
@@ -45,6 +57,10 @@ function fakeMac(ownPostsMoveIt: boolean) {
 				secondsSinceHidInput: () => (mac.readable ? (mac.now - mac.lastInputAt) / 1000 : undefined),
 				screenLocked: () => mac.locked,
 				screenSaverRunning: () => mac.screenSaver,
+				watching: () => {
+					mac.watchingReads += 1;
+					return mac.watching;
+				},
 				now: () => mac.now,
 				ownInput,
 			},
@@ -84,7 +100,7 @@ describe("UserPresenceReader #given the HID idle counter and a 60 s threshold #w
 		personTypes();
 		wait(5_000);
 
-		expect(reader.read()).toEqual({ present: true, idleSeconds: 5, thresholdSeconds: 60 });
+		expect(reader.read()).toEqual({ present: true, reason: "input", idleSeconds: 5, thresholdSeconds: 60 });
 	});
 
 	it("#when it was 2 minutes ago #then they are away, idle", () => {
@@ -128,6 +144,7 @@ describe("UserPresenceReader #given the HID idle counter and a 60 s threshold #w
 				secondsSinceHidInput: unreadable,
 				screenLocked: unreadable,
 				screenSaverRunning: unreadable,
+				watching: unreadable,
 				now: unreadable,
 				ownInput,
 			},
@@ -136,6 +153,218 @@ describe("UserPresenceReader #given the HID idle counter and a 60 s threshold #w
 
 		reader.beforeOwnInput();
 		expect(reader.read()).toEqual({ present: false, thresholdSeconds: 0, away: "idle" });
+	});
+});
+
+const MOVIE: Watching = { reason: "media", detail: "IINA keeps the display awake (IINA is playing video)" };
+
+describe("UserPresenceReader #given no input for 5 minutes #when the Mac shows the person is still watching", () => {
+	it("#when a video plays full screen #then they are present, for the media, with the idle time still told", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+		mac.watching = MOVIE;
+
+		expect(reader.read()).toEqual({
+			present: true,
+			reason: "media",
+			watching: MOVIE.detail,
+			idleSeconds: 300,
+			thresholdSeconds: 60,
+		});
+	});
+
+	it("#when a call runs, or the front app is full screen #then they are present for that reason", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+
+		mac.watching = { reason: "meeting", detail: "the microphone is in use (zoom.us)" };
+		expect(reader.read()).toMatchObject({ present: true, reason: "meeting" });
+		wait(2_000);
+		mac.watching = { reason: "fullscreen", detail: "Keynote is full screen in front" };
+		expect(reader.read()).toMatchObject({ present: true, reason: "fullscreen" });
+	});
+
+	it("#when nothing shows them watching #then they are away, idle", () => {
+		const { reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+
+		expect(reader.read()).toEqual({ present: false, idleSeconds: 300, thresholdSeconds: 60, away: "idle" });
+	});
+
+	it("#when the screen is locked or the screen saver runs while the video goes on #then they are away: nobody sees the screen", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+		mac.watching = MOVIE;
+
+		mac.locked = true;
+		expect(reader.read()).toEqual({ present: false, thresholdSeconds: 60, away: "locked" });
+		mac.locked = false;
+		mac.screenSaver = true;
+		expect(reader.read()).toEqual({ present: false, thresholdSeconds: 60, away: "screensaver" });
+	});
+});
+
+describe("UserPresenceReader #given the read of what shows a person watching costs a system call #when presence is read often", () => {
+	it("#when the person gave input within the threshold #then that read is not made at all", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(5_000);
+		mac.watching = MOVIE;
+
+		expect(reader.read()).toMatchObject({ present: true, reason: "input" });
+		expect(mac.watchingReads).toBe(0);
+	});
+
+	it("#when it is read four times in a second (the watch on a kept app) #then the system is asked once, and again a second later", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+		mac.watching = MOVIE;
+
+		for (let read = 0; read < 4; read += 1) {
+			expect(reader.read()).toMatchObject({ present: true, reason: "media" });
+			wait(250);
+		}
+		expect(mac.watchingReads).toBe(1);
+
+		mac.watching = undefined;
+		wait(250);
+		expect(reader.read()).toMatchObject({ present: true, reason: "settling" });
+		expect(mac.watchingReads).toBe(2);
+	});
+});
+
+describe("UserPresenceReader #given the person's input has just gone older than the 60 s threshold #when presence is read", () => {
+	it("#when a read at 59 s idle is followed by one 2 s later #then they still count as present: away has not held yet", () => {
+		const { reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(59_000);
+		expect(reader.read()).toMatchObject({ present: true, reason: "input" });
+		wait(2_000);
+
+		expect(reader.read()).toEqual({
+			present: true,
+			reason: "settling",
+			idleSeconds: 61,
+			thresholdSeconds: 60,
+			settlesInSeconds: AWAY_SETTLE_SECONDS - 1,
+		});
+	});
+
+	it("#when away has held for the whole settle time #then they are away, and not a millisecond sooner", () => {
+		const { reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait((THRESHOLD_SECONDS + AWAY_SETTLE_SECONDS) * 1000 - 1);
+		expect(reader.read()).toMatchObject({ present: true, reason: "settling" });
+		wait(1);
+
+		expect(reader.read()).toEqual({
+			present: false,
+			idleSeconds: THRESHOLD_SECONDS + AWAY_SETTLE_SECONDS,
+			thresholdSeconds: 60,
+			away: "idle",
+		});
+	});
+
+	it("#when they give input while away settles #then they are present for that input again", () => {
+		const { reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(70_000);
+		expect(reader.read()).toMatchObject({ present: true, reason: "settling" });
+		personTypes();
+		wait(1_000);
+
+		expect(reader.read()).toEqual({ present: true, reason: "input", idleSeconds: 1, thresholdSeconds: 60 });
+	});
+});
+
+describe("UserPresenceReader #given a video showed the person watching, 5 minutes after their last input #when it ends", () => {
+	it("#when presence is read 2 s after it was last seen playing #then they still count as present", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+		mac.watching = MOVIE;
+		expect(reader.read()).toMatchObject({ present: true, reason: "media" });
+		mac.watching = undefined;
+		wait(2_000);
+
+		expect(reader.read()).toEqual({
+			present: true,
+			reason: "settling",
+			idleSeconds: 302,
+			thresholdSeconds: 60,
+			settlesInSeconds: AWAY_SETTLE_SECONDS - 2,
+		});
+	});
+
+	it("#when nothing has shown them there for the settle time #then they are away", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+		mac.watching = MOVIE;
+		reader.read();
+		mac.watching = undefined;
+		wait(AWAY_SETTLE_SECONDS * 1000);
+
+		expect(reader.read()).toMatchObject({ present: false, away: "idle" });
+	});
+
+	it("#when the counter could not be read and then reads 5 minutes #then away settles from that read too", () => {
+		const { mac, reader, personTypes, wait } = fakeMac(false);
+		personTypes();
+		wait(300_000);
+		mac.readable = false;
+		expect(reader.read()).toMatchObject({ present: true });
+		mac.readable = true;
+		wait(1_000);
+
+		expect(reader.read()).toMatchObject({ present: true, reason: "settling" });
+	});
+});
+
+describe("userPresentWouldRaise #given why the person counts as at the Mac", () => {
+	it("#when they are watching without input #then the refusal names what shows it and waits for it to end", () => {
+		const refusal = userPresentWouldRaise(
+			"Opening the menu",
+			{ present: true, reason: "media", watching: MOVIE.detail, idleSeconds: 300, thresholdSeconds: 60 },
+			"menu",
+		);
+
+		expect(refusal).toMatchObject({
+			code: "USER_PRESENT_WOULD_RAISE",
+			delivery: "not_sent",
+			retry: "safe",
+			evidence: { reason: "media", watching: MOVIE.detail, idle_s: 300, away_after_s: 60, shows: "menu" },
+		});
+	});
+
+	it("#when they gave input a moment ago #then the evidence says input", () => {
+		const refusal = userPresentWouldRaise(
+			"The window command",
+			{ present: true, reason: "input", idleSeconds: 4.2, thresholdSeconds: 60 },
+			"editor",
+		);
+
+		expect(refusal).toMatchObject({ evidence: { reason: "input", idle_s: 4, away_after_s: 60, shows: "editor" } });
+	});
+
+	it("#when away is still settling #then the evidence says so, and how long it has left", () => {
+		const refusal = userPresentWouldRaise(
+			"The window command",
+			{ present: true, reason: "settling", idleSeconds: 61.2, thresholdSeconds: 60, settlesInSeconds: 13.8 },
+			"window",
+		);
+
+		expect(refusal).toMatchObject({
+			code: "USER_PRESENT_WOULD_RAISE",
+			delivery: "not_sent",
+			retry: "safe",
+			evidence: { reason: "settling", idle_s: 61, away_after_s: 60, settles_in_s: 14, shows: "window" },
+		});
 	});
 });
 
@@ -275,8 +504,8 @@ describe("UserPresenceReader #given another OpenCUA process on the same Mac #whe
 });
 
 describe("userIdleThresholdSeconds #given OPENCUA_USER_IDLE_SECONDS", () => {
-	it("#when it is unset #then the person counts as away after 60 s", () => {
-		expect(userIdleThresholdSeconds({})).toBe(60);
+	it("#when it is unset #then the person counts as away after 5 minutes", () => {
+		expect(userIdleThresholdSeconds({})).toBe(300);
 	});
 
 	it("#when it is a number of seconds, 0 included #then that number", () => {
@@ -286,9 +515,9 @@ describe("userIdleThresholdSeconds #given OPENCUA_USER_IDLE_SECONDS", () => {
 	});
 
 	it("#when it is no number of seconds #then the default", () => {
-		expect(userIdleThresholdSeconds({ OPENCUA_USER_IDLE_SECONDS: "soon" })).toBe(60);
-		expect(userIdleThresholdSeconds({ OPENCUA_USER_IDLE_SECONDS: "-5" })).toBe(60);
-		expect(userIdleThresholdSeconds({ OPENCUA_USER_IDLE_SECONDS: "" })).toBe(60);
+		expect(userIdleThresholdSeconds({ OPENCUA_USER_IDLE_SECONDS: "soon" })).toBe(300);
+		expect(userIdleThresholdSeconds({ OPENCUA_USER_IDLE_SECONDS: "-5" })).toBe(300);
+		expect(userIdleThresholdSeconds({ OPENCUA_USER_IDLE_SECONDS: "" })).toBe(300);
 	});
 });
 

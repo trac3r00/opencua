@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { HostCapabilities, MenuExtraSnapshot, StopStatusSource } from "@opencua/core";
-import { createNativeMenuExtrasSource, describeUserStop } from "@opencua/core";
+import type { HostCapabilities, MenuExtraSnapshot, StopStatusSource, UserPresence } from "@opencua/core";
+import { createNativeMenuExtrasSource, describeUserStop, readUserPresence, userPresentWouldRaise } from "@opencua/core";
 import type { ToolResult } from "./tool-result.js";
 import { refusalResult, textResult } from "./tool-result.js";
 
@@ -26,6 +26,11 @@ export interface ExtrasGuardOptions {
 	readonly now?: () => number;
 	readonly ttlMs?: number;
 	readonly source?: ExtrasSource;
+	/**
+	 * Whether the person is at the Mac, read right before a press: it opens the extra's menu or panel over what they
+	 * look at, so background delivery sends it only while they are away.
+	 */
+	readonly presence?: () => UserPresence;
 }
 
 export type ExtrasSource = MenuExtrasSource;
@@ -113,8 +118,16 @@ export class ExtrasGuardSession {
 		const host = this.options.probeHost();
 		if (!host.permissions.accessibility) return refusalResult("accessibility-permission-required");
 		if (host.session.screenLocked) return refusalResult("screen-locked");
-		if (mutation && (this.options.delivery !== "attended" || host.session.onConsole !== true))
-			return refusalResult("menubar-mutation-unavailable");
+		if (mutation && host.session.onConsole !== true) return refusalResult("menubar-mutation-unavailable");
+		if (mutation && this.options.delivery !== "attended") {
+			const presence = (this.options.presence ?? readUserPresence)();
+			if (presence.present) {
+				return refusalResult(
+					"user-present-would-raise",
+					userPresentWouldRaise("Pressing the menu extra", presence, "system-ui").message,
+				);
+			}
+		}
 		return undefined;
 	}
 

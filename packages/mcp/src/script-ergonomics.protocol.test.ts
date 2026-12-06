@@ -244,6 +244,8 @@ describe("run_script #given two app handles #when apple.arrange puts them side b
 		]);
 		setCleanupDepsForTesting({
 			nameOf: (pid) => `pid ${pid}`,
+			cancelPanel: () => "closed",
+			stalePanels: () => [],
 			frontmostPid: () => undefined,
 			isRunning: () => true,
 			quit: () => true,

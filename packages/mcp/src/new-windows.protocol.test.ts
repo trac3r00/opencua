@@ -45,7 +45,9 @@ afterEach(async () => {
 /**
  * TextEdit (pid 1234) with one document. As a real app does, File > New answers the menu press first and its window
  * reaches the WindowServer only while the app is next read. Observations are kept per cursor, as the native driver
- * keeps them for an app split by window.
+ * keeps them for an app split by window. The server did not launch the app and the observations here name no window,
+ * so the document is not the session's own: the reply to an action that opens a window goes on in that window
+ * (followed_window, `window_opened`), and new_windows lists what else it opened.
  */
 class TextEdit extends FakeGuardedComputer {
 	readonly open = new Map<number, string>([[DOCUMENT, "notes.txt"]]);
@@ -86,7 +88,7 @@ class TextEdit extends FakeGuardedComputer {
 }
 
 describe("#given an observed TextEdit document #when invoke_menu runs File > New", () => {
-	it("#when the new window reaches the WindowServer after the press #then the reply still names it in new_windows", async () => {
+	it("#when the new window reaches the WindowServer after the press #then the reply still names it, and goes on in it", async () => {
 		const computer = new TextEdit();
 		const harness = await createHarness(computer, computer.probe);
 		closeHarness = harness.close;
@@ -99,7 +101,11 @@ describe("#given an observed TextEdit document #when invoke_menu runs File > New
 			}),
 		);
 
-		expect(created["new_windows"]).toEqual([{ window_id: 82, title: "Untitled 82", app: "TextEdit" }]);
+		expect(created).toMatchObject({
+			windowId: 82,
+			followed_window: { window_id: 82, reason: "window_opened" },
+			new_windows: [],
+		});
 		expect(created["effect"]).toBe("observed_change");
 	});
 
@@ -292,17 +298,15 @@ describe("#given windows that appear in the listing during a File > New call", (
 			listed(92, { hidden: true }),
 		]);
 
-		expect(created["new_windows"]).toEqual([{ window_id: 82, title: "Untitled 82", app: "TextEdit" }]);
+		expect(created).toMatchObject({ followed_window: { window_id: 82, reason: "window_opened" }, new_windows: [] });
 	});
 
-	it("#when macOS puts the new window on a Space not shown now #then it is new all the same and marked as there", async () => {
+	it("#when macOS puts the new window on a Space not shown now #then it is new all the same, marked as there, and not the one the reply goes on in", async () => {
 		const computer = new TextEdit();
 		const created = await fileNew(computer, [listed(93, { space: { spaceIds: [2], current: false } })]);
 
-		expect(created["new_windows"]).toEqual([
-			{ window_id: 82, title: "Untitled 82", app: "TextEdit" },
-			{ window_id: 93, title: "window 93", app: "TextEdit", space: "other" },
-		]);
+		expect(created["followed_window"]).toMatchObject({ window_id: 82, reason: "window_opened" });
+		expect(created["new_windows"]).toEqual([{ window_id: 93, title: "window 93", app: "TextEdit", space: "other" }]);
 	});
 
 	it("#when another agent's older window merely becomes listed (shown or focused) #then it is not reported as new", async () => {
@@ -313,7 +317,7 @@ describe("#given windows that appear in the listing during a File > New call", (
 		expect(created["new_windows"]).toEqual([]);
 	});
 
-	it("#when the app's focus moves to some other window while the observation named none #then the reply stays on the observed document", async () => {
+	it("#when the app's focus moves to some other window while the observation named none #then the reply goes on in the window the action opened, not in the one that took focus", async () => {
 		const computer = new TextEdit();
 		computer.open.set(64, "someone else's window");
 		const press = computer.invokeMenu.bind(computer);
@@ -333,7 +337,28 @@ describe("#given windows that appear in the listing during a File > New call", (
 			}),
 		);
 
+		expect(created["windowId"]).toBe(82);
+		expect(created["followed_window"]).toMatchObject({ window_id: 82, reason: "window_opened" });
+		expect(created["new_windows"]).toEqual([]);
+	});
+
+	it("#when the observation named the document #then the reply stays on it and lists the new window", async () => {
+		const computer = new TextEdit();
+		const harness = await createHarness(computer, computer.probe);
+		closeHarness = harness.close;
+		const named = jsonPayload(
+			await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder", window_id: DOCUMENT } }),
+		);
+
+		const created = replyFields(
+			await harness.client.callTool({
+				name: "invoke_menu",
+				arguments: { app: "Finder", observation_token: named["observation_token"], path: ["File", "New"] },
+			}),
+		);
+
 		expect(created["windowId"]).toBe(DOCUMENT);
+		expect(created).not.toHaveProperty("followed_window");
 		expect(created["new_windows"]).toEqual([{ window_id: 82, title: "Untitled 82", app: "TextEdit" }]);
 	});
 });

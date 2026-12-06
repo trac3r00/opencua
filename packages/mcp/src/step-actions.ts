@@ -1,13 +1,15 @@
-import { parseElementIndex, withContextClick } from "@opencua/core";
+import { parseControlName, parseElementIndex, withContextClick } from "@opencua/core";
 import type { GuardedComputerInterface, InputObservation, Point } from "@opencua/core";
 import type { RunStepDriver, StepDispatchOptions, StepTarget, StepWait, VerifyRequest } from "./guarded-session.js";
 import { validateElement, validateKeyboardTarget } from "./guarded-session.js";
 import {
 	click,
 	drag,
+	performSecondaryAction,
 	pressKeys,
 	scroll,
 	selectText,
+	setValue,
 	typeText,
 	validateClick,
 	validateDrag,
@@ -56,7 +58,22 @@ function toStepFind(input: FindInput): StepFind {
 	};
 }
 
+/** The known control a step names instead of an element id or a description; undefined for a step that names none. */
+function stepControl(step: RunStep): string | undefined {
+	return "control" in step ? step.control : undefined;
+}
+
 function stepTarget(step: RunStep): StepTarget | undefined {
+	const control = stepControl(step);
+	if (control !== undefined) {
+		// What the name says is matched as a description wherever knowledge holds no control of that name.
+		const named = parseControlName(control);
+		return {
+			query: { label: named.label, ...(named.role === undefined ? {} : { role: named.role }) },
+			index: 0,
+			control,
+		};
+	}
 	if (step.type === "wait_for" || !("target" in step) || step.target === undefined) {
 		return undefined;
 	}
@@ -87,8 +104,8 @@ function resolveStepElement(step: RunStep, elementIndex: number): RunStep {
 	if (step.type === "wait_for" || step.type === "reveal") {
 		return step;
 	}
-	if ("target" in step) {
-		return { ...step, element_index: String(elementIndex), target: undefined, find: undefined };
+	if ("target" in step || "control" in step) {
+		return { ...step, element_index: String(elementIndex), target: undefined, find: undefined, control: undefined };
 	}
 	// An observed id that a fresh read numbers differently (see findObservedElement) is moved to the new id.
 	return "element_index" in step ? { ...step, element_index: String(elementIndex) } : step;
@@ -116,6 +133,7 @@ function resolveStepAtPoint(step: RunStep, observation: InputObservation, point:
 		element_index: undefined,
 		target: undefined,
 		find: undefined,
+		control: undefined,
 		x: Math.min(Math.max(0, x), viewport.width - 1),
 		y: Math.min(Math.max(0, y), viewport.height - 1),
 	};
@@ -134,6 +152,16 @@ function validateStep(
 	}
 	if ("find" in step && step.find !== undefined && step.target === undefined) {
 		throw new Error(`${step.type} gives find, which needs a target to look for`);
+	}
+	if (stepControl(step) !== undefined) {
+		const clickPoint = step.type === "click" && (step.x !== undefined || step.y !== undefined);
+		const other = ("element_index" in step && step.element_index !== undefined) || clickPoint;
+		if (other || ("target" in step && step.target !== undefined)) {
+			throw new Error(
+				`${step.type} names its element with control, so it must not also give element_index, target or x/y`,
+			);
+		}
+		return;
 	}
 	if ("target" in step && step.target !== undefined) {
 		const clickPoint = step.type === "click" && (step.x !== undefined || step.y !== undefined);
@@ -158,6 +186,11 @@ function validateStep(
 		case "select_text":
 		case "scroll":
 			validateElement(observation, requiredElementIndex(step));
+			return;
+		case "open_url":
+			if (!URL.canParse(step.url)) {
+				throw new Error("open_url needs an absolute URL with a scheme (zoommtg://..., https://...)");
+			}
 			return;
 		case "clipboard_write":
 			if ([step.text, step.image_path, step.file_path].filter((value) => value !== undefined).length !== 1) {
@@ -199,11 +232,9 @@ async function dispatchStep(
 				? await withContextClick(() => click(computer, targetPid, observation, step, actions))
 				: await click(computer, targetPid, observation, step, actions);
 		case "perform_secondary_action":
-			await computer.performAction(targetPid, requiredElementIndex(step), step.action);
-			return { route: "accessibility", delivery: "background" };
+			return await performSecondaryAction(computer, targetPid, requiredElementIndex(step), step.action);
 		case "set_value":
-			await computer.setValue(targetPid, requiredElementIndex(step), step.value);
-			return { route: "accessibility", delivery: "background" };
+			return await setValue(computer, targetPid, requiredElementIndex(step), step.value);
 		case "select_text": {
 			const index = requiredElementIndex(step);
 			return await selectText(computer, targetPid, index, { ...step, element_index: String(index) });
@@ -225,13 +256,20 @@ async function dispatchStep(
 }
 
 export function createRunStepDriver(computer: GuardedComputerInterface): RunStepDriver {
+	// The host's URL blocklist is checked with the rest of the batch, so a blocked open_url stops it before any step runs.
+	const host: GuardedComputerInterface & { assertUrlAllowed?(url: string): void } = computer;
 	return {
 		elementIndex: stepElementIndex,
 		target: stepTarget,
 		wait: stepWait,
 		resolve: resolveStepElement,
 		resolveAtPoint: resolveStepAtPoint,
-		validate: (step, observation) => validateStep(step, observation, computer.delivery),
+		validate: (step, observation) => {
+			validateStep(step, observation, computer.delivery);
+			if (step.type === "open_url") {
+				host.assertUrlAllowed?.(step.url);
+			}
+		},
 		dispatch: async (step, targetPid, observation, actions, options) =>
 			await dispatchStep(computer, step, targetPid, observation, actions, options),
 	};

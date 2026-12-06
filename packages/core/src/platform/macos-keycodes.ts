@@ -145,6 +145,59 @@ export function modifierFlags(modifiers: NonNullable<KeyOptions["modifiers"]>): 
 	return flags;
 }
 
+/** What typing is called on the keyboard cue; the typed text itself is never shown. */
+export const TYPING_INTENT = "Typing";
+
+const KEY_CAPS = new Map<string, string>([
+	["return", "Return"],
+	["enter", "Return"],
+	["tab", "Tab"],
+	["space", "Space"],
+	[" ", "Space"],
+	["delete", "Delete"],
+	["backspace", "Delete"],
+	["forwarddelete", "Forward Delete"],
+	["escape", "Esc"],
+	["esc", "Esc"],
+	["left", "←"],
+	["arrowleft", "←"],
+	["right", "→"],
+	["arrowright", "→"],
+	["up", "↑"],
+	["arrowup", "↑"],
+	["down", "↓"],
+	["arrowdown", "↓"],
+	["home", "Home"],
+	["end", "End"],
+	["pageup", "Page Up"],
+	["pagedown", "Page Down"],
+]);
+
+/**
+ * What a key press does, as the keyboard cue names it: its keycaps with the modifiers in menu order ("⌘S", "⇧⌘Z",
+ * "Return", "F5"). A character key with no Command, Control or Option held is typing and reads "Typing": a text typed
+ * one key at a time (a password) must not be spelled out beside the cursor.
+ */
+export function keyPressIntent(key: string, modifiers: NonNullable<KeyOptions["modifiers"]> = []): string {
+	const normalized = normalizeKey(key);
+	const flags = modifierFlags(modifiers);
+	const chord =
+		(flags & (K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL | K_CG_EVENT_FLAG_MASK_ALTERNATE)) !== 0;
+	const cap =
+		KEY_CAPS.get(normalized) ??
+		(normalized.length > 1 ? `${normalized.charAt(0).toUpperCase()}${normalized.slice(1)}` : undefined);
+	if (cap === undefined && !chord) {
+		return TYPING_INTENT;
+	}
+	const held = [
+		[K_CG_EVENT_FLAG_MASK_CONTROL, "⌃"],
+		[K_CG_EVENT_FLAG_MASK_ALTERNATE, "⌥"],
+		[K_CG_EVENT_FLAG_MASK_SHIFT, "⇧"],
+		[K_CG_EVENT_FLAG_MASK_COMMAND, "⌘"],
+	] as const;
+	return `${held.map(([mask, symbol]) => ((flags & mask) !== 0 ? symbol : "")).join("")}${cap ?? normalized.toUpperCase()}`;
+}
+
 function normalizeKey(key: string): string {
 	const trimmed = key.trim();
 	return trimmed.length === 1 ? trimmed.toLowerCase() : trimmed.toLowerCase().replaceAll(" ", "");

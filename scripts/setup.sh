@@ -22,10 +22,13 @@
 # first run whether to restrict apps and which MCP clients to register with, and then it walks through macOS's
 # permission dialogs for "opencua-mcp" (Accessibility, Screen Recording, Automation), opening System Settings and
 # waiting until each switch is on. Without a terminal it skips the questions and the closing doctor run lists what
-# is left.
+# is left. With --yes it waits for no switch, but the helper still asks macOS to list "opencua-mcp" under
+# Accessibility and Screen Recording, so that only the two switches are left for a person.
 #
 # OPENCUA_MACOS_VERSION pretends this Mac runs another macOS version; it exists to test the version check.
 # OPENCUA_LAUNCHCTL stands in for /bin/launchctl; it exists to test the removal of the retired cua-history service.
+# OPENCUA_PGREP and OPENCUA_TCCUTIL stand in for /usr/bin/pgrep and /usr/bin/tccutil; they exist to test that no
+# permission entry is cleared while System Settings is open.
 set -Eeuo pipefail
 
 for legacy in ${!APPLE_CUA_@}; do
@@ -99,7 +102,9 @@ Installs, builds and checks opencua in this checkout, and puts the opencua comma
   --rebuild-helper        rebuild the signed helper app even if it works; macOS then asks for Screen Recording and
                           Accessibility again, because the rebuild is a new code identity
   -y, --yes               do not ask: download Node.js when needed, skip the first-run questions and the
-                          permission walk-through (opencua config and opencua permissions grant do them later)
+                          permission walk-through (opencua config and opencua permissions grant do them later).
+                          The helper still asks macOS to list "opencua-mcp" under Accessibility and Screen
+                          Recording, which shows macOS's own dialog once; switching them on stays yours
   --no-doctor             skip the closing doctor run
   -h, --help              show this help
 
@@ -655,6 +660,25 @@ retire_history_service() {
 	info "what it recorded stays in ${state:-$HOME/.opencua}/cua-history; delete that folder if you do not want it"
 }
 
+# True while System Settings is open. Its privacy lists keep the entries they read when it opened, so an entry cleared
+# under it leaves a switch on screen that changes nothing (issue #70): setup clears nothing while it runs.
+system_settings_running() {
+	"${OPENCUA_PGREP:-/usr/bin/pgrep}" -x "System Settings" >/dev/null 2>&1
+}
+
+# A helper from before the OpenCUA rename is rebuilt as dev.opencua.mcp. The old id's entries are dead; they are
+# cleared while LaunchServices still knows that app, so Privacy & Security does not list "opencua-mcp" twice.
+clear_legacy_entries() {
+	if system_settings_running; then
+		warn "System Settings is open, so the entries of the old dev.applecua.mcp helper were left in place"
+		info "remove the second \"opencua-mcp\" in Privacy & Security with the minus button"
+	elif "${OPENCUA_TCCUTIL:-/usr/bin/tccutil}" reset All dev.applecua.mcp >/dev/null 2>&1; then
+		info "removed the permission entries of the old dev.applecua.mcp helper; grant \"opencua-mcp\" once in step 11"
+	else
+		warn "could not remove the old dev.applecua.mcp permission entries; remove the stale \"opencua-mcp\" in Privacy & Security"
+	fi
+}
+
 step "signed helper app (\"opencua-mcp\")"
 helper_reason=""
 if ((rebuild_helper)); then
@@ -674,27 +698,23 @@ else
 	if [[ -d "$helper_app" ]]; then
 		warn "rebuilding the helper because $helper_reason"
 		if [[ ! -f "$repo/.signing/opencua-signing.keychain-db" && ! -f "$repo/.signing/apple-cua-signing.keychain-db" ]]; then
-		warn "the rebuild is ad-hoc signed, a new code identity: macOS will ask again for Screen Recording and Accessibility"
-	fi
+			warn "the rebuild is ad-hoc signed, a new code identity: macOS refuses the Accessibility and Screen Recording entries it holds, so both are granted once more"
+			info "to make this the last time, create the signing identity before a later rebuild: $repo/scripts/create-signing-identity.sh"
+		fi
 		info "helpers built before the opencua-mcp name was used are listed as \"node\" in Privacy & Security;"
 		info "that entry is no longer used and can be removed there with the minus button"
 	else
 		info "building it because $helper_reason"
 	fi
 	select_helper_node
-	# A helper from before the OpenCUA rename is rebuilt as dev.opencua.mcp. Clear the old id's grants while
-	# LaunchServices still knows that app, so Privacy & Security does not list "opencua-mcp" twice.
 	previous_bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$helper_app/Contents/Info.plist" 2>/dev/null || true)"
 	if [[ "$previous_bundle_id" == "dev.applecua.mcp" && "${OPENCUA_BUNDLE_ID:-dev.opencua.mcp}" != "dev.applecua.mcp" ]]; then
-		if /usr/bin/tccutil reset All dev.applecua.mcp >/dev/null 2>&1; then
-			info "removed the permission entries of the old dev.applecua.mcp helper; grant \"opencua-mcp\" once in step 11"
-		else
-			warn "could not remove the old dev.applecua.mcp permission entries; remove the stale \"opencua-mcp\" in Privacy & Security"
-		fi
+		clear_legacy_entries
 	fi
 	# macOS keeps a permission for the code requirement it was granted to. When the rebuild changes that requirement
 	# (an ad-hoc build is pinned to its exact hash), the old entries stay switched on in System Settings while macOS
-	# refuses the new helper, so they are cleared and step 11 asks once more.
+	# refuses the new helper. Setup leaves them alone: `opencua permissions grant` clears them, only while System
+	# Settings is closed and once per build, and then asks macOS again.
 	previous_requirement="$(helper_requirement)"
 	OPENCUA_NODE="$helper_node_source" "$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'
 	if ! helper_problem="$(helper_smoke)"; then
@@ -702,11 +722,8 @@ else
 			"re-run with --rebuild-helper; if it fails again, set OPENCUA_NODE to a node from https://nodejs.org"
 	fi
 	if [[ -n "$previous_requirement" && "$previous_requirement" != "$(helper_requirement)" ]]; then
-		helper_bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$helper_app/Contents/Info.plist" 2>/dev/null || true)"
-		for service in Accessibility ScreenCapture; do
-			/usr/bin/tccutil reset "$service" "${helper_bundle_id:-dev.opencua.mcp}" >/dev/null 2>&1 || true
-		done
-		info "the rebuilt helper has a new code identity, so its old Accessibility and Screen Recording entries were cleared; grant them once in step 11"
+		info "the rebuilt helper has a new code identity: macOS refuses its old Accessibility and Screen Recording entries, whose switches still show on"
+		info "opencua permissions grant (step 11, unless --yes was given) clears them while System Settings is closed and asks once more"
 	fi
 	ok "built $helper_app ($(helper_identity)) bundling Node $("$helper_node" --version)"
 fi
@@ -799,21 +816,32 @@ fi
 
 # --- 11. Permissions -----------------------------------------------------------------------------------------------
 
-step "permissions of \"opencua-mcp\" (Accessibility, Screen Recording, Automation)"
-if ((assume_yes)); then
-	ok "skipped: --yes was given"
-	info "grant them with: $cua permissions grant"
-else
-	# Shows macOS's dialogs, opens System Settings and moves on as soon as each switch is on. In a terminal, typing s
-	# skips one; without one (an agent running setup) it watches each switch for up to five minutes, and on CI or a
-	# locked screen it only lists what is missing.
+grant_permissions() {
+	if ((assume_yes)); then
+		# Nobody waits for a switch, so there is no walk-through. The helper still asks macOS to list it for each
+		# permission macOS has no entry for: without that request "opencua-mcp" is missing from the Screen Recording
+		# list, and the grant cannot be made there at all (issue #69). On CI and on a locked screen it asks nothing.
+		if node "$cli_js" permissions grant --no-wait 2>&1 | sed 's/^/          /'; then
+			ok "every permission is granted"
+		else
+			ok "skipped the walk-through: --yes was given"
+			info "switch on what is listed above with: $cua permissions grant"
+		fi
+		return 0
+	fi
+	# Has the helper ask macOS to list it, opens System Settings and moves on as soon as each switch is on. In a
+	# terminal, typing s skips one; without one (an agent running setup) it watches each switch for up to five minutes,
+	# and on CI or a locked screen it only lists what is missing.
 	can_ask || info "no terminal: switch each permission on in System Settings as it opens; setup moves on by itself"
 	if node "$cli_js" permissions grant; then
 		ok "every permission is granted"
 	else
 		warn "some permissions are still missing; finish them any time with: $cua permissions grant"
 	fi
-fi
+}
+
+step "permissions of \"opencua-mcp\" (Accessibility, Screen Recording, Automation)"
+grant_permissions
 
 # --- 12. Doctor --------------------------------------------------------------------------------------------------
 

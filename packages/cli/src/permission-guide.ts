@@ -1,12 +1,29 @@
 import type { AutomationStatus } from "@opencua/core";
-import { GRANT_COMMAND, HELPER_DISPLAY_NAME, PRIVACY_PANES, automationAppName } from "./doctor.js";
-import { type DragPanel, type DragPanelLauncher, nativeDragPanel } from "./permission-drag.js";
+import {
+	GRANT_COMMAND,
+	HELPER_DISPLAY_NAME,
+	PRIVACY_PANES,
+	type PermissionDecisions,
+	automationAppName,
+} from "./doctor.js";
+import { type DragPanel, type DragPanelLauncher, type DragPanelOptions, nativeDragPanel } from "./permission-drag.js";
+import {
+	type CodeIdentity,
+	type EntryNotes,
+	type EntryState,
+	type TccService,
+	entryState,
+	planEntry,
+	withEntryNote,
+} from "./permission-entries.js";
 
 /** What the helper holds, read without raising a prompt (server.js --doctor through the helper). */
 export interface HelperPermissions {
 	readonly accessibility: boolean;
 	readonly screenRecording: boolean;
 	readonly automation: Readonly<Record<string, AutomationStatus>>;
+	/** macOS's decision on record per permission; absent from a server that predates the check. */
+	readonly decisions?: PermissionDecisions | undefined;
 }
 
 /** What server.js --request-permissions answered; only the kinds that were asked for are present. */
@@ -16,26 +33,37 @@ export interface PermissionRequestAnswer {
 	readonly automation?: Readonly<Record<string, AutomationStatus>>;
 }
 
-/** The `tccutil` service names of the permissions the guide walks through. */
-export type TccService = "Accessibility" | "ScreenCapture";
-
 export interface GrantDependencies {
 	readonly read: () => HelperPermissions | undefined;
-	/** Shows macOS's dialogs for the helper; an Automation dialog blocks until it is answered. */
+	/**
+	 * Has the helper ask macOS, which shows its dialog and lists the helper in System Settings; an Automation dialog
+	 * blocks until it is answered.
+	 */
 	readonly request: (kinds: readonly string[]) => PermissionRequestAnswer | undefined;
+	/** Shows a System Settings pane, in the System Settings that is running or a new one; it never quits it. */
 	readonly openUrl: (url: string) => Promise<boolean>;
 	/**
-	 * Clears the helper's own earlier decision for a TCC service. A decision recorded for an earlier build keeps its
-	 * switch on in System Settings while macOS refuses the rebuilt helper (its code requirement no longer matches), and
-	 * an older Deny keeps macOS from showing a dialog at all; the guide calls this only while the permission is off.
+	 * Clears the helper's own entry for a TCC service, so macOS makes a fresh one for this build. An entry made for an
+	 * earlier build keeps its switch on in System Settings while macOS refuses the rebuilt helper (its code requirement
+	 * no longer matches). The guide calls this only while System Settings is closed, and once per build (planEntry).
 	 */
 	readonly resetDecision?: (service: TccService) => void;
+	/** The helper's code identity as codesign reads it now; undefined when it cannot be read. */
+	readonly identity: () => CodeIdentity | undefined;
+	/** opencua's notes of the helper build each permission entry belongs to. */
+	readonly notes: { readonly read: () => EntryNotes; readonly write: (notes: EntryNotes) => void };
+	/** Whether System Settings is running: its privacy lists keep what they read when it opened. */
+	readonly settingsRunning: () => boolean;
+	/** Quits System Settings; true once it is gone. Called only after the person said yes to `confirm`. */
+	readonly quitSettings: () => Promise<boolean>;
+	/** A yes/no question to the person at the terminal; asked only in `terminal` mode. */
+	readonly confirm: (question: string) => Promise<boolean>;
 	/** Re-checks until `granted` holds or the person skips; true when it holds. */
 	readonly waitFor: (granted: () => boolean) => Promise<boolean>;
 	readonly print: (text: string) => void;
 	/**
-	 * The panel attached to System Settings that a person drags the helper app from into a privacy list, used when
-	 * GrantOptions.helperApp is set. Defaults to the native permission-drag binary.
+	 * The panel at the bottom of a privacy list in System Settings that a person drags the helper app from into that
+	 * list, used when GrantOptions.helperApp is set. Defaults to the native permission-drag binary.
 	 */
 	readonly dragPanel?: DragPanelLauncher;
 }
@@ -43,10 +71,11 @@ export interface GrantDependencies {
 /**
  * How the guide reaches a person. `terminal`: someone at the terminal, who can type s to skip a permission. `watch`:
  * no terminal, as when an agent runs setup or doctor --fix, but someone at the Mac: the guide opens each pane and moves
- * on by itself once the switch is on. `report`: nobody can switch anything on (CI, a locked screen, --no-wait), so it
- * only lists what is missing.
+ * on by itself once the switch is on. `register`: nobody is waiting (setup --yes, --no-wait), so the helper only asks
+ * macOS to list it and the guide says what is left. `report`: nobody can answer a dialog either (CI, a locked
+ * screen), so it only lists what is missing.
  */
-export type GrantMode = "terminal" | "watch" | "report";
+export type GrantMode = "terminal" | "watch" | "register" | "report";
 
 export interface GrantOptions {
 	readonly mode: GrantMode;
@@ -68,13 +97,64 @@ export interface GrantOutcome {
 
 const NAME = `"${HELPER_DISPLAY_NAME}"`;
 
-/** The instruction line on the drag panel, which points up at the list from under System Settings. */
-export const DRAG_PANEL_TITLE = "Drag this into the list above, then switch it on.";
+/** The one line on the drag panel, which is the row under the list's last row (a card under the window otherwise). */
+export const DRAG_PANEL_TITLE = "Drag this into the list above";
 
 /**
- * Walks a person through every permission the helper needs: shows macOS's own dialog (which also lists the helper in
- * System Settings), opens the pane where the switch is, and moves on as soon as it is on. In `report` mode it only
- * lists what is missing and how to grant it.
+ * The panel's line for an entry that may belong to an earlier build. Without a terminal the panel is the one place a
+ * person at the Mac reads an instruction, and it holds one short line.
+ */
+export const STALE_SWITCH_PANEL_TITLE = "Already on? Switch it off and on once.";
+
+/** How a missing permission's line names where its entry stands. */
+const ENTRY_TEXT: Readonly<Record<EntryState, string>> = {
+	"not-listed": " (not in the list in System Settings)",
+	"earlier-build": " (its entry was made for an earlier build of the helper)",
+	off: " (in the list, switched off)",
+	unverified: "",
+};
+
+interface RequiredGrant {
+	readonly label: string;
+	readonly pane: string;
+	readonly url: string;
+	readonly kind: string;
+	readonly tccService: TccService;
+	readonly why: string;
+	readonly has: (current: HelperPermissions | undefined) => boolean;
+	readonly decision: (current: HelperPermissions) => PermissionDecisions[keyof PermissionDecisions] | undefined;
+}
+
+const REQUIRED_GRANTS: readonly RequiredGrant[] = [
+	{
+		label: "Accessibility",
+		pane: "Accessibility",
+		url: PRIVACY_PANES.accessibility,
+		kind: "accessibility",
+		tccService: "Accessibility",
+		why: "read app windows and send clicks and keys",
+		has: (current) => current?.accessibility === true,
+		decision: (current) => current.decisions?.accessibility,
+	},
+	{
+		label: "Screen Recording",
+		pane: "Screen & System Audio Recording",
+		url: PRIVACY_PANES.screenRecording,
+		kind: "screen-recording",
+		tccService: "ScreenCapture",
+		why: "take screenshots of app windows",
+		has: (current) => current?.screenRecording === true,
+		decision: (current) => current.decisions?.screenRecording,
+	},
+];
+
+/**
+ * Walks a person through every permission the helper needs. It first settles the helper's entries while System
+ * Settings is closed: the helper asks macOS for every required permission macOS has no entry for, which lists it
+ * (issue #69), and an entry made for an earlier build is cleared and asked for again, once per build. Only then does
+ * it open each pane in turn and move on as soon as the helper reads the permission as granted. Nothing is cleared
+ * under an open System Settings, which would keep showing the old switch (issue #70). In `register` mode it stops
+ * after asking macOS, and in `report` mode it only lists what is missing.
  */
 export async function grantPermissions(options: GrantOptions, deps: GrantDependencies): Promise<GrantOutcome> {
 	const state = deps.read();
@@ -94,6 +174,7 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 	const targets = [
 		...new Set([...Object.keys(state.automation), ...options.extraAutomationTargets.map((id) => id.toLowerCase())]),
 	];
+	const walks = options.mode === "terminal" || options.mode === "watch";
 	const waiting =
 		options.mode === "terminal"
 			? "  Waiting until it is on (type s and press Enter to skip)..."
@@ -112,94 +193,154 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		launcher ??= deps.dragPanel ?? nativeDragPanel(deps.print);
 		return launcher;
 	};
+	const showHelperPanel = (title: string, panel: DragPanelOptions): DragPanel | undefined =>
+		options.helperApp !== undefined && options.openPanes
+			? dragPanel().show(options.helperApp, title, panel)
+			: undefined;
 	let revealed = false;
-	// macOS can leave the helper out of the list (an ad-hoc build loses its entries on every rebuild): attach the drag
-	// panel to System Settings, or else say how to add it with + and show it selected in Finder.
-	const offerHelperApp = (): DragPanel | undefined => {
+	// macOS can leave the helper out of the list: say how to drag it in from the panel at the list, or else how to add
+	// it with + and show it selected in Finder.
+	const describeHelperApp = (panelShown: boolean, listed: boolean) => {
 		const app = options.helperApp;
 		if (app === undefined) {
-			return undefined;
+			return;
 		}
-		const panel = options.openPanes ? dragPanel().show(app, DRAG_PANEL_TITLE) : undefined;
-		if (panel !== undefined) {
+		const lead = listed ? `If ${NAME} is not in the list` : `macOS has not added ${NAME} to this list`;
+		if (panelShown) {
 			deps.print(
-				`  If ${NAME} is not in the list: drag it from the panel under System Settings into the list, then switch it on.`,
+				`  ${lead}: drag the ${NAME} row this guide shows at the bottom of the list (under the window where the list cannot be read) into the list, then switch it on.`,
 			);
-			return panel;
+			return;
 		}
-		deps.print(
-			`  If ${NAME} is not in the list: click + below it, press Command-Shift-G, paste ${app}, choose Open, then switch it on.`,
-		);
+		deps.print(`  ${lead}: click + below it, press Command-Shift-G, paste ${app}, choose Open, then switch it on.`);
 		if (options.openPanes && !revealed) {
 			revealed = true;
 			dragPanel().reveal(app);
 			deps.print(`  Finder shows ${NAME} selected; you can also drag it from there into the list.`);
 		}
-		return undefined;
 	};
 
-	const grants: {
-		readonly label: string;
-		readonly pane: string;
-		readonly url: string;
-		readonly kind: string;
-		readonly tccService: TccService;
-		readonly why: string;
-		readonly has: (current: HelperPermissions | undefined) => boolean;
-	}[] = [];
-	grants.push(
-		{
-			label: "Accessibility",
-			pane: "Accessibility",
-			url: PRIVACY_PANES.accessibility,
-			kind: "accessibility",
-			tccService: "Accessibility",
-			why: "read app windows and send clicks and keys",
-			has: (current: HelperPermissions | undefined) => current?.accessibility === true,
-		},
-		{
-			label: "Screen Recording",
-			pane: "Screen & System Audio Recording",
-			url: PRIVACY_PANES.screenRecording,
-			kind: "screen-recording",
-			tccService: "ScreenCapture",
-			why: "take screenshots of app windows",
-			has: (current: HelperPermissions | undefined) => current?.screenRecording === true,
-		},
-	);
+	const identity = deps.identity();
+	let notes = deps.notes.read();
+	const note = (service: TccService, isGranted: boolean) => {
+		if (identity === undefined) {
+			return;
+		}
+		const next = withEntryNote(notes, service, identity, isGranted);
+		if (next !== notes) {
+			notes = next;
+			deps.notes.write(notes);
+		}
+	};
+	for (const grant of REQUIRED_GRANTS) {
+		if (grant.has(state)) {
+			note(grant.tccService, true);
+		}
+	}
 
-	for (const grant of grants) {
+	// The permissions the guide walks through whose entry may belong to an earlier build and was left as it is, because
+	// System Settings is open.
+	const leftAlone = new Set<TccService>();
+	const off = REQUIRED_GRANTS.filter((grant) => !grant.has(state));
+	if (options.mode !== "report" && off.length > 0) {
+		const plan = (settingsOpen: boolean) =>
+			off.map((grant) => ({
+				grant,
+				...planEntry({
+					decision: grant.decision(state),
+					note: notes[grant.tccService],
+					identity,
+					settingsOpen,
+					mayReset: walks && deps.resetDecision !== undefined,
+				}),
+			}));
+		const whenClosed = plan(false);
+		let settingsOpen = deps.settingsRunning();
+		if (settingsOpen && options.mode === "terminal" && whenClosed.some((step) => step.reset || step.request)) {
+			deps.print(
+				`System Settings is open. Its privacy lists keep what they read when it opened, so ${NAME} can be missing there or show a switch that macOS no longer honors.`,
+			);
+			if (await deps.confirm("Quit System Settings now, so this guide reopens it with its lists up to date")) {
+				settingsOpen = !(await deps.quitSettings());
+				if (settingsOpen) {
+					deps.print("  System Settings did not quit, so the guide leaves the entries in it as they are.");
+				}
+			}
+		}
+		const steps = settingsOpen ? plan(true) : whenClosed;
+		for (const step of steps) {
+			if (step.reset) {
+				deps.resetDecision?.(step.grant.tccService);
+			}
+			if (walks && settingsOpen && !step.request && step.state !== "off") {
+				leftAlone.add(step.grant.tccService);
+			}
+		}
+		const asked = steps.filter((step) => step.request);
+		if (asked.length > 0) {
+			deps.print(
+				`Asking macOS to list ${NAME} under ${asked.map((step) => step.grant.pane).join(" and ")}. macOS shows a dialog for each: ${
+					walks
+						? "close it or choose Open System Settings; this guide opens each list in turn."
+						: "it only adds the entry, and the switch stays yours to turn on."
+				}`,
+			);
+			deps.request(asked.map((step) => step.grant.kind));
+			for (const step of asked) {
+				note(step.grant.tccService, false);
+			}
+		}
+		if (leftAlone.size > 0) {
+			deps.print(
+				"System Settings is open, so the guide changes no entry that is already in it: an entry cleared under an open list leaves a switch on screen that does nothing.",
+			);
+		}
+	}
+
+	for (const grant of REQUIRED_GRANTS) {
 		// Permissions can change while the guide is open. Never use the initial report to decide whether a later
-		// permission still needs a prompt; --doctor starts a fresh helper process and reads TCC again.
+		// permission still needs a pane; --doctor starts a fresh helper process and reads TCC again.
 		const current = deps.read();
 		if (grant.has(current)) {
 			deps.print(`ok  ${grant.label} is granted to ${NAME}.`);
+			note(grant.tccService, true);
+			if (!grant.has(state)) {
+				granted.push(grant.label);
+			}
 			continue;
 		}
 		if (current === undefined) {
 			deps.print(`Could not read the current ${grant.label} status from ${NAME}; run opencua doctor to check it.`);
 		}
-		if (options.mode === "report") {
-			deps.print(`missing  ${grant.label} for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
+		const entry: EntryState =
+			current === undefined ? "unverified" : entryState(grant.decision(current), notes[grant.tccService], identity);
+		if (!walks) {
+			deps.print(
+				`missing  ${grant.label} for ${NAME}${ENTRY_TEXT[entry]}: run ${GRANT_COMMAND} while you are at this Mac.`,
+			);
 			missing.push(grant.label);
 			continue;
 		}
+		const mayBeStale = leftAlone.has(grant.tccService);
 		deps.print(`\n${grant.label} lets ${NAME} ${grant.why}.`);
-		deps.print(`  macOS shows a dialog for ${NAME}: choose Open System Settings, then switch on ${NAME}.`);
-		// Only a fresh report that says off allows clearing: an unreadable report says nothing about the switch.
-		if (current !== undefined) {
-			deps.resetDecision?.(grant.tccService);
-		}
-		deps.request([grant.kind]);
 		await open(grant.url, grant.pane);
+		deps.print(
+			mayBeStale
+				? `  If the switch of ${NAME} already shows on, macOS made it for an earlier build and refuses this one: switch it off and on once.`
+				: `  Switch on ${NAME} in that list.`,
+		);
 		if (grant.kind === "screen-recording") {
 			deps.print(
 				`  If macOS then offers to Quit & Reopen ${NAME}, choose Later: this guide checks with a fresh process, and agents that are already running get Screen Recording once you restart your MCP clients.`,
 			);
 		}
-		const panel = offerHelperApp();
-		deps.print(waiting);
+		const panel = showHelperPanel(mayBeStale ? STALE_SWITCH_PANEL_TITLE : DRAG_PANEL_TITLE, {
+			helperReadsLists: current?.accessibility === true,
+			earlierBuildListed: mayBeStale || entry === "earlier-build",
+		});
 		try {
+			describeHelperApp(panel !== undefined, entry !== "not-listed");
+			deps.print(waiting);
 			await deps.waitFor(() => grant.has(deps.read()));
 		} finally {
 			panel?.close();
@@ -210,15 +351,16 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		if (grant.has(finalState)) {
 			deps.print(`  ok  ${grant.label} is granted.`);
 			granted.push(grant.label);
+			note(grant.tccService, true);
 		} else {
 			deps.print(
 				finalState === undefined
 					? `Could not verify ${grant.label}: the helper did not return a fresh permission report. Run opencua doctor.`
 					: `${notInTime}: the latest check from ${NAME} still reports ${grant.label} off. Grant it later with ${GRANT_COMMAND}`,
 			);
-			if (finalState !== undefined) {
+			if (finalState !== undefined && mayBeStale) {
 				deps.print(
-					`If its switch is already on, it belongs to an earlier build of ${NAME} and macOS ignores it. Clear it, then grant it again: tccutil reset ${grant.tccService} dev.opencua.mcp`,
+					`  If you did switch it off and on: quit System Settings (Command-Q), then run ${GRANT_COMMAND} again. With System Settings closed the guide clears the old entry, and macOS then shows the real switch.`,
 				);
 			}
 			missing.push(grant.label);
@@ -234,7 +376,7 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			deps.print(`ok  ${NAME} may control ${app}.`);
 			continue;
 		}
-		if (options.mode === "report") {
+		if (!walks) {
 			deps.print(`optional  ${label} for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
 			optionalMissing.push(label);
 			continue;

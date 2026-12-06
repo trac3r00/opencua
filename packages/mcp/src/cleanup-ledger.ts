@@ -1,8 +1,11 @@
 import {
 	type Rect,
+	type StaleFilePanel,
+	cancelFilePanel,
 	frontProcessPid,
 	getRunningApplications,
 	setWindowFrame,
+	staleFilePanels,
 	terminateApplication,
 } from "@opencua/core";
 
@@ -17,12 +20,23 @@ export interface CleanupDeps {
 	isRunning(pid: number): boolean;
 	quit(pid: number): boolean;
 	setFrame(pid: number, windowId: number, frame: Rect): Promise<boolean>;
+	/** Press an Open or Save panel's Cancel; `closed` when the panel is no longer open. Cancel writes no file. */
+	cancelPanel(pid: number, windowId: number): "cancelled" | "closed" | "failed";
+	/** The Open and Save panels app `pid` keeps that no display draws (see staleFilePanels). */
+	stalePanels(pid: number): readonly StaleFilePanel[];
 }
 
 export interface CleanupReport {
 	readonly restoredFrames: readonly { readonly app: string; readonly windowId: number; readonly ok: boolean }[];
 	readonly quit: readonly { readonly app: string; readonly ok: boolean }[];
 	readonly kept: readonly { readonly app: string; readonly reason: string }[];
+	/** Panels this server's actions opened and left open, each cancelled (ok) or not; absent when there were none. */
+	readonly cancelledPanels?: readonly { readonly app: string; readonly windowId: number; readonly ok: boolean }[];
+	/**
+	 * Open and Save panels the apps those were in still keep unseen afterwards: ones that could not be cancelled and ones
+	 * earlier runs left, for the person to close (an app laying out a dozen of them stops answering). Absent when none.
+	 */
+	readonly leftPanels?: readonly { readonly app: string; readonly windowIds: readonly number[] }[];
 }
 
 interface Launched {
@@ -40,6 +54,8 @@ interface MovedWindow {
 export class CleanupLedger {
 	private readonly launched = new Map<number, Launched>();
 	private readonly moved = new Map<string, MovedWindow>();
+	/** Open and Save panels an action of this server opened, by `pid:windowId`. */
+	private readonly panels = new Map<string, { readonly pid: number; readonly windowId: number }>();
 	private readonly taskEndHooks = new Set<() => void>();
 
 	/** Run `hook` whenever a clean-up ends the task, before anything is restored or quit; returns its removal. */
@@ -63,6 +79,11 @@ export class CleanupLedger {
 		this.launched.set(app.pid, app);
 	}
 
+	/** Whether this server launched app `pid`: every window it has, it opened for this server's work. */
+	hasLaunched(pid: number): boolean {
+		return this.launched.has(pid);
+	}
+
 	/** Remember a window's frame before this server first changes it; later changes keep the first original. */
 	noteFrameChange(window: MovedWindow): void {
 		const key = `${window.pid}:${window.windowId}`;
@@ -71,8 +92,13 @@ export class CleanupLedger {
 		}
 	}
 
+	/** Remember an Open or Save panel an action opened, so a clean-up cancels it if it is still open then. */
+	notePanel(panel: { readonly pid: number; readonly windowId: number }): void {
+		this.panels.set(`${panel.pid}:${panel.windowId}`, panel);
+	}
+
 	get empty(): boolean {
-		return this.launched.size === 0 && this.moved.size === 0;
+		return this.launched.size === 0 && this.moved.size === 0 && this.panels.size === 0;
 	}
 
 	/**
@@ -110,6 +136,21 @@ export class CleanupLedger {
 				const wanted = entry.toLowerCase();
 				return wanted === name.toLowerCase() || wanted === bundleId?.toLowerCase() || wanted === String(app.pid);
 			});
+		// Panels first: an app quit with a panel open could ask about it, and Cancel never writes anything.
+		const cancelledPanels: { app: string; windowId: number; ok: boolean }[] = [];
+		const panelApps = new Set<number>();
+		for (const panel of this.panels.values()) {
+			panelApps.add(panel.pid);
+			const outcome = deps.isRunning(panel.pid) ? deps.cancelPanel(panel.pid, panel.windowId) : "closed";
+			if (outcome !== "closed") {
+				cancelledPanels.push({
+					app: deps.nameOf(panel.pid),
+					windowId: panel.windowId,
+					ok: outcome === "cancelled",
+				});
+			}
+		}
+		this.panels.clear();
 		const restoredFrames: { app: string; windowId: number; ok: boolean }[] = [];
 		for (const [key, window] of [...this.moved.entries()]) {
 			const launched = this.launched.get(window.pid);
@@ -147,7 +188,17 @@ export class CleanupLedger {
 			this.launched.delete(app.pid);
 			quit.push({ app: app.name, ok: deps.quit(app.pid) });
 		}
-		return { restoredFrames, quit, kept };
+		const leftPanels = [...panelApps]
+			.filter((pid) => deps.isRunning(pid))
+			.map((pid) => ({ app: deps.nameOf(pid), windowIds: deps.stalePanels(pid).map((panel) => panel.windowId) }))
+			.filter((left) => left.windowIds.length > 0);
+		return {
+			restoredFrames,
+			quit,
+			kept,
+			...(cancelledPanels.length === 0 ? {} : { cancelledPanels }),
+			...(leftPanels.length === 0 ? {} : { leftPanels }),
+		};
 	}
 }
 
@@ -182,4 +233,6 @@ export const nativeCleanupDeps: CleanupDeps = {
 	isRunning,
 	quit: terminateApplication,
 	setFrame: async (pid, windowId, frame) => (await setWindowFrame(pid, windowId, frame)).verified,
+	cancelPanel: cancelFilePanel,
+	stalePanels: staleFilePanels,
 };

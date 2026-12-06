@@ -390,6 +390,29 @@ describe("MacOSHostComputer input observations", () => {
 		},
 	);
 
+	it("#given an observed window #when a later read names a window the app does not have #then the observation still authorizes input", async () => {
+		const computer = approvedComputer();
+		const observed = await observe(computer);
+		accessibilityMock.extractAccessibilityTree.mockClear();
+		vi.useFakeTimers();
+		let failure: unknown;
+		try {
+			const read = computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true, windowId: 4242 }).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			await vi.advanceTimersByTimeAsync(WINDOW_APPEAR_WAIT_MILLISECONDS);
+			failure = await read;
+		} finally {
+			vi.useRealTimers();
+		}
+
+		expect(failure).toMatchObject({ message: expect.stringContaining("No visible target window") });
+		expect(accessibilityMock.extractAccessibilityTree).not.toHaveBeenCalled();
+		expect(computer.getInputObservation(TARGET_PID)).toBe(observed);
+		expect(await computer.preflightInput(observed)).toEqual({ ok: true });
+	});
+
 	it("invalidates an observation when a later capture fails and on close", async () => {
 		const computer = approvedComputer();
 		await observe(computer);
@@ -634,7 +657,10 @@ describe("MacOSHostComputer preflightInput", () => {
 			{ id: 100, ownerPid: TARGET_PID, layer: 0, bounds: WINDOW_BOUNDS },
 		]);
 		setOnscreenWindowIdsSourceForTesting(() => [100]);
-		setWindowPlacementSourcesForTesting({ minimized: () => undefined, placement: () => ({ onShownSpace: true }) });
+		setWindowPlacementSourcesForTesting({
+			minimized: () => undefined,
+			placement: () => ({ spaceIds: [1], onShownSpace: true }),
+		});
 
 		try {
 			expect(await computer.preflightInput(expected, { requireSameBounds: false })).toEqual({

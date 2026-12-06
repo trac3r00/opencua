@@ -1,5 +1,9 @@
 import { AX_PRESS_ACTION } from "../computer/actions.js";
+import { areSynonyms, hasSynonyms } from "./intent-match.js";
+import { normalizeText } from "./normalize-text.js";
 import type { AXTreeElement } from "./types.js";
+
+export { normalizeText };
 
 /**
  * What a caller means when it names a control: any combination of constraints, all of which
@@ -38,20 +42,6 @@ const SCORE_LABEL_PREFIX = 10;
 const SCORE_NATIVE = 6;
 const MIN_TOKEN_LENGTH = 3;
 const WEB_AREA_ROLE = "AXWebArea";
-
-/**
- * Text as it is compared: typographic quotes, dashes and no-break spaces as their plain forms (TextEdit's smart
- * quotes), whitespace collapsed, letter case dropped.
- */
-export function normalizeText(value: string | null | undefined): string {
-	return (value ?? "")
-		.replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
-		.replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
-		.replace(/[\u2010-\u2015\u2212]/g, "-")
-		.replace(/\s+/g, " ")
-		.trim()
-		.toLowerCase();
-}
 
 function normalizeRole(role: string): string {
 	const normalized = normalizeText(role);
@@ -270,8 +260,10 @@ function queryTokens(query: ElementQuery): readonly string[] {
 
 /**
  * The candidates worth naming when a query found nothing: elements carrying words the query
- * used, or, when a role was given, that role's own controls in reading order, so the caller
- * learns what the screen actually offers instead of guessing again.
+ * used or a synonym of what it named (Done for OK), or, when a role was given, that role's own
+ * controls in reading order, so the caller learns what the screen actually offers instead of
+ * guessing again. A synonym is only ever named here: matchElements never returns one, because a
+ * match is acted on and verified against, and Post is not the control a caller naming Send chose.
  */
 export function suggestNearMisses(
 	elements: readonly AXTreeElement[],
@@ -284,13 +276,20 @@ export function suggestNearMisses(
 	const roleMatches = query.role === undefined ? undefined : roleMatcher(query.role);
 	const candidates = roleMatches === undefined ? elements : elements.filter((element) => roleMatches(element.role));
 	const tokens = queryTokens(query);
+	const named = [query.label, query.labelContains, query.text].map(normalizeText).filter(hasSynonyms);
 	const overlapping =
-		tokens.length === 0
+		tokens.length === 0 && named.length === 0
 			? []
 			: candidates
 					.map((element) => {
-						const haystack = `${normalizeText(element.label)} ${normalizeText(element.value)}`;
-						return { element, overlap: tokens.filter((token) => haystack.includes(token)).length };
+						const label = normalizeText(element.label);
+						const value = normalizeText(element.value);
+						const haystack = `${label} ${value}`;
+						const synonymous = named.some((phrase) => areSynonyms(phrase, label) || areSynonyms(phrase, value));
+						return {
+							element,
+							overlap: tokens.filter((token) => haystack.includes(token)).length + (synonymous ? 1 : 0),
+						};
 					})
 					.filter((candidate) => candidate.overlap > 0);
 	if (overlapping.length > 0) {

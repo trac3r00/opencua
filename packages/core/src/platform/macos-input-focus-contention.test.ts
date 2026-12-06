@@ -212,6 +212,48 @@ describe("#given another session's Save sheet on a.txt holds the app's focus, be
 		}
 	});
 
+	it("#when Go to Folder is open on a.txt's Save sheet and the call observed that Save sheet #then its keys go to Go to Folder, with no refusal and no switch", async () => {
+		const saveSheet = { id: SAVE_SHEET_OF_A, bounds: { x: 120, y: 120, width: 560, height: 300 } };
+		setOpenWindowsSourceForTesting(() =>
+			[A_TXT, B_TXT, saveSheet].map((window) => ({
+				id: window.id,
+				owner: { processId: PID, name: "TextEdit" },
+				title: "",
+				bounds: window.bounds,
+				layer: 0,
+			})),
+		);
+		app.focus = {
+			focusedWindowId: GO_TO_SHEET_ON_SAVE_OF_A,
+			sheetOwnerWindowId: SAVE_SHEET_OF_A,
+			sheetRootWindowId: A_TXT.id,
+			dialog: { role: "AXSheet", title: "Go to Folder" },
+		};
+		const controller = backgroundController();
+		try {
+			expect(keyFocusElsewhere(PID, SAVE_SHEET_OF_A)).toBeUndefined();
+
+			await boundTo(saveSheet, () => controller.pressKey("Return"));
+
+			expect(namedKey(saveSheet)).toBeLessThanOrEqual(1);
+			expect(app.focus.focusedWindowId).toBe(GO_TO_SHEET_ON_SAVE_OF_A);
+			expect(coreGraphicsMock.postKeyboardEvent).toHaveBeenCalledWith(
+				expect.objectContaining({ targetPid: PID, targetWindow: saveSheet, keyDown: true }),
+			);
+		} finally {
+			controller.close();
+			setOpenWindowsSourceForTesting(() =>
+				[A_TXT, B_TXT].map((window) => ({
+					id: window.id,
+					owner: { processId: PID, name: "TextEdit" },
+					title: "",
+					bounds: window.bounds,
+					layer: 0,
+				})),
+			);
+		}
+	});
+
 	it("#when the app cannot be told it is active (background activation off) #then AXMain and AXFocused on b.txt make it key", async () => {
 		accessibilityMock.focusWindowInApp.mockImplementation((_pid, windowId) => {
 			app.makeKey(windowId);

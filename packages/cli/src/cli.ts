@@ -1,11 +1,10 @@
 #!/usr/bin/env node
-import { execFile, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import * as nodeModule from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import type {
 	ComputerInterface,
 	KeyOptions,
@@ -14,17 +13,19 @@ import type {
 	PointerMode,
 	ScrollOptions,
 } from "@opencua/core";
-import { AppApprovalStore, StopSwitch, resolveStateDir } from "@opencua/core/light";
+import { StopSwitch, resolveStateDir } from "@opencua/core/light";
 import { Command } from "commander";
 import { registerDaemonCommands } from "./daemon-commands.js";
 import { forwardToDaemon } from "./daemon.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
-import { deliveryFromEnv } from "./host-computer.js";
+import { approvalFromEnv, createHostComputer, resolveTargetPid } from "./host-computer.js";
 import { registerHudCommands } from "./hud-commands.js";
+import { registerKnowledgeCommands } from "./knowledge-commands.js";
 import { resolveLayout } from "./layout.js";
 import { registerLeaseCommands } from "./lease-commands.js";
 import { registerLifecycleCommands, resolveCursorMotion } from "./lifecycle-commands.js";
 import {
+	type GlobalOptions,
 	type ReadCommandHost,
 	registerAppsListCommand,
 	registerAppsStateCommand,
@@ -34,6 +35,7 @@ import {
 	registerWindowsListCommand,
 } from "./read-commands.js";
 import { registerSkillsCommands } from "./skills-command.js";
+import { registerSpaceCommands } from "./space-commands.js";
 import { commandPathOf, isInputCommand, stopRefusalFor } from "./stop-gate.js";
 
 // Every CLI run is a fresh process that compiles @opencua/core again; Node's on-disk compile cache keeps that
@@ -48,24 +50,9 @@ type PackageJson = {
 	version: string;
 };
 
-type GlobalOptions = {
-	json?: boolean;
-	targetPid?: number;
-	targetBundleId?: string;
-	cursor?: boolean;
-	background?: boolean;
-};
-
 type MouseButton = "left" | "right" | "middle";
 type PermissionKind = "screen" | "accessibility" | "input-monitoring" | "apple-events";
-type PermissionStatus = "authorized" | "denied" | "not-determined" | "restricted" | "unknown";
 type KeyModifier = NonNullable<KeyOptions["modifiers"]>[number];
-type Constructor = new () => unknown;
-
-type PermissionController = {
-	check(kind: PermissionKind, bundleId?: string): PermissionStatus | Promise<PermissionStatus>;
-	request(kind: PermissionKind, bundleId?: string): undefined | Promise<undefined>;
-};
 
 type PointCommandOptions = {
 	x?: number;
@@ -134,7 +121,6 @@ export async function waitForCursorOverlayAck(
 	return false;
 }
 
-const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
@@ -370,8 +356,8 @@ permissionsCommand
 		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
 	)
 	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
-		const permissions = await loadPermissions();
-		const status = permissions === null ? "unknown" : await permissions.check(kind, bundleId);
+		const permissions = await macOSPermissions();
+		const status = await permissions.check(kind, bundleId);
 		writeOutput(status, status);
 	});
 
@@ -384,10 +370,7 @@ permissionsCommand
 		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
 	)
 	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
-		const permissions = await loadPermissions();
-		if (permissions === null) {
-			throw new Error("MacOSPermissions is not available in @opencua/core yet");
-		}
+		const permissions = await macOSPermissions();
 		await permissions.request(kind, bundleId);
 		writeOutput({ ok: true, kind }, `Requested ${kind} permission`);
 	});
@@ -398,8 +381,8 @@ windowsCommand
 	.command("active")
 	.description("Print active window")
 	.action(async () => {
-		const windows = await loadWindows();
-		const activeWindow = await callFirstMethod(windows, ["active", "getActiveWindow", "activeWindow"]);
+		const { MacOSWindows } = await import("@opencua/core");
+		const activeWindow = await new MacOSWindows().active();
 		writeOutput(activeWindow, formatUnknown(activeWindow));
 	});
 
@@ -416,7 +399,8 @@ appsCommand
 	.action(async (app: string, elementIndex: string, value: string) => {
 		await withComputer(async (computer) => {
 			const pid = await resolveAppPidForCli(computer, app);
-			await computer.setValue(pid, parseElementIndexForCli(elementIndex), value);
+			const { setElementValue } = await import("@opencua/core");
+			await setElementValue(computer, pid, parseElementIndexForCli(elementIndex), value);
 			writeOutput({ ok: true, app, pid, elementIndex: Number(elementIndex) }, "ok");
 		});
 	});
@@ -492,8 +476,14 @@ program
 
 registerLifecycleCommands(program, { isJsonOutput });
 registerHudCommands(program, { isJsonOutput });
+registerKnowledgeCommands(program, { isJsonOutput });
 registerLeaseCommands(program, { isJsonOutput });
 registerSkillsCommands(program);
+registerSpaceCommands(program, {
+	isJsonOutput,
+	stateDir: resolveStateDir(),
+	entryScript: fileURLToPath(import.meta.url),
+});
 
 // Refuse input commands while the stop switch is on, before any command code can send input.
 program.hook("preAction", (_program, actionCommand) => {
@@ -594,25 +584,14 @@ async function withComputer<T>(
 	action: (computer: MacOSHostComputer) => Promise<T>,
 	hostOptions: MacOSHostComputerOptions = {},
 ): Promise<T> {
-	// Commander sets `cursor` to false only when `--no-cursor` is passed; the overlay
-	// is shown by default. When hidden, inject the no-op overlay so no helper spawns.
-	const { MacOSHostComputer, NOOP_POINTER_OVERLAY, agentCursorEnabled } = await import("@opencua/core");
-	const showCursor = program.opts<GlobalOptions>().cursor !== false && agentCursorEnabled();
-	const computer = new MacOSHostComputer({
-		appApproval: new AppApprovalStore(
-			process.env["OPENCUA_ALLOWED_BUNDLE_IDS"]
-				?.split(",")
-				.map((bundleId) => bundleId.trim())
-				.filter((bundleId) => bundleId.length > 0),
-		),
-		delivery: deliveryFromEnv(process.env),
-		...(showCursor ? { cursorMotion: resolveCursorMotion(resolveLayout().configPath) } : {}),
-		...hostOptions,
-		...(showCursor ? {} : { overlay: NOOP_POINTER_OVERLAY }),
+	const options = program.opts<GlobalOptions>();
+	const computer = await createHostComputer({
+		cursorRequested: options.cursor !== false,
+		appApproval: approvalFromEnv(process.env),
+		hostOptions,
 	});
 	try {
-		const targetPid = await resolveTargetPid();
-		computer.setTarget(targetPid);
+		computer.setTarget(await resolveTargetPid(options));
 		return await action(computer);
 	} finally {
 		await computer.close();
@@ -635,30 +614,6 @@ async function clickWithButton(
 			await computer.middleClick(position);
 			return;
 	}
-}
-
-async function resolveTargetPid(): Promise<number | undefined> {
-	const options = program.opts<GlobalOptions>();
-	if (options.targetPid !== undefined && options.targetBundleId !== undefined) {
-		throw new Error("Use only one of --target-pid or --target-bundle-id");
-	}
-	if (options.targetPid !== undefined) {
-		return options.targetPid;
-	}
-	if (options.targetBundleId !== undefined) {
-		return resolvePidForBundleId(options.targetBundleId);
-	}
-	return undefined;
-}
-
-async function resolvePidForBundleId(bundleId: string): Promise<number> {
-	const script = `tell application "System Events" to get unix id of first process whose bundle identifier is ${toAppleScriptString(bundleId)}`;
-	const { stdout } = await execFileAsync("osascript", ["-e", script], { encoding: "utf8" });
-	return parsePositiveInteger(stdout.trim());
-}
-
-function toAppleScriptString(value: string): string {
-	return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
 function parseInteger(value: string, name: string): number {
@@ -791,56 +746,9 @@ function writeActionOutput(action: string, args: Record<string, unknown>, humanV
 	writeOutput({ ok: true, action, args }, humanValue);
 }
 
-async function loadPermissions(): Promise<PermissionController | null> {
-	const permissionsConstructor = await loadOptionalConstructor("MacOSPermissions");
-	if (permissionsConstructor === null) {
-		return null;
-	}
-	const permissions = new permissionsConstructor();
-	if (!hasPermissionController(permissions)) {
-		throw new Error("MacOSPermissions does not implement check/request");
-	}
-	return permissions;
-}
-
-async function loadWindows(): Promise<unknown> {
-	const windowsConstructor = await loadOptionalConstructor("MacOSWindows");
-	if (windowsConstructor === null) {
-		throw new Error("MacOSWindows is not available in @opencua/core yet");
-	}
-	return new windowsConstructor();
-}
-
-async function loadOptionalConstructor(exportName: string): Promise<Constructor | null> {
-	const coreExports = Object.fromEntries(Object.entries(await import("@opencua/core")));
-	const exportedValue = coreExports[exportName];
-	return isConstructor(exportedValue) ? exportedValue : null;
-}
-
-function isConstructor(value: unknown): value is Constructor {
-	return typeof value === "function";
-}
-
-function hasPermissionController(value: unknown): value is PermissionController {
-	if (typeof value !== "object" || value === null) {
-		return false;
-	}
-	const candidate = value as { check?: unknown; request?: unknown };
-	return typeof candidate.check === "function" && typeof candidate.request === "function";
-}
-
-async function callFirstMethod(instance: unknown, methodNames: string[]): Promise<unknown> {
-	if (typeof instance !== "object" || instance === null) {
-		throw new Error("window controller is not an object");
-	}
-	const methods = instance as Record<string, unknown>;
-	for (const methodName of methodNames) {
-		const method = methods[methodName];
-		if (typeof method === "function") {
-			return await method.call(instance);
-		}
-	}
-	throw new Error(`window controller is missing one of: ${methodNames.join(", ")}`);
+async function macOSPermissions() {
+	const { MacOSPermissions } = await import("@opencua/core");
+	return new MacOSPermissions();
 }
 
 function formatUnknown(value: unknown): string {

@@ -72,6 +72,7 @@ const accessibility = vi.hoisted(() => ({
 	focusedElementFrame: vi.fn(() => undefined),
 	typeIntoFocusedAXElement: vi.fn(() => true),
 	savePanelNameFieldFocused: vi.fn((_pid: number) => false),
+	emptyFocusedSavePanelName: vi.fn((_pid: number) => false),
 	performActionByIndex: vi.fn(),
 	setValueByIndex: vi.fn(),
 	releaseAccessibilitySnapshot: vi.fn(),
@@ -936,6 +937,46 @@ describe("#given a Save panel's name field holding the keys", () => {
 		try {
 			await computer.type("/");
 			expect(typed).toHaveBeenCalledWith("/");
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it.each([
+		{ how: "typed", send: (computer: InstanceType<typeof MacOSHostComputer>) => computer.type("/") },
+		{ how: "pressed", send: (computer: InstanceType<typeof MacOSHostComputer>) => computer.key("/") },
+	])(
+		"#when a lone slash is $how while the field holds a name #then the name is emptied first, since a slash after a name joins it instead of opening Go to Folder",
+		async ({ send }) => {
+			const order: string[] = [];
+			accessibility.emptyFocusedSavePanelName.mockImplementation(() => {
+				order.push("name emptied");
+				return true;
+			});
+			const sent = async () => {
+				order.push("slash sent");
+			};
+			vi.spyOn(MacOSInputController.prototype, "typeText").mockImplementation(sent);
+			vi.spyOn(MacOSInputController.prototype, "pressKey").mockImplementation(sent);
+			const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+			try {
+				await send(computer);
+
+				expect(order).toEqual(["name emptied", "slash sent"]);
+			} finally {
+				accessibility.emptyFocusedSavePanelName.mockImplementation(() => false);
+				await computer.close();
+			}
+		},
+	);
+
+	it("#when a tilde is typed #then the name is left as it is, since a file name can hold one", async () => {
+		vi.spyOn(MacOSInputController.prototype, "typeText").mockResolvedValue();
+		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
+		try {
+			await computer.type("~");
+
+			expect(accessibility.emptyFocusedSavePanelName).not.toHaveBeenCalled();
 		} finally {
 			await computer.close();
 		}

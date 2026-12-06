@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,10 @@ const GIT_ENV = {
 	GIT_COMMITTER_EMAIL: "test@example.invalid",
 };
 const NATIVE_INPUTS = "packages/core/native/build-inputs.sha256";
+
+// Each test runs 20-30 real git processes (clone copies, fetch, merge); on a loaded runner one test passed 5 s with
+// every step correct, so the budget only catches a hang, as for the other subprocess suites.
+setDefaultTimeout(30_000);
 
 /** The upstream, the author clone and the checkout, built once; every test works on its own copy of it. */
 let template = "";
@@ -195,14 +199,14 @@ describe("#given a clean checkout behind its upstream #when it is updated #then 
 		expect(readFileSync(join(checkout, NATIVE_INPUTS), "utf8")).toBe("abc  build.sh\n");
 	});
 
-	it("warns that permissions will be asked again only when the helper's inputs change", () => {
+	it("warns that the grants must be made again only when the helper's inputs change", () => {
 		publish("0.1.1");
 		const changed = update({ stamp: "built-from", digest: "now" });
 		publish("0.1.2");
 		const same = update({ stamp: "same", digest: "same" });
 
-		expect(changed.output).toContain("macOS will ask for Screen Recording and Accessibility again");
-		expect(same.output).not.toContain("ask for Screen Recording");
+		expect(changed.output).toMatch(/^warning: /m);
+		expect(same.output).not.toMatch(/^warning: /m);
 	});
 
 	it("tells a stably signed install that the rebuilt helper keeps its grants", () => {
@@ -210,7 +214,7 @@ describe("#given a clean checkout behind its upstream #when it is updated #then 
 		const result = update({ stamp: "built-from", digest: "now", rebuildKeepsGrants: true });
 
 		expect(result.output).toContain("its permission grants stay");
-		expect(result.output).not.toContain("ask for Screen Recording");
+		expect(result.output).not.toMatch(/^warning: /m);
 	});
 });
 

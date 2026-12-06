@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { AppState, AppStateOptions, TopLevelWindow } from "@opencua/core";
+import type { AppState, AppStateOptions, TopLevelWindow, TopLevelWindowOptions } from "@opencua/core";
 import { windowNotAccessible } from "@opencua/core";
+import { setCleanupDepsForTesting } from "./cleanup-ledger.js";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { type Effect, FakeGuardedComputer } from "./protocol-test-harness.js";
 
@@ -619,25 +620,32 @@ describe("#given a Save sheet's window that stays listed on its Space long after
 	});
 });
 
+/**
+ * The listing as the native one answers it: every open window on the Space shown, a released one still listed there, and
+ * where a window is drawn only for a caller that asks (withStacking), as listTopLevelWindows does.
+ */
+function listingDrawnOnRequest(computer: ReleasedWindows) {
+	const listed = (id: number) => ({
+		id,
+		ownerPid: 1234,
+		ownerName: "TextEdit",
+		title: computer.titles.get(id) ?? "",
+		bounds: BOUNDS,
+		space: { spaceIds: [1], current: true },
+	});
+	return async (options?: TopLevelWindowOptions): Promise<readonly TopLevelWindow[]> => [
+		...[...computer.open].map((id, z) => ({
+			...listed(id),
+			...(options?.withStacking === true ? { stacking: { z, occludedBy: [], visibleFraction: 1 } } : {}),
+		})),
+		...[...computer.released.keys()].map(listed),
+	];
+}
+
 describe("#given an Open panel observed by its own id, which AppKit keeps listed on the Space shown after it closes, drawn nowhere, for its next panel (read live)", () => {
 	async function startDrawn() {
 		const computer = new ReleasedWindows();
-		const listed = (id: number) => ({
-			id,
-			ownerPid: 1234,
-			ownerName: "TextEdit",
-			title: computer.titles.get(id) ?? "",
-			bounds: BOUNDS,
-			space: { spaceIds: [1], current: true },
-		});
-		const probe = async (): Promise<readonly TopLevelWindow[]> => [
-			...[...computer.open].map((id, z) => ({
-				...listed(id),
-				stacking: { z, occludedBy: [], visibleFraction: 1 },
-			})),
-			...[...computer.released.keys()].map(listed),
-		];
-		const harness = await createHarness(computer, probe);
+		const harness = await createHarness(computer, listingDrawnOnRequest(computer));
 		closeHarness = harness.close;
 		return { harness, computer };
 	}
@@ -652,6 +660,89 @@ describe("#given an Open panel observed by its own id, which AppKit keeps listed
 
 		expect(cancelled).not.toHaveProperty("code");
 		expect(cancelled["bound_window_closed"]).toMatchObject({ window_id: 80 });
+	});
+});
+
+describe("#given a pop-up list the session's press opened from its window and then observed by its own id, which the app keeps listed on the Space shown once a pick closes it, drawn nowhere (Reminders' date suggestions, from a recorded run)", () => {
+	const POPUP = 90;
+	const PICKER = 91;
+
+	const press = (harness: Harness, token: unknown) =>
+		harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: token, element_index: "9" },
+		});
+
+	/** The document's date field is pressed, its suggestions open as a window of their own, and that window is observed. */
+	async function startPopup() {
+		const computer = new ReleasedWindows();
+		const harness = await createHarness(computer, listingDrawnOnRequest(computer));
+		closeHarness = harness.close;
+		const observed = await observeWindow(harness, DOCUMENT);
+		computer.onKey = () => computer.openWindow(POPUP, "Window");
+		const opened = jsonPayload(await press(harness, observed["observation_token"]));
+		expect(opened["new_windows"]).toEqual([expect.objectContaining({ window_id: POPUP })]);
+		computer.onKey = undefined;
+		return { harness, computer, popup: await observeWindow(harness, POPUP) };
+	}
+
+	it("#when a pick in it closes it and opens a date picker #then the reply returns to the window it came from, says the pop-up closed and lists the picker", async () => {
+		const { harness, computer, popup } = await startPopup();
+		computer.onKey = () => {
+			computer.release(POPUP, DOCUMENT, Number.POSITIVE_INFINITY);
+			computer.openWindow(PICKER, "");
+		};
+
+		const picked = await press(harness, popup["observation_token"]);
+		const reply = jsonPayload(picked);
+
+		expect(picked.isError).not.toBe(true);
+		expect(reply).toMatchObject({
+			bound_window_closed: { window_id: POPUP, reason: "window_closed" },
+			followed_window: { window_id: DOCUMENT, title: "notes.txt", reason: "window_closed" },
+			windowId: DOCUMENT,
+			new_windows: [expect.objectContaining({ window_id: PICKER })],
+		});
+		expect(reply["observation_token"]).toEqual(expect.any(String));
+	});
+
+	it("#when keys sent to the date picker close it too #then the reply returns to the window the work started in", async () => {
+		const { harness, computer, popup } = await startPopup();
+		computer.onKey = () => {
+			computer.release(POPUP, DOCUMENT, Number.POSITIVE_INFINITY);
+			computer.openWindow(PICKER, "");
+		};
+		await press(harness, popup["observation_token"]);
+		const picker = await observeWindow(harness, PICKER);
+		computer.onKey = () => computer.release(PICKER, DOCUMENT, Number.POSITIVE_INFINITY);
+
+		const typed = await pressKeys(harness, picker["observation_token"], "1");
+
+		expect(typed).not.toHaveProperty("code");
+		expect(typed).toMatchObject({
+			bound_window_closed: { window_id: PICKER, reason: "window_closed" },
+			followed_window: { window_id: DOCUMENT, reason: "window_closed" },
+			windowId: DOCUMENT,
+		});
+	});
+
+	it("#when the picker opened beside the pop-up and one key closes both #then the reply returns past the closed pop-up to the document", async () => {
+		const { harness, computer, popup } = await startPopup();
+		computer.onKey = () => computer.openWindow(PICKER, "");
+		await press(harness, popup["observation_token"]);
+		const picker = await observeWindow(harness, PICKER);
+		computer.onKey = () => {
+			computer.release(POPUP, DOCUMENT, Number.POSITIVE_INFINITY);
+			computer.release(PICKER, DOCUMENT, Number.POSITIVE_INFINITY);
+		};
+
+		const closed = await pressKeys(harness, picker["observation_token"], "Return");
+
+		expect(closed).toMatchObject({
+			bound_window_closed: { window_id: PICKER, reason: "window_closed" },
+			followed_window: { window_id: DOCUMENT, reason: "window_closed" },
+			windowId: DOCUMENT,
+		});
 	});
 });
 
@@ -869,5 +960,40 @@ describe("#given an Open panel observed by its own id, with no window of this se
 			bound_window_closed: { window_id: 80, reason: "dialog_closed" },
 			windowId: 91,
 		});
+	});
+});
+
+describe("#given an Open panel this session's menu command opened and left open", () => {
+	afterEach(() => setCleanupDepsForTesting(undefined));
+
+	it("#when the script cleans up #then that panel is cancelled, and a panel the session only observed is not", async () => {
+		const cancelled: number[] = [];
+		setCleanupDepsForTesting({
+			nameOf: () => "TextEdit",
+			frontmostPid: () => undefined,
+			isRunning: () => true,
+			quit: () => true,
+			setFrame: async () => true,
+			cancelPanel: (_pid, windowId) => {
+				cancelled.push(windowId);
+				return "cancelled";
+			},
+			stalePanels: () => [],
+		});
+		const { harness, computer } = await start();
+		computer.openWindow(81, "Save", { role: "AXWindow", title: "Save", filePanel: "save" });
+		await observeWindow(harness, 81);
+		computer.focused = DOCUMENT;
+		const observed = await observeWindow(harness, DOCUMENT);
+		computer.onKey = () => computer.openWindow(80, "Open", { role: "AXWindow", title: "Open", filePanel: "open" });
+		const opened = await invokeMenu(harness, observed["observation_token"], ["File", "Open…"]);
+		expect(opened["followed_window"]).toMatchObject({ window_id: 80 });
+
+		const cleaned = jsonPayload(
+			await harness.client.callTool({ name: "run_script", arguments: { code: "return await apple.cleanUp();" } }),
+		);
+
+		expect(cancelled).toEqual([80]);
+		expect(cleaned["value"]).toMatchObject({ cancelledPanels: [{ app: "TextEdit", windowId: 80, ok: true }] });
 	});
 });

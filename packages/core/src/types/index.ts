@@ -67,8 +67,9 @@ export interface AppStateOptions {
 	windowId?: number;
 	/**
 	 * Observe only the subtree rooted at this element index from the previous observation of
-	 * the same app. Element ids restart at 0 inside the subtree, so a huge tree can be
-	 * explored one branch at a time instead of being truncated or dumped whole.
+	 * the same app, so a huge tree can be explored one branch at a time instead of being
+	 * truncated or dumped whole. Element ids restart at 0 inside the subtree, unless the computer
+	 * keeps ids across reads (stableElementIds): then the subtree's elements keep the ids they have.
 	 */
 	subtreeOf?: number;
 	/**

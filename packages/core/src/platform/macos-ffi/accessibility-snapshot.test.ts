@@ -29,7 +29,10 @@ const koffiMock = vi.hoisted(() => {
 		selection: { location: number; length: number } | null;
 		/** How a busy app answers an AXValue write: on time, too late after applying it, or too late without it. */
 		writeAnswer: "on-time" | "late-applied" | "late-dropped";
+		/** Whether the text field takes the keyboard focus when accessibility asks it to. */
+		takesFocus: boolean;
 	} = {
+		takesFocus: false,
 		fieldValue: "initial",
 		pressCount: 0,
 		pressedTitles: [],
@@ -133,7 +136,15 @@ const koffiMock = vi.hoisted(() => {
 
 	const coreFoundationFunctions = {
 		CFGetTypeID: vi.fn((reference: Reference) =>
-			reference.type === "ax" ? 4 : reference.type === "string" ? 1 : reference.type === "null" ? 7 : 6,
+			reference.type === "ax"
+				? 4
+				: reference.type === "string"
+					? 1
+					: reference.type === "boolean"
+						? 3
+						: reference.type === "null"
+							? 7
+							: 6,
 		),
 		CFRetain: vi.fn((reference: Reference) => reference),
 		CFStringCreateWithCString: vi.fn((_allocator: null, value: string) => ({ type: "string", value })),
@@ -153,7 +164,7 @@ const koffiMock = vi.hoisted(() => {
 		CFNumberGetTypeID: vi.fn(() => 2),
 		CFNumberGetValue: vi.fn(),
 		CFBooleanGetTypeID: vi.fn(() => 3),
-		CFBooleanGetValue: vi.fn(),
+		CFBooleanGetValue: vi.fn((reference: Reference) => reference.value === "true"),
 		CFArrayGetTypeID: vi.fn(() => 6),
 		CFNullGetTypeID: vi.fn(() => 7),
 		CFRelease: vi.fn(),
@@ -184,6 +195,7 @@ const koffiMock = vi.hoisted(() => {
 		AXUIElementSetAttributeValue: vi.fn((element: Reference, attribute: Reference, value: Reference) => {
 			if (element === applicationElement && attribute.value === "AXManualAccessibility") return 0;
 			if (element !== textField) return -25205;
+			if (attribute.value === "AXFocused") return observableState.takesFocus ? 0 : -25205;
 			if (attribute.value === "AXValue" && value.value !== undefined) {
 				if (observableState.writeAnswer === "late-dropped") return -25204;
 				observableState.fieldValue = value.value;
@@ -236,7 +248,7 @@ const koffiMock = vi.hoisted(() => {
 				}
 				const value = attribute.value === undefined ? undefined : element.attributes?.[attribute.value];
 				if (value === undefined) return -25205;
-				outValue[0] = { type: "string", value };
+				outValue[0] = { type: attribute.value === "AXFocused" ? "boolean" : "string", value };
 				return 0;
 			},
 		),
@@ -524,6 +536,66 @@ describe("#given a value write the busy app answers after the messaging timeout"
 
 		expect(() => setValueByIndex(process.pid, field?.id ?? -1, "updated")).toThrow(/AXError -25204/);
 		expect(koffiMock.observableState.fieldValue).toBe("initial");
+	});
+});
+
+describe("#given a native text field that is not the one being edited (Reminders' date field in recorded runs: a date written there was shown and then dropped, and Return went to the field that was being edited)", () => {
+	const fieldWrites = () =>
+		koffiMock.accessibilityFunctions.AXUIElementSetAttributeValue.mock.calls
+			.filter(([element]) => element === koffiMock.textField)
+			.map(([, attribute]) => attribute.value);
+
+	afterEach(() => {
+		koffiMock.observableState.takesFocus = false;
+	});
+
+	/** Writes the fixture's field; answers whether the write began an edit of it. */
+	async function writeField(value: string): Promise<boolean> {
+		const { extractAccessibilityTree, setValueByIndex } = await import("./accessibility.js");
+		const field = extractAccessibilityTree(process.pid).elements.find((element) => element.label === "Editable");
+		koffiMock.accessibilityFunctions.AXUIElementSetAttributeValue.mockClear();
+		return setValueByIndex(process.pid, field?.id ?? -1, value).beganEdit;
+	}
+
+	it("#when its value is written #then it is made the field being edited first, and the write says it began an edit", async () => {
+		koffiMock.observableState.takesFocus = true;
+
+		const beganEdit = await writeField("1/15/27");
+
+		expect(fieldWrites()).toEqual(["AXFocused", "AXValue"]);
+		expect(koffiMock.observableState.fieldValue).toBe("1/15/27");
+		expect(beganEdit).toBe(true);
+	});
+
+	it("#when the field refuses the focus #then the value is written all the same, and no edit is said to have begun", async () => {
+		const beganEdit = await writeField("1/15/27");
+
+		expect(fieldWrites()).toEqual(["AXFocused", "AXValue"]);
+		expect(koffiMock.observableState.fieldValue).toBe("1/15/27");
+		expect(beganEdit).toBe(false);
+	});
+
+	it("#when it is the field being edited already #then it is only written: taking the focus again would end the edit it is in", async () => {
+		const attributes = koffiMock.textField.attributes ?? {};
+		attributes["AXFocused"] = "true";
+		try {
+			expect(await writeField("renamed")).toBe(false);
+
+			expect(fieldWrites()).toEqual(["AXValue"]);
+		} finally {
+			Reflect.deleteProperty(attributes, "AXFocused");
+		}
+	});
+
+	it("#when it is a field of a web page #then it is only written: the page takes focus changes as its own events", async () => {
+		koffiMock.textField.parent = { type: "ax", attributes: { AXRole: "AXWebArea" }, children: [] };
+		try {
+			await writeField("query");
+
+			expect(fieldWrites()).toEqual(["AXValue"]);
+		} finally {
+			koffiMock.textField.parent = undefined;
+		}
 	});
 });
 
@@ -1993,6 +2065,31 @@ describe("#given a file list whose outline holds a selected row and an unselecte
 		expect(rows.map((element) => [element.label, element.selected])).toEqual([
 			["bridge.mjs", true],
 			["ocua", undefined],
+		]);
+	});
+});
+
+describe("#given a login form with a password field beside a name field", () => {
+	it("#when the form is walked #then only the secure field says so", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		const field = (title: string, subrole?: string): typeof koffiMock.windowElement => ({
+			type: "ax",
+			attributes: {
+				AXRole: "AXTextField",
+				AXTitle: title,
+				...(subrole === undefined ? {} : { AXSubrole: subrole }),
+			},
+			children: [],
+		});
+		koffiMock.windowElement.children = [field("Account"), field("Passphrase", "AXSecureTextField")];
+
+		const fields = extractAccessibilityTree(process.pid, { windowId: 42 }).elements.filter(
+			(element) => element.role === "AXTextField",
+		);
+
+		expect(fields.map((element) => [element.label, element.secure])).toEqual([
+			["Account", undefined],
+			["Passphrase", true],
 		]);
 	});
 });

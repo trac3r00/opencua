@@ -70,6 +70,7 @@ function modelPasteboard(initial: readonly [string, string][], buildable: boolea
 			itemStringsForType: (type) =>
 				type === "public.file-url" ? [...urls] : entries.filter(([t]) => t === type).map(([, value]) => value),
 			dataForType: () => null,
+			resolveFileReference: () => null,
 			clear: () => {
 				entries = [];
 				urls = [];
@@ -176,6 +177,7 @@ describe("pasteboard properties", () => {
 					stringForType: () => (strNull ? null : "s"),
 					itemStringsForType: () => (strNull ? [] : ["s"]),
 					dataForType: () => (dataNull ? null : Buffer.from([7])),
+					resolveFileReference: () => null,
 					clear: () => {},
 					prepare: () => () => true,
 				};

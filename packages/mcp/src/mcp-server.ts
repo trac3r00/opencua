@@ -3,20 +3,25 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
-	LAUNCH_WATCH_MILLISECONDS,
+	AppKnowledge,
+	OWNED_SURFACE_BUNDLE_ID,
 	StopSwitch,
 	currentSystemPrompts,
 	getRunningApplications,
 	listWindows,
+	onlineDisplaysWithSpaces,
+	personPointerPosition,
 	probeHostCapabilities,
 	readHidModifierFlags,
 	readUserPresence,
 	restoreAxActivation,
+	runningApplicationVersion,
 	setSessionCursorName,
 	spawnOpenLauncher,
 	startNativeForegroundKeeper,
 	startStopChordDetector,
 	startStopMenu,
+	systemUiTargetOf,
 	waitForTypingPause,
 } from "@opencua/core";
 import type {
@@ -32,8 +37,11 @@ import { AppleScriptGuardSession } from "./applescript-session.js";
 import { registerCapabilityTools, registerSkillResources } from "./capability-tools.js";
 import { cleanupLedger, nativeCleanupDeps } from "./cleanup-ledger.js";
 import { elementQueryFromInput, registerDesktopMutationTools } from "./desktop-mutation-tools.js";
+import { listDisplaysResult } from "./display-list-result.js";
 import { DockGuardSession } from "./dock-session.js";
 import { ExtrasGuardSession } from "./extras-session.js";
+import { installFreshObservation } from "./fresh-observation.js";
+import { installFrontAppReport, leftInFront } from "./front-app-report.js";
 import { GuardedSession } from "./guarded-session.js";
 import { registerHandsTools } from "./hands-tools.js";
 import { detectHost, spawnGuidance } from "./host-detection.js";
@@ -48,13 +56,17 @@ import { profileDefaults } from "./observation-profile.js";
 import { registerParallelTools } from "./parallel-tools.js";
 import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
+import { type SessionFacts, installReplyEconomy } from "./reply-economy.js";
 import { rulesForApp, rulesProfileLoader, rulesProfilePath } from "./rules-profile.js";
 import { registerScriptTools } from "./script-tools.js";
 import { SERVER_INFO } from "./server-info.js";
+import { nativeSpacesAccess, spacesCapability } from "./spaces-access.js";
 import { registerSurfaceTools } from "./surface-tools.js";
+import { SystemUiSession } from "./system-ui-session.js";
 import { TerminalGuardSession } from "./terminal-session.js";
 import { activityReporter, agentLabel, installToolActivity } from "./tool-activity.js";
 import { installToolErrorEnvelope } from "./tool-errors.js";
+import { installLeanToolList, installToolsetFilter } from "./tool-list.js";
 import { toolNamesFor } from "./tool-names.js";
 import {
 	emptySchema,
@@ -66,8 +78,16 @@ import {
 	verifyStateSchema,
 } from "./tool-schemas.js";
 import { ToolUsageRegistry, installToolTiming } from "./tool-timing.js";
-import { type McpServerOptions, type ToolsetProfile, resolveServerOptions, serverInstructionsFor } from "./toolset.js";
+import {
+	type McpServerOptions,
+	type ReplyStyle,
+	type ToolsetProfile,
+	resolveServerOptions,
+	serverInstructionsFor,
+} from "./toolset.js";
+import { nativeVirtualSpaceSource, registerVirtualSpaceTools } from "./virtual-space-tools.js";
 import { registerVisualTools } from "./visual-tools.js";
+import { nativeVmAccess, vmCapability } from "./vm-report.js";
 import { WorkerCoordinator } from "./worker-coordinator.js";
 import { fileWorkerRegistry } from "./worker-registry.js";
 import { registerWorkerTools } from "./worker-tools.js";
@@ -85,12 +105,22 @@ class ComputerMcpServer extends McpServer {
 		private readonly terminalSession: TerminalGuardSession,
 		private readonly appleScriptSession: AppleScriptGuardSession,
 		private readonly extrasSession: ExtrasGuardSession,
+		private readonly systemUi: SystemUiSession,
 		private readonly stopChord: { stop(): void } | undefined,
 		private readonly workers: WorkerCoordinator,
 		toolset: ToolsetProfile,
+		replies: ReplyStyle,
+		sessionFacts: SessionFacts,
 	) {
-		super(SERVER_INFO, { instructions: serverInstructionsFor(toolset) });
+		super(SERVER_INFO, { instructions: serverInstructionsFor(toolset, replies) });
+		// The first installed is the last to see an answer: a fresh observation is added to the error envelope's answer,
+		// and the whole of it is then written compactly.
+		if (replies === "compact") {
+			installReplyEconomy(this, sessionFacts);
+			installFreshObservation(this, (app, windowId) => this.session.observeAgain(app, windowId));
+		}
 		installToolErrorEnvelope(this);
+		installLeanToolList(this);
 		this.server.onclose = () => {
 			this.stopChord?.stop();
 			this.workers.close().catch((error: unknown) => {
@@ -102,6 +132,7 @@ class ComputerMcpServer extends McpServer {
 			this.appleScriptSession.close();
 			this.appleScriptSession.close();
 			this.extrasSession.close();
+			this.systemUi.close();
 		};
 	}
 
@@ -112,6 +143,7 @@ class ComputerMcpServer extends McpServer {
 		this.terminalSession.close();
 		this.appleScriptSession.close();
 		this.extrasSession.close();
+		this.systemUi.close();
 		await super.close();
 		await this.workers.close();
 	}
@@ -125,11 +157,16 @@ export function createMcpServer(
 	stopSwitch?: StopStatusSource,
 	options?: McpServerOptions,
 ): McpServer {
-	const { toolset } = resolveServerOptions(options);
+	const { toolset, replies } = resolveServerOptions(options);
 	const resolvedComputer = computer ?? createNativeComputer();
 	if (computer === undefined) {
-		// apple.cleanUp() and the client leaving end the task: the apps it drove are let go at once.
-		cleanupLedger.onTaskEnd(() => resolvedComputer.endTask?.());
+		// apple.cleanUp() and the client leaving end the task: the apps it drove are let go at once, and so are the
+		// windows this session held, for the next session to take.
+		cleanupLedger.onTaskEnd(() => {
+			resolvedComputer.endTask?.();
+			resolvedComputer.windowClaims?.releaseProcess();
+		});
+		process.once("exit", () => resolvedComputer.windowClaims?.releaseProcess());
 	}
 	// Natively, the machine-wide file-backed stop switch plus the keyboard chord that flips it; tests inject their own.
 	const nativeStopSwitch = computer === undefined && stopSwitch === undefined ? new StopSwitch() : undefined;
@@ -156,7 +193,7 @@ export function createMcpServer(
 				? {}
 				: {
 						opened: (pid: number, frontBefore: number | undefined) =>
-							foregroundKeeper.noteTouched(pid, frontBefore, LAUNCH_WATCH_MILLISECONDS),
+							foregroundKeeper.noteOpened(pid, frontBefore),
 					}),
 			background: resolvedComputer.delivery === "background",
 			...(resolvedComputer.delivery === "background" ? { typingPause: () => waitForTypingPause() } : {}),
@@ -178,6 +215,26 @@ export function createMcpServer(
 	if (loadRules !== undefined) {
 		session.useAppRules((app) => rulesForApp(loadRules(), app));
 	}
+	// What earlier sessions learned about each app and what this one learns, kept with the app's version so an update
+	// is noticed. OPENCUA_LEARNING=off turns reading and writing off; a test computer learns only where a test says.
+	session.useKnowledge(
+		options?.knowledge !== undefined
+			? new AppKnowledge(options.knowledge)
+			: computer === undefined
+				? new AppKnowledge({
+						versionOf: ({ pid }) => runningApplicationVersion(pid),
+						// A window OpenCUA owns shows whatever page it was given: there is no app behind it to learn.
+						learns: (bundleId) => bundleId !== OWNED_SURFACE_BUNDLE_ID,
+					})
+				: undefined,
+	);
+	// Spaces and virtual machines are this Mac's own: a test computer has neither unless a test supplies them.
+	const native = computer === undefined && process.platform === "darwin";
+	session.useSpaces(
+		options?.spaces ?? (native ? nativeSpacesAccess(resolvedComputer.delivery ?? "background") : undefined),
+	);
+	const vms = options?.vms ?? (native ? nativeVmAccess : undefined);
+	session.useVirtualMachines(vms?.detect);
 	// The routes that reach apps without the computer (scripts, Terminal, Dock menus) take the same window leases the
 	// native computer does; with no holder there is no gate and they act as they always have.
 	const appLeases = appLeaseGate(
@@ -189,6 +246,7 @@ export function createMcpServer(
 		delivery: resolvedComputer.delivery ?? "background",
 		probeHost: options?.dockHostProbe ?? probeHostCapabilities,
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
+		...(options?.systemUi?.presence === undefined ? {} : { presence: options.systemUi.presence }),
 		...leases,
 	});
 	const terminalSession = new TerminalGuardSession({
@@ -215,6 +273,14 @@ export function createMcpServer(
 		...(options?.extrasNow === undefined ? {} : { now: options.extrasNow }),
 		...(options?.extrasTtlMs === undefined ? {} : { ttlMs: options.extrasTtlMs }),
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
+		...(options?.systemUi?.presence === undefined ? {} : { presence: options.systemUi.presence }),
+	});
+	const systemUi = new SystemUiSession({
+		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
+		delivery: resolvedComputer.delivery ?? "background",
+		probeHost: probeHostCapabilities,
+		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
+		...options?.systemUi,
 	});
 	const workers = new WorkerCoordinator(
 		session,
@@ -227,12 +293,28 @@ export function createMcpServer(
 		terminalSession,
 		appleScriptSession,
 		extrasSession,
+		systemUi,
 		stopChord,
 		workers,
 		toolset,
+		replies,
+		// Presence is read from this Mac's own keyboard and mouse: a test computer has none.
+		() => ({
+			delivery: resolvedComputer.delivery ?? "background",
+			...(computer === undefined ? { person: readUserPresence().present ? "present" : "away" } : {}),
+		}),
 	);
 	const toolUsage = new ToolUsageRegistry();
 	installToolTiming(server, toolUsage);
+	// Installed after the timing so it runs inside it: the note is in the answer the timing then finishes.
+	if (foregroundKeeper !== undefined) {
+		installFrontAppReport(server, () => {
+			const left = foregroundKeeper.takeLeftInFront();
+			return left === undefined
+				? undefined
+				: leftInFront(left, getRunningApplications().find(({ pid }) => pid === left.pid)?.name);
+		});
+	}
 	// The harness is known only after initialize, so read it on demand rather than at construction.
 	const host = () => detectHost(server.server.getClientVersion(), process.env);
 	// Agents driving the real Mac show on the person's status pill; servers built around a test computer do not.
@@ -241,9 +323,13 @@ export function createMcpServer(
 		installToolActivity(server, reporter);
 		process.once("exit", reporter.clear);
 	}
+	installToolsetFilter(server, toolNamesFor(toolset));
 	// Each server process is one agent or subagent connection; its own cursor carries the client's name.
 	server.server.oninitialized = () => {
-		setSessionCursorName(`${server.server.getClientVersion()?.name ?? "agent"} ${process.pid}`);
+		const client = server.server.getClientVersion()?.name ?? "agent";
+		setSessionCursorName(`${client} ${process.pid}`);
+		// What another session's WINDOW_LEASED refusal calls this one, unless the environment already named it.
+		resolvedComputer.windowClaims?.nameSession(client);
 	};
 
 	server.registerTool(
@@ -300,6 +386,26 @@ export function createMcpServer(
 		async ({ app }) => await session.listWindows(app === undefined ? {} : { app }),
 	);
 
+	const displayProbe =
+		options?.displayProbe ??
+		(computer === undefined && process.platform === "darwin" ? onlineDisplaysWithSpaces : undefined);
+	server.registerTool(
+		"list_displays",
+		{
+			description:
+				"Displays: id, main, bounds, scale_factor, active_space_id, has_cursor; plus frontmost_app. Posts no input.",
+			inputSchema: emptySchema,
+			annotations: READ_ONLY_ANNOTATIONS,
+		},
+		async () =>
+			await listDisplaysResult({
+				displays: displayProbe,
+				computer: resolvedComputer,
+				// Which display the person is on comes from their own pointer, read without moving it.
+				...(computer === undefined ? { personPointer: personPointerPosition } : {}),
+			}),
+	);
+
 	server.registerTool(
 		"get_app_state",
 		{
@@ -322,6 +428,13 @@ export function createMcpServer(
 			subtree_of,
 			element_format,
 		}) => {
+			const systemUiTarget = systemUiTargetOf(app);
+			if (systemUiTarget !== undefined) {
+				return await systemUi.observe(
+					systemUiTarget,
+					max_elements === undefined ? {} : { maxElements: max_elements },
+				);
+			}
 			const defaults = profileDefaults(profile);
 			return await session.observe({
 				app,
@@ -350,19 +463,28 @@ export function createMcpServer(
 			inputSchema: findElementsSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
-		async (input) =>
-			await session.findElements({
+		async (input) => {
+			const systemUiTarget = systemUiTargetOf(input.app);
+			if (systemUiTarget !== undefined) {
+				return await systemUi.find(systemUiTarget, elementQueryFromInput(input.query), {
+					...(input.max_results === undefined ? {} : { maxResults: input.max_results }),
+					...(input.max_elements === undefined ? {} : { maxElements: input.max_elements }),
+				});
+			}
+			return await session.findElements({
 				app: input.app,
 				query: elementQueryFromInput(input.query),
 				...(input.window_id === undefined ? {} : { windowId: input.window_id }),
 				...(input.max_results === undefined ? {} : { maxResults: input.max_results }),
 				...(input.max_elements === undefined ? {} : { maxElements: input.max_elements }),
 				...(input.include_screenshot === undefined ? {} : { includeScreenshot: input.include_screenshot }),
-			}),
+			});
+		},
 	);
 
-	if (toolset === "full") {
-		registerDesktopMutationTools(server, session, resolvedComputer);
+	// Standard and full register the same modules: the profile's name list (installToolsetFilter) keeps what each offers.
+	if (toolset !== "lean") {
+		registerDesktopMutationTools(server, session, resolvedComputer, systemUi);
 		server.registerTool(
 			"run_applescript",
 			{
@@ -383,6 +505,11 @@ export function createMcpServer(
 		registerWorkerTools(server, workers, () => spawnGuidance(host().name, resolvedComputer.delivery ?? "attended"));
 		registerSurfaceTools(server, resolvedComputer);
 		registerRecordingTools(server, session, resolvedComputer);
+		registerVirtualSpaceTools(
+			server,
+			options?.virtualSpaceSource ??
+				(computer === undefined ? nativeVirtualSpaceSource(resolveStateDir()) : undefined),
+		);
 	}
 	registerHumanTools(server, session);
 	registerVisualTools(server, session);
@@ -405,6 +532,13 @@ export function createMcpServer(
 		host,
 		toolUsage: () => toolUsage.snapshot(),
 		presence: readUserPresence,
+		desktop: async () => {
+			const spaces = await session.spacesLayout();
+			return {
+				...(spaces.length === 0 ? {} : { spaces: spacesCapability(spaces) }),
+				...(vms === undefined ? {} : { vms: vmCapability(await session.runningVirtualMachines(), vms.cli()) }),
+			};
+		},
 	});
 	registerSkillResources(server);
 	return server;

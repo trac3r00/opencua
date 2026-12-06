@@ -35,10 +35,16 @@ export class InputInterrupted extends Error {
 
 const scopes = new AsyncLocalStorage<InputScope>();
 
-let inputTargetListener: ((pid: number) => void) | undefined;
+/** Told a scoped input's target pid before it is sent; what it returns is called once that input has gone out. */
+export type InputTargetListener = (pid: number) => (() => void) | undefined;
 
-/** Be told the target pid of every scoped input before it is sent (one listener; undefined removes it). */
-export function onInputTarget(listener: ((pid: number) => void) | undefined): void {
+let inputTargetListener: InputTargetListener | undefined;
+
+/**
+ * Be told the target pid of every scoped input before it is sent, and when it has gone out, sent or failed (one
+ * listener; undefined removes it).
+ */
+export function onInputTarget(listener: InputTargetListener | undefined): void {
 	inputTargetListener = listener;
 }
 
@@ -49,10 +55,12 @@ export async function runInInputScope<T>(scope: InputScope, action: () => Promis
 		...(target === undefined ? {} : { target }),
 		...(scope.interruption === undefined ? {} : { interruption: scope.interruption }),
 	});
-	if (target !== undefined) {
-		inputTargetListener?.(target.pid);
+	const sent = target === undefined ? undefined : inputTargetListener?.(target.pid);
+	try {
+		return await scopes.run(frozen, action);
+	} finally {
+		sent?.();
 	}
-	return await scopes.run(frozen, action);
 }
 
 /** The input scope of the calling async flow, or undefined outside any. */

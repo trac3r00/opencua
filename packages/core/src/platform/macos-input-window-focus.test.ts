@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
 const accessibilityMock = vi.hoisted(() => ({
+	focusedCaretFrame: vi.fn(() => undefined),
 	focusedElementInWebArea: vi.fn(() => false),
 	focusedWindowIdForPid: vi.fn<(pid: number) => number | undefined>(),
 	focusedWindowIdsForObservationPid: vi.fn<
@@ -61,6 +62,7 @@ const { setDisplayBoundsSourceForTesting, setFocusStealWatcherForTesting, setOns
 	await import("./macos-input.js");
 setFocusStealWatcherForTesting(() => undefined);
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
+const ownedSurfaces = await import("./owned-surfaces.js");
 
 const A_TXT = { id: 71, bounds: { x: 100, y: 100, width: 600, height: 400 } };
 const B_TXT = { id: 72, bounds: { x: 140, y: 130, width: 600, height: 400 } };
@@ -89,6 +91,63 @@ async function controllerOnB() {
 	await controller.rememberTargetWindow(1234, B_TXT.id);
 	return controller;
 }
+
+describe("#given an opencua-owned surface, whose window is never its app's focused window (issue #71)", () => {
+	const surfaceKeys = { target: { pid: 1234, windowId: B_TXT.id } };
+
+	beforeEach(() => {
+		vi.clearAllMocks();
+		setOnscreenWindowIdsSourceForTesting(() => [A_TXT.id, B_TXT.id]);
+		accessibilityMock.focusedWindowIdForPid.mockReturnValue(undefined);
+		vi.spyOn(ownedSurfaces, "isOwnedSurfacePid").mockImplementation((pid) => pid === 1234);
+	});
+
+	it("#when text longer than one focus recheck is typed into the observed surface #then every character is sent to it", async () => {
+		const controller = await controllerOnB();
+		try {
+			await runInInputScope(surfaceKeys, () => controller.typeText("bop-live-1"));
+
+			expect(coreGraphicsMock.postUnicodeText.mock.calls.map(([text]) => text).join("")).toBe("bop-live-1");
+			expect(
+				coreGraphicsMock.postUnicodeText.mock.calls.every(([, pid, window]) => pid === 1234 && window?.id === 72),
+			).toBe(true);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when a key is pressed on the observed surface #then it is posted to the surface and nothing is told it is active", async () => {
+		const controller = await controllerOnB();
+		try {
+			await runInInputScope(surfaceKeys, () => controller.pressKey("return"));
+
+			expect(
+				coreGraphicsMock.postKeyboardEvent.mock.calls.map(([event]) => [event.keyDown, event.targetPid]),
+			).toEqual([
+				[true, 1234],
+				[false, 1234],
+			]);
+			expect(skyLightMock.setProcessAppActive).not.toHaveBeenCalled();
+			expect(accessibilityMock.focusWindowInApp).not.toHaveBeenCalled();
+			expect(accessibilityMock.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when the same keys go to a window of an app that is not a surface #then they are still refused unsent", async () => {
+		vi.spyOn(ownedSurfaces, "isOwnedSurfacePid").mockImplementation(() => false);
+		const controller = await controllerOnB();
+		try {
+			await expect(runInInputScope(surfaceKeys, () => controller.typeText("bop-live-1"))).rejects.toThrow(
+				"observed keyboard target is not the verified focused window",
+			);
+			expect(coreGraphicsMock.postUnicodeText).not.toHaveBeenCalled();
+		} finally {
+			controller.close();
+		}
+	});
+});
 
 describe("#given keys or a window command for b.txt while the app's focused window is another one", () => {
 	beforeEach(() => {

@@ -215,7 +215,7 @@ describe("#given the server's environment variables #when settings are mapped to
 		expect(envForSettings(settings)).toEqual({
 			OPENCUA_ALLOWED_BUNDLE_IDS: "com.apple.TextEdit",
 			OPENCUA_DELIVERY: "background",
-			OPENCUA_TOOLSET: "full",
+			OPENCUA_TOOLSET: "standard",
 		});
 		expect(envMatchesSettings({ OPENCUA_ALLOWED_BUNDLE_IDS: "com.apple.TextEdit" }, settings)).toBe(true);
 		expect(

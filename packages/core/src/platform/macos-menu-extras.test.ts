@@ -1,108 +1,73 @@
 import { describe, expect, it } from "bun:test";
-import { vi } from "@opencua/test-support";
-import type { AXTreeElement } from "../accessibility/types.js";
 import { createNativeMenuExtrasSource } from "./macos-menu-extras.js";
+import type { SystemUiElement, SystemUiSnapshot, SystemUiSource } from "./system-ui.js";
 
-const PID = 637;
-
-function element(id: number, role: string, label: string | null, actions: string[]): AXTreeElement {
+function element(id: number, kind: SystemUiElement["kind"], label: string, actions: string[]): SystemUiElement {
 	return {
 		id,
-		role,
+		role: kind === "menu_item" ? "AXMenuItem" : "AXMenuBarItem",
 		label,
 		value: null,
 		frame: { x: id, y: 0, width: 24, height: 24 },
 		actions,
 		children: [],
+		kind,
+		owner: "MenuBarAgent",
+		pid: 649,
 	};
 }
 
-function setup(
-	elements = [
-		element(2, "AXMenuBarItem", "Wi-Fi", ["AXPress"]),
-		element(3, "AXStatusBarItem", "Battery", ["AXPress"]),
-		element(4, "AXMenuBarItem", "Clock", ["AXPress"]),
-		element(5, "AXStaticText", "ignored", []),
-	],
-) {
-	let live = elements;
-	let key: string | undefined = "1:controlcenter";
-	let pid: number | undefined = PID;
-	let enabled = true;
-	const perform = vi.fn();
-	const source = createNativeMenuExtrasSource({
-		findControlCenter: () => pid,
-		extract: () => ({ elements: live, truncated: false }),
-		observationKey: () => key,
-		enabled: () => enabled,
-		perform,
-	});
-	return {
-		source,
-		perform,
-		setElements(value: AXTreeElement[]) {
-			live = value;
+function setup() {
+	const acted: Array<readonly [SystemUiSnapshot, number, string]> = [];
+	let reads = 0;
+	const source: SystemUiSource = {
+		read: async (target) => {
+			reads += 1;
+			return {
+				target,
+				elements: [
+					element(0, "app_menu", "File", ["AXPress"]),
+					element(1, "extra", "Wi-Fi", ["AXShowMenu", "AXPress"]),
+					element(2, "menu_item", "Wi-Fi Settings…", ["AXPress"]),
+					element(3, "extra", "Live activity", []),
+				],
+				truncated: reads > 1,
+				unanswered: [],
+			};
 		},
-		setKey(value: string | undefined) {
-			key = value;
+		act: async (snapshot, elementId, action) => {
+			acted.push([snapshot, elementId, action]);
 		},
-		setPid(value: number | undefined) {
-			pid = value;
-		},
-		setEnabled(value: boolean) {
-			enabled = value;
-		},
+		close: () => undefined,
 	};
+	return { extras: createNativeMenuExtrasSource(source), acted };
 }
 
-describe("#given Control Center accessibility #when observing menu extras #then actionable bar items retain their AX identity", () => {
-	it("lists generic extra roles with labels and frames", async () => {
-		const { source } = setup();
-		const snapshot = await source.read();
-		expect(snapshot.items.map(({ id, role, label, frame }) => ({ id, role, label, frame }))).toEqual([
-			{ id: 2, role: "AXMenuBarItem", label: "Wi-Fi", frame: { x: 2, y: 0, width: 24, height: 24 } },
-			{ id: 3, role: "AXStatusBarItem", label: "Battery", frame: { x: 3, y: 0, width: 24, height: 24 } },
-			{ id: 4, role: "AXMenuBarItem", label: "Clock", frame: { x: 4, y: 0, width: 24, height: 24 } },
-		]);
+describe("menu extras source #given the menu bar as the system UI source reads it #when read #then only the extras a press can open are items", () => {
+	it("leaves out the app's menus, menu items and extras that advertise no press", async () => {
+		const { extras } = setup();
+
+		const snapshot = await extras.read();
+
+		expect(snapshot.items.map(({ id, label }) => [id, label])).toEqual([[1, "Wi-Fi"]]);
+		expect(snapshot.truncated).toBe(false);
 	});
 
-	it("presses an unchanged observed item", async () => {
-		const { source, perform } = setup();
-		const snapshot = await source.read();
-		await source.act(snapshot, 2);
-		expect(perform).toHaveBeenCalledWith(PID, 2, "AXPress");
+	it("presses an observed item through the menu bar observation it came from", async () => {
+		const { extras, acted } = setup();
+		const snapshot = await extras.read();
+
+		await extras.act(snapshot, 1);
+
+		expect(acted.map(([menuBar, id, action]) => [menuBar.target, id, action])).toEqual([["menubar", 1, "AXPress"]]);
 	});
 
-	it("refuses stale snapshots and changed observations", async () => {
-		const stale = setup();
-		const old = await stale.source.read();
-		await stale.source.read();
-		await expect(stale.source.act(old, 2)).rejects.toThrow("stale");
+	it("refuses an id that is not one of the items, and a snapshot it did not read", async () => {
+		const { extras, acted } = setup();
+		const snapshot = await extras.read();
 
-		const changed = setup();
-		const snapshot = await changed.source.read();
-		changed.setKey("2:controlcenter");
-		await expect(changed.source.act(snapshot, 2)).rejects.toThrow("observation changed");
-		expect(changed.perform).not.toHaveBeenCalled();
-	});
-
-	it("#given an observed menu extra #when it is disabled #then no press is dispatched", async () => {
-		const access = setup();
-		const snapshot = await access.source.read();
-		access.setEnabled(false);
-		await expect(access.source.act(snapshot, 2)).rejects.toThrow("disabled");
-		expect(access.perform).not.toHaveBeenCalled();
-	});
-
-	it("refuses a replaced process and a changed control identity", async () => {
-		const replaced = setup();
-		const snapshot = await replaced.source.read();
-		replaced.setPid(PID + 1);
-		await expect(replaced.source.act(snapshot, 2)).rejects.toThrow("process changed");
-
-		const identity = setup();
-		const observed = await identity.source.read();
-		identity.setElements([element(2, "AXMenuBarItem", "Bluetooth", ["AXPress"])]);
-		await expect(identity.source.act(observed, 2)).rejects.toThrow("no longer matches");
+		await expect(extras.act(snapshot, 2)).rejects.toThrow("limited to observed menu extras");
+		await expect(extras.act({ items: snapshot.items, truncated: false }, 1)).rejects.toThrow("stale");
+		expect(acted).toEqual([]);
 	});
 });

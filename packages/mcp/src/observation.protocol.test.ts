@@ -35,7 +35,7 @@ describe("post-action observation #given dispatched input #when capture outcome 
 			paused: false,
 			needsExplicitObservation: false,
 		});
-		expect(payload["elements"]).toEqual(expect.arrayContaining([expect.objectContaining({ id: 9 })]));
+		expect(payload["element_rows"]).toEqual(expect.arrayContaining([expect.stringMatching(/^9\t/)]));
 		expect(typeof payload["observation_token"]).toBe("string");
 		expect(replay.isError).toBe(true);
 	});
@@ -127,8 +127,8 @@ describe("post-action observation #given dispatched input #when capture outcome 
 		);
 
 		expect(payload["elements"]).toBeUndefined();
-		expect(payload["element_columns"]).toBe("id\trole\tlabel\tvalue\tframe(x,y,w,h)\tactions\tchildren");
-		expect(payload["element_rows"]).toContain("9\tButton\tOpen\t\t10,20,30,40\tPress\t");
+		expect(payload["element_columns"]).toBe("id\trole\tlabel\tvalue\tframe(x,y,w,h; x,y=centre)\tactions\tchildren");
+		expect(payload["element_rows"]).toContain("9\tButton\tOpen\t\t25,40\tPress\t");
 		expect(typeof payload["observation_token"]).toBe("string");
 	});
 

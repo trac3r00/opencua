@@ -1,6 +1,6 @@
 {
 	"name": "@opencua/core",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"type": "module",
 	"description": "Platform-abstracted computer-use interfaces",
 	"keywords": ["computer-use", "macos", "accessibility", "screencapturekit", "coregraphics", "koffi"],
@@ -47,6 +47,8 @@
 		"native/buddy-hud",
 		"native/permission-drag.m",
 		"native/permission-drag",
+		"native/virtual-space.m",
+		"native/virtual-space",
 		"native/surface-pages"
 	],
 	"dependencies": {

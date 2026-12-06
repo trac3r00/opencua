@@ -101,22 +101,7 @@ mock.module("./macos-ffi/skylight.js", () => ({
 	},
 }));
 
-mock.module("./macos-physical-intent.js", () => ({
-	hidPhysicalInputProbe: { commandHeld: () => false, secondsSinceMouseDown: () => Number.POSITIVE_INFINITY },
-	createDeliberateSwitchDetector: (probe: Probe, now: () => number) => {
-		const start = now();
-		let command = false;
-		return {
-			sample: () => {
-				if (probe.commandHeld()) command = true;
-			},
-			deliberate: () => {
-				const seconds = probe.secondsSinceMouseDown();
-				return command || (Number.isFinite(seconds) && now() - seconds * 1000 >= start - 0.5);
-			},
-		};
-	},
-}));
+mock.module("./macos-physical-intent.js", () => ({ hidPhysicalInputProbe: {} }));
 
 const { watchForFocusSteal } = await import("./macos-focus-watch.js");
 
@@ -126,9 +111,13 @@ function reset(): void {
 	sky.restores = [];
 }
 
+/** How long a press holds the button down: longer than the 50 ms the devices are sampled at after the poll window. */
+const PRESS_MILLISECONDS = 80;
+
 interface Timeline {
 	readonly t0: number;
 	readonly flip: number;
+	/** When the mouse button goes down, for PRESS_MILLISECONDS; before 0 is before the watch began. */
 	readonly mouse: number | null;
 	readonly command: readonly [number, number] | null;
 	readonly deliberate: boolean;
@@ -148,20 +137,27 @@ const timelineGen: Gen<Timeline> = (random) => {
 	return {
 		t0,
 		flip: random.int(1, 299),
-		mouse: random.bool() ? null : random.int(-800, -1),
+		mouse: random.bool() ? null : random.int(-800, -PRESS_MILLISECONDS - 1),
 		command: null,
 		deliberate: false,
 	};
 };
 
+const QUIET: Probe = {
+	mouseButtonDown: () => false,
+	switchKeyDown: () => false,
+	pointer: () => ({ x: 640, y: 480 }),
+	targetAt: () => undefined,
+};
+
 function probeFor(timeline: Timeline): Probe {
+	const relative = (): number => clock.now - timeline.t0;
 	return {
-		commandHeld: () => {
-			const relative = clock.now - timeline.t0;
-			return timeline.command !== null && relative >= timeline.command[0] && relative <= timeline.command[1];
-		},
-		secondsSinceMouseDown: () =>
-			timeline.mouse === null ? Number.POSITIVE_INFINITY : (clock.now - (timeline.t0 + timeline.mouse)) / 1000,
+		...QUIET,
+		switchKeyDown: () =>
+			timeline.command !== null && relative() >= timeline.command[0] && relative() <= timeline.command[1],
+		mouseButtonDown: () =>
+			timeline.mouse !== null && relative() >= timeline.mouse && relative() <= timeline.mouse + PRESS_MILLISECONDS,
 	};
 }
 
@@ -208,13 +204,10 @@ describe("watchForFocusSteal properties", () => {
 				withFakeTimers(() => {
 					clock.now = 0;
 					watchForFocusSteal(guardA, {
-						physicalInput: { commandHeld: () => true, secondsSinceMouseDown: () => Number.POSITIVE_INFINITY },
+						physicalInput: { ...QUIET, switchKeyDown: () => true },
 						nowMilliseconds: () => clock.now,
 					});
-					watchForFocusSteal(guardB, {
-						physicalInput: { commandHeld: () => false, secondsSinceMouseDown: () => Number.POSITIVE_INFINITY },
-						nowMilliseconds: () => clock.now,
-					});
+					watchForFocusSteal(guardB, { physicalInput: QUIET, nowMilliseconds: () => clock.now });
 					advanceTo(first, false);
 					sky.front = TARGET;
 					advanceTo(second, false);

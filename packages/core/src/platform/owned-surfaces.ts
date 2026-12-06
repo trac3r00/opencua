@@ -14,8 +14,8 @@ import { resolveStateDir } from "./stop-switch.js";
 
 /**
  * A window opencua launched itself on the person's desktop. Being owned changes how opencua treats a process: its
- * pointer input goes to the surface's own socket, it skips the focus lease, background activation and the shared
- * input lock, workers may share it, its audio may be heard and it may be closed. None of that may reach one of the
+ * pointer and keyboard input goes to the surface's own socket, it skips the focus lease, background activation and the
+ * shared input lock, workers may share it, its audio may be heard and it may be closed. None of that may reach one of the
  * person's own apps, so the registry file only nominates a process: it counts as owned when it is also still the
  * process that was launched (same start time, so a reused pid does not pass) and the file it executes is this
  * installation's surface binary. Any process running as the person can write the registry; none can make another
@@ -418,7 +418,7 @@ export function surfaceAudioState(pid: number, options: OwnedSurfaceOptions = {}
 	};
 }
 
-/** The socket an owned surface listens on for its agents' pointer input. */
+/** The socket an owned surface listens on for its agents' pointer and keyboard input. */
 export function surfaceSocketPath(pid: number, options: OwnedSurfaceOptions = {}): string {
 	return join(options.stateDir ?? resolveStateDir(), `surface-${pid}.sock`);
 }
@@ -445,22 +445,52 @@ export function sendSurfacePointer(
 	event: SurfacePointerEvent,
 	options: OwnedSurfaceOptions = {},
 ): boolean {
-	const path = surfaceSocketPath(pid, options);
-	let channel = channels.get(path);
-	if (channel === undefined) {
-		if (!existsSync(path)) return false;
-		const socket = connect(path);
-		socket.on("error", () => {
-			channels.delete(path);
-			socket.destroy();
-		});
-		socket.on("close", () => channels.delete(path));
-		socket.unref();
-		channels.set(path, socket);
-		channel = socket;
-	}
+	const channel = surfaceChannel(pid, options);
+	if (channel === undefined) return false;
 	const x = Math.round(event.x * 10) / 10;
 	const y = Math.round(event.y * 10) / 10;
 	channel.write(`${event.tag} ${event.context ? 1 : 0} ${POINTER_KINDS[event.kind]} ${x} ${y}\n`);
+	return true;
+}
+
+/** The open connection to an owned surface's socket, made on first use; undefined when the surface has none. */
+function surfaceChannel(pid: number, options: OwnedSurfaceOptions): Socket | undefined {
+	const path = surfaceSocketPath(pid, options);
+	const open = channels.get(path);
+	if (open !== undefined) return open;
+	if (!existsSync(path)) return undefined;
+	const socket = connect(path);
+	socket.on("error", () => {
+		channels.delete(path);
+		socket.destroy();
+	});
+	socket.on("close", () => channels.delete(path));
+	socket.unref();
+	channels.set(path, socket);
+	return socket;
+}
+
+/** One agent key event for an owned surface: a key going down or up, or a modifier changing (`flags`). */
+export interface SurfaceKeyEvent {
+	readonly kind: "down" | "up" | "flags";
+	readonly keyCode: number;
+	/** The CGEvent flags held with the key. */
+	readonly flags: number;
+	/** The characters the key press types, for text sent as itself instead of as the key at `keyCode`. */
+	readonly text?: string;
+}
+
+const KEY_KINDS = { down: "D", up: "U", flags: "F" } as const;
+
+/**
+ * Sends an agent's key event straight to an owned surface. The surface's window is never its app's key window, so a
+ * key posted to its process reaches no view: the surface hands what arrives on its socket to its page itself, as it
+ * does pointer input. False when the surface has no socket.
+ */
+export function sendSurfaceKey(pid: number, event: SurfaceKeyEvent, options: OwnedSurfaceOptions = {}): boolean {
+	const channel = surfaceChannel(pid, options);
+	if (channel === undefined) return false;
+	const text = event.text === undefined ? "" : ` ${Buffer.from(event.text, "utf8").toString("hex")}`;
+	channel.write(`K ${KEY_KINDS[event.kind]} ${event.keyCode} ${event.flags}${text}\n`);
 	return true;
 }

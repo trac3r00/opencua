@@ -6,6 +6,7 @@
 #   cursor-overlay   the agent cursor overlay.
 #   permission-drag  the panel `opencua permissions grant` attaches to System Settings, to drag the helper app
 #                    into a Privacy & Security list.
+#   virtual-space    the agents' own display and the picture-in-picture that shows it to the person.
 #
 # Both target macOS 15.0, the oldest macOS opencua supports. Calling an API newer than that without an
 # @available check is a build error, which keeps the target true. The script ends by recording the hashes of
@@ -21,7 +22,7 @@ architectures=(-arch arm64 -arch x86_64)
 deployment_target=(-mmacosx-version-min=15.0)
 availability_errors=(-Werror=unguarded-availability -Werror=unguarded-availability-new)
 
-for source in sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m; do
+for source in sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m virtual-space.m; do
 	if [[ ! -f "${native_dir}/${source}" ]]; then
 		echo "error: missing ${native_dir}/${source}" >&2
 		exit 1
@@ -99,7 +100,24 @@ clang \
 	-o "${native_dir}/permission-drag"
 echo "built ${native_dir}/permission-drag ($(lipo -archs "${native_dir}/permission-drag"))"
 
-(cd "${native_dir}" && shasum -a 256 build.sh sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m >build-inputs.sha256)
+# The agents' own display (a private CGVirtualDisplay) and the picture-in-picture that shows it to the person.
+clang \
+	"${architectures[@]}" \
+	-O2 \
+	-fobjc-arc \
+	"${deployment_target[@]}" \
+	"${availability_errors[@]}" \
+	-framework Cocoa \
+	-framework CoreGraphics \
+	-framework CoreImage \
+	-framework CoreMedia \
+	-framework CoreVideo \
+	-framework ScreenCaptureKit \
+	"${native_dir}/virtual-space.m" \
+	-o "${native_dir}/virtual-space"
+echo "built ${native_dir}/virtual-space ($(lipo -archs "${native_dir}/virtual-space"))"
+
+(cd "${native_dir}" && shasum -a 256 build.sh sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m virtual-space.m >build-inputs.sha256)
 echo "recorded input hashes in ${native_dir}/build-inputs.sha256"
 
 # Sign the helpers with the stable identity (see scripts/sign-native.sh): ad-hoc builds change
@@ -109,4 +127,5 @@ bash "$native_dir/../../../scripts/sign-native.sh" \
 	"$native_dir/cursor-overlay" \
 	"$native_dir/opencua-surface" \
 	"$native_dir/buddy-hud" \
-	"$native_dir/permission-drag"
+	"$native_dir/permission-drag" \
+	"$native_dir/virtual-space"

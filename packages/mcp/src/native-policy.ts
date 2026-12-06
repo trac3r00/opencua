@@ -1,6 +1,7 @@
 import { AppApprovalStore, MacOSHostComputer, listTopLevelWindows } from "@opencua/core";
-import type { GuardedComputerInterface, InputDelivery, WindowProbe } from "@opencua/core";
+import type { GuardedComputerInterface, InputDelivery, WindowClaims, WindowProbe } from "@opencua/core";
 import { windowLeasesFromEnvironment, withWindowLeases } from "./lease-gate.js";
+import { windowClaimsFromEnvironment, withWindowClaims } from "./window-claim-gate.js";
 
 export function allowedBundleIdsFromEnvironment(value: string | undefined): readonly string[] | undefined {
 	return value
@@ -28,17 +29,27 @@ export function deliveryFromProcessEnvironment(): InputDelivery {
 	return deliveryFromEnvironment(process.env["OPENCUA_DELIVERY"]);
 }
 
-/** The host computer, as it is unless OPENCUA_LEASE_HOLDER turns window leases on for this server. */
+/**
+ * The host computer behind window claims, which keep one window to one session across every opencua process (off with
+ * OPENCUA_WINDOW_CLAIMS=off), and behind window leases when OPENCUA_LEASE_HOLDER turns them on for this server.
+ */
 export function createNativeComputer(platform: NodeJS.Platform = process.platform): GuardedComputerInterface {
-	return withWindowLeases(hostComputer(platform), windowLeasesFromEnvironment());
+	const claims = windowClaimsFromEnvironment();
+	return withWindowClaims(withWindowLeases(hostComputer(platform, claims), windowLeasesFromEnvironment()), claims);
 }
 
-function hostComputer(platform: NodeJS.Platform): GuardedComputerInterface {
+function hostComputer(platform: NodeJS.Platform, windowClaims: WindowClaims | undefined): GuardedComputerInterface {
 	if (platform !== "darwin") throw new Error(`Not implemented: OpenCUA has no host computer for ${platform}`);
 	const appApproval = new AppApprovalStore(allowedBundleIdsFromProcessEnvironment());
 	// The macOS host drives any app the allowlist permits, in the background unless attended delivery is chosen.
 	const delivery = process.env["OPENCUA_DELIVERY"] === undefined ? "background" : deliveryFromProcessEnvironment();
-	return new MacOSHostComputer({ appApproval, delivery });
+	return new MacOSHostComputer({
+		appApproval,
+		delivery,
+		// A server holds a session: an element keeps its id across reads, and a diff lists what changed and nothing else.
+		stableElementIds: true,
+		...(windowClaims === undefined ? {} : { windowClaims }),
+	});
 }
 
 export function createNativeWindowProbe(): WindowProbe | undefined {

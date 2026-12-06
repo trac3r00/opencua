@@ -62,6 +62,10 @@ export async function createHarness(
 			// A fake computer has no real windows: a refresher would spawn a worker that captures the host screen and
 			// never delivers. Tests of the refresher pass their own source.
 			hotFramesSource: new HotFrameSource({ spawnWorker: () => undefined }),
+			// A test drives the whole surface and reads every field of every reply unless it names a profile or a reply
+			// style, here or in the environment: the default profile and compact replies have tests of their own.
+			...(process.env["OPENCUA_TOOLSET"] === undefined ? { toolset: "full" as const } : {}),
+			...(process.env["OPENCUA_REPLIES"] === undefined ? { replies: "verbose" as const } : {}),
 			...clientOptions?.serverOptions,
 		},
 	);

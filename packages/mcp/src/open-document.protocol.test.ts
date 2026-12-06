@@ -98,6 +98,8 @@ describe("#given open_app quit=true", () => {
 	function quitDeps(quits: number[]) {
 		setCleanupDepsForTesting({
 			nameOf: (pid) => `pid ${pid}`,
+			cancelPanel: () => "closed",
+			stalePanels: () => [],
 			frontmostPid: () => undefined,
 			isRunning: () => true,
 			quit: (pid) => {

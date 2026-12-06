@@ -96,14 +96,30 @@ Keep one controller for the desktop.
    With background delivery an app behind the person's keeps its window commands disabled:
    Cmd+A, Cmd+C and Cmd+V in a text field are done through accessibility, an enabled menu
    shortcut is pressed as its menu item, and anything else (Cmd+S, Cmd+W) is refused with the
-   reason instead of silently doing nothing. Replace a field's text with `set_value`, and call
+   reason instead of silently doing nothing. Replace a field's text with `set_value`: it makes a
+   native text field the one being edited, and says `setValue.pending_edit: true` when it did:
+   the text is not entered yet, so follow with `press_keys Return` (a date, a name). A date or
+   time picker (`DateTimeArea`, value `2027-01-15`, `09:00` or both) is set with `set_value` too:
+   give it a date, a time or both (`2027-01-15`, `9:00 AM`, `2027-01-15 09:00`), naming only what
+   it shows; it needs no Return, and `setValue.verified` says whether the picker holds that date. Call
    `ask_user` when a window command such as Save genuinely needs the app in front.
    While the person is using the Mac, an action that can only work by bringing the app's window
-   over theirs (Finder's rename or new-folder name editor, Get Info, a popup menu) is refused with
-   `USER_PRESENT_WOULD_RAISE`: nothing was sent, and it runs once they have been idle for
-   `session.presence.away_after_s` seconds (see `get_capabilities`). Do other work meanwhile, retry
-   later, or call `ask_user`. When such an action runs because they were away, its reply carries
-   `user_away: true`, next to `raised_over_user` when a window did come up over their app.
+   over theirs (Finder's rename or new-folder name editor, Get Info, a popup or context menu, or a
+   command whose menu item ends in an ellipsis, such as Save…, Export… or Print…, when the app
+   enables it only while told it is active, as TextEdit's Save… for a new document) is
+   refused with `USER_PRESENT_WOULD_RAISE`: nothing was sent, and it runs once they have been idle
+   for `session.presence.away_after_s` seconds (300 by default; see `get_capabilities`) and 15 s
+   more: for those 15 s `session.presence.reason` is `settling` and `settles_in_s` says how long
+   is left, so a retry right at the threshold is refused again. They also count as present
+   with no input while a video or sound plays, a call runs or their front app is full screen
+   (`session.presence.reason`: `media`, `meeting`, `fullscreen`); it then runs 15 s after that has ended.
+   Do other work meanwhile, retry later, or call `ask_user`. When such an action runs because they
+   were away, its reply carries `user_away: true`. Any reply, `open_app`'s included, carries
+   `raised_over_user` when a window the action opened or moved now hides part of a window of the
+   person's (`over` names the apps it covers), with `user_away` `true` or `false`: `false` means
+   it came up over their work while they were at the Mac, so move it off their windows with
+   `set_window_frame` at once. An element's actions are listed without the AX prefix (`ShowMenu`,
+   `Press`); either form names the same action, and `Raise` is refused in background delivery.
 3. **Use the actual observation.** Every mutating MCP call requires the returned
    `observation_token`. `element_index` is an element's returned **`id`**, never its array
    position. IDs/tokens from earlier observations, other apps or previous sessions are invalid.
@@ -118,8 +134,11 @@ Keep one controller for the desktop.
    Target pointer actions at the observed window and use coordinates in the exact
    coordinate space stated by that observation. Do not convert between screenshot
    pixels and global logical points by guesswork. `displays` reports display IDs,
-   global origins, sizes and scales; `windowDisplayId` names the greatest-overlap
-   display and `windowDisplayIds` lists every intersected display. Target the
+   global origins, sizes and scales; `display` and `windowDisplayId` name the
+   greatest-overlap display (`windowDisplayAmbiguous` marks a near tie) and
+   `windowDisplayIds` lists every intersected display. `space` (with `current: false`) says
+   the window is on a Space no display shows; `list_displays` (full toolset) names each
+   display's shown Space and which display holds the person's pointer. Target the
    window where it already is; never move it to the main display to operate it.
    When you can describe the control you want instead of naming it, prefer one `click_target`
    call over observe-scan-click-verify: it observes, resolves the description, waits up to
@@ -227,8 +246,10 @@ Keep one controller for the desktop.
    `timeout_ms` polls until every check passes or the deadline passes, which is how to wait
    for a slow screen change without guessing a sleep. Never treat `suspected_noop` or a
    failed check as permission to replay a non-idempotent action.
-7. **Continue only with fresh authority.** Tokens are single-use. Use a returned continuation
-   token only after reading the new state. A paused/error result or missing token requires
+7. **Continue only with fresh authority.** Tokens are single-use: input that went out spends
+   one, while a call refused with nothing sent (`disposition.delivery: "not_sent"`) leaves it
+   usable for the corrected call. Use a returned continuation token only after reading the new
+   state. A paused/error result or missing token requires
    an explicit fresh `get_app_state` before another action. Never replay the old request.
 8. **Done means verified.** Report a task done only after a passing `verify_state` or
    `expect` check (or `effect: "confirmed"`) shows the requested outcome; a dispatched action
@@ -342,9 +363,27 @@ visual-inspection case.
 `showMenu(target)` and `cancel(target)` inside the existing `run_script` tool.
 IDs need this script's current Dock observation; queries must resolve uniquely
 unless an explicit match index is given. Dock tokens are separate from app
-window tokens. The host must explicitly approve `com.apple.dock`; mutations
-require attended delivery on an unlocked console. Background Dock interaction
-is refused rather than taking focus, and agents must not widen approval.
+window tokens. A host that restricts apps must approve `com.apple.dock`.
+A Dock item's press brings its app forward and its menu opens over the screen,
+so background delivery sends them only while the person is away
+(`get_capabilities` `session.presence`) and refuses them otherwise
+(`user-present-would-raise`); attended delivery always may. Pressing an item of
+an open Dock menu and cancelling a menu show nothing new and always run.
+
+System UI is also a target of the ordinary tools: pass `app` as `menubar`,
+`dock`, `controlcenter`, `notificationcenter` or `spotlight` to
+`get_app_state` and `find_elements`, then `click` or
+`perform_secondary_action` an observed id with that observation's token.
+`menubar` lists the front app's menus (`kind: app_menu`), every menu extra
+(`extra`, Apple's and each app's status item, with its `owner`) and the items
+of a status item's menu (`menu_item`) while that menu is closed. `dock` lists
+the items with `running`. The three panels answer `open` and, first, the menu
+extra that opens them. Actions go over accessibility; the same presence rule
+applies, and a refusal is `USER_PRESENT_WOULD_RAISE` with nothing sent. A
+`menu_item` press runs its command with the menu closed and is never refused
+for presence. Coordinates (`x`, `y` inside an observed element) or an element
+with no accessibility press use the real pointer, under the same rule. Every
+other tool refuses these names instead of matching an app of a similar name.
 
 Cursor overlays are process-isolated by default. Distinct `OPENCUA_CURSOR_ID`
 values give separate visible overlays; reusing a value reconnects/shares that

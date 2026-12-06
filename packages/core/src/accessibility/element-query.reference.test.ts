@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import { type ElementMatch, type ElementQuery, matchElements, suggestNearMisses } from "./element-query.js";
+import { INTENT_SYNONYM_GROUPS } from "./intent-match.js";
 import type { AXTreeElement } from "./types.js";
 
 // The reference re-normalizes the query for every element and sorts every candidate: slow, and plainly the rule.
@@ -89,6 +90,10 @@ function referenceMatch(elements: readonly AXTreeElement[], query: ElementQuery)
 	);
 }
 
+// Two different labels of one group; the matcher's index by term has to agree with this scan of the table.
+const synonyms = (left: string, right: string): boolean =>
+	left !== right && INTENT_SYNONYM_GROUPS.some((group) => group.includes(left) && group.includes(right));
+
 function referenceNearMisses(elements: readonly AXTreeElement[], query: ElementQuery, limit: number): AXTreeElement[] {
 	if (limit <= 0 || !constrained(query)) return [];
 	const role = query.role;
@@ -100,10 +105,15 @@ function referenceNearMisses(elements: readonly AXTreeElement[], query: ElementQ
 		.map(norm)
 		.filter((word) => word.length >= 3);
 	const tokens = [...new Set(words)];
+	const named = [query.label, query.labelContains, query.text].map(norm);
 	const overlapping = candidates
 		.map((element) => ({
 			element,
-			overlap: tokens.filter((token) => `${norm(element.label)} ${norm(element.value)}`.includes(token)).length,
+			overlap:
+				tokens.filter((token) => `${norm(element.label)} ${norm(element.value)}`.includes(token)).length +
+				(named.some((phrase) => synonyms(phrase, norm(element.label)) || synonyms(phrase, norm(element.value)))
+					? 1
+					: 0),
 		}))
 		.filter((candidate) => candidate.overlap > 0)
 		.sort((left, right) => right.overlap - left.overlap || reading(left.element, right.element));
@@ -138,8 +148,10 @@ describe("#given seeded generated screens and queries #when matched and near mis
 		// gains a character matches differently.
 		const texts = [null, "", "  ", "Save", "save  as", "Save As File", "Open File", " OPEN ", "re:save", "filed"];
 		texts.push("Wave", "pen", "as", "s", "\u201CSave\u201D as", "Open\u2013File");
+		// Labels a needle below names by another word, so a near miss can come from a synonym alone.
+		texts.push("Done", " OK ", "\uc800\uc7a5");
 		const needles = ["s", "a", "wave", "open", "", "  ", "button", "AXButton", "save", "Save As", "open file", "fil"];
-		needles.push('"save"', "open-file");
+		needles.push('"save"', "open-file", "ok", "Confirm");
 		const actions = [[], ["AXPress"], ["AXShowMenu"], ["AXShowMenu", "AXPress"]];
 		const sizes = [0, 1, 2, 6, 25, 60];
 		for (let index = 0; index < 400; index += 1) {

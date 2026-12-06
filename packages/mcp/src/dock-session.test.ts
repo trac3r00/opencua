@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import type { DockSnapshot, DockSource, HostCapabilities, StopStatus, StopStatusSource } from "@opencua/core";
+import type {
+	DockSnapshot,
+	DockSource,
+	HostCapabilities,
+	StopStatus,
+	StopStatusSource,
+	UserPresence,
+} from "@opencua/core";
 import { vi } from "@opencua/test-support";
 import { DockGuardSession } from "./dock-session.js";
 import type { ToolResult } from "./tool-result.js";
@@ -26,6 +33,9 @@ const HOST: HostCapabilities = {
 	session: { screenLocked: false, onConsole: true },
 	mainDisplay: { logical: { width: 1, height: 1 }, pixels: { width: 1, height: 1 } },
 };
+
+const PRESENT: UserPresence = { present: true, reason: "input", idleSeconds: 2, thresholdSeconds: 60 };
+const AWAY: UserPresence = { present: false, idleSeconds: 600, thresholdSeconds: 60, away: "idle" };
 
 class MutableStop implements StopStatusSource {
 	state: StopStatus = { stopped: false };
@@ -59,6 +69,7 @@ function setup(
 		readonly source?: DockSource;
 		readonly now?: () => number;
 		readonly ttlMs?: number;
+		readonly presence?: UserPresence;
 	} = {},
 ) {
 	let current = SNAPSHOT;
@@ -73,6 +84,7 @@ function setup(
 		...(overrides.stopSwitch === undefined ? {} : { stopSwitch: overrides.stopSwitch }),
 		...(overrides.now === undefined ? {} : { now: overrides.now }),
 		...(overrides.ttlMs === undefined ? {} : { ttlMs: overrides.ttlMs }),
+		presence: () => overrides.presence ?? AWAY,
 	});
 	return {
 		session,
@@ -155,13 +167,36 @@ describe("DockGuardSession", () => {
 		expect((await session.act(token, 3, "AXPress")).isError).toBe(true);
 	});
 
-	it("consumes authority on a refused background action", async () => {
-		const { session, act } = setup({ delivery: "background" });
+	it("consumes authority on a background action refused because the person is at the Mac", async () => {
+		const { session, act } = setup({ delivery: "background", presence: PRESENT });
 		const token = await observeToken(session);
 		const refused = await session.act(token, 3, "AXPress");
 		expect(refused.isError).toBe(true);
+		expect(resultText(refused)).toContain('"reason": "user-present-would-raise"');
 		expect(act).not.toHaveBeenCalled();
 		expect((await session.act(token, 3, "AXPress")).isError).toBe(true);
+	});
+
+	it("#given background delivery #when the person is away #then the Dock item is pressed and the reply says background", async () => {
+		const { session, act } = setup({ delivery: "background", presence: AWAY });
+		const token = await observeToken(session);
+
+		const result = await session.act(token, 3, "AXPress");
+
+		expect(result.isError).not.toBe(true);
+		expect(act).toHaveBeenCalledTimes(1);
+		expect(JSON.parse(resultText(result))).toMatchObject({ actionDispatched: true, delivery: "background" });
+	});
+
+	it("#given background delivery and the person at the Mac #when an open Dock menu is cancelled #then it runs: closing shows nothing new", async () => {
+		const { session, act, setSnapshot } = setup({ delivery: "background", presence: PRESENT });
+		setSnapshot({ ...SNAPSHOT, elements: [{ ...DOCK_ITEM, actions: ["AXPress", "AXShowMenu", "AXCancel"] }] });
+		const token = await observeToken(session);
+
+		const result = await session.act(token, 3, "AXCancel");
+
+		expect(result.isError).not.toBe(true);
+		expect(act).toHaveBeenCalledTimes(1);
 	});
 
 	it("requires an observed supported role and advertised action", async () => {

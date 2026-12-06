@@ -224,8 +224,8 @@ describe("run_steps drag #given a bounded waypoint list #when dispatched #then i
 	});
 });
 
-describe("observation metadata #given display association in AppState #when serialized #then it remains available", () => {
-	it("preserves the primary display, inventory, and observed window display ids", async () => {
+describe("observation metadata #given display association in AppState #when serialized #then it rides with the window's image", () => {
+	it("gives the primary display, inventory, and observed window display ids with an image, and leaves them off text", async () => {
 		const harness = await createHarness();
 		closeHarness = harness.close;
 		const nativeState = harness.computer.getAppState;
@@ -237,30 +237,67 @@ describe("observation metadata #given display association in AppState #when seri
 			windowDisplayIds: [7],
 		});
 
-		const token = await observe(harness);
-		const result = await harness.client.callTool({
-			name: "get_app_state",
-			arguments: { app: "Finder", observation_token: token },
-		});
-		const payload = jsonPayload(result);
+		const pictured = jsonPayload(
+			await harness.client.callTool({
+				name: "get_app_state",
+				arguments: { app: "Finder", include_screenshot: true },
+			}),
+		);
 
-		expect(payload).toMatchObject({
+		expect(pictured).toMatchObject({
 			display: { id: 7, isMain: true, x: 0, y: 0 },
 			displays: [{ id: 7, isMain: true, x: 0, y: 0 }],
 			windowDisplayId: 7,
 			windowDisplayIds: [7],
 		});
 
-		const compactToken = await observe(harness);
-		const mutation = await harness.client.callTool({
-			name: "type_text",
-			arguments: { app: "Finder", observation_token: compactToken, text: "metadata" },
+		const text = jsonPayload(await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder" } }));
+		const mutation = jsonPayload(
+			await harness.client.callTool({
+				name: "type_text",
+				arguments: { app: "Finder", observation_token: String(text["observation_token"]), text: "metadata" },
+			}),
+		);
+
+		for (const field of ["display", "displays", "windowDisplayId", "windowDisplayIds"]) {
+			expect(text).not.toHaveProperty(field);
+			expect(mutation).not.toHaveProperty(field);
+		}
+		expect(mutation["actionDispatched"]).toBe(true);
+	});
+
+	it("says a near tie between displays with the image, and the window's Space only when no display shows it", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		const nativeState = harness.computer.getAppState;
+		let space: { readonly ids: readonly number[]; readonly current: boolean } | undefined = {
+			ids: [4],
+			current: false,
+		};
+		harness.computer.getAppState = async (...args) => ({
+			...(await nativeState.apply(harness.computer, args)),
+			windowDisplayAmbiguous: true,
+			...(space === undefined ? { spaceUnknown: true } : { space }),
 		});
-		expect(jsonPayload(mutation)).toMatchObject({
-			display: { id: 7, isMain: true, x: 0, y: 0 },
-			displays: [{ id: 7, isMain: true, x: 0, y: 0 }],
-			windowDisplayId: 7,
-			windowDisplayIds: [7],
-		});
+		const observed = async (image: boolean) =>
+			jsonPayload(
+				await harness.client.callTool({
+					name: "get_app_state",
+					arguments: { app: "Finder", ...(image ? { include_screenshot: true } : {}) },
+				}),
+			);
+
+		const onAnotherSpace = await observed(false);
+		expect(onAnotherSpace).toMatchObject({ space: { ids: [4], current: false } });
+		expect(onAnotherSpace).not.toHaveProperty("windowDisplayAmbiguous");
+		expect(await observed(true)).toMatchObject({ windowDisplayAmbiguous: true });
+
+		space = { ids: [3], current: true };
+		const onShownSpace = await observed(false);
+		expect(onShownSpace).not.toHaveProperty("space");
+		expect(onShownSpace).not.toHaveProperty("spaceUnknown");
+
+		space = undefined;
+		expect(await observed(false)).toMatchObject({ spaceUnknown: true });
 	});
 });

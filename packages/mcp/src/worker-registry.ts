@@ -74,6 +74,11 @@ export interface SharedWorkerClaim {
 	readonly app: string;
 	readonly agent_name?: string;
 	readonly parent_agent_name?: string;
+	/**
+	 * The worker's cursor, the same in every process that acts for it, so its drawn cursor and its window's border keep
+	 * one color. Absent in a file an older opencua wrote, where each process draws the worker with a cursor of its own.
+	 */
+	readonly cursor_id?: string;
 	readonly appPid: number;
 	/** The WindowServer window this worker alone drives; absent means the whole app. */
 	readonly windowId?: number;
@@ -212,6 +217,7 @@ function isEntry(value: unknown): value is SharedWorkerEntry {
 		Number.isSafeInteger(entry["appPid"]) &&
 		Number.isSafeInteger(entry["ownerPid"]) &&
 		(entry["windowId"] === undefined || isWindowId(entry["windowId"])) &&
+		(entry["cursor_id"] === undefined || typeof entry["cursor_id"] === "string") &&
 		(entry["lease"] === undefined || typeof entry["lease"] === "string") &&
 		(entry["ownerStartedAt"] === undefined || typeof entry["ownerStartedAt"] === "string") &&
 		(entry["busy"] === undefined || isRun(entry["busy"]))

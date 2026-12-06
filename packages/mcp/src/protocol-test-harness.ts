@@ -1,3 +1,4 @@
+import { UrlBlockedError } from "@opencua/core";
 import { currentInputScope } from "@opencua/core";
 import type {
 	AXTreeElement,
@@ -43,6 +44,7 @@ export type Effect =
 	| { readonly kind: "key"; readonly key: string }
 	| { readonly kind: "invokeMenu"; readonly pid: number; readonly path: readonly string[] }
 	| { readonly kind: "clipboardWrite"; readonly input: ClipboardWriteInput }
+	| { readonly kind: "openUrl"; readonly pid: number; readonly url: string }
 	| { readonly kind: "close" };
 
 function clickEffect(point: Point, options: PointerOptions | undefined): Effect {
@@ -135,6 +137,8 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	preflightEntered: Deferred<void> | undefined;
 	stateGate: Deferred<void> | undefined;
 	stateError: Error | undefined;
+	/** Window ids the app does not have: a read that names one fails before reading anything, as natively. */
+	readonly missingWindowIds = new Set<number>();
 	inputError: Error | undefined;
 	postActionSummary: AppState["axChangeSummary"] = { added: 1, removed: 0, changed: 0 };
 	readonly hiddenElementIds = new Set<number>();
@@ -163,6 +167,8 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	windowId = 71;
 	windowIdAfterAction: number | undefined;
 	windowBounds = { x: 300, y: 150, width: 1000, height: 800 };
+	/** The size of the window's image, which is the space element frames and x/y input are in. */
+	screenshotSize = { width: 500, height: 400 };
 	/** The app shows no window: reads answer an app-level observation that only menu input may use, as natively. */
 	windowless = false;
 	/** macOS dialogs the fake reports on screen, as the native driver does with systemPrompts. */
@@ -228,6 +234,9 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			this.stateGate = undefined;
 			await gate.promise;
 		}
+		if (options?.windowId !== undefined && this.missingWindowIds.has(options.windowId)) {
+			throw new Error(`No visible target window available for pid ${targetPid}`);
+		}
 		const error = this.stateError;
 		if (error !== undefined) {
 			this.stateError = undefined;
@@ -274,8 +283,8 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 				options?.includeScreenshot === false || this.screenCaptureDenied
 					? ""
 					: Buffer.from("png-bytes").toString("base64"),
-			screenshotWidth: 500,
-			screenshotHeight: 400,
+			screenshotWidth: this.screenshotSize.width,
+			screenshotHeight: this.screenshotSize.height,
 			screenshotMimeType: "image/png",
 			display: { width: 1920, height: 1080, scaleFactor: 2 },
 			...(!windowless
@@ -306,8 +315,8 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 				windowId: windowless ? 0 : this.windowId,
 				windowBounds: windowless ? { x: 0, y: 0, width: 0, height: 0 } : { ...this.windowBounds },
 				screenshotViewport: {
-					width: 500,
-					height: 400,
+					width: this.screenshotSize.width,
+					height: this.screenshotSize.height,
 					bounds: windowless ? { x: 0, y: 0, width: 0, height: 0 } : { ...this.windowBounds },
 				},
 				observedElementIds: new Set(elements.map((element) => element.id)),
@@ -457,8 +466,12 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 				...(this.copiedFrom === undefined ? {} : { copied: this.copiedFrom }),
 			};
 		}
-		return { resolvedPath: path, action: "AXPress" };
+		const shortcut = this.menuShortcuts.get(path.join(" > "));
+		return { resolvedPath: path, action: "AXPress", ...(shortcut === undefined ? {} : { shortcut }) };
 	}
+
+	/** The key equivalent each menu path publishes, by its titles joined with " > "; a path not here has none. */
+	readonly menuShortcuts = new Map<string, string>();
 
 	/** Whether Edit > Copy writes the clipboard, as it does when something is selected. */
 	menuCopies = false;
@@ -475,6 +488,18 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 
 	clipboardWrittenBySession(): boolean {
 		return this.clipboardOwned;
+	}
+
+	/** The fake host blocks every `blocked:` URL, standing in for a configured urlBlocklist. */
+	assertUrlAllowed(url: string): void {
+		if (url.startsWith("blocked:")) {
+			throw new UrlBlockedError(`Computer Use is not allowed to open this URL: ${url}`);
+		}
+	}
+
+	async openUrl(pid: number, url: string): Promise<{ readonly bundleId: string; readonly url: string }> {
+		this.dispatch({ kind: "openUrl", pid, url });
+		return { bundleId: "com.apple.finder", url };
 	}
 
 	writeClipboard(input: ClipboardWriteInput): ClipboardWriteResult {

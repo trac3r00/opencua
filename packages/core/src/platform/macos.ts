@@ -3,10 +3,16 @@ import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { classifyContentKind } from "../accessibility/content-kind.js";
-import { diffAxTreeChanges, diffAxTreesByKey, summarizeAxTreeChanges } from "../accessibility/diff.js";
+import { observedActionName } from "../accessibility/custom-actions.js";
+import {
+	diffAxTreeChanges,
+	diffAxTreeChangesById,
+	diffAxTreesByKey,
+	summarizeAxTreeChanges,
+} from "../accessibility/diff.js";
 import { menuBarPathOf } from "../accessibility/menu-path.js";
 import { normalizeAxTree } from "../accessibility/normalize.js";
-import type { AXTreeElement, AppInfo, AppState, DisplayInfo, DisplayInventoryEntry } from "../accessibility/types.js";
+import type { AXTreeElement, AppInfo, AppState, DisplayInfo } from "../accessibility/types.js";
 import type { OcrTextEntry, WindowInventoryEntry } from "../accessibility/types.js";
 import { resolveAppInstructions } from "../app-instructions/index.js";
 import { resolveDisplayMetadata } from "../computer/display-metadata.js";
@@ -32,14 +38,14 @@ import type {
 } from "../types/index.js";
 import { type RunningAppInfo, collectAppUsage, findRunningApp, getRunningMacOSApps } from "./app-list.js";
 import type { InputTurnKeeper } from "./app-turn.js";
-import { UnansweredAccessibility } from "./ax-unanswered.js";
+import { UnansweredAccessibility, appNotAnswering } from "./ax-unanswered.js";
 import { CaptureMaskedError } from "./capture-mask.js";
 import { ClipboardOwnership, clipboardUseOfChord, clipboardUseOfMenuPath } from "./clipboard-ownership.js";
 import { hasCursorLanes } from "./cursor-lanes.js";
 import { CursorKeyedObservations } from "./cursor-observations.js";
+import { displayOverlaps, overlapIsAmbiguous } from "./display-placement.js";
 import { execFileStdout, execFileStdoutBuffer } from "./exec-util.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
-import { HostComputer, type HostComputerOptions } from "./host.js";
 import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
 import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
@@ -48,13 +54,15 @@ import {
 	appFocusInWebArea,
 	currentObservationKey,
 	elementFrameByIndex,
+	emptyFocusedSavePanelName,
 	extractAccessibilityTree,
 	filePanelDefaultButtonByIndex,
 	filePanelRowByIndex,
 	focusWebAreaOfElement,
-	focusedElementFrame,
 	focusedWindowIdsForObservationPid,
 	focusedWindowIsModal,
+	goToFolderPathFieldByIndex,
+	isAccessibilityWindow,
 	isWebElementByIndex,
 	performActionByIndex,
 	pressElementAtScreenPoint,
@@ -124,7 +132,7 @@ import {
 import { activateApplication } from "./macos-ffi/workspace.js";
 import { frontmostPid } from "./macos-frontmost.js";
 import { MacOSInputController } from "./macos-input.js";
-import type { InputDelivery } from "./macos-input.js";
+import type { InputDelivery, WindowCommandShows } from "./macos-input.js";
 import {
 	currentOnscreenWindowIds,
 	describePanelInTheWay,
@@ -134,6 +142,7 @@ import {
 	keyFocusElsewhere,
 	keysHeldElsewhere,
 } from "./macos-input.js";
+import { TYPING_INTENT, keyPressIntent } from "./macos-keycodes.js";
 import {
 	type BackgroundKeyPlan,
 	type InvokeMenuOptions,
@@ -153,16 +162,21 @@ import {
 	waitForKeyEquivalentEnabled,
 	windowCommandShows,
 } from "./macos-menu.js";
+import { type OpenUrlReport, openUrlInApp, openableUrl } from "./macos-open-url.js";
 import { observedWindowForPid, openWindowsForTargeting } from "./macos-open-windows.js";
-import { readFrontWindowCovers } from "./macos-top-level-windows.js";
+import { waitForTypingPause } from "./macos-physical-intent.js";
+import { readScreenStack } from "./macos-top-level-windows.js";
 import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
+import { ObservedElementIds } from "./observed-element-ids.js";
 import { resolveOcrCrop } from "./ocr-region.js";
 import { isOwnedSurfacePid, surfaceAudioState } from "./owned-surfaces.js";
 import { isPathLike, savePanelPathRefused } from "./save-panel-name.js";
+import { staleFilePanels } from "./stale-file-panels.js";
 import { currentSystemPrompts } from "./system-prompts.js";
 import { settleWebFocus } from "./web-focus-settle.js";
+import type { WindowClaims } from "./window-claims.js";
 import {
 	type EditCommand,
 	type TextClipboard,
@@ -171,8 +185,13 @@ import {
 	editCommandForMenuPath,
 	runWindowEditCommand,
 } from "./window-edit.js";
-import { offscreenWindowState, windowMinimizedState, windowOnHiddenSpace } from "./window-minimized.js";
-import type { FrontWindowCovers } from "./window-stacking.js";
+import {
+	offscreenWindowState,
+	windowMinimizedState,
+	windowOnHiddenSpace,
+	windowSpacePlacement,
+} from "./window-minimized.js";
+import type { ScreenStack } from "./window-stacking.js";
 
 /** How long a background web click waits for the page to take keyboard focus, and how often it looks. */
 const WEB_FOCUS_SETTLE_LIMIT_MILLISECONDS = 400;
@@ -189,6 +208,9 @@ const WINDOW_APPEAR_POLL_MILLISECONDS = 150;
 /** How long a window's close button press is given to take the window off the screen (see closeWithoutActivation). */
 const WINDOW_CLOSE_WAIT_MILLISECONDS = 3_000;
 const WINDOW_CLOSE_POLL_MILLISECONDS = 40;
+/** How long a Copy's pasteboard write is waited for after the command answered (~300 ms; see copyingFrom). */
+const COPY_SETTLE_POLLS = 10;
+const COPY_SETTLE_POLL_MILLISECONDS = 30;
 /** How long a window read as on a hidden Space is given before that is read again (see stillOnHiddenSpace). */
 const SPACE_RECHECK_MILLISECONDS = 250;
 
@@ -238,6 +260,9 @@ const KEYBOARD_FENCE_CLOCK: KeyboardFenceClock = {
 };
 /** Interval between accessibility-tree polls while waiting for the UI to settle. */
 const UI_SETTLE_POLL_MILLISECONDS = 40;
+/** How long, and how often, a surface's window is walked again until its page is in the tree (see awaitSurfacePage). */
+const SURFACE_PAGE_WAIT_MILLISECONDS = 1_500;
+const SURFACE_PAGE_POLL_MILLISECONDS = 75;
 /** How long accessibility must stay silent before the event-driven settle call returns. */
 const AX_SETTLE_QUIET_MILLISECONDS = 60;
 /** How often, and how many times, a scrolled-into-view element's frame is re-read until it holds still. */
@@ -246,7 +271,8 @@ const SCROLL_SETTLE_MAX_POLLS = 12;
 /** Element budget for settle polls: enough to see the visible tree change, far cheaper to walk. */
 const SETTLE_SIGNATURE_MAX_ELEMENTS = 250;
 
-export interface MacOSHostComputerOptions extends HostComputerOptions {
+export interface MacOSHostComputerOptions {
+	display?: number;
 	defaultTargetPid?: number;
 	overlay?: PointerOverlay;
 	/** Omit to use OPENCUA_CURSOR_MOTION; null keeps the original native glide. */
@@ -263,9 +289,21 @@ export interface MacOSHostComputerOptions extends HostComputerOptions {
 	isLocked?: () => boolean;
 	/** Keeps the Mac from idle sleep while a task runs; an IOKit PreventUserIdleSystemSleep assertion by default. */
 	displaySleep?: DisplaySleepAssertion;
+	/**
+	 * Who holds each window across opencua processes (see WindowClaims). A window another session holds is read without
+	 * being marked: its border is drawn by the session that holds it, in that session's color only.
+	 */
+	windowClaims?: Pick<WindowClaims, "holderOf">;
+	/**
+	 * Answer with element ids that stay with their element across reads of a window (see StableElementIds), for a
+	 * process that holds a session: an id from an earlier read still names its element, and one whose element is gone or
+	 * relabelled is refused. Off (the default), an id is the element's position in the latest walk, which a later process
+	 * can find again: what a one-shot CLI command needs.
+	 */
+	stableElementIds?: boolean;
 }
 
-export class MacOSHostComputer extends HostComputer {
+export class MacOSHostComputer implements ComputerInterface {
 	readonly capabilities: ComputerInterface["capabilities"] = Object.freeze({
 		supportsScreenshot: true,
 		supportsInput: true,
@@ -285,6 +323,10 @@ export class MacOSHostComputer extends HostComputer {
 		readonly walkKey: string;
 		readonly walkScopeKey?: string;
 	}>(hasCursorLanes);
+	/** The element whose edit the latest value write to each app began, until it is asked for (see takeBegunEdit). */
+	private readonly begunEdits = new Map<number, number>();
+	/** The keys the latest value write to each app left to be typed, until they are asked for (see takeValueKeys). */
+	private readonly valueKeys = new Map<number, string>();
 	private readonly observedAxPids = new Set<number>();
 	private readonly appApproval: AppApprovalStore | undefined;
 	readonly delivery: InputDelivery;
@@ -295,13 +337,17 @@ export class MacOSHostComputer extends HostComputer {
 	/** Apps whose window an observation marked, unmarked when the task ends. */
 	private readonly framedPids = new Set<number>();
 	private readonly inputObservations = new CursorKeyedObservations<InputObservation>(hasCursorLanes);
+	/** The ids elements are observed under, when they outlive a walk (see MacOSHostComputerOptions.stableElementIds). */
+	private readonly elementIds: ObservedElementIds | undefined;
 	private observationGeneration = 0;
 	private readonly isLocked: () => boolean;
+	private readonly heldWindows: Pick<WindowClaims, "holderOf"> | undefined;
 
 	constructor(options: MacOSHostComputerOptions = {}) {
-		super();
 		if (options.delivery === "attended") setAttendedHostDelivery(true);
 		this.appApproval = options.appApproval;
+		this.heldWindows = options.windowClaims;
+		this.elementIds = options.stableElementIds === true ? new ObservedElementIds(hasCursorLanes) : undefined;
 		this.delivery = options.delivery ?? "background";
 		this.urlBlocklist = options.urlBlocklist ?? [];
 		const cursorMotion =
@@ -341,9 +387,9 @@ export class MacOSHostComputer extends HostComputer {
 		return this.input.keepAppTurns();
 	}
 
-	/** What is drawn over the front window of the person's front app now, or of app `frontPid` (see frontWindowCovers). */
-	frontWindowCovers(frontPid?: number): FrontWindowCovers | undefined {
-		return readFrontWindowCovers(frontPid);
+	/** Every window drawn now, front to back, with the app in front (see raisedOverPerson). */
+	screenStack(): ScreenStack | undefined {
+		return readScreenStack();
 	}
 
 	/** Whether an action on `pid` took a path that can bring a window over the person's app, as they were away. */
@@ -438,7 +484,20 @@ export class MacOSHostComputer extends HostComputer {
 		if (pid !== undefined && text !== "/" && text !== "~" && isPathLike(text) && savePanelNameFieldFocused(pid)) {
 			throw savePanelPathRefused("type_text", text);
 		}
+		await this.emptySaveNameForGoToFolder(pid, text);
 		await this.inputLock.run(() => this.input.typeText(text));
+	}
+
+	/**
+	 * A lone slash opens Go to Folder from a Save panel's name field only while that field is empty: after a name it
+	 * joins the name ("bench-sentence/" was read back in recorded runs, and no sheet opened). So the name is emptied
+	 * before the slash goes out, and the slash does what it is sent for; the name is given again once the folder is
+	 * chosen, which is the order the refusal of a path names. A tilde is left alone: a file name can hold one.
+	 */
+	private async emptySaveNameForGoToFolder(pid: number | undefined, text: string): Promise<void> {
+		if (pid !== undefined && text === "/" && emptyFocusedSavePanelName(pid)) {
+			await this.settleAccessibilityWrite(pid);
+		}
 	}
 
 	async key(key: string, options?: KeyOptions): Promise<void> {
@@ -484,8 +543,14 @@ export class MacOSHostComputer extends HostComputer {
 			}
 			// Aimed at the observed window, whose app is told it is active only while this chord is carried out (and
 			// not at all for a sheet, a dialog or a file panel: see MacOSInputController.withKeyboardTarget).
-			await this.input.withKeyboardTarget(() => this.pressBackgroundChord(pid, key, options));
+			await this.input.withKeyboardTarget(
+				() => this.pressBackgroundChord(pid, key, options),
+				keyPressIntent(key, modifiers),
+			);
 			return;
+		}
+		if (modifiers.length === 0) {
+			await this.emptySaveNameForGoToFolder(pid, key);
 		}
 		await this.input.pressKey(key, options);
 	}
@@ -532,6 +597,23 @@ export class MacOSHostComputer extends HostComputer {
 		await this.input.pressKey(key, options);
 	}
 
+	/** Open `url` in the running app `targetPid` belongs to, in the background; see {@link openUrlInApp}. */
+	async openUrl(targetPid: number, url: string): Promise<OpenUrlReport> {
+		const app = await findRunningApp(targetPid);
+		if (app === undefined) {
+			throw appNotRunning(`No running app matched pid ${targetPid}`);
+		}
+		return await openUrlInApp(app, url, {
+			blocklist: this.urlBlocklist,
+			...(this.delivery === "background" ? { typingPause: () => waitForTypingPause() } : {}),
+		});
+	}
+
+	/** Throws when `url` is not an absolute URL or this host's blocklist covers it; opens nothing. */
+	assertUrlAllowed(url: string): void {
+		openableUrl(url, this.urlBlocklist);
+	}
+
 	/**
 	 * Invoke a menu path. Edit > Select All, Copy, Cut and Paste are done on the focused native text
 	 * field through accessibility: AppKit validates those items only while their menu is shown, so
@@ -562,6 +644,10 @@ export class MacOSHostComputer extends HostComputer {
 		const selection = await this.editSelection(pid);
 		const before = pasteboardChangeCount();
 		const result = await run();
+		// Finder writes the pasteboard a moment after its Copy answered (read live): the write is waited for, bounded.
+		for (let poll = 0; poll < COPY_SETTLE_POLLS && pasteboardChangeCount() === before; poll += 1) {
+			await new Promise((resolve) => setTimeout(resolve, COPY_SETTLE_POLL_MILLISECONDS));
+		}
 		if (selection === undefined || pasteboardChangeCount() === before) {
 			return result;
 		}
@@ -620,7 +706,7 @@ export class MacOSHostComputer extends HostComputer {
 		if (command !== undefined) {
 			const done = await this.editCommandOnTextField(targetPid, command);
 			if (done) {
-				this.input.showKeyboard();
+				this.input.showKeyboard(command);
 				return { resolvedPath: normalized, action: "accessibility" };
 			}
 		}
@@ -669,27 +755,27 @@ export class MacOSHostComputer extends HostComputer {
 					? await invokeMenu(targetPid, normalized)
 					: await invokeMenu(targetPid, normalized, undefined, chosen);
 		} else {
+			const claim = this.commandClaim(targetPid, window, normalized);
 			const runWindowCommand: WindowMenuRunner = async (disabled, run) => {
-				const shows = this.commandShows(targetPid, normalized);
 				// Whether what it shows may come up over the person's app is decided before anything reaches the app.
-				this.input.requireAwayToShow(targetPid, window, shows);
+				this.input.requireAwayToShow(targetPid, window, claim.shows);
 				// Made main before the app is told it is active: an accessibility write that makes a window main or key
 				// orders it front in an app that believes it is active, over the person's app.
 				await this.ensureCommandWindowMain(targetPid, window);
 				return await this.input.withWindowCommand(
 					targetPid,
 					window,
-					command === undefined ? disabled : () => true,
+					claim.untold ? () => false : command === undefined ? disabled : () => true,
 					async (held) => {
 						// An app behind the person's has no key window, so its focused field answers only once it is told
 						// it is active; the Edit item itself stays disabled, since AppKit validates it only while shown.
 						if (held && command !== undefined && (await this.editCommandOnceFocused(targetPid, command))) {
-							this.input.showKeyboard();
+							this.input.showKeyboard(command);
 							return { resolvedPath: normalized, action: "accessibility" };
 						}
-						return await run(held);
+						return await run(held, () => this.requireAwayToOpenPanel(targetPid, window, normalized));
 					},
-					shows,
+					claim.shows,
 				);
 			};
 			try {
@@ -699,7 +785,7 @@ export class MacOSHostComputer extends HostComputer {
 						: await invokeWindowMenu(targetPid, normalized, runWindowCommand, undefined, chosen);
 			} catch (error) {
 				throw error instanceof Error && error.message.includes("is disabled")
-					? this.namingPanelInTheWay(targetPid, window.id, error)
+					? this.disabledCommandRefusal(targetPid, window, claim.untold, error)
 					: error;
 			}
 		}
@@ -713,10 +799,42 @@ export class MacOSHostComputer extends HostComputer {
 	 * open, and a command that shows anything runs that way only while the person is away (see
 	 * MacOSInputController.withWindowCommand). Background delivery is the one that tells an app behind theirs so.
 	 */
-	private commandShows(pid: number, path: readonly string[]): "command" | "window" | "editor" {
+	private commandShows(pid: number, path: readonly string[]): "command" | "window" | "editor" | "panel" {
 		return this.delivery === "background"
 			? windowCommandShows(pid, path, this.inputObservations.get(pid)?.bundleId)
 			: "command";
+	}
+
+	/**
+	 * How a window command for `window` goes out: what it shows over the person's front app while its app is told it is
+	 * active (see commandShows), or `untold`, with the app told nothing. A command that opens a sheet or panel is one or
+	 * the other. With the person at the Mac it goes out untold, so the sheet opens behind their app, and is pressed only
+	 * when its item reads enabled that way (see disabledCommandRefusal). With them away its app is told, and it shows a
+	 * window.
+	 */
+	private commandClaim(
+		pid: number,
+		window: SkyLightTargetWindow,
+		path: readonly string[],
+	): { readonly shows: WindowCommandShows; readonly untold: boolean } {
+		const shows = this.commandShows(pid, path);
+		if (shows !== "panel") {
+			return { shows, untold: false };
+		}
+		const untold = this.input.panelStaysBehind(pid, window);
+		return { shows: untold ? "command" : "window", untold };
+	}
+
+	/**
+	 * Asked with the app held active, right before the press. Told so, the app re-validated its menu, and the title it
+	 * shows now can end with an ellipsis where the one read before did not (TextEdit's Save is "Save…" for a document
+	 * never saved, whatever its menu last showed for another one). The press would then open a sheet over the person's
+	 * front app, so the command is refused as one that shows a window while they are at the Mac, with nothing pressed.
+	 */
+	private requireAwayToOpenPanel(pid: number, window: SkyLightTargetWindow, path: readonly string[]): void {
+		if (this.commandShows(pid, path) === "panel") {
+			this.input.requireAwayToShow(pid, window, "window");
+		}
 	}
 
 	private async assertBackgroundFinderCommand(
@@ -850,7 +968,7 @@ export class MacOSHostComputer extends HostComputer {
 		if (command === "Cut" || command === "Paste") {
 			await this.settleAccessibilityWrite(pid);
 		}
-		this.input.showKeyboard();
+		this.input.showKeyboard(command);
 		return report;
 	}
 
@@ -915,10 +1033,11 @@ export class MacOSHostComputer extends HostComputer {
 			return;
 		}
 		// What the command shows is read from the app's menu only when there is a window to aim it at.
-		const shows = window === undefined ? "command" : this.commandShows(pid, path);
+		const claim =
+			window === undefined ? { shows: "command" as const, untold: false } : this.commandClaim(pid, window, path);
 		if (window !== undefined) {
 			// Whether what it shows may come up over the person's app is decided before anything reaches the app.
-			this.input.requireAwayToShow(pid, window, shows);
+			this.input.requireAwayToShow(pid, window, claim.shows);
 		}
 		// Made main before the app is told it is active (see pressWindowMenu).
 		await this.ensureCommandWindowMain(pid, window);
@@ -927,7 +1046,7 @@ export class MacOSHostComputer extends HostComputer {
 			outcome = await this.input.withWindowCommand(
 				pid,
 				window,
-				() => true,
+				() => !claim.untold,
 				async (held): Promise<"pressed" | "not-held" | "still-disabled"> => {
 					if (!held) {
 						return "not-held";
@@ -936,17 +1055,18 @@ export class MacOSHostComputer extends HostComputer {
 					if (enabled === undefined) {
 						return "still-disabled";
 					}
+					this.requireAwayToOpenPanel(pid, window, enabled.path);
 					pressMenuItem(pid, enabled.path);
 					return "pressed";
 				},
-				shows,
+				claim.shows,
 			);
 		}
 		if (outcome === "not-held") {
 			// The app was not told it is active: an item that read enabled is pressed as before, one that read
 			// disabled is refused.
 			if (refusal !== undefined) {
-				throw this.namingPanelInTheWay(pid, window?.id, new Error(refusal));
+				throw this.disabledCommandRefusal(pid, window, claim.untold, new Error(refusal));
 			}
 			pressMenuItem(pid, path);
 			return;
@@ -966,6 +1086,26 @@ export class MacOSHostComputer extends HostComputer {
 				),
 			);
 		}
+	}
+
+	/**
+	 * What to raise for a window command that read disabled, with nothing pressed. A dialog or panel of the app in the
+	 * way is named as the cause first (see namingPanelInTheWay). Else a command sent with its app told nothing (`untold`:
+	 * it opens a sheet or panel, and the person is at the Mac) runs only with the app told it is active, which brings its
+	 * sheet over their front app: it is refused here as a command that shows a window is (USER_PRESENT_WOULD_RAISE), and
+	 * runs once they are away. `refusal` stands when they have left meanwhile: the retry tells the app.
+	 */
+	private disabledCommandRefusal(
+		pid: number,
+		window: SkyLightTargetWindow | undefined,
+		untold: boolean,
+		refusal: Error,
+	): Error {
+		const named = this.namingPanelInTheWay(pid, window?.id, refusal);
+		if (untold && window !== undefined && named === refusal) {
+			this.input.requireAwayToShow(pid, window, "window");
+		}
+		return named;
 	}
 
 	/**
@@ -1122,9 +1262,15 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async getAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState> {
+		const progress = { reading: false };
 		try {
-			return await withWindowListSnapshot(() => this.captureAppState(targetPid, options));
+			return await withWindowListSnapshot(() => this.captureAppState(targetPid, options, progress));
 		} catch (error) {
+			// A read that failed before it reached the app's elements (the window it names does not exist, or is out of
+			// reach) replaced nothing: what was observed before still stands, and so does the input it authorizes.
+			if (!progress.reading) {
+				throw error;
+			}
 			if (targetPid === undefined) {
 				for (const pid of this.inputObservations.pids()) {
 					this.invalidateInputObservation(pid);
@@ -1229,7 +1375,11 @@ export class MacOSHostComputer extends HostComputer {
 		return await this.input.rememberTargetWindow(pid, undefined, windows, everySpace);
 	}
 
-	private async captureAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState> {
+	private async captureAppState(
+		targetPid: number | undefined,
+		options: AppStateOptions | undefined,
+		progress: { reading: boolean },
+	): Promise<AppState> {
 		// Attended delivery would have to bring the app forward over the lock screen. Background observation reads the
 		// app's elements where it is; behind the lock screen a capture returns black frames, so none is taken (see below).
 		const locked = this.isLocked();
@@ -1347,6 +1497,7 @@ export class MacOSHostComputer extends HostComputer {
 				? undefined
 				: hostOfHelperWindow(app.pid, helper, windows, currentOnscreenWindowIds());
 		};
+		progress.reading = true;
 		this.observedAxPids.add(app.pid);
 		const walkOptions = {
 			...(options?.maxElements === undefined ? {} : { maxElements: options.maxElements }),
@@ -1355,7 +1506,7 @@ export class MacOSHostComputer extends HostComputer {
 				: {}),
 			...(appOnly ? { menuBarOnly: true } : {}),
 			...(targetWindow === undefined ? {} : { windowId: targetWindow.id, helperWindowHost }),
-			...(options?.subtreeOf === undefined ? {} : { subtreeOf: options.subtreeOf }),
+			...(options?.subtreeOf === undefined ? {} : { subtreeOf: this.walkElementId(app.pid, options.subtreeOf) }),
 			...(options?.visibleOnly === true ? { visibleOnly: true } : {}),
 		};
 		// Scope the screenshot to the target window at its own aspect ratio (capped),
@@ -1397,6 +1548,10 @@ export class MacOSHostComputer extends HostComputer {
 					"other-space",
 				);
 			}
+			// A busy app is most often busy laying out the Open and Save panels it was left with: those are named.
+			if (error instanceof ToolFailure && error.code === "APP_BUSY") {
+				throw appNotAnswering(app.pid, staleFilePanels(app.pid));
+			}
 			throw error;
 		});
 		const screenshot = captured.screenshot ?? {
@@ -1425,12 +1580,12 @@ export class MacOSHostComputer extends HostComputer {
 				if (window.id === targetWindow?.id && targetWindowTitle !== undefined) {
 					title = targetWindowTitle;
 				}
-				const windowDisplays = displaysForWindow(window.bounds, displayInventory);
+				const overlaps = displayOverlaps(window.bounds, displayInventory);
 				return {
 					...window,
 					title,
-					...(windowDisplays[0] === undefined ? {} : { displayId: windowDisplays[0].id }),
-					...(windowDisplays.length === 0 ? {} : { displayIds: windowDisplays.map(({ id }) => id) }),
+					...(overlaps[0] === undefined ? {} : { displayId: overlaps[0].display.id }),
+					...(overlaps.length === 0 ? {} : { displayIds: overlaps.map(({ display }) => display.id) }),
 				};
 			});
 		}
@@ -1439,10 +1594,6 @@ export class MacOSHostComputer extends HostComputer {
 				? await this.readWindowText(screenshot, size, targetWindow)
 				: undefined;
 		const displays = displayInventory;
-		const mainDisplayId = getMainDisplayId();
-		const inventoryMainDisplay = displays?.find((candidate) => candidate.isMain === true);
-		const displayMetadata = resolveDisplayInfo(mainDisplayId);
-		const display = { ...displayMetadata, ...inventoryMainDisplay };
 		const appInstructions = resolveAppInstructions(app.name, app.bundleId);
 		const systemPrompts = currentSystemPrompts();
 
@@ -1462,11 +1613,14 @@ export class MacOSHostComputer extends HostComputer {
 				...overlay,
 				frame: screenRectToScreenshot(overlay.frame, viewport),
 			}));
-			if (this.delivery !== "background" || cursorBackgroundCuesEnabled()) {
+			if (
+				(this.delivery !== "background" || cursorBackgroundCuesEnabled()) &&
+				this.heldWindows?.holderOf(targetWindow.id) === undefined
+			) {
 				// The window stays marked while the agent works in it; an overlay without frames flashes it once.
 				if (this.overlay.frame !== undefined) {
 					this.framedPids.add(app.pid);
-					this.overlay.frame(viewport.windowBounds, app.pid);
+					this.overlay.frame(viewport.windowBounds, app.pid, targetWindow.id);
 				} else if (!this.highlightedApps.has(app.pid)) {
 					this.highlightedApps.add(app.pid);
 					this.overlay.highlight(viewport.windowBounds, app.pid);
@@ -1476,6 +1630,18 @@ export class MacOSHostComputer extends HostComputer {
 			this.lastViewportByPid.delete(app.pid);
 		}
 		elements = normalizeAxTree(elements);
+		if (this.elementIds !== undefined && tree !== undefined) {
+			const observed = this.elementIds.observe(app.pid, targetWindow?.id, elements, {
+				complete: !tree.truncated,
+				subtreeOf: options?.subtreeOf,
+			});
+			elements = observed.elements;
+			// An overlay whose element the tree does not list has no id to be named by.
+			overlays = overlays?.flatMap((overlay) => {
+				const elementId = observed.stableId(overlay.elementId);
+				return elementId === undefined ? [] : [{ ...overlay, elementId }];
+			});
+		}
 		const previousTree = this.lastAxTreeByPid.get(app.pid);
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
@@ -1487,7 +1653,8 @@ export class MacOSHostComputer extends HostComputer {
 					previousTree.walkScopeKey === tree.walkScopeKey &&
 					!tree.truncated &&
 					!previousTree.truncated));
-		const axChanges = comparable ? diffAxTreeChanges(previousTree.elements, elements) : undefined;
+		const diff = this.elementIds === undefined ? diffAxTreeChanges : diffAxTreeChangesById;
+		const axChanges = comparable ? diff(previousTree.elements, elements) : undefined;
 		const axChangeSummary = axChanges === undefined ? undefined : summarizeAxTreeChanges(axChanges);
 		if (tree !== undefined && options?.probe !== true) {
 			this.lastAxTreeByPid.set(app.pid, {
@@ -1522,8 +1689,13 @@ export class MacOSHostComputer extends HostComputer {
 						...dialog,
 						...(focus.sheetOwnerWindowId === undefined ? {} : { ownerWindowId: focus.sheetOwnerWindowId }),
 					};
-		const windowDisplays = windowBounds === undefined ? [] : displaysForWindow(windowBounds, displays);
-		const windowDisplayId = windowDisplays[0]?.id;
+		const windowOverlaps = windowBounds === undefined ? [] : displayOverlaps(windowBounds, displays);
+		const windowDisplayId = windowOverlaps[0]?.display.id;
+		const display = windowOverlaps[0]?.display ?? {
+			...resolveDisplayInfo(getMainDisplayId()),
+			...displays?.find((candidate) => candidate.isMain === true),
+		};
+		const spacePlacement = targetWindow === undefined ? undefined : windowSpacePlacement(targetWindow.id);
 
 		const audio = isOwnedSurfacePid(app.pid) ? surfaceAudioState(app.pid) : undefined;
 		const state: AppState = {
@@ -1553,7 +1725,15 @@ export class MacOSHostComputer extends HostComputer {
 			...(appInstructions !== undefined ? { appInstructions } : {}),
 			...(windowBounds !== undefined ? { windowBounds } : {}),
 			...(windowDisplayId === undefined ? {} : { windowDisplayId }),
-			...(windowDisplays.length === 0 ? {} : { windowDisplayIds: windowDisplays.map(({ id }) => id) }),
+			...(windowOverlaps.length === 0
+				? {}
+				: { windowDisplayIds: windowOverlaps.map(({ display: overlapped }) => overlapped.id) }),
+			...(overlapIsAmbiguous(windowOverlaps) ? { windowDisplayAmbiguous: true } : {}),
+			...(targetWindow === undefined
+				? {}
+				: spacePlacement === undefined
+					? { spaceUnknown: true }
+					: { space: { ids: spacePlacement.spaceIds, current: spacePlacement.onShownSpace } }),
 			...(targetWindow !== undefined ? { windowId: targetWindow.id } : {}),
 			...(targetWindowTitle !== undefined ? { windowTitle: targetWindowTitle } : {}),
 			...(focusedDialog === undefined ? {} : { focusedDialog }),
@@ -1706,6 +1886,36 @@ export class MacOSHostComputer extends HostComputer {
 		}
 	}
 
+	/**
+	 * The tree of an owned surface's window with its page in it. WebKit builds a page's accessibility tree in the page's
+	 * own process only once an accessibility client has asked the web view for it, so the first walk of a surface shows
+	 * the window and its title bar alone (read live: no AXWebArea in the first walk, the whole page in the next one).
+	 * A whole-window walk without one is repeated, bounded, until the page is there; any other app's walk stands.
+	 */
+	private async awaitSurfacePage(
+		pid: number,
+		walkOptions: NonNullable<ObservationCaptureRequest["walkOptions"]>,
+		first: ReturnType<typeof extractAccessibilityTree>,
+	): Promise<ReturnType<typeof extractAccessibilityTree>> {
+		const hasPage = (tree: ReturnType<typeof extractAccessibilityTree>): boolean =>
+			tree.truncated || tree.elements.some((element) => element.role === "AXWebArea");
+		if (
+			walkOptions.windowId === undefined ||
+			walkOptions.subtreeOf !== undefined ||
+			hasPage(first) ||
+			!isOwnedSurfacePid(pid)
+		) {
+			return first;
+		}
+		let tree = first;
+		const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
+		while (!hasPage(tree) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
+			tree = await readAccessibilityTree(pid, walkOptions);
+		}
+		return tree;
+	}
+
 	/** The window capture waits on ScreenCaptureKit off this thread, so the tree is walked meanwhile. */
 	private async captureObservation(request: ObservationCaptureRequest): Promise<CapturedObservation> {
 		const { screenshot } = request;
@@ -1722,6 +1932,9 @@ export class MacOSHostComputer extends HostComputer {
 					image === undefined
 						? await readAccessibilityTree(request.pid, request.walkOptions)
 						: extractAccessibilityTree(request.pid, request.walkOptions);
+			}
+			if (tree !== undefined && request.walkOptions !== undefined) {
+				tree = await this.awaitSurfacePage(request.pid, request.walkOptions, tree);
 			}
 		} catch (error) {
 			// The tree's failure is the one this observation reports; the capture still finishes before it does.
@@ -1808,6 +2021,7 @@ export class MacOSHostComputer extends HostComputer {
 			pid: app.pid,
 			isRunning: true,
 			isFrontmost: app.isActive,
+			...(app.path.length > 0 ? { path: app.path } : {}),
 		}));
 	}
 
@@ -1815,7 +2029,14 @@ export class MacOSHostComputer extends HostComputer {
 		const app = await findRunningApp(pid);
 		return app === undefined
 			? undefined
-			: { bundleId: app.bundleId, name: app.name, pid: app.pid, isRunning: true, isFrontmost: app.isActive };
+			: {
+					bundleId: app.bundleId,
+					name: app.name,
+					pid: app.pid,
+					isRunning: true,
+					isFrontmost: app.isActive,
+					...(app.path.length > 0 ? { path: app.path } : {}),
+				};
 	}
 
 	async listAppIdentitiesForOpen(): Promise<AppInfo[]> {
@@ -1833,6 +2054,7 @@ export class MacOSHostComputer extends HostComputer {
 				pid: app.pid,
 				isRunning: true,
 				isFrontmost: app.isActive,
+				...(app.path.length > 0 ? { path: app.path } : {}),
 				...(appUsage.lastUsedDate !== undefined ? { lastUsedDate: appUsage.lastUsedDate } : {}),
 				...(appUsage.useCount !== undefined ? { useCount: appUsage.useCount } : {}),
 			};
@@ -1840,12 +2062,27 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async setValue(targetPid: number, elementIndex: number, value: string): Promise<void> {
-		await this.showElement(targetPid, elementIndex, false);
-		await this.unansweredAccessibility.run(targetPid, "set_value", async () =>
-			setValueByIndex(targetPid, elementIndex, value),
+		await this.showKeyboardOn(TYPING_INTENT, targetPid, elementIndex);
+		this.begunEdits.delete(targetPid);
+		this.valueKeys.delete(targetPid);
+		const written = await this.unansweredAccessibility.run(targetPid, "set_value", async () =>
+			this.onElement(targetPid, elementIndex, (walkId) => setValueByIndex(targetPid, walkId, value)),
 		);
-		this.input.showKeyboard();
+		if (written.beganEdit) this.begunEdits.set(targetPid, elementIndex);
+		if (written.keys !== undefined) this.valueKeys.set(targetPid, written.keys);
 		await this.settleAccessibilityWrite(targetPid);
+	}
+
+	takeValueKeys(pid: number): string | undefined {
+		const keys = this.valueKeys.get(pid);
+		this.valueKeys.delete(pid);
+		return keys;
+	}
+
+	takeBegunEdit(pid: number): number | undefined {
+		const elementIndex = this.begunEdits.get(pid);
+		this.begunEdits.delete(pid);
+		return elementIndex;
 	}
 
 	async selectText(
@@ -1853,9 +2090,9 @@ export class MacOSHostComputer extends HostComputer {
 		elementIndex: number,
 		options: SelectTextOptions,
 	): Promise<{ readonly verified: boolean }> {
-		await this.showElement(targetPid, elementIndex, false);
-		const verified = selectTextByIndex(targetPid, elementIndex, options) === true;
-		this.input.showKeyboard();
+		await this.showKeyboardOn("Select text", targetPid, elementIndex);
+		const verified =
+			this.onElement(targetPid, elementIndex, (walkId) => selectTextByIndex(targetPid, walkId, options)) === true;
 		return { verified };
 	}
 
@@ -1865,7 +2102,10 @@ export class MacOSHostComputer extends HostComputer {
 		);
 	}
 
-	private async performElementAction(targetPid: number, elementIndex: number, action: string): Promise<void> {
+	private async performElementAction(targetPid: number, elementIndex: number, asked: string): Promise<void> {
+		const elements = this.lastAxTreeByPid.get(targetPid)?.elements;
+		const element = elements?.find((item) => item.id === elementIndex);
+		const action = observedActionName(element?.actions ?? [], asked);
 		if (this.delivery === "background" && action === "AXRaise") {
 			throw new ToolFailure(
 				"AXRaise requires foreground delivery; refusing to raise a window over the user's work",
@@ -1879,7 +2119,6 @@ export class MacOSHostComputer extends HostComputer {
 		}
 		// AppKit validates a menu bar item only while its menu is shown, so a bare AXPress in a background app does nothing
 		// (Finder's Undo did not undo): the item is run the way invoke_menu runs it.
-		const elements = this.lastAxTreeByPid.get(targetPid)?.elements;
 		const menuPath =
 			action === "AXPress" && elements !== undefined ? menuBarPathOf(elements, elementIndex) : undefined;
 		if (menuPath !== undefined) {
@@ -1891,7 +2130,6 @@ export class MacOSHostComputer extends HostComputer {
 			this.delivery === "background" && observation !== undefined
 				? { id: observation.windowId, bounds: observation.windowBounds }
 				: undefined;
-		const element = elements?.find((item) => item.id === elementIndex);
 		const opensMenu =
 			action === "AXShowMenu" ||
 			(action === "AXPress" && (element?.role === "AXPopUpButton" || element?.role === "AXMenuButton"));
@@ -1900,6 +2138,8 @@ export class MacOSHostComputer extends HostComputer {
 			// before the element is even scrolled into view.
 			this.input.requireAwayToShow(targetPid, window, "menu");
 		}
+		const press = (): void =>
+			this.onElement(targetPid, elementIndex, (walkId) => performActionByIndex(targetPid, walkId, action));
 		await this.showElement(targetPid, elementIndex, !action.startsWith("AXScroll"), action.startsWith("AXScroll"));
 		// Pressing or focusing an element can make its app activate itself (Safari does for a web
 		// field); background delivery hands the front back to the person's app when that happens.
@@ -1913,38 +2153,38 @@ export class MacOSHostComputer extends HostComputer {
 					window,
 					() => true,
 					async () => {
-						performActionByIndex(targetPid, elementIndex, action);
+						press();
 					},
 					"menu",
 				);
-				this.input.showKeyboard();
 				return;
 			}
 			// Any other press claims nothing: a button that opens or closes a window (a sheet's Save, a panel's Open) does
 			// so as an inactive app's, behind the person's app. As a call on the app it ends a menu kept open for it.
-			await this.input.inInputCall(targetPid, async () => performActionByIndex(targetPid, elementIndex, action));
+			await this.input.inInputCall(targetPid, async () => press());
 		} else {
-			performActionByIndex(targetPid, elementIndex, action);
-		}
-		if (action === "AXPress" || action === "AXShowMenu") {
-			this.input.showKeyboard();
+			press();
 		}
 	}
 
 	async isWebElement(targetPid: number, elementIndex: number): Promise<boolean> {
-		return isWebElementByIndex(targetPid, elementIndex);
+		return this.onElement(targetPid, elementIndex, (walkId) => isWebElementByIndex(targetPid, walkId));
 	}
 
 	async filePanelRow(targetPid: number, elementIndex: number): Promise<boolean> {
-		return filePanelRowByIndex(targetPid, elementIndex);
+		return this.onElement(targetPid, elementIndex, (walkId) => filePanelRowByIndex(targetPid, walkId));
 	}
 
 	async filePanelDefaultButton(targetPid: number, elementIndex: number): Promise<boolean> {
-		return filePanelDefaultButtonByIndex(targetPid, elementIndex);
+		return this.onElement(targetPid, elementIndex, (walkId) => filePanelDefaultButtonByIndex(targetPid, walkId));
+	}
+
+	async goToFolderPathField(targetPid: number, elementIndex: number): Promise<boolean> {
+		return this.onElement(targetPid, elementIndex, (walkId) => goToFolderPathFieldByIndex(targetPid, walkId));
 	}
 
 	async rowTextField(targetPid: number, elementIndex: number): Promise<boolean> {
-		return rowTextFieldByIndex(targetPid, elementIndex);
+		return this.onElement(targetPid, elementIndex, (walkId) => rowTextFieldByIndex(targetPid, walkId));
 	}
 
 	documentFile(targetPid: number, windowId: number): string | undefined {
@@ -1959,8 +2199,12 @@ export class MacOSHostComputer extends HostComputer {
 		return sheetOwnersForPid(pid);
 	}
 
+	accessibilityWindow(pid: number, windowId: number): boolean {
+		return isAccessibilityWindow(pid, windowId);
+	}
+
 	async elementHitAt(targetPid: number, elementIndex: number, point: Point): Promise<ElementHit> {
-		return elementHitAtPoint(targetPid, elementIndex, point);
+		return this.onElement(targetPid, elementIndex, (walkId) => elementHitAtPoint(targetPid, walkId, point));
 	}
 
 	aimPointer(targetPid: number, point: Point): void {
@@ -1968,7 +2212,7 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async focusWebPage(targetPid: number, elementIndex: number): Promise<boolean> {
-		if (!focusWebAreaOfElement(targetPid, elementIndex)) return false;
+		if (!this.onElement(targetPid, elementIndex, (walkId) => focusWebAreaOfElement(targetPid, walkId))) return false;
 		// The browser applies the focus change asynchronously; a click sent before it lands is still spent on focus.
 		await settleWebFocus(() => appFocusInWebArea(targetPid), {
 			limitMs: WEB_FOCUS_SETTLE_LIMIT_MILLISECONDS,
@@ -1978,6 +2222,8 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	async pressAtPosition(targetPid: number, position: Point): Promise<boolean> {
+		// The drawn cursor arrives first, so the press happens where the cursor is.
+		await this.input.glidePointer(position, targetPid);
 		this.input.showPointer(position, true, targetPid);
 		// A press inside a dispatch bound to an observed window only takes an element of that window.
 		const target = currentInputScope()?.target;
@@ -1986,35 +2232,51 @@ export class MacOSHostComputer extends HostComputer {
 	}
 
 	/**
-	 * Accessibility routes act without any pointer, so the overlay dot is moved to the element's
-	 * centre first to keep every action visible. The frame lookup is display only: when it fails the
-	 * action still runs and reports its own error, so a lookup failure is not surfaced here.
+	 * The middle of an element on screen, where its action is shown. Accessibility routes act without any pointer, so
+	 * the drawn cursor goes there first to keep every action visible. The frame lookup is display only: when it fails
+	 * the action still runs and reports its own error, so a lookup failure is not surfaced here.
 	 */
-	/** Glide the drawn cursor onto the element and wait for it, so the action happens where the cursor is. */
-	private async showElement(targetPid: number, elementIndex: number, press: boolean, scroll = false): Promise<void> {
+	private elementCentre(targetPid: number, elementIndex: number): Point | undefined {
 		let frame: Rect | undefined;
 		try {
-			frame = elementFrameByIndex(targetPid, elementIndex);
+			frame = this.onElement(targetPid, elementIndex, (walkId) => elementFrameByIndex(targetPid, walkId));
 		} catch {
-			return;
+			return undefined;
 		}
-		if (frame !== undefined && frame.width > 0 && frame.height > 0) {
-			const position = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
-			if (scroll) {
-				this.input.showScrollPointer(position, targetPid);
-			} else {
-				await this.input.glidePointer(position, targetPid);
-				this.input.showPointer(position, press, targetPid);
-			}
+		return frame !== undefined && frame.width > 0 && frame.height > 0
+			? { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 }
+			: undefined;
+	}
+
+	/** Glide the drawn cursor onto the element and wait for it, so the action happens where the cursor is. */
+	private async showElement(targetPid: number, elementIndex: number, press: boolean, scroll = false): Promise<void> {
+		const position = this.elementCentre(targetPid, elementIndex);
+		if (position === undefined) return;
+		if (scroll) {
+			this.input.showScrollPointer(position, targetPid);
+		} else {
+			await this.input.glidePointer(position, targetPid);
+			this.input.showPointer(position, press, targetPid);
 		}
+	}
+
+	/**
+	 * A write of text to an element is the keyboard's work, not the pointer's: the keyboard cue goes to the element and
+	 * is there before the write, with no arrow and no click cue. With no frame for the element the cue shows where the
+	 * cursor is, since the app's focus may be another field.
+	 */
+	private async showKeyboardOn(intent: string, targetPid: number, elementIndex: number): Promise<void> {
+		const position = this.elementCentre(targetPid, elementIndex);
+		if (position === undefined) this.input.showKeyboard(intent);
+		else await this.input.glideKeyboard(intent, position, targetPid);
 	}
 
 	async elementFrame(targetPid: number, elementIndex: number): Promise<Rect | undefined> {
-		return elementFrameByIndex(targetPid, elementIndex);
+		return this.onElement(targetPid, elementIndex, (walkId) => elementFrameByIndex(targetPid, walkId));
 	}
 
 	async scrollElementIntoView(targetPid: number, elementIndex: number): Promise<Rect | undefined> {
-		if (!scrollToVisibleByIndex(targetPid, elementIndex)) {
+		if (!this.onElement(targetPid, elementIndex, (walkId) => scrollToVisibleByIndex(targetPid, walkId))) {
 			return undefined;
 		}
 		return await this.refreshElementFrame(targetPid, elementIndex);
@@ -2022,17 +2284,19 @@ export class MacOSHostComputer extends HostComputer {
 
 	async refreshElementFrame(targetPid: number, elementIndex: number): Promise<Rect | undefined> {
 		// Some apps animate a scroll: wait for the frame to hold still before trusting it.
-		let frame = relocatedElementFrame(targetPid, elementIndex);
+		const relocated = (): Rect | undefined =>
+			this.onElement(targetPid, elementIndex, (walkId) => relocatedElementFrame(targetPid, walkId));
+		let frame = relocated();
 		for (let poll = 0; poll < SCROLL_SETTLE_MAX_POLLS; poll += 1) {
 			await new Promise((resolve) => setTimeout(resolve, SCROLL_SETTLE_POLL_MILLISECONDS));
-			const next = relocatedElementFrame(targetPid, elementIndex);
+			const next = relocated();
 			const held = frame !== undefined && next !== undefined && sameRect(frame, next);
 			frame = next;
 			if (held) {
 				break;
 			}
 		}
-		rebaselineObservedElement(targetPid, elementIndex);
+		this.onElement(targetPid, elementIndex, (walkId) => rebaselineObservedElement(targetPid, walkId));
 		return frame;
 	}
 
@@ -2089,14 +2353,11 @@ export class MacOSHostComputer extends HostComputer {
 		if (focusedWindowIsModal(targetPid)) {
 			return false;
 		}
-		const focused = focusedElementFrame(targetPid);
-		if (focused !== undefined && focused.width > 0 && focused.height > 0) {
-			this.input.showPointer({ x: focused.x + focused.width / 2, y: focused.y + focused.height / 2 }, false);
-		}
 		if (!typeIntoFocusedAXElement(targetPid, text)) {
 			return false;
 		}
-		this.input.showKeyboard();
+		// The keyboard cue shows at the caret the text ended on, or on the focused element.
+		this.input.showKeyboard(TYPING_INTENT, "focus");
 		if (options?.settleWrite !== false) {
 			await this.settleAccessibilityWrite(targetPid);
 		}
@@ -2116,8 +2377,33 @@ export class MacOSHostComputer extends HostComputer {
 		return this.inputObservations.get(targetPid);
 	}
 
+	/** The position in the app's latest walk of the element observed under `id`: `id` itself when ids are walk positions. */
+	private walkElementId(targetPid: number, id: number): number {
+		return this.elementIds === undefined ? id : this.elementIds.walkId(targetPid, id);
+	}
+
+	/**
+	 * Run `call` on the element observed under `id`, which the accessibility layer knows by its position in the latest
+	 * walk. A refusal of that layer names the position; it is reworded to name the id the caller used, which may be
+	 * another element's position.
+	 */
+	private onElement<T>(targetPid: number, id: number, call: (walkId: number) => T): T {
+		const walkId = this.walkElementId(targetPid, id);
+		try {
+			return call(walkId);
+		} catch (error) {
+			if (error instanceof Error && walkId !== id) {
+				error.message = error.message
+					.replace(new RegExp(`\\belement ${walkId}\\b`, "g"), `element ${id}`)
+					.replace(`${targetPid}:${walkId}`, `${targetPid}:${id}`);
+			}
+			throw error;
+		}
+	}
+
 	private invalidateInputObservation(targetPid: number): void {
 		this.inputObservations.delete(targetPid);
+		this.elementIds?.release(targetPid);
 		releaseAccessibilitySnapshot(targetPid);
 	}
 
@@ -2682,25 +2968,6 @@ async function settledWindowBounds(read: () => Promise<Rect | undefined>): Promi
 		previous = next;
 	}
 	return previous;
-}
-
-function displaysForWindow(
-	window: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
-	displays: ReturnType<typeof onlineDisplayInfo>,
-): readonly DisplayInventoryEntry[] {
-	if (displays === undefined) {
-		return [];
-	}
-	return displays
-		.map((display) => {
-			const width = Math.min(window.x + window.width, display.x + display.width) - Math.max(window.x, display.x);
-			const height = Math.min(window.y + window.height, display.y + display.height) - Math.max(window.y, display.y);
-			const intersectionArea = Math.max(0, width) * Math.max(0, height);
-			return { display, intersectionArea };
-		})
-		.filter(({ intersectionArea }) => intersectionArea > 0)
-		.sort((left, right) => right.intersectionArea - left.intersectionArea)
-		.map(({ display }) => display);
 }
 
 interface ObservationCaptureRequest {

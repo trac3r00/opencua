@@ -36,6 +36,14 @@ means another agent's batch is still running and nothing was sent: retry. On a s
 and scripts short, put steps that must not be interleaved in one batch, and never count on the app's
 focus staying on your window between calls. The person's own front app is never switched for you.
 
+A window belongs to one session at a time, across servers. The first session that observes a window
+for a token, acts on it, or opens it holds it; `list_windows` shows another session's windows as
+`leased_to`. `WINDOW_LEASED` means the window is another session's and nothing was sent: do not retry on
+it, work in a window of your own (`open_app` with a file or folder, or the app's File > New, then pass
+its `window_id`). A window or panel your own action opened is yours from the reply that names it, so two
+sessions that each run File > Open get a panel each. Call `manage_workers` `release_session` to hand
+your windows back before you finish; they are also freed when your session ends.
+
 All agents share one system clipboard and Finder's single undo stack. Put a copy and its paste in
 one batch where you can; a paste after another agent's copy is refused (copy again). Do not use
 Edit > Undo in Finder while other agents work there: it undoes Finder's latest action, which may be

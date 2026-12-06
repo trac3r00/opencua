@@ -207,7 +207,7 @@ beforeEach(() => {
 		[OFFSPACE_ID, false],
 	]);
 	setWindowPlacementSourcesForTesting({
-		placement: (windowId) => ({ onShownSpace: windowId !== OFFSPACE_ID }),
+		placement: (windowId) => ({ spaceIds: [1], onShownSpace: windowId !== OFFSPACE_ID }),
 	});
 	setRunningApplicationLookupForTesting({
 		getRunningApplications: () => [app],

@@ -8,6 +8,7 @@ import { postOwnInput } from "../own-input.js";
 import {
 	isOwnedSurfacePid,
 	nameSurfaceCursor,
+	sendSurfaceKey,
 	sendSurfacePointer,
 	surfaceCursorFor,
 	surfaceCursorUserData,
@@ -88,6 +89,7 @@ export function postMouseEvent(options: MouseEventOptions): void {
 }
 
 export function postKeyboardEvent(options: KeyboardEventOptions): void {
+	if (sendKeyToOwnedSurface(options)) return;
 	const event = createKeyboardEvent(options.keyCode, options.keyDown);
 	try {
 		if (options.flagsChanged === true) {
@@ -306,6 +308,21 @@ function sendToOwnedSurface(options: MouseEventOptions): boolean {
 	});
 	if (sent) nameSurfaceCursor(tag, name);
 	return sent;
+}
+
+/**
+ * An owned surface takes its agents' keys on its own socket too: its window is never key, so a key posted to its
+ * process is dropped before any view sees it (read live: the page got no keydown and no input).
+ */
+function sendKeyToOwnedSurface(options: KeyboardEventOptions): boolean {
+	const { targetPid } = options;
+	if (targetPid === undefined || !isOwnedSurfacePid(targetPid)) return false;
+	return sendSurfaceKey(targetPid, {
+		kind: options.flagsChanged === true ? "flags" : options.keyDown ? "down" : "up",
+		keyCode: options.keyCode,
+		flags: options.flags,
+		...(options.text === undefined ? {} : { text: options.text }),
+	});
 }
 
 /** kCGEventSourceUserData: an owned surface reads it to draw the sending agent's cursor where the event landed. */

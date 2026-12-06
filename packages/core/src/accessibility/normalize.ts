@@ -1,3 +1,4 @@
+import { readableActionNames } from "./custom-actions.js";
 import type { AXTreeElement } from "./types.js";
 
 export function normalizeAxTree(elements: readonly AXTreeElement[]): AXTreeElement[] {
@@ -17,6 +18,7 @@ export function normalizeAxTree(elements: readonly AXTreeElement[]): AXTreeEleme
 		.filter((element) => kept.has(element.id))
 		.map((element) => ({
 			...element,
+			actions: readableActionNames(element.actions),
 			children: element.children.filter((childId) => kept.has(childId)),
 		}));
 }

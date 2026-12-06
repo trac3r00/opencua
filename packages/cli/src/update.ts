@@ -200,7 +200,7 @@ export function runUpdate(layout: Pick<Layout, "checkout" | "helperApp">, deps: 
 		print(
 			deps.rebuildKeepsGrants
 				? "note: this update changes the helper app's launcher or Info.plist, so setup rebuilds it with the same signing identity and bundle id: its permission grants stay. Reconnect each MCP client once (e.g. /mcp reconnect opencua) so running servers move to the new helper."
-				: "warning: this update changes the helper app's launcher or Info.plist, so setup rebuilds it. Without the same signing identity and bundle id the rebuild is a new code identity: macOS will ask for Screen Recording and Accessibility again.",
+				: 'warning: this update changes the helper app\'s launcher or Info.plist, so setup rebuilds it. Without the same signing identity and bundle id the rebuild is a new code identity: macOS refuses the entries it holds for "opencua-mcp", while their switches still show on. Afterwards quit System Settings and run opencua permissions grant, which clears them and waits while you switch both on once. To make this the last time, create the signing identity before a later rebuild: scripts/create-signing-identity.sh in the checkout (the first build signed with it is one more new identity; rebuilds after that keep their grants).',
 		);
 	}
 	const setupStatus = deps.runSetup();

@@ -12,8 +12,8 @@ const OTHER = 300;
 interface State {
 	front: number | undefined;
 	now: number;
-	mouseDownSeconds: number;
-	command: boolean;
+	buttonDown: boolean;
+	switchKeyDown: boolean;
 	pointerPid: number | undefined;
 }
 
@@ -27,14 +27,17 @@ function harness(
 	options: KeeperOptions = { watchMs: 8_000, poll: false },
 	restoreImpl?: (pid: number) => Promise<boolean>,
 ): { readonly keeper: ForegroundKeeper; readonly state: State; readonly restored: number[] } {
-	const state: State = { front: PERSON, now: 1_000, mouseDownSeconds: 60, command: false, pointerPid: undefined };
+	const state: State = { front: PERSON, now: 1_000, buttonDown: false, switchKeyDown: false, pointerPid: undefined };
 	const restored: number[] = [];
 	const keeper = new ForegroundKeeper(
 		{
 			frontmostPid: () => state.front,
-			secondsSinceMouseDown: () => state.mouseDownSeconds,
-			commandHeld: () => state.command,
-			pidUnderPointer: () => state.pointerPid,
+			person: {
+				mouseButtonDown: () => state.buttonDown,
+				switchKeyDown: () => state.switchKeyDown,
+				pointer: () => ({ x: 640, y: 480 }),
+				targetAt: () => (state.pointerPid === undefined ? undefined : { kind: "app", pid: state.pointerPid }),
+			},
 			restore:
 				restoreImpl ??
 				(async (pid) => {
@@ -60,48 +63,49 @@ function touchedOf(keeper: ForegroundKeeper): ReadonlySet<number> | undefined {
 
 interface Poll {
 	readonly step: number;
-	readonly mouse: number;
+	readonly pointerPid: number | undefined;
 	readonly retouch: boolean;
 }
 
 interface FixCase {
-	readonly watchMs: number;
 	readonly steal: number;
 	readonly polls: readonly Poll[];
-	readonly mouse: number;
+	readonly pointerPid: number | undefined;
 }
 
+/** Where the person's pointer may rest without showing them at Chrome: on their own app, on a third, or on neither. */
+const ELSEWHERE: readonly (number | undefined)[] = [PERSON, OTHER, undefined];
+
 const genFix: Gen<FixCase> = (random) => {
-	const watchMs = random.pick([8_000, 30_000]);
-	const steal = random.int(0, watchMs - 1);
+	const steal = random.int(0, 29_999);
 	const polls: Poll[] = [];
 	let sum = 0;
 	while (sum < steal) {
 		const step = random.int(50, 250);
 		sum += step;
-		polls.push({ step, mouse: 0.6 + random.next() * 4.4, retouch: random.bool(0.02) });
+		polls.push({ step, pointerPid: random.pick(ELSEWHERE), retouch: random.bool(0.02) });
 	}
-	return { watchMs, steal, polls, mouse: 0.6 + random.next() * 4.4 };
+	return { steal, polls, pointerPid: random.pick(ELSEWHERE) };
 };
 
-it("#given a watch started by noteTouched #when a touched app takes the front before the watch ends #then check restores the person's app exactly once (fix 16c5a3e)", async () => {
+it("#given a watch started by a launch #when the launched app takes the front before the watch ends, with nothing showing the person at it #then check restores the person's app exactly once (fix 16c5a3e)", async () => {
 	const run = await forAllAsync(
 		genFix,
 		async (c) => {
 			const { keeper, state, restored } = harness();
-			keeper.noteTouched(CHROME, PERSON, c.watchMs);
+			keeper.noteOpened(CHROME, PERSON);
 			const start = state.now;
 			let elapsed = 0;
 			for (const poll of c.polls) {
 				if (elapsed + poll.step >= c.steal) break;
 				elapsed += poll.step;
 				state.now = start + elapsed;
-				state.mouseDownSeconds = poll.mouse;
-				if (poll.retouch) keeper.noteTouched(CHROME);
+				state.pointerPid = poll.pointerPid;
+				if (poll.retouch) keeper.noteInput(CHROME)();
 				expect(await keeper.check()).toBeUndefined();
 			}
 			state.now = start + c.steal;
-			state.mouseDownSeconds = c.mouse;
+			state.pointerPid = c.pointerPid;
 			state.front = CHROME;
 			const result = await keeper.check();
 			expect(result).toEqual({ thief: CHROME, restored: PERSON, ok: true });
@@ -123,34 +127,34 @@ const genOp: Gen<Op> = (random) =>
 		? { kind: "touch", pid: random.int(1, 3), front: random.pick(FRONTS) }
 		: { kind: "check", front: random.pick(FRONTS) };
 
-it.failing(
-	"#given any sequence of touches and checks #when check restores #then the restored pid is neither the thief nor a touched pid (invariant inv-434)",
-	async () => {
-		const run = await forAllAsync(
-			(random, size) =>
-				Array.from({ length: random.int(1, Math.max(1, Math.min(8, size))) }, () => genOp(random, size)),
-			async (ops) => {
-				const { keeper, state } = harness();
-				for (const op of ops) {
-					state.now += 10;
-					state.front = op.front;
-					if (op.kind === "touch") {
-						keeper.noteTouched(op.pid);
-						continue;
-					}
-					const touched = touchedOf(keeper);
-					const result = await keeper.check();
-					if (result !== undefined) {
-						expect(result.restored).not.toBe(result.thief);
-						expect(touched?.has(result.restored)).not.toBe(true);
-					}
+it("#given any sequence of touches and checks #when check restores #then the restored pid is neither the thief nor a touched pid (invariant inv-434)", async () => {
+	let restores = 0;
+	const run = await forAllAsync(
+		(random, size) =>
+			Array.from({ length: random.int(1, Math.max(1, Math.min(8, size))) }, () => genOp(random, size)),
+		async (ops) => {
+			const { keeper, state } = harness();
+			for (const op of ops) {
+				state.now += 10;
+				state.front = op.front;
+				if (op.kind === "touch") {
+					keeper.noteInput(op.pid);
+					continue;
 				}
-			},
-			{ cases: 300 },
-		);
-		expect(run.cases).toBe(300);
-	},
-);
+				const touched = touchedOf(keeper);
+				const result = await keeper.check();
+				if (result !== undefined) {
+					restores += 1;
+					expect(result.restored).not.toBe(result.thief);
+					expect(touched?.has(result.restored)).not.toBe(true);
+				}
+			}
+		},
+		{ cases: 300 },
+	);
+	expect(run.cases).toBe(300);
+	expect(restores).toBeGreaterThan(0);
+});
 
 interface TouchOp {
 	readonly pid: number;
@@ -158,46 +162,48 @@ interface TouchOp {
 	readonly advance: number;
 }
 
-it.failing(
-	"#given polling keepers #when noteTouched runs in any sequence #then no timer exists while the watch is undefined (invariant inv-436)",
-	() => {
-		const run = forAll(
-			(random, size): TouchOp[] =>
-				Array.from({ length: random.int(1, Math.max(1, Math.min(8, size))) }, () => ({
-					pid: random.int(1, 3),
-					front: random.pick(FRONTS),
-					advance: random.pick([0, 3_000, 9_000]),
-				})),
-			(ops) => {
-				const { keeper, state } = harness({ watchMs: 8_000, pollMs: 10 });
-				try {
-					for (const op of ops) {
-						state.now += op.advance;
-						state.front = op.front;
-						keeper.noteTouched(op.pid);
-						if (Reflect.get(keeper, "watch") === undefined) {
-							expect(Reflect.get(keeper, "timer")).toBeUndefined();
-						}
+it("#given polling keepers #when noteInput runs in any sequence #then no timer exists while the watch is undefined (invariant inv-436)", () => {
+	const run = forAll(
+		(random, size): TouchOp[] =>
+			Array.from({ length: random.int(1, Math.max(1, Math.min(8, size))) }, () => ({
+				pid: random.int(1, 3),
+				front: random.pick(FRONTS),
+				advance: random.pick([0, 3_000, 9_000]),
+			})),
+		(ops) => {
+			const { keeper, state } = harness({ watchMs: 8_000, pollMs: 10 });
+			try {
+				for (const op of ops) {
+					state.now += op.advance;
+					state.front = op.front;
+					keeper.noteInput(op.pid);
+					if (Reflect.get(keeper, "watch") === undefined) {
+						expect(Reflect.get(keeper, "timer")).toBeUndefined();
 					}
-				} finally {
-					keeper.stop();
 				}
-			},
-			{ cases: 300 },
-		);
-		expect(run.cases).toBe(300);
-	},
-);
+			} finally {
+				keeper.stop();
+			}
+		},
+		{ cases: 300 },
+	);
+	expect(run.cases).toBe(300);
+});
 
-it("#given an app touched with the default window and another launched with 30 s #when the first takes the front after 8 s #then it is still restored (invariant inv-438)", async () => {
+it("#given an app sent input and another launched #when one takes the front after 8 s #then the launched one is restored and the other, sent nothing for seconds, is left in front (invariant inv-438)", async () => {
 	const run = await forAllAsync(
-		(random) => ({ gap: random.int(0, 500), at: random.int(8_001, 29_999), step: random.pick([50, 250]) }),
+		(random) => ({
+			gap: random.int(0, 500),
+			at: random.int(8_001, 29_999),
+			step: random.pick([50, 250]),
+			thief: random.pick([CHROME, OTHER]),
+		}),
 		async (c) => {
 			const { keeper, state, restored } = harness();
 			const start = state.now;
-			keeper.noteTouched(CHROME, PERSON);
+			keeper.noteInput(CHROME)();
 			state.now = start + c.gap;
-			keeper.noteTouched(OTHER, PERSON, 30_000);
+			keeper.noteOpened(OTHER, PERSON);
 			while (state.now + c.step < start + c.at) {
 				state.now += c.step;
 				expect(await keeper.check()).toBeUndefined();
@@ -206,38 +212,45 @@ it("#given an app touched with the default window and another launched with 30 s
 			expect(touched?.has(CHROME)).toBe(true);
 			expect(touched?.has(OTHER)).toBe(true);
 			state.now = start + c.at;
-			state.front = CHROME;
-			expect(await keeper.check()).toEqual({ thief: CHROME, restored: PERSON, ok: true });
-			expect(restored).toEqual([PERSON]);
+			state.front = c.thief;
+			if (c.thief === OTHER) {
+				expect(await keeper.check()).toEqual({ thief: OTHER, restored: PERSON, ok: true });
+				expect(restored).toEqual([PERSON]);
+			} else {
+				expect(await keeper.check()).toBeUndefined();
+				expect(restored).toEqual([]);
+				expect(keeper.takeLeftInFront()).toEqual({ pid: CHROME, reason: "no_own_input" });
+			}
 		},
 		{ cases: 100 },
 	);
 	expect(run.cases).toBe(100);
 });
 
-type SwitchKind = "mouse" | "command" | "stale";
+type SwitchKind = "mouse" | "key" | "pointer" | "stale";
 
-it("#given a person-made switch just before a steal #when check runs #then the watch stops and a stale Command press does not suppress restore (invariant inv-439)", async () => {
+it("#given a person-made switch just before a steal #when check runs #then the watch stops and a stale switch key does not suppress restore (invariant inv-439)", async () => {
 	const run = await forAllAsync(
 		(random) => ({
-			kind: random.pick<SwitchKind>(["mouse", "command", "stale"]),
+			kind: random.pick<SwitchKind>(["mouse", "key", "pointer", "stale"]),
 			polls: random.int(10, 40),
-			pointer: random.pick<number | undefined>([CHROME, OTHER, undefined]),
+			held: random.pick([1, 2, 5]),
 		}),
 		async (c) => {
 			const { keeper, state, restored } = harness();
-			keeper.noteTouched(CHROME);
+			keeper.noteInput(CHROME);
 			for (let i = 0; i < c.polls; i += 1) {
 				state.now += 50;
-				state.command = (c.kind === "command" && i === c.polls - 1) || (c.kind === "stale" && i === 0);
+				state.switchKeyDown = (c.kind === "key" && i >= c.polls - c.held) || (c.kind === "stale" && i === 0);
+				state.buttonDown = c.kind === "mouse" && i >= c.polls - c.held;
 				await keeper.check();
 			}
-			state.command = false;
+			state.switchKeyDown = false;
+			state.buttonDown = false;
 			state.now += 50;
 			state.front = CHROME;
-			if (c.kind === "mouse") {
-				state.mouseDownSeconds = 0.08;
-				state.pointerPid = c.pointer;
+			if (c.kind === "pointer") {
+				state.pointerPid = CHROME;
 			}
 			const result = await keeper.check();
 			if (c.kind === "stale") {
@@ -247,6 +260,7 @@ it("#given a person-made switch just before a steal #when check runs #then the w
 				expect(result).toBeUndefined();
 				expect(restored).toEqual([]);
 				expect(touchedOf(keeper)).toBeUndefined();
+				expect(keeper.takeLeftInFront()?.pid).toBe(CHROME);
 			}
 		},
 		{ cases: 150 },
@@ -274,7 +288,7 @@ it("#given concurrent checks with a deferred restore #when restore resolves or r
 					});
 				});
 			});
-			keeper.noteTouched(CHROME, PERSON);
+			keeper.noteOpened(CHROME, PERSON);
 			state.now += 50;
 			state.front = CHROME;
 			const checks = Array.from({ length: c.concurrent }, () =>
@@ -303,7 +317,7 @@ it("#given concurrent checks with a deferred restore #when restore resolves or r
 	expect(run.cases).toBe(100);
 });
 
-it("#given the keeper module #when exhaustive helper is available #then single-pid noteTouched with own front makes no watch (invariant inv-436)", () => {
+it("#given the keeper module #when exhaustive helper is available #then single-pid noteInput with own front makes no watch (invariant inv-436)", () => {
 	const run = exhaustive<[number, number | undefined]>(
 		[
 			[1, 2, 3],
@@ -312,7 +326,7 @@ it("#given the keeper module #when exhaustive helper is available #then single-p
 		(pid, front) => {
 			const { keeper, state } = harness();
 			state.front = front;
-			keeper.noteTouched(pid);
+			keeper.noteInput(pid);
 			const expectWatch = front !== undefined && front !== pid;
 			expect(touchedOf(keeper) !== undefined).toBe(expectWatch);
 		},

@@ -24,10 +24,12 @@ describe("#given a helper process without Accessibility #when the self-check rep
 			stop: { status: () => ({ stopped: false }) },
 			nativeCapture: () => ({ available: false, error: "libsckit.dylib not found" }),
 			automation: (bundleId) => (bundleId === "com.apple.finder" ? "granted" : "not-running"),
+			tccDecision: (permission) => (permission === "accessibility" ? "none" : "granted"),
 		});
 
 		expect(report).toMatchObject({
 			permissions: { accessibility: false, screenRecording: true },
+			tccDecisions: { accessibility: "none", screenRecording: "granted" },
 			process: { node: process.version, arch: process.arch, execPath: process.execPath, pid: process.pid },
 			nativeCapture: { available: false, error: "libsckit.dylib not found" },
 			automation: { "com.apple.systemevents": "not-running", "com.apple.finder": "granted" },

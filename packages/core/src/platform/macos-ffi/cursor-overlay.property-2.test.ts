@@ -1,7 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, jest } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { Socket } from "node:net";
-import { exhaustive, forAll, forAllAsync, gen } from "@opencua/test-support";
+import { exhaustive, forAll, forAllAsync, gen, vi } from "@opencua/test-support";
 
 import { withCursorIdentity } from "../../computer/cursor-scope.js";
 import type { CursorMotionConfig } from "./cursor-motion-config.js";
@@ -111,12 +111,23 @@ describe("#given a failing overlay daemon #when querying state #then it resolves
 						return asSocket(socket);
 					},
 				);
-				const started = Date.now();
-				const result = await transport.queryState?.({ deadlineMs });
-				const elapsed = Date.now() - started;
-				expect(result ?? null).toBeNull();
+				// Simulated time: elapsed is the sum of the waits queryState chose, not how fast a loaded runner ran them.
+				jest.useFakeTimers();
+				let settled: { readonly result: unknown; readonly elapsed: number } | undefined;
+				try {
+					const started = Date.now();
+					const querying = transport.queryState?.({ deadlineMs }).then((result) => {
+						settled = { result, elapsed: Date.now() - started };
+					});
+					await vi.runAllTimersAsync();
+					await querying;
+				} finally {
+					jest.useRealTimers();
+				}
+				if (settled === undefined) throw new Error("queryState still pending once no timer was left");
+				expect(settled.result ?? null).toBeNull();
 				expect(attempts).toBeLessThanOrEqual(3);
-				expect(elapsed).toBeLessThanOrEqual((Number.isNaN(deadlineMs) ? 10 : Math.max(0, deadlineMs)) + 60);
+				expect(settled.elapsed).toBeLessThanOrEqual(Number.isNaN(deadlineMs) ? 10 : Math.max(0, deadlineMs));
 			},
 			{ cases: 30 },
 		);

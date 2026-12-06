@@ -1,6 +1,9 @@
 import type { KoffiFunc } from "koffi";
-import type { DisplayInventoryEntry } from "../../accessibility/types.js";
+import type { DisplayInventoryEntry, DisplaySpaceEntry } from "../../accessibility/types.js";
+import { activeSpacesByDisplay } from "../display-placement.js";
+import { type CFTypeRef, cfRelease, fromCFString } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
+import { managedDisplaySpaces } from "./sls-spaces.js";
 
 const coreGraphics = koffi.load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
 const CG_POINT = koffi.struct("CGPointForDisplayList", { x: "double", y: "double" });
@@ -26,7 +29,6 @@ const CGDisplayPixelsHigh = coreGraphics.func("CGDisplayPixelsHigh", "size_t", [
 	(display: number) => number
 >;
 const CGMainDisplayID = coreGraphics.func("CGMainDisplayID", "uint32_t", []) as KoffiFunc<() => number>;
-
 const DISPLAY_ID_BYTES = 4;
 
 /**
@@ -72,6 +74,67 @@ export function onlineDisplayInfo(): readonly DisplayInventoryEntry[] | undefine
 	} catch {
 		return undefined;
 	}
+}
+
+const coreFoundation = koffi.load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
+/** CGDisplayCreateUUIDFromDisplayID is ColorSync's: the CoreGraphics library does not carry it (read live on 27.2). */
+const COLOR_SYNC = "/System/Library/Frameworks/ColorSync.framework/ColorSync";
+
+/**
+ * The identifier the WindowServer gives each online display where it lists Spaces (see managedDisplaySpaces): the
+ * display's UUID, and "Main" for the main display, which is what one display, or displays that share their Spaces, are
+ * listed under. Empty when the displays or the lookup are unavailable.
+ */
+export function onlineDisplayIdentifiers(): ReadonlyMap<string, number> {
+	const identifiers = new Map<string, number>();
+	try {
+		const createUuid = koffi
+			.load(COLOR_SYNC)
+			.func("CGDisplayCreateUUIDFromDisplayID", "void *", ["uint32_t"]) as KoffiFunc<
+			(display: number) => CFTypeRef | null
+		>;
+		const uuidString = coreFoundation.func("CFUUIDCreateString", "void *", ["void *", "void *"]) as KoffiFunc<
+			(allocator: null, uuid: CFTypeRef) => CFTypeRef | null
+		>;
+		for (const display of onlineDisplayInfo() ?? []) {
+			if (display.isMain === true) identifiers.set("Main", display.id);
+			const uuid = createUuid(display.id);
+			if (uuid === null) continue;
+			try {
+				const text = uuidString(null, uuid);
+				if (text === null) continue;
+				try {
+					identifiers.set(fromCFString(text), display.id);
+				} finally {
+					cfRelease(text);
+				}
+			} finally {
+				cfRelease(uuid);
+			}
+		}
+	} catch {
+		return identifiers;
+	}
+	return identifiers;
+}
+
+/** Every online display with the Space it shows now; undefined when the display layout cannot be read. */
+export function onlineDisplaysWithSpaces(): readonly DisplaySpaceEntry[] | undefined {
+	const displays = onlineDisplayInfo();
+	if (displays === undefined) return undefined;
+	const uuids = new Map<number, string>();
+	for (const [identifier, id] of onlineDisplayIdentifiers()) {
+		if (identifier !== "Main") uuids.set(id, identifier);
+	}
+	const active = activeSpacesByDisplay(
+		displays.map(({ id }) => id),
+		(id) => uuids.get(id),
+		managedDisplaySpaces(),
+	);
+	return displays.map((display) => {
+		const activeSpaceId = active.get(display.id);
+		return activeSpaceId === undefined ? display : { ...display, activeSpaceId };
+	});
 }
 
 /** Legacy bounds view retained for the input gesture lane. */

@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { KoffiFunc } from "koffi";
 import type { Rect } from "../../types/index.js";
 import { CaptureMaskedError, maskedCaptureWindows } from "../capture-mask.js";
@@ -18,6 +22,8 @@ type CGImageDestinationRef = CFTypeRef;
 type CFMutableDataRef = CFTypeRef;
 type CFNumberRef = CFTypeRef;
 type CFMutableDictionaryRef = CFTypeRef;
+type CFDataRef = CFTypeRef;
+type CGImageSourceRef = CFTypeRef;
 
 type CGPoint = { x: number; y: number };
 type CGSize = { width: number; height: number };
@@ -34,6 +40,7 @@ const CG_IMAGE_DESTINATION_REF = koffi.pointer("CGImageDestinationRef", koffi.op
 const CF_MUTABLE_DATA_REF = koffi.pointer("CFMutableDataRef", koffi.opaque());
 const CF_MUTABLE_DICTIONARY_REF = koffi.pointer("CFMutableDictionaryRef", koffi.opaque());
 const CF_NUMBER_REF = koffi.pointer("CFNumberRef", koffi.opaque());
+const CG_IMAGE_SOURCE_REF = koffi.pointer("CGImageSourceRefForScreenshot", koffi.opaque());
 
 const coreGraphics = koffi.load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
 const imageIO = koffi.load("/System/Library/Frameworks/ImageIO.framework/ImageIO");
@@ -91,6 +98,17 @@ const CGImageDestinationCreateWithData = imageIO.func("CGImageDestinationCreateW
 	(data: CFMutableDataRef, type: CFTypeRef, count: number, options: null) => CGImageDestinationRef | null
 >;
 
+const CGImageSourceCreateWithData = imageIO.func("CGImageSourceCreateWithData", CG_IMAGE_SOURCE_REF, [
+	"void *",
+	"void *",
+]) as KoffiFunc<(data: CFDataRef, options: null) => CGImageSourceRef | null>;
+
+const CGImageSourceCreateImageAtIndex = imageIO.func("CGImageSourceCreateImageAtIndex", CG_IMAGE_REF, [
+	CG_IMAGE_SOURCE_REF,
+	"size_t",
+	"void *",
+]) as KoffiFunc<(source: CGImageSourceRef, index: number, options: null) => CGImageRef | null>;
+
 const CGImageDestinationAddImage = imageIO.func("CGImageDestinationAddImage", "void", [
 	CG_IMAGE_DESTINATION_REF,
 	CG_IMAGE_REF,
@@ -107,6 +125,10 @@ const CFDataCreateMutable = coreFoundation.func("CFDataCreateMutable", CF_MUTABL
 	"void *",
 	"long",
 ]) as KoffiFunc<(allocator: null, capacity: number) => CFMutableDataRef | null>;
+
+const CFDataCreate = coreFoundation.func("CFDataCreate", "void *", ["void *", "uint8_t *", "long"]) as KoffiFunc<
+	(allocator: null, bytes: Buffer, length: number) => CFDataRef | null
+>;
 
 const CFDataGetLength = coreFoundation.func("CFDataGetLength", "long", ["void *"]) as KoffiFunc<
 	(data: CFMutableDataRef) => number
@@ -242,17 +264,83 @@ export function getMainDisplayId(): number {
 	return CGMainDisplayID();
 }
 
+/**
+ * While one process runs that has captured the screen in-process, macOS refuses in-process capture to every other
+ * process: CGDisplayCreateImage returns null after about 5 s and ScreenCaptureKit times out the same way, whether or
+ * not the captures overlap (two OpenCUA servers, or two test runs, on one Mac). Only that process's exit lifts it, so
+ * neither a lock nor a retry helps; the screencapture command is not affected. After such a refusal the display's
+ * pixels come from the command, and later captures go to it directly for a while instead of waiting out the refusal.
+ */
+const IN_PROCESS_CAPTURE_REFUSED_COOLDOWN_MILLISECONDS = 60_000;
+const SCREENCAPTURE_TIMEOUT_MILLISECONDS = 10_000;
+let inProcessCaptureRefusedUntil = 0;
+
+function inProcessCaptureRefused(): boolean {
+	return Date.now() < inProcessCaptureRefusedUntil;
+}
+
 function openDisplayImage(displayId: number): CGImageRef {
 	if (!Number.isSafeInteger(displayId) || displayId <= 0) {
 		throw new Error(`display id must be a positive integer, got ${displayId}`);
 	}
-	const sourceImage = CGDisplayCreateImage(displayId);
-	if (sourceImage === null) {
-		throw new Error(
-			`CGDisplayCreateImage returned null for display ${displayId} (check the display id and Screen Recording permission)`,
-		);
+	const area = displayArea(displayId);
+	if (area.width <= 0 || area.height <= 0) {
+		throw new Error(`display ${displayId} is not active`);
 	}
-	return sourceImage;
+	if (!inProcessCaptureRefused()) {
+		const sourceImage = CGDisplayCreateImage(displayId);
+		if (sourceImage !== null) {
+			return sourceImage;
+		}
+		// The command would raise macOS's permission prompt where the grant is missing, so it only stands in for a refusal.
+		if (!screenCaptureAllowed()) {
+			throw new Error(
+				`CGDisplayCreateImage returned null for display ${displayId}: Screen Recording permission is not granted`,
+			);
+		}
+		inProcessCaptureRefusedUntil = Date.now() + IN_PROCESS_CAPTURE_REFUSED_COOLDOWN_MILLISECONDS;
+	}
+	return captureAreaViaScreencapture(area);
+}
+
+/** The area (global points) as an image at the display's backing scale, the same image CGDisplayCreateImage gives. */
+function captureAreaViaScreencapture(area: Rect): CGImageRef {
+	const directory = mkdtempSync(join(tmpdir(), "opencua-display-"));
+	try {
+		const path = join(directory, "display.png");
+		execFileSync(
+			"/usr/sbin/screencapture",
+			["-x", "-t", "png", `-R${area.x},${area.y},${area.width},${area.height}`, path],
+			{ stdio: "ignore", timeout: SCREENCAPTURE_TIMEOUT_MILLISECONDS },
+		);
+		return decodeImage(readFileSync(path));
+	} finally {
+		rmSync(directory, { recursive: true, force: true });
+	}
+}
+
+function decodeImage(bytes: Buffer): CGImageRef {
+	const data = CFDataCreate(null, bytes, bytes.byteLength);
+	if (data === null) {
+		throw new Error("CFDataCreate returned null for the screencapture image");
+	}
+	try {
+		const source = CGImageSourceCreateWithData(data, null);
+		if (source === null) {
+			throw new Error("the screencapture image could not be read");
+		}
+		try {
+			const image = CGImageSourceCreateImageAtIndex(source, 0, null);
+			if (image === null) {
+				throw new Error("the screencapture image could not be decoded");
+			}
+			return image;
+		} finally {
+			cfRelease(source);
+		}
+	} finally {
+		cfRelease(data);
+	}
 }
 
 /**
@@ -319,7 +407,7 @@ export function captureDisplayImage(
 	// The ScreenCaptureKit helper encodes PNG only, so a JPEG request takes the CoreGraphics
 	// path below. Both paths return the dimensions they actually produced.
 	let sckFailure: string | undefined;
-	if (format === "png" && displayId === CGMainDisplayID() && isSckitAvailable()) {
+	if (format === "png" && displayId === CGMainDisplayID() && !inProcessCaptureRefused() && isSckitAvailable()) {
 		try {
 			const captured = captureMainDisplayPngViaSck(targetWidth, targetHeight);
 			if (captured !== null) {

@@ -33,17 +33,23 @@ it("#given a background launch whose window comes after k checks #when opened #t
 					return !never && checks > k;
 				},
 			};
-			const start = Date.now();
-			// A window that comes after k checks gets a deadline it cannot reach on a slow runner; only a window that never
-			// comes runs into the generated deadline.
-			const result = await openApplication(lister, "Google Chrome", {
-				launcher,
-				timeoutMs: never ? timeoutMs : 60_000,
-				pollIntervalMs: 1,
-			});
+			// Simulated time: the polls cost what the code waited for, not what a loaded runner took to run them.
+			vi.useFakeTimers();
+			let result: Awaited<ReturnType<typeof openApplication>>;
+			let elapsed: number;
+			try {
+				const start = Date.now();
+				const opening = openApplication(lister, "Google Chrome", { launcher, timeoutMs, pollIntervalMs: 1 });
+				await vi.runAllTimersAsync();
+				result = await opening;
+				elapsed = Date.now() - start;
+			} finally {
+				vi.useRealTimers();
+			}
 			if (never) {
 				expect(result.windowReady).toBe(false);
-				expect(Date.now() - start).toBeGreaterThanOrEqual(timeoutMs);
+				expect(elapsed).toBeGreaterThanOrEqual(timeoutMs);
+				expect(elapsed).toBeLessThanOrEqual(timeoutMs + 1);
 			} else {
 				expect(result.windowReady).toBe(true);
 				expect(checks).toBe(k + 1);
@@ -52,7 +58,7 @@ it("#given a background launch whose window comes after k checks #when opened #t
 		{ cases: 10 },
 	);
 	expect(run.cases).toBe(10);
-}, 30_000);
+});
 
 it.failing(
 	"#given known app names and bundle ids #when building open arguments #then names go to -a and ids go to -b (invariant inv-903)",

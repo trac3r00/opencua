@@ -2,7 +2,7 @@ import type { Socket } from "node:net";
 import { planMove } from "../../../vendor/cua-cursor-motion.js";
 import { currentCursorIdentity } from "../../computer/cursor-scope.js";
 import { type MotionSample, remainingSamples, retargetSamples } from "../../computer/retarget.js";
-import type { Point } from "../../types/index.js";
+import type { Point, Rect } from "../../types/index.js";
 import type { CursorMotionConfig } from "./cursor-motion-config.js";
 
 export interface CursorState extends Point {
@@ -12,6 +12,11 @@ export interface CursorState extends Point {
 	readonly mode?: string;
 	/** The purpose label drawn beside the cursor; absent when it has none or the daemon predates labels. */
 	readonly label?: string;
+	/**
+	 * The window rect the border of this app's cursor is drawn around now; absent when no border shows (none was asked
+	 * for, or its window is off the screen) or the daemon predates it.
+	 */
+	readonly frame?: Rect;
 }
 
 function parseState(text: string): CursorState {
@@ -39,11 +44,14 @@ function parseState(text: string): CursorState {
 		reducedMotion: boolean;
 		mode?: unknown;
 		label?: unknown;
+		frame?: unknown;
 	};
-	// "mode" and "label" are optional: daemon builds that predate them simply omit them; no label is null.
+	// "mode", "label" and "frame" are optional: daemon builds that predate them simply omit them; none is null.
+	const frame = record.frame ?? undefined;
 	if (
 		(record.mode !== undefined && typeof record.mode !== "string") ||
-		(record.label !== undefined && record.label !== null && typeof record.label !== "string")
+		(record.label !== undefined && record.label !== null && typeof record.label !== "string") ||
+		(frame !== undefined && !isFrame(frame))
 	) {
 		throw new Error("Invalid cursor overlay state");
 	}
@@ -54,7 +62,16 @@ function parseState(text: string): CursorState {
 		reducedMotion: record.reducedMotion,
 		...(typeof record.mode === "string" ? { mode: record.mode } : {}),
 		...(typeof record.label === "string" ? { label: record.label } : {}),
+		...(frame === undefined ? {} : { frame: { x: frame[0], y: frame[1], width: frame[2], height: frame[3] } }),
 	};
+}
+
+function isFrame(value: unknown): value is readonly [number, number, number, number] {
+	return (
+		Array.isArray(value) &&
+		value.length === 4 &&
+		value.every((part) => typeof part === "number" && Number.isFinite(part))
+	);
 }
 
 export function parseCursorState(text: string): CursorState {

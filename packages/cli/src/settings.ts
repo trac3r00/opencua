@@ -28,7 +28,7 @@ import {
 import type { Layout } from "./layout.js";
 
 export type Delivery = "background" | "attended";
-export type Toolset = "full" | "lean";
+export type Toolset = "full" | "standard" | "lean";
 
 export interface Settings {
 	/** Optional app restriction; an empty list omits the environment restriction. */
@@ -44,7 +44,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
 	allowedApps: [],
 	delivery: "background",
-	toolset: "full",
+	toolset: "standard",
 	clients: [],
 };
 
@@ -102,7 +102,7 @@ function settingsFromEnv(env: EnvMap): Omit<Settings, "clients"> {
 		{
 			allowedApps: parseAllowList(read(ALLOW_ENV)),
 			delivery: read(DELIVERY_ENV)?.trim().toLowerCase() === "attended" ? "attended" : "background",
-			toolset: read(TOOLSET_ENV)?.trim().toLowerCase() === "lean" ? "lean" : "full",
+			toolset: toolsetNamed(read(TOOLSET_ENV)?.trim().toLowerCase()) ?? DEFAULT_SETTINGS.toolset,
 		},
 		cursorMotion,
 	);
@@ -178,7 +178,12 @@ function isDelivery(value: unknown): value is Delivery {
 }
 
 function isToolset(value: unknown): value is Toolset {
-	return value === "full" || value === "lean";
+	return value === "full" || value === "standard" || value === "lean";
+}
+
+/** The profile a server started with this OPENCUA_TOOLSET value registers; undefined for a value that names none. */
+function toolsetNamed(value: string | undefined): Toolset | undefined {
+	return isToolset(value) ? value : undefined;
 }
 
 /** Reads config.json strictly: a value of the wrong type is an error naming the file and the key. */
@@ -203,7 +208,7 @@ export function parseSettings(text: string, path: string): Settings {
 	}
 	const toolset = parsed["toolset"] ?? DEFAULT_SETTINGS.toolset;
 	if (!isToolset(toolset)) {
-		throw invalid("toolset", '"full" or "lean"');
+		throw invalid("toolset", '"standard", "full" or "lean"');
 	}
 	const clients = parsed["clients"] ?? DEFAULT_SETTINGS.clients;
 	if (!isStringList(clients) || !clients.every(isClientName)) {

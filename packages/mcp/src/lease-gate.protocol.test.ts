@@ -93,8 +93,9 @@ describe("#given a server started without a lease holder #when it acts on the pe
 		expect(withWindowLeases(computer, undefined)).toBe(computer);
 	});
 
-	it("#given no holder in this process's environment #then the native computer is the plain host computer", async () => {
+	it("#given no holder in this process's environment and window claims off #then the native computer is the plain host computer", async () => {
 		vi.stubEnv(LEASE_HOLDER_ENV, "");
+		vi.stubEnv("OPENCUA_WINDOW_CLAIMS", "off");
 		vi.stubEnv("OPENCUA_STATE_DIR", stateDir);
 		try {
 			const computer = createNativeComputer("darwin");

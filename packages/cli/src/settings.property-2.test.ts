@@ -30,7 +30,7 @@ function expected(
 	return motion === "magnetic" ? { ...base, cursorMotion: { style: "magnetic" } } : base;
 }
 
-const DEFAULTS: Settings = { allowedApps: [], delivery: "background", toolset: "full", clients: [] };
+const DEFAULTS: Settings = { allowedApps: [], delivery: "background", toolset: "standard", clients: [] };
 
 describe("#given registration env with legacy APPLE_CUA names #when read back #then legacy fallback is consistent", () => {
 	it("#given env maps with legacy only, both, or empty OPENCUA values #when envMatchesSettings reads them #then OPENCUA wins, legacy is the fallback, and empty OPENCUA overrides legacy for all variables (invariant inv-214)", () => {

@@ -30,6 +30,34 @@ describe("#given an accessibility press at a screen point #when it runs inside a
 		}
 	});
 
+	it("#when pressing at a point #then the drawn cursor has arrived there before the press and the click cue follows", async () => {
+		const order: string[] = [];
+		accessibilityMock.pressElementAtScreenPoint.mockImplementationOnce(() => {
+			order.push("press");
+			return true;
+		});
+		const computer = new MacOSHostComputer({
+			overlay: {
+				...NOOP_POINTER_OVERLAY,
+				glide: async (point: { readonly x: number; readonly y: number }) => {
+					order.push(`glide:${point.x},${point.y}`);
+					await Promise.resolve();
+					order.push("arrived");
+				},
+				setMode: (mode: string) => {
+					order.push(`mode:${mode}`);
+				},
+			},
+			delivery: "background",
+		});
+		try {
+			await computer.pressAtPosition(1234, { x: 5, y: 6 });
+			expect(order).toEqual(["mode:pointer", "glide:5,6", "arrived", "mode:pointer", "mode:click", "press"]);
+		} finally {
+			await computer.close();
+		}
+	});
+
 	it("#when the dispatch is bound to an observed window of the app #then only an element of that window may be pressed", async () => {
 		// given
 		const computer = new MacOSHostComputer({ overlay: NOOP_POINTER_OVERLAY, delivery: "background" });

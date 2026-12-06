@@ -1,10 +1,29 @@
 import { existsSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { KoffiFunc } from "koffi";
+import { listedActionFor } from "../../accessibility/custom-actions.js";
+import {
+	COMPONENT_FIELD_DEPTH,
+	DATE_TIME_FORMS,
+	type DateTimeComponent,
+	type DateTimeFields,
+	type DateTimeShape,
+	composePickerValues,
+	dateTimeComponentOf,
+	dateTimeComponentTexts,
+	dateTimeKeyboardText,
+	formatDateTime,
+	isDateTimePickerRole,
+	parseDateTimeText,
+	resolveDateTime,
+	shapeFromPickerElements,
+	shownDateTimeFields,
+} from "../../accessibility/date-time-value.js";
 import type { AXOverlay, AXTreeElement, AxUnavailableReason, FilePanelKind } from "../../accessibility/types.js";
 import { currentCursorIdentity } from "../../computer/cursor-scope.js";
 import { requireAttendedHostDelivery } from "../../computer/host-interaction-policy.js";
 import { ToolFailure } from "../../computer/tool-failure.js";
+import { appNotAnswering } from "../ax-unanswered.js";
 import { hasCursorLanes } from "../cursor-lanes.js";
 import { SAVE_PANEL_NAME_FIELD, isPathLike, savePanelPathRefused } from "../save-panel-name.js";
 import {
@@ -26,13 +45,16 @@ import {
 	cfRelease,
 	cfRetain,
 	fromCFBoolean,
+	fromCFDate,
 	fromCFNumber,
 	fromCFString,
 	isCFArray,
 	isCFBoolean,
+	isCFDate,
 	isCFNull,
 	isCFNumber,
 	isCFString,
+	toCFDate,
 	toCFNumber,
 	toCFString,
 	withCFArray,
@@ -191,6 +213,9 @@ const TITLE_BAR_BUTTON_SUBROLES: ReadonlySet<string> = new Set([
 	"AXFullScreenButton",
 ]);
 
+/** The subrole of a field that hides what is typed into it; its role is a plain AXTextField. */
+const SECURE_TEXT_FIELD_SUBROLE = "AXSecureTextField";
+
 function isTitleBarButton(facts: AXElementFacts): boolean {
 	return facts.role === "AXButton" && facts.subrole !== null && TITLE_BAR_BUTTON_SUBROLES.has(facts.subrole);
 }
@@ -200,7 +225,7 @@ interface AXElementFacts {
 	readonly label: string | null;
 	readonly value: string | null;
 	readonly frame: AXTreeElement["frame"];
-	/** Read for windows and buttons only when attributes are read one by one; it only matters for them. */
+	/** Read for windows, buttons and text fields only when attributes are read one by one; it only matters for them. */
 	readonly subrole: string | null;
 	readonly modal: boolean;
 	/** A row that is part of its table's or outline's selection. */
@@ -274,6 +299,27 @@ const AXUIElementSetAttributeValue = applicationServices.func("AXUIElementSetAtt
 const AXUIElementCopyAttributeValue = applicationServices.func(
 	"int32_t AXUIElementCopyAttributeValue(void *element, void *attribute, _Out_ void **value)",
 ) as KoffiFunc<(element: AXUIElementRef, attribute: CFStringRef, value: Array<CFTypeRef | null>) => number>;
+
+let isAttributeSettableBinding:
+	| KoffiFunc<(element: AXUIElementRef, attribute: CFStringRef, settable: Uint8Array) => number>
+	| undefined;
+
+/**
+ * Whether the element takes a write of `attribute`. An element that cannot say takes none. Bound on first use: only
+ * a date picker is asked.
+ */
+function isAttributeSettable(element: AXUIElementRef, attribute: string): boolean {
+	isAttributeSettableBinding ??= applicationServices.func(
+		"int32_t AXUIElementIsAttributeSettable(void *element, void *attribute, _Out_ uint8_t *settable)",
+	) as NonNullable<typeof isAttributeSettableBinding>;
+	const ask = isAttributeSettableBinding;
+	const settable = new Uint8Array(1);
+	const error = withCFString(attribute, (attributeReference) => ask(element, attributeReference, settable));
+	if (error === AX_ERROR_CANNOT_COMPLETE) {
+		assertAXSuccess("AXUIElementIsAttributeSettable", error);
+	}
+	return error === AX_SUCCESS && settable[0] !== 0;
+}
 
 /** Bound on first use: only the caret lookup needs them, so the rest of this module loads without them. */
 let caretBindings:
@@ -367,9 +413,7 @@ function assertAppAnswersAccessibility(root: AXUIElementRef, pid: number): void 
 		return AXUIElementCopyAttributeValue(root, attributeReference, outValue);
 	});
 	if (error === AX_ERROR_CANNOT_COMPLETE) {
-		throw new Error(
-			`the app (pid ${pid}) did not answer within the accessibility messaging timeout of ${resolveAxMessagingTimeoutSeconds()}s (AXError ${AX_ERROR_CANNOT_COMPLETE}); it may be busy loading, or showing a sheet only a person can clear`,
-		);
+		throw appNotAnswering(pid, []);
 	}
 }
 
@@ -714,6 +758,72 @@ export function sheetOwnersForPid(pid: number): ReadonlyMap<number, number> | un
 }
 
 /**
+ * Press the Cancel button of app `pid`'s Open or Save panel `windowId`, a window of its own or a sheet on one of its
+ * windows. `closed` when no window of the app has that id now; `failed` when it is no file panel, or its Cancel could
+ * not be pressed. Cancel writes no file and opens none.
+ */
+export function cancelFilePanel(pid: number, windowId: number): "cancelled" | "closed" | "failed" {
+	if (!isRunning(pid)) {
+		return "closed";
+	}
+	let root: AXUIElementRef | null = null;
+	let windows: CFTypeRef | null = null;
+	const find = (element: AXUIElementRef, depth: number): AXUIElementRef | null => {
+		if (windowIdOf(element) === windowId) {
+			return cfRetain(element);
+		}
+		const children = depth < MAX_SHEET_DEPTH ? copyElementChildren(element) : [];
+		try {
+			for (const child of children) {
+				const found = copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) === "AXSheet" ? find(child, depth + 1) : null;
+				if (found !== null) {
+					return found;
+				}
+			}
+			return null;
+		} finally {
+			for (const child of children) {
+				releaseAXElement(child);
+			}
+		}
+	};
+	let panel: AXUIElementRef | null = null;
+	let cancel: CFTypeRef | null = null;
+	try {
+		root = createApplicationElement(pid);
+		windows = copyOptionalAttributeValue(root, "AXWindows");
+		if (windows === null || !isCFArray(windows)) {
+			return "failed";
+		}
+		for (let index = 0; index < cfArrayLength(windows) && panel === null; index++) {
+			const window = cfArrayValueAt(windows, index) as AXUIElementRef | null;
+			panel = window === null ? null : find(window, 1);
+		}
+		if (panel === null) {
+			return "closed";
+		}
+		if (!isFilePanelSheet(panel)) {
+			return "failed";
+		}
+		cancel = copyOptionalAttributeValue(panel, "AXCancelButton");
+		if (cancel === null) {
+			return "failed";
+		}
+		performAction(cancel as AXUIElementRef, "AXPress");
+		return "cancelled";
+	} catch {
+		return "failed";
+	} finally {
+		cfRelease(cancel);
+		cfRelease(panel);
+		cfRelease(windows);
+		if (root !== null) {
+			releaseAXElement(root);
+		}
+	}
+}
+
+/**
  * True when a window is the one being observed rather than something over it: the walk's root window (a scoped walk
  * starts at it), or a top-level window that is the app's main window. System Settings' main window carries the dialog
  * subrole, as an app's settings window may; an alert or a panel never becomes the main window.
@@ -930,6 +1040,16 @@ export function copyWindowElementForPid(pid: number, windowId: number): AXUIElem
 		cfRelease(windows);
 		releaseAXElement(root);
 	}
+}
+
+/** Whether app `pid` names `windowId` among its accessibility windows (a popover's or a menu's window is not one). */
+export function isAccessibilityWindow(pid: number, windowId: number): boolean {
+	const window = copyWindowElementForPid(pid, windowId);
+	if (window === null) {
+		return false;
+	}
+	releaseAXElement(window);
+	return true;
 }
 
 /**
@@ -1606,6 +1726,7 @@ function* treeWalk(pid: number, options: AccessibilityTreeOptions): TreeWalk<Acc
 			deadline,
 			extensionMs,
 		);
+		composePickerValues(elements);
 		const contentUnavailable =
 			scope.degenerate > 0 || walkResult.skippedApplications > 0 ? { windowContentUnavailable: true } : {};
 		const budgetExhausted = elements.length >= maxElements;
@@ -2156,7 +2277,8 @@ function copyRowCellListing(row: AXUIElementRef, action: string): AXUIElementRef
  * The name `element` lists `action` under. An observation's element table shows actions without their AX prefix (Open,
  * Confirm), and an app answers a name it does not list with an error and does nothing (Finder answered -25205 to
  * "Open" on a folder's name field and left the folder closed), so a name given that way becomes the AX name the
- * element, or a cell of the row it is, lists. A name listed as given, or in neither form, is kept as it is.
+ * element, or a cell of the row it is, lists. A custom action is shown by its name alone (see readableActionNames)
+ * and performed under the description the element lists it by. A name listed as given, or in no form, is kept as it is.
  */
 function listedActionName(element: AXUIElementRef, action: string): string {
 	if (action.startsWith("AX")) {
@@ -2169,6 +2291,10 @@ function listedActionName(element: AXUIElementRef, action: string): string {
 	}
 	if (listed.includes(prefixed)) {
 		return prefixed;
+	}
+	const custom = listedActionFor(listed, action);
+	if (custom !== undefined) {
+		return custom;
 	}
 	const cell = copyRowCellListing(element, prefixed);
 	releaseAXElement(cell);
@@ -2394,6 +2520,21 @@ function copyGoToFolderSheet(element: AXUIElementRef): AXUIElementRef | null {
 	return null;
 }
 
+/** Whether the observed element `elementIndex` of `pid` is the path field of a Go to Folder sheet. */
+export function goToFolderPathFieldByIndex(pid: number, elementIndex: number): boolean {
+	const element = refetchElement(pid, elementIndex);
+	try {
+		if (copyStringAttribute(element, "AXIdentifier") !== GO_TO_FOLDER_PATH) {
+			return false;
+		}
+		const sheet = copyGoToFolderSheet(element);
+		cfRelease(sheet);
+		return sheet !== null;
+	} finally {
+		releaseAXElement(element);
+	}
+}
+
 /** The path Go to Folder's field holds; undefined when the sheet shows no such field. */
 function goToFolderPath(sheet: AXUIElementRef): string | undefined {
 	const children = copyElementChildren(sheet);
@@ -2423,7 +2564,7 @@ function actOnGoToFolder(element: AXUIElementRef, sheet: AXUIElementRef, action:
 				code: "ACTION_NOT_APPLICABLE",
 				delivery: "not_sent",
 				retry: "safe",
-				hint: "To go to the folder: set_value or type_text its path into the sheet's path field, then press_keys Return. To cancel: click the sheet's Close button.",
+				hint: "To go to the folder: set_value its path into the sheet's path field, then perform_secondary_action AXConfirm on that field or press_keys Return (both send Return to the sheet). To cancel: click the sheet's Close button.",
 			},
 		);
 	}
@@ -2946,13 +3087,287 @@ export function pressElementAtScreenPoint(targetPid: number, x: number, y: numbe
 	}
 }
 
-export function setValueByIndex(pid: number, elementIndex: number, value: string): void {
+/** The roles whose value an app takes at the end of an edit of the field: one line of text, not a document's text area. */
+const EDITED_FIELD_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXComboBox", "AXSearchField"]);
+
+/**
+ * Make a native text field the one being edited before its value is written, when it is not. An app takes a field's
+ * text when an edit of that field ends; text written into a field nobody is editing is shown and then dropped, and
+ * the Return meant to enter it goes to the field that is being edited (Reminders did both with a due date, in recorded
+ * runs). A field already being edited is left as it is, since taking the focus again would end its edit (Finder's
+ * inline name editor); a field of a web page is, too, since the page takes focus changes as events of its own. A field
+ * that refuses the focus is written as before. True when an edit of the field was begun here.
+ */
+function beginEditOf(element: AXUIElementRef): boolean {
+	if (!EDITED_FIELD_ROLES.has(copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "")) {
+		return false;
+	}
+	const focused = copyOptionalAttributeValue(element, "AXFocused");
+	try {
+		if ((focused !== null && isCFBoolean(focused) && fromCFBoolean(focused)) || isInsideWebArea(element)) {
+			return false;
+		}
+	} finally {
+		cfRelease(focused);
+	}
+	try {
+		setAttributeValue(element, "AXFocused", cfBooleanTrue());
+		return true;
+	} catch {
+		/* Not focusable over accessibility; the value is written all the same. */
+		return false;
+	}
+}
+
+/** What a value write did besides writing. */
+export interface ValueWrite {
+	/**
+	 * The write began an edit of the field (see beginEditOf): the field holds the text as an edit its app has yet to
+	 * take, which the caller is told.
+	 */
+	readonly beganEdit: boolean;
+	/**
+	 * A date picker that takes no value over accessibility was given the keyboard focus instead, and nothing was written:
+	 * these keys, typed to its app, enter the value. Absent for every write that was made.
+	 */
+	readonly keys?: string;
+}
+
+function invalidDateTime(text: string, problem: string): ToolFailure {
+	return new ToolFailure(`${JSON.stringify(text)} cannot be set on this date picker: ${problem}. Nothing was sent.`, {
+		code: "INVALID_DATE_TIME",
+		delivery: "not_sent",
+		retry: "safe",
+		hint: `Nothing was sent. Write ${DATE_TIME_FORMS}, naming only what the picker shows.`,
+	});
+}
+
+/** Whether the picker's value reads back as `instant`; a read that fails proves nothing and reads as false. */
+function dateReadsBack(element: AXUIElementRef, instant: number): boolean {
+	let value: CFTypeRef | null = null;
+	try {
+		value = copyOptionalAttributeValue(element, K_AX_VALUE_ATTRIBUTE);
+		return value !== null && isCFDate(value) && Math.abs(fromCFDate(value) - instant) < 1_000;
+	} catch {
+		return false;
+	} finally {
+		cfRelease(value);
+	}
+}
+
+/**
+ * Write a picker the date it is to hold. True when the picker took it; false when it answered that it takes none, so
+ * that another way of setting it is tried.
+ */
+function writeDate(element: AXUIElementRef, instant: number): boolean {
+	const date = toCFDate(instant);
+	try {
+		setAttributeValue(element, K_AX_VALUE_ATTRIBUTE, date);
+		return true;
+	} catch (error) {
+		if (!isAxMessagingTimeout(error)) {
+			return false;
+		}
+		// A busy app can apply the value yet answer after the messaging timeout, as with a text write below.
+		if (dateReadsBack(element, instant)) {
+			return true;
+		}
+		throw error;
+	} finally {
+		cfRelease(date);
+	}
+}
+
+/**
+ * The fields of a picker that is made of one field per component, in the order the picker holds them, added to
+ * `fields` by component. Each is retained; the caller releases them.
+ */
+function collectComponentFields(
+	parent: AXUIElementRef,
+	fields: Map<DateTimeComponent, AXUIElementRef>,
+	depth = COMPONENT_FIELD_DEPTH,
+): void {
+	const children = copyElementChildren(parent);
+	const kept = new Set<AXUIElementRef>();
+	try {
+		for (const child of children) {
+			const component = dateTimeComponentOf(
+				nonEmpty(copyStringAttribute(child, K_AX_TITLE_ATTRIBUTE)) ??
+					copyStringAttribute(child, K_AX_DESCRIPTION_ATTRIBUTE),
+			);
+			if (component === undefined) {
+				if (depth > 1) {
+					collectComponentFields(child, fields, depth - 1);
+				}
+			} else if (!fields.has(component)) {
+				fields.set(component, child);
+				kept.add(child);
+			}
+		}
+	} finally {
+		for (const child of children) {
+			if (!kept.has(child)) {
+				releaseAXElement(child);
+			}
+		}
+	}
+}
+
+/** Whether a component field that was written `written` reads `read`: numbers by their value, anything else as text. */
+function sameComponentText(read: string | null, written: string): boolean {
+	const numeric = /^\d+(?:\.0+)?$/;
+	if (read !== null && numeric.test(read.trim()) && numeric.test(written)) {
+		return Number(read) === Number(written);
+	}
+	return read?.trim().toLowerCase() === written.toLowerCase();
+}
+
+/**
+ * Set a picker that is made of one field per component. Each field is written its component, as a number where it
+ * holds one, and confirmed where it lists AXConfirm (which ends its edit, so its app takes the text); then every field
+ * is read back, since a field can answer a write as taken and keep its old value. A request that names a component the
+ * picker has no field for is refused before anything is written.
+ */
+function writeComponentFields(
+	fields: ReadonlyMap<DateTimeComponent, AXUIElementRef>,
+	wanted: DateTimeFields,
+	text: string,
+): void {
+	const texts = dateTimeComponentTexts(wanted, fields.has("meridiem"));
+	const missing = [...texts.keys()].filter(
+		(component) => !fields.has(component) && !(component === "second" && wanted.second === 0),
+	);
+	if (missing.length > 0) {
+		throw invalidDateTime(text, `the picker has no ${missing.join(" or ")} field`);
+	}
+	for (const [component, field] of fields) {
+		const written = texts.get(component);
+		if (written === undefined) {
+			continue;
+		}
+		const held = copyOptionalAttributeValue(field, K_AX_VALUE_ATTRIBUTE);
+		const value = held !== null && isCFNumber(held) ? toCFNumber(Number(written)) : toCFString(written);
+		try {
+			setAttributeValue(field, K_AX_VALUE_ATTRIBUTE, value);
+		} finally {
+			cfRelease(value);
+			cfRelease(held);
+		}
+		if (copyActionNames(field).includes("AXConfirm")) {
+			performAction(field, "AXConfirm");
+		}
+	}
+	for (const [component, field] of fields) {
+		const written = texts.get(component);
+		const read = written === undefined ? null : copyStringValueAttribute(field);
+		if (written !== undefined && !sameComponentText(read, written)) {
+			throw new ToolFailure(
+				`the date picker's ${component} field reads ${JSON.stringify(read)} after ${JSON.stringify(written)} was written to it: the picker was written, and does not hold ${JSON.stringify(text)}`,
+				{
+					code: "DATE_TIME_NOT_SET",
+					delivery: "sent",
+					retry: "unsafe",
+					hint: "The picker's fields were written and at least one did not keep its value. Observe the picker and read its fields before writing it again.",
+					evidence: { component, written, read },
+				},
+			);
+		}
+	}
+}
+
+/**
+ * Give a date picker the keyboard focus, which puts its first component under the keys. One that takes no focus
+ * either cannot be set from here at all, and is refused with nothing sent.
+ */
+function focusPickerForKeys(element: AXUIElementRef): void {
+	try {
+		setAttributeValue(element, "AXFocused", cfBooleanTrue());
+	} catch (error) {
+		if (isAxMessagingTimeout(error)) {
+			throw error;
+		}
+		throw new ToolFailure(
+			"the date picker takes neither a value nor the keyboard focus over accessibility (it may be disabled), so it cannot be set from here; nothing was sent",
+			{
+				code: "DATE_TIME_NOT_SETTABLE",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Nothing was sent. If the picker lists Increment and Decrement, click one of its components and step it with perform_secondary_action; otherwise call ask_user.",
+			},
+		);
+	}
+}
+
+/**
+ * Set a date picker from a date, a time or both written as text; undefined for any other element, which is written as
+ * text. A picker holds an instant, so text written to it is answered AXError -25201 (recorded runs ended there, on
+ * Reminders' due date). The ways it is set, in order of how much each proves:
+ *
+ * 1. Its value as a date. Probed on macOS 27: every style of AppKit's picker and SwiftUI's takes one while its app is
+ *    in the background, changes its own value and sends its action, so the app has the date with no edit to end.
+ * 2. One write per component field, for a picker that is made of them and has no value of its own.
+ * 3. Keys, for a picker that takes neither: it is given the focus, and the keys go back to the caller, who types them
+ *    to the app through the route every other key takes.
+ *
+ * A picker whose value is text it takes writes of (a web page's date field) is left to the text write.
+ */
+function writeDateTimePicker(element: AXUIElementRef, text: string): Pick<ValueWrite, "keys"> | undefined {
+	if (!isDateTimePickerRole(copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "")) {
+		return undefined;
+	}
+	const held = copyOptionalAttributeValue(element, K_AX_VALUE_ATTRIBUTE);
+	const fields = new Map<DateTimeComponent, AXUIElementRef>();
+	try {
+		const instant = held !== null && isCFDate(held) ? fromCFDate(held) : undefined;
+		const settable = isAttributeSettable(element, K_AX_VALUE_ATTRIBUTE);
+		collectComponentFields(element, fields);
+		if (instant === undefined && fields.size === 0 && settable) {
+			return undefined;
+		}
+		const parsed = parseDateTimeText(text);
+		if ("problem" in parsed) {
+			throw invalidDateTime(text, parsed.problem);
+		}
+		let typed = parsed.fields;
+		if (instant !== undefined) {
+			const shape = pickerShape(element);
+			const resolved = resolveDateTime(instant, parsed.fields, shape);
+			if ("problem" in resolved) {
+				throw invalidDateTime(text, resolved.problem);
+			}
+			if (settable && writeDate(element, resolved.instant)) {
+				return {};
+			}
+			// Keys fill a picker from its first component on, so they spell every component it shows.
+			typed = shownDateTimeFields(resolved.instant, shape);
+		}
+		if (fields.size > 0) {
+			writeComponentFields(fields, parsed.fields, text);
+			return {};
+		}
+		focusPickerForKeys(element);
+		return { keys: dateTimeKeyboardText(typed) };
+	} finally {
+		cfRelease(held);
+		for (const field of fields.values()) {
+			releaseAXElement(field);
+		}
+	}
+}
+
+/** Write `value` into element `elementIndex`; see {@link ValueWrite} for what the write answers besides. */
+export function setValueByIndex(pid: number, elementIndex: number, value: string): ValueWrite {
 	const element = refetchElement(pid, elementIndex);
 	try {
 		assertNotUnderOpenSheet(element);
 		if (isPathLike(value) && copyStringAttribute(element, "AXIdentifier") === SAVE_PANEL_NAME_FIELD) {
 			throw savePanelPathRefused("set_value", value);
 		}
+		const picker = writeDateTimePicker(element, value);
+		if (picker !== undefined) {
+			return { beganEdit: false, ...picker };
+		}
+		const beganEdit = beginEditOf(element);
 		try {
 			setStringAttributeValue(element, K_AX_VALUE_ATTRIBUTE, value);
 		} catch (error) {
@@ -2962,6 +3377,7 @@ export function setValueByIndex(pid: number, elementIndex: number, value: string
 				throw error;
 			}
 		}
+		return { beganEdit };
 	} finally {
 		releaseAXElement(element);
 	}
@@ -2973,6 +3389,27 @@ export function savePanelNameFieldFocused(pid: number): boolean {
 	if (field === null) return false;
 	try {
 		return copyStringAttribute(field, "AXIdentifier") === SAVE_PANEL_NAME_FIELD;
+	} finally {
+		releaseAXElement(field);
+	}
+}
+
+/**
+ * Empty the Save panel's name field that holds the keys of `pid`, when it holds a name. True when it did; false for
+ * any other focus and for a field already empty.
+ */
+export function emptyFocusedSavePanelName(pid: number): boolean {
+	const field = focusedTextEntryElement(pid);
+	if (field === null) return false;
+	try {
+		if (
+			copyStringAttribute(field, "AXIdentifier") !== SAVE_PANEL_NAME_FIELD ||
+			(copyStringValueAttribute(field) ?? "") === ""
+		) {
+			return false;
+		}
+		setStringAttributeValue(field, K_AX_VALUE_ATTRIBUTE, "");
+		return true;
 	} finally {
 		releaseAXElement(field);
 	}
@@ -3146,6 +3583,7 @@ function* appendAXElement(
 			actions: read.actions,
 			children: [],
 			...(facts.selected ? { selected: true as const } : {}),
+			...(facts.subrole === SECURE_TEXT_FIELD_SUBROLE ? { secure: true as const } : {}),
 		});
 		if (isTitleBarButton(facts)) {
 			state.leaves?.push(id);
@@ -3438,7 +3876,7 @@ function askElementFacts(
 				}
 				let facts: AXElementFacts | undefined;
 				try {
-					facts = factsFromValues(values);
+					facts = factsFromValues(values, element);
 				} catch {
 					facts = undefined;
 				} finally {
@@ -3491,7 +3929,7 @@ function copyElementFacts(element: AXUIElementRef, state: WalkState): AXElementF
 				return undefined;
 			}
 			try {
-				return factsFromValues(values);
+				return factsFromValues(values, element);
 			} finally {
 				cfRelease(values);
 			}
@@ -3516,16 +3954,19 @@ function copyElementFactsOneByOne(element: AXUIElementRef): AXElementFacts {
 	const role = copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "";
 	// Each single read is a round trip, so the window-only attributes are read for windows alone.
 	const window = role === "AXWindow";
-	const value = copyStringValueAttribute(element);
+	const value = copyValueText(element);
 	const frame = copyFrame(element);
-	const subrole = window || role === "AXButton" ? copyStringAttribute(element, K_AX_SUBROLE_ATTRIBUTE) : null;
+	const subrole =
+		window || role === "AXButton" || role === "AXTextField"
+			? copyStringAttribute(element, K_AX_SUBROLE_ATTRIBUTE)
+			: null;
 	const modal = window && copyStringAttribute(element, K_AX_MODAL_ATTRIBUTE) === "true";
 	const selected = role === "AXRow" && copyStringAttribute(element, K_AX_SELECTED_ATTRIBUTE) === "true";
 	// Children are retained, so they are read last: a read that times out before them leaves nothing to release.
 	return { role, label, value, frame, subrole, modal, selected, children: copyElementChildren(element) };
 }
 
-function factsFromValues(values: CFArrayRef): AXElementFacts {
+function factsFromValues(values: CFArrayRef, element: AXUIElementRef): AXElementFacts {
 	const valueAt = (index: number): CFTypeRef | null => {
 		if (index >= cfArrayLength(values)) {
 			return null;
@@ -3540,7 +3981,7 @@ function factsFromValues(values: CFArrayRef): AXElementFacts {
 	return {
 		role,
 		label: title ?? descriptionValue,
-		value: stringOrNull(valueAt(3)),
+		value: valueText(valueAt(3), element),
 		frame: {
 			...(pointFromValue(valueAt(4)) ?? { x: 0, y: 0 }),
 			...(sizeFromValue(valueAt(5)) ?? { width: 0, height: 0 }),
@@ -3751,6 +4192,42 @@ function copyStringValueAttribute(element: AXUIElementRef): string | null {
 	}
 }
 
+/** The element's value as an observation shows it (see valueText), read on its own. */
+function copyValueText(element: AXUIElementRef): string | null {
+	const value = copyOptionalAttributeValue(element, K_AX_VALUE_ATTRIBUTE);
+	try {
+		return valueText(value, element);
+	} finally {
+		cfRelease(value);
+	}
+}
+
+/** The elements a date picker shows, which AppKit's picker reports as a number of NSDatePickerElementFlags. */
+const DATE_TIME_ELEMENTS_ATTRIBUTE = "AXDateTimeComponents";
+
+/** What a date picker shows. One that reports no elements is read whole. */
+function pickerShape(element: AXUIElementRef): DateTimeShape {
+	const flags = copyOptionalAttributeValue(element, DATE_TIME_ELEMENTS_ATTRIBUTE);
+	try {
+		return shapeFromPickerElements(flags !== null && isCFNumber(flags) ? fromCFNumber(flags) : undefined);
+	} finally {
+		cfRelease(flags);
+	}
+}
+
+/**
+ * An element's value as an observation shows it. A date picker's value is a date, not text (probed on macOS 27: every
+ * style of AppKit's picker and SwiftUI's holds a CFDate), which used to read as no value at all; it reads as the date,
+ * the time or both that the picker shows. Only such a value costs the extra read of what the picker shows.
+ */
+function valueText(value: CFTypeRef | null, element: AXUIElementRef): string | null {
+	if (value === null) {
+		return null;
+	}
+	const text = stringFromValue(value);
+	return text === null && isCFDate(value) ? formatDateTime(fromCFDate(value), pickerShape(element)) : text;
+}
+
 function stringFromValue(value: CFTypeRef): string | null {
 	if (isCFString(value)) {
 		return fromCFString(value);
@@ -3816,7 +4293,7 @@ function sizeFromValue(value: CFTypeRef | null): { width: number; height: number
 	return { width: buffer.readDoubleLE(0), height: buffer.readDoubleLE(DOUBLE_SIZE) };
 }
 
-function copyElementChildren(element: AXUIElementRef): AXUIElementRef[] {
+export function copyElementChildren(element: AXUIElementRef): AXUIElementRef[] {
 	const value = copyOptionalAttributeValue(element, K_AX_CHILDREN_ATTRIBUTE);
 	if (value === null) {
 		return [];
@@ -3887,7 +4364,7 @@ function copyWalkChildren(element: AXUIElementRef, visibleOnly: boolean): AXUIEl
 	return copyElementChildren(element);
 }
 
-function copyActionNames(element: AXUIElementRef): string[] {
+export function copyActionNames(element: AXUIElementRef): string[] {
 	const outActions: Array<CFArrayRef | null> = [null];
 	const error = AXUIElementCopyActionNames(element, outActions);
 	if (error === AX_ERROR_CANNOT_COMPLETE) {

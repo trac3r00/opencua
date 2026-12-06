@@ -1,5 +1,6 @@
 import { statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { KoffiFunc } from "koffi";
 import { cfRelease, toCFString } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
@@ -8,6 +9,8 @@ const TEXT_TYPE = "public.utf8-plain-text";
 const LEGACY_TEXT_TYPE = "NSStringPboardType";
 const FILE_URL_TYPE = "public.file-url";
 const IMAGE_TYPES = ["public.png", "public.jpeg", "public.tiff"] as const;
+/** Finder copies files as file-reference URLs (file:///.file/id=<volume>.<file>), which name no path. */
+const FILE_REFERENCE_PREFIX = "file:///.file/";
 
 const appKit = koffi.load("/System/Library/Frameworks/AppKit.framework/AppKit");
 const objc = koffi.load("/usr/lib/libobjc.A.dylib");
@@ -50,7 +53,10 @@ export interface ClipboardReadResult {
 	readonly image?: ClipboardImage;
 	/** The pasteboard type of an image left unread (not asked for); ask again with the image to get its bytes. */
 	readonly imageType?: string;
+	/** File URLs by path: a file-reference URL is resolved to its file's path URL, kept as it is when it names no file. */
 	readonly fileUrls: readonly string[];
+	/** The paths of the files those URLs name, in order; a reference that names no file is left out. */
+	readonly paths: readonly string[];
 }
 
 export type ClipboardWriteInput =
@@ -71,6 +77,8 @@ export interface PasteboardAccess {
 	/** Every item's string for `type`, in item order. */
 	itemStringsForType(type: string): string[];
 	dataForType(type: string): Buffer | null;
+	/** The path a file-reference URL names now; null when it names no file (deleted, or on an unmounted volume). */
+	resolveFileReference(url: string): string | null;
 	clear(): void;
 	/**
 	 * Build what a write will put on the pasteboard without touching it; undefined when it cannot be built (the file
@@ -92,7 +100,9 @@ export function readClipboard(
 	const text = textType === undefined ? null : access.stringForType(textType);
 	const imageType = IMAGE_TYPES.find((candidate) => types.includes(candidate));
 	const imageData = imageType === undefined || options.includeImage !== true ? null : access.dataForType(imageType);
-	const fileUrls = types.includes(FILE_URL_TYPE) ? access.itemStringsForType(FILE_URL_TYPE) : [];
+	const fileUrls = (types.includes(FILE_URL_TYPE) ? access.itemStringsForType(FILE_URL_TYPE) : []).map((url) =>
+		resolvedFileUrl(url, access),
+	);
 	let image: ClipboardImage | undefined;
 	if (imageType !== undefined && imageData !== null) {
 		image = {
@@ -107,7 +117,22 @@ export function readClipboard(
 		...(image === undefined ? {} : { image }),
 		...(imageType === undefined || options.includeImage === true ? {} : { imageType }),
 		fileUrls,
+		paths: fileUrls.flatMap((url) => {
+			if (url.startsWith(FILE_REFERENCE_PREFIX)) return [];
+			try {
+				return [fileURLToPath(url)];
+			} catch {
+				return [];
+			}
+		}),
 	};
+}
+
+/** A file-reference URL as the path URL of the file it names now; any other URL, or a dangling reference, as given. */
+function resolvedFileUrl(url: string, access: PasteboardAccess): string {
+	if (!url.startsWith(FILE_REFERENCE_PREFIX)) return url;
+	const path = access.resolveFileReference(url);
+	return path === null ? url : pathToFileURL(path).href;
 }
 
 export function writeClipboard(
@@ -242,6 +267,19 @@ function nativeDataForType(type: string): Buffer | null {
 	}
 }
 
+function nativeResolveFileReference(url: string): string | null {
+	const urlReference = toCFString(url);
+	try {
+		const reference = msgPointerObject(requireClass("NSURL"), requireSelector("URLWithString:"), urlReference);
+		// filePathURL resolves a reference to the file's current path; nil when the reference names no file now.
+		const byPath = reference === null ? null : msgPointer(reference, requireSelector("filePathURL"));
+		const path = byPath === null ? null : msgPointer(byPath, requireSelector("path"));
+		return path === null ? null : msgCString(path, requireSelector("UTF8String"));
+	} finally {
+		cfRelease(urlReference);
+	}
+}
+
 function nativeSetString(type: string, value: string): boolean {
 	const typeReference = toCFString(type);
 	const valueReference = toCFString(value);
@@ -357,6 +395,7 @@ const nativePasteboard: PasteboardAccess = {
 	stringForType: nativeStringForType,
 	itemStringsForType: nativeItemStringsForType,
 	dataForType: nativeDataForType,
+	resolveFileReference: nativeResolveFileReference,
 	clear: () => {
 		msgInteger(generalPasteboard(), requireSelector("clearContents"));
 	},

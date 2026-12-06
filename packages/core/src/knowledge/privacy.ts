@@ -1,0 +1,265 @@
+import { normalizeText } from "../accessibility/normalize-text.js";
+import { isBrowserBundle } from "../permission/url-blocklist.js";
+
+/**
+ * The hard privacy filter of the knowledge store. A label is kept only when it reads as the app's own wording for a
+ * control; anything that can be a person's content is refused, and a refusal is never an error: the control is simply
+ * not learned. The rules lean toward refusing, so a real control with an unusual name (one holding a slash, a dotted
+ * word, a long number) is lost rather than a file name kept.
+ */
+
+const MAX_LABEL_LENGTH = 48;
+const MAX_LABEL_WORDS = 6;
+const MAX_TITLE_LENGTH = 32;
+const MAX_TITLE_WORDS = 4;
+
+/** A typed literal this short refuses only a label equal to it: "ok" must not refuse "Look Up". */
+const MIN_CONTAINED_LITERAL = 3;
+/** A label this short is not taken for a cut-off piece of a longer literal or title: "Save" in "Save the date". */
+const MIN_FRAGMENT = 6;
+
+// biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what this refuses
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/;
+/** Any slash or backslash: a path, a URL, a date. A control named "Play/Pause" is lost with them. */
+const PATH_SEPARATORS = /[/\\]/;
+/** A word joined to a word of two or more letters by a dot: a file name, a host, a version tag. Not "Save As...". */
+const DOTTED_NAME = /[\p{L}\p{N}]\.\p{L}{2,}/u;
+const LONG_NUMBER = /\d{4,}/;
+/** Two digit groups joined by a colon, dot or dash: a time, a date, an amount, a phone number. */
+const NUMBER_PAIR = /\d[:.\-]\d/;
+const MAX_DIGITS = 4;
+/** Double quotes of any kind, or a pair of curly single quotes: an alert quoting a document's name. */
+const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
+
+const SECRET_WORDS =
+	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|token|credential|verification code|security code|\bcvv\b|\bcvc\b|\bssn\b|api key|private key|\uC554\uD638|\uBE44\uBC00\uBC88\uD638|\uC778\uC99D\uBC88\uD638/i;
+
+const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
+
+const CONTROL_ROLES: ReadonlySet<string> = new Set([
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+	"AXMenuButton",
+	"AXComboBox",
+	"AXTextField",
+	"AXSearchField",
+	"AXSlider",
+	"AXIncrementor",
+	"AXStepper",
+	"AXDisclosureTriangle",
+	"AXColorWell",
+	"AXSwitch",
+	"AXToggle",
+	"AXDateField",
+	"AXTimeField",
+]);
+
+/**
+ * Roles whose descendants are what a person keeps in the app, not the app's controls: rows and cells, lists, a web
+ * page, a text body, a canvas. A button inside one is named after the row it is in as often as not.
+ */
+const CONTENT_CONTAINER_ROLES: ReadonlySet<string> = new Set([
+	"AXRow",
+	"AXCell",
+	"AXColumn",
+	"AXTable",
+	"AXOutline",
+	"AXList",
+	"AXBrowser",
+	"AXGrid",
+	"AXCollection",
+	"AXWebArea",
+	"AXTextArea",
+	"AXLayoutArea",
+	"AXLayoutItem",
+	"AXMenu",
+]);
+
+/** Menus that list a person's documents, pages or windows beside their commands: nothing under them is kept. */
+const CONTENT_MENUS =
+	/recent|history|bookmark|favorite|favourite|reading list|^window$|^tabs?$|^go$|^profiles?$|\uCD5C\uADFC|\uBC29\uBB38 \uAE30\uB85D|\uCC45\uAC08\uD53C|^\uC708\uB3C4\uC6B0$/i;
+
+/** Bundle ids of browsers beyond the ones whose URL OpenCUA reads: their tabs and bookmark bars are a person's too. */
+const BROWSER_BUNDLE = /safari|chrome|chromium|firefox|edgemac|brave|opera|vivaldi|browser|orion|duckduckgo|librewolf/i;
+
+export function looksLikeBrowser(bundleId: string): boolean {
+	return isBrowserBundle(bundleId) || BROWSER_BUNDLE.test(bundleId);
+}
+
+function collapse(text: string): string {
+	return text.replace(/\s+/g, " ").trim();
+}
+
+function wordCount(text: string): number {
+	return text.split(" ").length;
+}
+
+/** The label as it may be stored, or undefined when it can be a person's content. No context is needed to decide. */
+export function chromeLabel(label: string | null | undefined): string | undefined {
+	if (typeof label !== "string" || CONTROL_CHARACTERS.test(label.trim())) {
+		return undefined;
+	}
+	const text = collapse(label);
+	if (
+		text.length === 0 ||
+		text.length > MAX_LABEL_LENGTH ||
+		wordCount(text) > MAX_LABEL_WORDS ||
+		PATH_SEPARATORS.test(text) ||
+		text.includes("@") ||
+		DOTTED_NAME.test(text) ||
+		LONG_NUMBER.test(text) ||
+		NUMBER_PAIR.test(text) ||
+		(text.match(/\d/g)?.length ?? 0) > MAX_DIGITS ||
+		QUOTED.test(text)
+	) {
+		return undefined;
+	}
+	return text;
+}
+
+/** A sheet's, dialog's or panel's title as it may be stored: a chrome label that is short enough to be a title. */
+export function chromeTitle(title: string | null | undefined): string | undefined {
+	const text = chromeLabel(title);
+	return text === undefined || text.length > MAX_TITLE_LENGTH || wordCount(text) > MAX_TITLE_WORDS ? undefined : text;
+}
+
+export function isControlRole(role: string): boolean {
+	return CONTROL_ROLES.has(role);
+}
+
+export function isContentContainerRole(role: string): boolean {
+	return CONTENT_CONTAINER_ROLES.has(role);
+}
+
+/**
+ * A field that holds a secret: the walk said so, its role says so, or it is a text entry whose caption does (a web
+ * form's password input is a plain text field to accessibility). Nothing about one is kept, its caption included.
+ */
+export function isSecureElement(element: {
+	readonly role: string;
+	readonly label: string | null;
+	readonly secure?: true;
+}): boolean {
+	return (
+		element.secure === true ||
+		element.role.includes("Secure") ||
+		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && SECRET_WORDS.test(element.label))
+	);
+}
+
+/**
+ * The menu path as it may be stored, or undefined: every title must be a chrome label, and no title above the last may
+ * name a menu that lists a person's things (Open Recent, History, Window).
+ */
+export function safeMenuPath(path: readonly string[]): string[] | undefined {
+	if (path.length === 0) {
+		return undefined;
+	}
+	const titles: string[] = [];
+	for (const [depth, title] of path.entries()) {
+		const text = chromeLabel(title);
+		if (text === undefined || (depth < path.length - 1 && CONTENT_MENUS.test(text))) {
+			return undefined;
+		}
+		titles.push(text);
+	}
+	return titles;
+}
+
+function withoutEllipsis(text: string): string {
+	return text.replace(/(?:\u2026|\.{3})$/, "").trim();
+}
+
+/** Whether `label` is `literal`, holds it, or is a cut-off piece of it. Both are already normalized. */
+function carries(label: string, literal: string): boolean {
+	if (label === literal) {
+		return true;
+	}
+	if (literal.length >= MIN_CONTAINED_LITERAL && label.includes(literal)) {
+		return true;
+	}
+	return label.length >= MIN_FRAGMENT && literal.includes(label);
+}
+
+/**
+ * What the agent typed, wrote, pasted or named in this session. A label that carries any of it is refused from then
+ * on: text typed into a field comes back as a window title, a tab, a row, and must not come back as knowledge.
+ */
+export class Taint {
+	private readonly literals = new Set<string>();
+
+	add(text: string | null | undefined): void {
+		const literal = normalizeText(text);
+		if (literal.length > 0) {
+			this.literals.add(literal);
+		}
+	}
+
+	/** A file path: the whole path, its last name and that name without its extension. */
+	addPath(path: string | null | undefined): void {
+		if (typeof path !== "string") {
+			return;
+		}
+		this.add(path);
+		const name = path
+			.split(/[/\\]/)
+			.filter((part) => part.length > 0)
+			.at(-1);
+		this.add(name);
+		this.add(name?.replace(/\.[^.]+$/, ""));
+	}
+
+	covers(label: string): boolean {
+		const text = withoutEllipsis(normalizeText(label));
+		if (text.length === 0) {
+			return false;
+		}
+		for (const literal of this.literals) {
+			if (carries(text, literal)) {
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+/** What a label is checked against beyond its own wording: the titles on screen and what the agent typed. */
+export interface PrivacyScope {
+	readonly appName: string;
+	/** Titles of the app's windows now. One that is only the app's name is no document's title. */
+	readonly titles: readonly string[];
+	readonly taint: Taint;
+}
+
+/**
+ * The label as it may be stored for a control read in `scope`, or undefined. On top of {@link chromeLabel}: it must not
+ * repeat a window title (a tab or a Window menu item carries the document's name), the control's own value (a popup
+ * titled with its selection), or anything the agent typed.
+ */
+export function scopedLabel(
+	label: string | null | undefined,
+	scope: PrivacyScope,
+	ownValue?: string | null,
+): string | undefined {
+	const text = chromeLabel(label);
+	if (text === undefined) {
+		return undefined;
+	}
+	const normalized = withoutEllipsis(normalizeText(text));
+	if (normalized.length === 0 || normalized === normalizeText(ownValue) || scope.taint.covers(text)) {
+		return undefined;
+	}
+	const appName = normalizeText(scope.appName);
+	for (const title of scope.titles) {
+		const windowTitle = normalizeText(title);
+		if (windowTitle.length < MIN_CONTAINED_LITERAL || windowTitle === appName) {
+			continue;
+		}
+		if (carries(normalized, windowTitle)) {
+			return undefined;
+		}
+	}
+	return text;
+}

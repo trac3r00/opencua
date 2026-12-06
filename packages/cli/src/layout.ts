@@ -29,6 +29,8 @@ export interface Layout {
 	readonly configPath: string;
 	/** Written by install.sh: present when the installer created a checkout. */
 	readonly installMarkerPath: string;
+	/** Which helper build each permission entry in System Settings belongs to (see permission-entries.ts). */
+	readonly permissionEntriesPath: string;
 	/** OPENCUA_BIN_DIR (default ~/.local/bin): where setup puts the `opencua` launcher. */
 	readonly binDir: string;
 	readonly launcherPath: string;
@@ -110,6 +112,7 @@ export function resolveLayout(env: Environment = process.env, checkout: string =
 		openCuaHome,
 		configPath: join(openCuaHome, "config.json"),
 		installMarkerPath: join(openCuaHome, "install.json"),
+		permissionEntriesPath: join(openCuaHome, "permission-entries.json"),
 		binDir,
 		launcherPath: join(binDir, "opencua"),
 		bundleDir: join(openCuaHome, "bundle"),

@@ -112,6 +112,11 @@ function targetFields(target: unknown): Record<string, unknown> {
 		return { element_index: String(target) };
 	}
 	if (isRecord(target)) {
+		const control = target["control"];
+		if (typeof control === "string" && control !== "" && Object.keys(target).length === 1) {
+			// A control by the name an observation's `known` section gave it, matched against the live window like a query.
+			return { control };
+		}
 		// A key a query does not have ({value: ...} for value_contains) would be dropped and the rest match anything.
 		const unknown = Object.keys(target).filter(
 			(key) => key !== "index" && !QUERY_KEYS.some(([from]) => from === key),
@@ -562,6 +567,8 @@ const apple = Object.freeze({
 		Object.freeze({
 			active: () => call("spacesActive", undefined, []),
 			displays: () => call("spacesDisplays", undefined, []),
+			layout: () => call("spacesLayout", undefined, []),
+			show: (windowId: unknown) => call("spacesShow", undefined, [windowId]),
 		}),
 	menubar: () =>
 		Object.freeze({

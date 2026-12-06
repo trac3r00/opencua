@@ -2,7 +2,13 @@ import { describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
 import { withTargetedApp } from "./actions.js";
-import { InputInterrupted, assertInputMayContinue, currentInputScope, runInInputScope } from "./input-scope.js";
+import {
+	InputInterrupted,
+	assertInputMayContinue,
+	currentInputScope,
+	onInputTarget,
+	runInInputScope,
+} from "./input-scope.js";
 import type { ComputerInterface } from "./interface.js";
 
 function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
@@ -111,6 +117,33 @@ describe("#given withTargetedApp #when actions for two apps overlap #then each k
 			}),
 		).rejects.toThrow("target pid must be a positive integer");
 		expect(ran).toBe(false);
+	});
+});
+
+describe("#given a listener for input targets #when scoped input runs #then it is told the target before the action and when the input has gone out", () => {
+	it("#when the action settles or throws #then what the listener returned is called once, and an untargeted scope tells it nothing", async () => {
+		const seen: string[] = [];
+		onInputTarget((pid) => {
+			seen.push(`before:${pid}`);
+			return () => seen.push(`sent:${pid}`);
+		});
+		try {
+			await runInInputScope({ target: { pid: 42 } }, async () => {
+				seen.push("action");
+			});
+			await expect(
+				runInInputScope({ target: { pid: 77 } }, async () => {
+					throw new Error("refused");
+				}),
+			).rejects.toThrow("refused");
+			await runInInputScope({}, async () => {
+				seen.push("untargeted");
+			});
+		} finally {
+			onInputTarget(undefined);
+		}
+
+		expect(seen).toEqual(["before:42", "action", "sent:42", "before:77", "sent:77", "untargeted"]);
 	});
 });
 

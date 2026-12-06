@@ -210,6 +210,7 @@ describe("ExtrasGuardSession properties", () => {
 			[" com.apple.controlcenter "],
 		];
 		const bundleIndexes = [0, 1, 2, 3, 4, 5] as const;
+		const presences = [true, false] as const;
 		const outcomes = new Map<string, boolean>();
 		const key = (...parts: readonly unknown[]): string =>
 			JSON.stringify(parts.map((p) => (p === undefined ? "u" : p)));
@@ -218,26 +219,37 @@ describe("ExtrasGuardSession properties", () => {
 				for (const a of access)
 					for (const l of locks)
 						for (const s of stops)
-							for (const b of bundleIndexes) {
-								const { source, counts } = countingSource();
-								let probing = 0;
-								const session = new ExtrasGuardSession(source, {
-									allowedBundleIds: bundles[b],
-									delivery: d,
-									probeHost: () => (probing++ === 0 ? host(true, true, false) : host(o, a, l)),
-									stopSwitch: { status: () => ({ stopped: probing > 0 && s }) } as unknown as StopStatusSource,
-								});
-								const token = tokenOf(await session.observe());
-								if (token !== undefined) await session.act(token, 1);
-								outcomes.set(key(d, o, a, l, s, b), counts.acts > 0);
-							}
-		const run = exhaustive([deliveries, consoles, access, locks, stops, bundleIndexes], (d, o, a, l, s, b) => {
-			const list = bundles[b];
-			const approved = list === undefined || list.some((id) => id.toLowerCase() === "com.apple.controlcenter");
-			const allowed = d === "attended" && o === true && a && !l && !s && approved;
-			const dispatched = outcomes.get(key(d, o, a, l, s, b)) ?? false;
-			return !dispatched || allowed;
-		});
-		expect(run.cases).toBe(288);
+							for (const b of bundleIndexes)
+								for (const p of presences) {
+									const { source, counts } = countingSource();
+									let probing = 0;
+									const session = new ExtrasGuardSession(source, {
+										allowedBundleIds: bundles[b],
+										delivery: d,
+										probeHost: () => (probing++ === 0 ? host(true, true, false) : host(o, a, l)),
+										stopSwitch: {
+											status: () => ({ stopped: probing > 0 && s }),
+										} as unknown as StopStatusSource,
+										presence: () =>
+											p
+												? { present: true, reason: "input", idleSeconds: 1, thresholdSeconds: 60 }
+												: { present: false, idleSeconds: 600, thresholdSeconds: 60, away: "idle" },
+									});
+									const token = tokenOf(await session.observe());
+									if (token !== undefined) await session.act(token, 1);
+									outcomes.set(key(d, o, a, l, s, b, p), counts.acts > 0);
+								}
+		const run = exhaustive(
+			[deliveries, consoles, access, locks, stops, bundleIndexes, presences],
+			(d, o, a, l, s, b, p) => {
+				const list = bundles[b];
+				const approved = list === undefined || list.some((id) => id.toLowerCase() === "com.apple.controlcenter");
+				// A press shows the extra's menu on screen: attended delivery may, background only while the person is away.
+				const allowed = (d === "attended" || !p) && o === true && a && !l && !s && approved;
+				const dispatched = outcomes.get(key(d, o, a, l, s, b, p)) ?? false;
+				return dispatched === allowed;
+			},
+		);
+		expect(run.cases).toBe(576);
 	});
 });

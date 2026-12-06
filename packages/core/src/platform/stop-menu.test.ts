@@ -10,6 +10,8 @@ import { StopSwitch } from "./stop-switch.js";
 const nativeDirectory = fileURLToPath(new URL("../../native/", import.meta.url));
 let scratch: string | undefined;
 let binary: string;
+let probeBinary: string;
+let probeCompiled: { exitCode: number; stdout: string; stderr: string };
 
 async function run(
 	command: readonly string[],
@@ -27,19 +29,30 @@ async function run(
 beforeAll(async () => {
 	scratch = await mkdtemp(join(tmpdir(), "stop-menu-"));
 	binary = join(scratch, "cursor-overlay-stop");
-	const compiled = await run([
-		"clang",
-		"-fobjc-arc",
-		"-Wall",
-		// cursor-overlay.m keeps one pre-existing unused local in apply_set.
-		"-Wno-unused-variable",
-		"-Werror",
-		join(nativeDirectory, "test/cursor-overlay-stop.m"),
-		"-framework",
-		"Cocoa",
-		"-o",
-		binary,
+	// The menu-stop probe is a second build of cursor-overlay.m; both builds run at once instead of one after the other.
+	const probe = join(scratch, "probe.m");
+	await Bun.write(
+		probe,
+		`#import <Cocoa/Cocoa.h>\n#define main CursorOverlayMain\n#include "${join(nativeDirectory, "cursor-overlay.m")}"\n#undef main\nint main(void){@autoreleasepool{[[StopMenuTarget new] stopAll:nil];}return 0;}\n`,
+	);
+	probeBinary = join(scratch, "probe");
+	const [compiled, probeBuild] = await Promise.all([
+		run([
+			"clang",
+			"-fobjc-arc",
+			"-Wall",
+			// cursor-overlay.m keeps one pre-existing unused local in apply_set.
+			"-Wno-unused-variable",
+			"-Werror",
+			join(nativeDirectory, "test/cursor-overlay-stop.m"),
+			"-framework",
+			"Cocoa",
+			"-o",
+			binary,
+		]),
+		run(["clang", "-fobjc-arc", "-Wno-unused-variable", probe, "-framework", "Cocoa", "-o", probeBinary]),
 	]);
+	probeCompiled = probeBuild;
 	expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
 }, 60_000);
 
@@ -88,16 +101,7 @@ describe("#given the menu bar control #when the user picks Stop then Resume #the
 	it("writes a stop every agent's switch reads as a menu stop", async () => {
 		if (scratch === undefined) throw new Error("missing scratch directory");
 		const stateDir = join(scratch, "state-stop");
-		const probe = join(scratch, "probe.m");
-		await Bun.write(
-			probe,
-			`#import <Cocoa/Cocoa.h>\n#define main CursorOverlayMain\n#include "${join(nativeDirectory, "cursor-overlay.m")}"\n#undef main\nint main(void){@autoreleasepool{[[StopMenuTarget new] stopAll:nil];}return 0;}\n`,
-		);
-		const probeBinary = join(scratch, "probe");
-		expect(
-			(await run(["clang", "-fobjc-arc", "-Wno-unused-variable", probe, "-framework", "Cocoa", "-o", probeBinary]))
-				.exitCode,
-		).toBe(0);
+		expect(probeCompiled.exitCode).toBe(0);
 
 		expect((await run([probeBinary], { OPENCUA_STATE_DIR: stateDir })).exitCode).toBe(0);
 

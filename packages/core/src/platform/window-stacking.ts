@@ -47,7 +47,7 @@ const CURSOR_LAYER = 2147483630;
  * bar, which the listing does not locate, so that host covers nothing. A display-spanning window at any other level,
  * as the lock screen, covers what it spans.
  */
-const DOCK_LAYER = 20;
+export const DOCK_LAYER = 20;
 /**
  * OpenCUA's own overlays (the cursor overlay with its window markers, the buddy HUD) are click-through drawings over
  * the person's windows, not windows that hide them. Matched by process name so another session's overlay counts too.
@@ -106,58 +106,120 @@ export function stackWindows(
 	return stacking;
 }
 
-/** A window drawn in front of the person's front window that covers part of it. */
-export interface FrontWindowCover {
+/** A drawn window with its title and the app it belongs to: its owner, or the app a helper process draws it for. */
+export interface StackedWindow extends DrawnWindow {
+	readonly title: string;
+	/** A Save or Open panel's service process draws the panel for the app that asked for it. */
+	readonly appPid: number;
+}
+
+/** One read of the screen: every drawn window front to back, and the app in front. */
+export interface ScreenStack {
+	readonly frontPid: number | undefined;
+	readonly windows: readonly StackedWindow[];
+}
+
+/** A window an action left over what the person could see of their own windows. */
+export interface RaisedWindow {
 	readonly id: number;
-	/** The app it belongs to: its owner, or the app a helper process draws it for (a Save panel's service). */
+	/** The app it belongs to (see StackedWindow.appPid). */
 	readonly pid: number;
 	readonly app: string;
 	readonly title: string;
+	/** The apps whose windows it newly hides part of, front first. */
+	readonly over: readonly string[];
 }
 
-/** The front window of the person's front app, and the windows drawn over it. */
-export interface FrontWindowCovers {
-	readonly frontPid: number;
-	readonly windowId: number;
-	readonly covers: readonly FrontWindowCover[];
+function hides(window: DrawnWindow): boolean {
+	return !OWN_OVERLAY_OWNERS.has(window.ownerName) && window.layer !== CURSOR_LAYER && window.alpha !== 0;
+}
+
+function sameBounds(a: StackingBounds, b: StackingBounds): boolean {
+	return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
 }
 
 /**
- * What is drawn over the front window of the person's front app, given every on-screen window front to back: the
- * windows before it in that order that overlap it, of any layer (a sheet, a panel, a menu). OpenCUA's own overlays,
- * the pointer and fully transparent windows hide nothing. `appOf` names the app a covering window belongs to when
- * its owner is a helper process. Undefined when no app is known to be in front or it shows no ordinary window.
+ * The windows of the `driven` apps (the app an action drove, and any app it handed documents to) that hide, after the
+ * action, part of another app's window the person could see before it: a document that opened under their front
+ * window but over the window beside it, a window that came up over the one they type in, a window the action moved
+ * onto theirs. An app behind the person's orders what it opens just under their front window, over everything else, so
+ * their front window alone does not tell. What a driven window, or any other, already hid before the action is not
+ * counted, nor a window of theirs they moved meanwhile. OpenCUA's own overlays, the pointer and fully transparent
+ * windows hide nothing. Nothing is named when the driven app was the person's own front app: its windows are theirs.
  */
-export function frontWindowCovers(
-	drawnFrontToBack: readonly (DrawnWindow & { readonly title?: string })[],
-	frontmostPid: number | undefined,
-	appOf: (ownerPid: number) => number = (ownerPid) => ownerPid,
-): FrontWindowCovers | undefined {
-	if (frontmostPid === undefined) {
-		return undefined;
+export function raisedOverPerson(
+	before: ScreenStack,
+	after: ScreenStack,
+	driven: ReadonlySet<number>,
+): readonly RaisedWindow[] {
+	if (before.frontPid !== undefined && driven.has(before.frontPid)) {
+		return [];
 	}
-	const inFront: (DrawnWindow & { readonly title?: string })[] = [];
-	for (const window of drawnFrontToBack) {
-		if (window.ownerPid === frontmostPid && window.layer === 0) {
-			const front = boxOf(window.bounds);
-			return {
-				frontPid: frontmostPid,
-				windowId: window.id,
-				covers: inFront
-					.filter((cover) => intersection(boxOf(cover.bounds), front) !== undefined)
-					.map((cover) => ({
-						id: cover.id,
-						pid: appOf(cover.ownerPid),
-						app: cover.ownerName,
-						title: cover.title ?? "",
-					})),
-			};
+	const seen = new Map<number, { readonly bounds: StackingBounds; readonly visible: readonly Box[] }>();
+	const inFront: Box[] = [];
+	for (const window of before.windows) {
+		if (!hides(window)) continue;
+		const box = boxOf(window.bounds);
+		if (window.layer === 0 && !driven.has(window.appPid)) {
+			seen.set(window.id, { bounds: window.bounds, visible: inFront.reduce(subtract, [box]) });
 		}
-		if (!OWN_OVERLAY_OWNERS.has(window.ownerName) && window.layer !== CURSOR_LAYER && window.alpha !== 0) {
-			inFront.push(window);
-		}
+		// Above the app layer only the driven apps' windows count as hiding (a sheet, a menu): the Dock's host window
+		// spans a whole display and draws only its bar.
+		if (window.layer === 0 || driven.has(window.appPid)) inFront.push(box);
 	}
-	return undefined;
+	const raised: RaisedWindow[] = [];
+	after.windows.forEach((window, index) => {
+		if (!driven.has(window.appPid) || !hides(window)) return;
+		const box = boxOf(window.bounds);
+		const over: string[] = [];
+		for (const behind of after.windows.slice(index + 1)) {
+			const person = seen.get(behind.id);
+			if (person === undefined || !sameBounds(person.bounds, behind.bounds) || over.includes(behind.ownerName)) {
+				continue;
+			}
+			if (clipAll(person.visible, [box]).length > 0) over.push(behind.ownerName);
+		}
+		if (over.length > 0) {
+			raised.push({ id: window.id, pid: window.appPid, app: window.ownerName, title: window.title, over });
+		}
+	});
+	return raised;
+}
+
+/**
+ * Whether the windows of the `driven` apps are the same in both reads: the same windows with the same frames, each
+ * behind the same number of other apps' windows. A read that differs from the one before it is of windows still
+ * opening, closing or being ordered.
+ */
+export function appWindowsSettled(first: ScreenStack, second: ScreenStack, driven: ReadonlySet<number>): boolean {
+	const place = (stack: ScreenStack): string => {
+		let others = 0;
+		const places: string[] = [];
+		for (const window of stack.windows) {
+			if (!driven.has(window.appPid)) {
+				if (window.layer === 0) others += 1;
+				continue;
+			}
+			const { x, y, width, height } = window.bounds;
+			places.push(`${window.id}:${x},${y},${width},${height}@${others}`);
+		}
+		return places.join(" ");
+	};
+	return place(first) === place(second);
+}
+
+/** What is left of `boxes` once `cut` is taken out of each: up to four strips around the part `cut` covers. */
+function subtract(boxes: readonly Box[], cut: Box): Box[] {
+	return boxes.flatMap((box) => {
+		const common = intersection(box, cut);
+		if (common === undefined) return [box];
+		return [
+			{ left: box.left, top: box.top, right: box.right, bottom: common.top },
+			{ left: box.left, top: common.bottom, right: box.right, bottom: box.bottom },
+			{ left: box.left, top: common.top, right: common.left, bottom: common.bottom },
+			{ left: common.right, top: common.top, right: box.right, bottom: common.bottom },
+		].filter((strip) => strip.left < strip.right && strip.top < strip.bottom);
+	});
 }
 
 function coversAsUnlisted(window: DrawnWindow, box: Box, displays: readonly Box[]): boolean {

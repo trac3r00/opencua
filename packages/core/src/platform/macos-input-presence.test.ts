@@ -65,7 +65,17 @@ vi.mock("./macos-ffi/coregraphics.js", () => ({
 	postKeyboardEvent: (call: { readonly keyCode: number; readonly keyDown: boolean }) => {
 		mac.events.push(`key:${String(call.keyCode)}:${call.keyDown ? "down" : "up"}`);
 	},
-	postMouseEvent: () => undefined,
+	postMouseEvent: (call: {
+		readonly kind: string;
+		readonly button: string;
+		readonly position: { readonly x: number; readonly y: number };
+	}) => {
+		// The primer click that absorbs an activation goes to a point inside no display: only the gesture's own events
+		// are recorded.
+		const onDisplay =
+			call.position.x >= 0 && call.position.x < 1920 && call.position.y >= 0 && call.position.y < 1080;
+		if (onDisplay && call.kind !== "move") mac.events.push(`mouse:${call.button}:${call.kind}`);
+	},
 	postScrollEvent: () => undefined,
 	postUnicodeText: (text: string) => {
 		mac.events.push(`text:${text}`);
@@ -180,7 +190,7 @@ describe("#given the person at the Mac and the driven app behind their front app
 		}
 	});
 
-	it("#when a command shows nothing over their app (File > Save…) #then it runs as before", async () => {
+	it("#when a command shows nothing over their app (File > Save of a saved document) #then it runs as before", async () => {
 		mac.presence = PRESENT;
 		const controller = controllerFor();
 		try {
@@ -206,6 +216,57 @@ describe("#given the person at the Mac and the driven app behind their front app
 		} finally {
 			background.close();
 			attended.close();
+		}
+	});
+
+	it("#when a right click would open a context menu, which shows only over their front app #then it is refused before anything is sent", async () => {
+		mac.presence = PRESENT;
+		const controller = controllerFor();
+		try {
+			const failure = await controller.click({ x: 50, y: 60 }, "right").catch((error: unknown) => error);
+
+			expect(failure).toMatchObject({
+				code: "USER_PRESENT_WOULD_RAISE",
+				delivery: "not_sent",
+				retry: "safe",
+				evidence: { shows: "menu" },
+			});
+			expect(mac.events).toEqual([]);
+			expect(controller.holdsActivation(1234)).toBe(false);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when they give no input but a video plays (present for the media) #then the right click is refused the same way, naming what shows them there", async () => {
+		mac.presence = {
+			present: true,
+			reason: "media",
+			watching: "IINA keeps the display awake (IINA is playing video)",
+			idleSeconds: 300,
+			thresholdSeconds: 60,
+		};
+		const controller = controllerFor();
+		try {
+			await expect(controller.click({ x: 50, y: 60 }, "right")).rejects.toMatchObject({
+				code: "USER_PRESENT_WOULD_RAISE",
+				evidence: { reason: "media", shows: "menu" },
+			});
+			expect(mac.events).toEqual([]);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when a plain left click goes to the app #then it is sent as before, with the app told active only for the click", async () => {
+		mac.presence = PRESENT;
+		const controller = controllerFor();
+		try {
+			await controller.click({ x: 50, y: 60 });
+
+			expect(mac.events).toEqual([ACTIVE, "mouse:left:down", "mouse:left:up", RELEASED]);
+		} finally {
+			controller.close();
 		}
 	});
 
@@ -250,6 +311,35 @@ describe("#given the person at the Mac and the driven app behind their front app
 	});
 });
 
+describe("#given a command that opens a sheet or panel (File > Save…) #when asked whether its app must be told nothing", () => {
+	it("#given the person at the Mac and the app behind theirs #then yes: told active, the app would order the sheet over their app", () => {
+		mac.presence = PRESENT;
+		const controller = controllerFor();
+		try {
+			expect(controller.panelStaysBehind(1234, WINDOW)).toBe(true);
+			expect(mac.events).toEqual([]);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#given the person away, the app in front of them, or attended delivery #then no: nothing of theirs is covered", () => {
+		mac.presence = AWAY;
+		const background = controllerFor();
+		const attended = controllerFor("attended");
+		try {
+			expect(background.panelStaysBehind(1234, WINDOW)).toBe(false);
+			mac.presence = PRESENT;
+			expect(attended.panelStaysBehind(1234, WINDOW)).toBe(false);
+			mac.behindPerson = false;
+			expect(background.panelStaysBehind(1234, WINDOW)).toBe(false);
+		} finally {
+			background.close();
+			attended.close();
+		}
+	});
+});
+
 describe("#given the person away from the Mac", () => {
 	it("#when a command keeps an inline name editor open #then it runs with the app told active, keeps that for the editor, and says the person was away", async () => {
 		mac.presence = AWAY;
@@ -262,6 +352,19 @@ describe("#given the person away from the Mac", () => {
 			expect(controller.holdsActivation(1234)).toBe(true);
 			expect(controller.takeUserAway(1234)).toBe(true);
 			expect(controller.takeUserAway(1234)).toBe(false);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when a right click opens a context menu #then it is sent, and the reply learns the person was away", async () => {
+		mac.presence = AWAY;
+		const controller = controllerFor();
+		try {
+			await controller.click({ x: 50, y: 60 }, "right");
+
+			expect(mac.events).toEqual([ACTIVE, "mouse:right:down", "mouse:right:up", RELEASED]);
+			expect(controller.takeUserAway(1234)).toBe(true);
 		} finally {
 			controller.close();
 		}

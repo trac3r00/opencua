@@ -130,7 +130,7 @@ describe("post-action payload #given a mutation #when the caller asks for the fu
 		});
 		const payload = jsonPayload(result);
 
-		expect(payload["elements"]).toHaveLength(3);
+		expect(payload["element_rows"]).toHaveLength(3);
 		expect(payload["treeOmitted"]).toBeUndefined();
 		expect(harness.computer.stateOptions.at(-1)).toEqual({ requireWindow: true, includeScreenshot: false });
 	});

@@ -153,6 +153,39 @@ describe("#given nothing matches #when the query misses #then the result is empt
 	});
 });
 
+describe("#given a label that differs in wording but not intent #when the query misses #then the intended control is named as a near miss and never matched", () => {
+	const button = (id: number, label: string, y: number) =>
+		el({ id, role: "AXButton", label, actions: ["AXPress"], frame: { x: 0, y, width: 40, height: 20 } });
+
+	it("names Done for OK, Send for 보내기 and the × control for close", () => {
+		const elements = [button(1, "Done", 10), button(2, "Send", 40), button(3, "×", 70), button(4, "Open", 100)];
+
+		expect(suggestNearMisses(elements, { label: "OK" }, 3).map((element) => element.id)).toEqual([1]);
+		expect(suggestNearMisses(elements, { text: "보내기" }, 3).map((element) => element.id)).toEqual([2]);
+		expect(suggestNearMisses(elements, { labelContains: "close" }, 3).map((element) => element.id)).toEqual([3]);
+	});
+
+	it("ranks a control that is a synonym and shares a word above one that only shares the word", () => {
+		const elements = [button(1, "Log file", 10), button(2, "Login", 40)];
+
+		expect(suggestNearMisses(elements, { label: "log in" }, 3).map((element) => element.id)).toEqual([2, 1]);
+	});
+
+	it("never matches a synonym, so no action or check lands on a control the caller did not name", () => {
+		const elements = [button(1, "Done", 10), button(2, "Post", 40)];
+
+		expect(matchElements(elements, { label: "OK" })).toEqual([]);
+		expect(matchElements(elements, { text: "send" })).toEqual([]);
+		expect(matchElements(elements, { labelContains: "confirm" })).toEqual([]);
+	});
+
+	it("names nothing for a label that shares no word or synonym with any element", () => {
+		const elements = [button(1, "Open", 10), button(2, "Close", 40)];
+
+		expect(suggestNearMisses(elements, { label: "OK" }, 3)).toEqual([]);
+	});
+});
+
 describe("#given a structured query #when described for an answer #then the description names each constraint it carries", () => {
 	it("joins the constraints in a fixed order", () => {
 		expect(describeQuery({ role: "button", labelContains: "Save" })).toBe('role=button label_contains="Save"');

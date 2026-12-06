@@ -7,7 +7,7 @@ import { DEFAULT_SETTINGS, changeSettings, envForSettings, envMatchesSettings, s
 import type { Delivery, Settings, Toolset } from "./settings.js";
 
 const DELIVERIES: readonly Delivery[] = ["background", "attended"];
-const TOOLSETS: readonly Toolset[] = ["full", "lean"];
+const TOOLSETS: readonly Toolset[] = ["standard", "full", "lean"];
 const VALID_MOTIONS: readonly (CursorMotionConfig | undefined)[] = [
 	undefined,
 	{ style: "magnetic" },

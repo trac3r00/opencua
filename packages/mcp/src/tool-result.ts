@@ -5,7 +5,9 @@ import {
 	type AxTreeChanges,
 	type ElementMatch,
 	type InputObservation,
+	type KnownSection,
 	type SystemPrompt,
+	type ToolFailureFields,
 	axUnavailableNote,
 	isPrivateBrowserTitle,
 } from "@opencua/core";
@@ -33,10 +35,32 @@ export type ToolResult = {
  */
 const MAX_COMPACT_DIFF_ELEMENTS = 25;
 
-const OMITTED_ELEMENTS_NOTE =
-	"elements omitted (diff-only observation): what changed is listed above; pass full_state=true or call get_app_state for the complete tree with element ids";
+export const OMITTED_ELEMENTS_NOTE =
+	"diff only: pass full_state=true or call get_app_state for the tree and its element ids";
 
-const NO_CHANGE_LIST_NOTE =
+/**
+ * How many elements wholly outside the window's visible area a table lists before it counts the rest instead. A long
+ * list scrolled out of view was most of a default read (61 reminders, 40 files), and the rows past the first few are
+ * read by nobody: a search finds them and a scroll shows them.
+ */
+const MAX_OUT_OF_VIEW_ELEMENTS = 60;
+
+const OUT_OF_VIEW_NOTE =
+	"elements scrolled out of the window's view were left out past the first 60: find_elements searches all of them, scrolling brings them into view, and max_elements lists every one";
+
+/**
+ * How many rows that say the same thing (one role, label, value and actions: the kind cell of every file in a list,
+ * the checkbox of every reminder) a table lists whole before it names the rest by id in one row.
+ */
+const REPEATED_ROWS_LISTED = 3;
+
+const REPEATED_ROWS_NOTE =
+	"a row whose id cell names several ids (a-b is every id from a to b) stands for that many more elements like the rows of that role and text above it: each has those actions and is named among its own parent's children; find_elements or max_elements lists them one by one";
+
+/** How many of an app's other windows an observation names; list_windows has all of them. */
+const MAX_WINDOW_CANDIDATES = 8;
+
+export const NO_CHANGE_LIST_NOTE =
 	"elements omitted and no change list: this reply carries no post-action read; call get_app_state or find_elements to see the result";
 
 const WINDOW_CONTENT_UNAVAILABLE_NOTE =
@@ -55,7 +79,7 @@ export const SYSTEM_PROMPT_NOTE =
 	"a macOS system dialog is on screen (see systemPrompts): it belongs to no app you are driving, only the person at the Mac can answer it, and it can block input or capture until they do. Never click or type into it; call ask_user to hand it over, naming what it asks for.";
 
 const OVERLAY_NOTE =
-	"a sheet, popover, dialog or modal window sits over the app's content (see overlays): input to the content under it is blocked until the overlay is answered. Act inside the overlay first (its controls are the elements under its element_index), or dismiss it, then continue.";
+	"an overlay (see overlays) covers the app's content and takes input first: act inside it (the elements under its element_index) or dismiss it, then continue.";
 
 export type ActionEffect =
 	| "confirmed"
@@ -109,6 +133,8 @@ export interface ActionDispatch {
 	 * it set (select_text), the pasteboard's change count moving (Edit > Copy), the document's file written (File > Save).
 	 */
 	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved";
+	/** The key equivalent of the menu item a menu command pressed, as the app publishes it. */
+	readonly shortcut?: string;
 }
 
 export interface ActionFallback {
@@ -165,19 +191,25 @@ export interface WindowEvent {
 	readonly title: string;
 	/** macOS put the window on a Space not shown now: it opened, but it may be out of reach (see list_windows). */
 	readonly space?: "other";
+	/**
+	 * The window this one belongs to, when it is a popover or a menu: a window to the WindowServer that accessibility
+	 * names none for. It is not observed by its own id; its controls are read through this owner.
+	 */
+	readonly ownerWindowId?: number;
 }
 
 /**
  * The window a post-action read moved to instead of the observed one, and why: a sheet or dialog the observed window
  * opened (`dialog_opened`), the observed sheet or dialog closed and the window it came from took over
- * (`dialog_closed`), or the observed window closed and a window this session opened took over (`window_closed`).
+ * (`dialog_closed`), the observed window closed and a window this session opened took over (`window_closed`), or the
+ * action opened a window while the read was of none of this server's own, or of no window (`window_opened`).
  * A window the session did not open (the person's, another agent's) is never followed: see BoundWindowClosed.
  */
 export interface FollowedWindow {
 	readonly window_id: number;
 	readonly title: string;
 	readonly role: string;
-	readonly reason: "dialog_opened" | "dialog_closed" | "window_closed";
+	readonly reason: "dialog_opened" | "dialog_closed" | "window_closed" | "window_opened";
 }
 
 /**
@@ -192,14 +224,18 @@ export interface BoundWindowClosed {
 }
 
 /**
- * A window of the driven app that a background action left drawn over the front window of the person's front app,
- * which it did not cover before the action. Background delivery never raises a window; this names one the app put
- * there itself, so the agent can say so instead of leaving it over the person's work.
+ * A window a background action left over what the person could see of their own windows, read once the windows it
+ * opened or closed have settled: one that came up over the window they work in, or one that landed under it but over
+ * another window of theirs (an app behind the person's orders what it opens just under their front window, over
+ * everything else). Background delivery never raises a window; this names one the app put there itself, so the agent
+ * can say so, and move it, instead of leaving it over the person's work.
  */
 export interface RaisedOverUser {
 	readonly window_id: number;
 	readonly title: string;
 	readonly app: string;
+	/** The apps whose windows it newly hides part of. */
+	readonly over: readonly string[];
 }
 
 /** A post-action read, naming the window it followed when it left the observed one, or that the bound one closed. */
@@ -208,13 +244,17 @@ export type OutcomeState = AppState & {
 	readonly bound_window_closed?: BoundWindowClosed;
 	readonly raised_over_user?: readonly RaisedOverUser[];
 	/**
-	 * The action told the app it is active in a way that can bring its windows over the person's front app (keys for a
-	 * native window, an inline name editor, a window a command opens in its press, a menu), allowed because the person
-	 * was away from the Mac. While they are at it, such a command is refused instead (USER_PRESENT_WOULD_RAISE) and keys
-	 * go without telling the app.
+	 * True: the action told the app it is active in a way that can bring its windows over the person's front app (keys
+	 * for a native window, an inline name editor, a window a command opens in its press, a menu), allowed because the
+	 * person was away from the Mac. While they are at it, such a command is refused instead (USER_PRESENT_WOULD_RAISE)
+	 * and keys go without telling the app. With raised_over_user it is always there where presence can be read, true
+	 * or false: false is a window that came up over the person's work while they were at the Mac.
 	 */
-	readonly user_away?: true;
+	readonly user_away?: boolean;
 };
+
+/** The windows a call left over the person's, and whether the person was at the Mac then (see OutcomeState). */
+export type RaiseReport = Pick<OutcomeState, "raised_over_user" | "user_away">;
 
 /** A window opened, closed or followed: evidence the action took effect. */
 function windowChanged(windowEvents: readonly WindowEvent[], state: OutcomeState): boolean {
@@ -243,6 +283,7 @@ export function newWindowsField(opened: readonly WindowEvent[]): { readonly new_
 					title: event.title,
 					app: event.ownerName,
 					...(event.space === undefined ? {} : { space: event.space }),
+					...(event.ownerWindowId === undefined ? {} : { owner_window_id: event.ownerWindowId }),
 				})),
 			};
 }
@@ -347,6 +388,8 @@ export interface RunStepReport {
 	/** `satisfied` is a wait_for step whose condition held; it dispatches no input. */
 	readonly status: "dispatched" | "satisfied" | "skipped" | "failed";
 	readonly reason?: string;
+	/** A check refused the step before anything was sent, saying why (SAVE_NAME_IS_PATH): its code and how to go on. */
+	readonly refusal?: { readonly code: string; readonly hint: string };
 	readonly route?: ActionRoute;
 	readonly delivery?: ActionDelivery;
 	readonly fallback?: ActionFallback;
@@ -445,7 +488,8 @@ export function lockRefusalResult(error: unknown): ToolResult | undefined {
 		: undefined;
 }
 
-export function refusalResult(reason: string, detail?: string): ToolResult {
+/** `failure` carries a refusal's own code, retry rule, hint and evidence to the error envelope (see typedFailure). */
+export function refusalResult(reason: string, detail?: string, failure?: ToolFailureFields): ToolResult {
 	const escalation = REFUSAL_ESCALATIONS[reason] ?? { target: "session", reason: "route_unavailable" };
 	const message = detail ?? `input was refused: ${reason}`;
 	const nextStep =
@@ -453,9 +497,11 @@ export function refusalResult(reason: string, detail?: string): ToolResult {
 			? "Nothing was dispatched; call ask_user to ask the user to unlock the Mac before observing again."
 			: reason === "user-stopped"
 				? "Nothing was dispatched. Do not retry; tell the user."
-				: escalation.target === "human"
-					? "Nothing was dispatched; call ask_user to request human help. Host policy must still authorize the app or URL before retrying."
-					: "Nothing was dispatched; observe the app again before retrying.";
+				: reason === "window-leased"
+					? "Nothing was dispatched; work in a window of your own, or retry once that session has let this one go."
+					: escalation.target === "human"
+						? "Nothing was dispatched; call ask_user to request human help. Host policy must still authorize the app or URL before retrying."
+						: "Nothing was dispatched; observe the app again before retrying.";
 	return {
 		isError: true,
 		content: [
@@ -473,6 +519,7 @@ export function refusalResult(reason: string, detail?: string): ToolResult {
 						paused: true,
 						needsExplicitObservation: true,
 						message: `${message} ${nextStep}`,
+						...(failure === undefined ? {} : { failure }),
 					},
 					null,
 					2,
@@ -486,17 +533,45 @@ export function textResult(text: string): ToolResult {
 	return { content: [{ type: "text", text }] };
 }
 
+/** `result` with `fields` added to its JSON answer; a result that carries no JSON object is returned as it is. */
+export function withAnswerFields(result: ToolResult, fields: Record<string, unknown>): ToolResult {
+	let index = result.content.length - 1;
+	while (index >= 0 && result.content[index]?.type !== "text") {
+		index -= 1;
+	}
+	const item = result.content[index];
+	if (item?.type !== "text") {
+		return result;
+	}
+	let answer: unknown;
+	try {
+		answer = JSON.parse(item.text);
+	} catch {
+		return result;
+	}
+	if (typeof answer !== "object" || answer === null || Array.isArray(answer)) {
+		return result;
+	}
+	const content = [...result.content];
+	content[index] = { type: "text", text: JSON.stringify({ ...answer, ...fields }) };
+	return { ...result, content };
+}
+
 export function stateResult(
 	state: AppState,
 	observationToken?: string,
 	elementFormat?: ElementFormat,
 	timing?: Readonly<Record<string, number>>,
+	/** False when the caller named its own element budget or subtree: then every element read is listed. */
+	capOutOfView = true,
+	/** What earlier sessions learned about the app, on its first observation in this one; it leads the answer. */
+	known?: KnownSection,
 ): ToolResult {
 	const extra = observationToken === undefined ? {} : { observation_token: observationToken };
 	return stateToolResult(
 		state,
 		{ ...extra, ...(timing === undefined || Object.keys(timing).length === 0 ? {} : { timing_ms: timing }) },
-		{ elementFormat },
+		{ elementFormat, capOutOfView, ...(known === undefined ? {} : { lead: { known } }) },
 	);
 }
 
@@ -507,6 +582,8 @@ export function stateResult(
 export type ElementFormat = "json" | "table";
 
 const ELEMENT_TABLE_COLUMNS = "id\trole\tlabel\tvalue\tframe(x,y,w,h)\tactions\tchildren";
+/** The columns of a table an agent reads a window from: an element that holds nothing is where a click on it lands. */
+const READING_TABLE_COLUMNS = "id\trole\tlabel\tvalue\tframe(x,y,w,h; x,y=centre)\tactions\tchildren";
 
 const TABLE_CELL_BREAK = /[\t\r\n]/;
 const TABLE_CELL_BREAKS = /[\t\r\n]+/g;
@@ -520,13 +597,301 @@ function withoutAxPrefix(name: string): string {
 	return name.startsWith("AX") ? name.slice(2) : name;
 }
 
+/** Whether `frame` has an area and none of it lies inside a view `width` by `height` whose origin is the frame space's. */
+function outsideView(frame: AXTreeElement["frame"], width: number, height: number): boolean {
+	return (
+		frame.width > 0 &&
+		frame.height > 0 &&
+		(frame.x >= width || frame.y >= height || frame.x + frame.width <= 0 || frame.y + frame.height <= 0)
+	);
+}
+
+/**
+ * The elements a table lists: every one with any part in the window's view, and of those wholly outside it (rows a
+ * list has scrolled out of view, with everything inside them) only the first MAX_OUT_OF_VIEW_ELEMENTS in walk order.
+ * A container stays while anything in it is in view, and the ones left out are counted. Their ids stay valid: they
+ * are only not listed.
+ */
+function elementsInView(
+	elements: readonly AXTreeElement[],
+	state: Pick<AppState, "windowBounds" | "screenshotWidth" | "screenshotHeight">,
+): { readonly elements: readonly AXTreeElement[]; readonly omitted: number } {
+	const { screenshotWidth: width, screenshotHeight: height } = state;
+	// Only a window's own frame space has a view to be outside of.
+	if (state.windowBounds === undefined || width <= 0 || height <= 0) {
+		return { elements, omitted: 0 };
+	}
+	// Children follow their parent in walk order, so one pass from the end knows each element's whole subtree.
+	const outside = new Set<number>();
+	for (let index = elements.length - 1; index >= 0; index -= 1) {
+		const element = elements[index];
+		if (
+			element !== undefined &&
+			outsideView(element.frame, width, height) &&
+			element.children.every((child) => outside.has(child))
+		) {
+			outside.add(element.id);
+		}
+	}
+	if (outside.size <= MAX_OUT_OF_VIEW_ELEMENTS) {
+		return { elements, omitted: 0 };
+	}
+	let kept = 0;
+	const dropped = new Set<number>();
+	for (const element of elements) {
+		if (outside.has(element.id)) {
+			kept += 1;
+			if (kept > MAX_OUT_OF_VIEW_ELEMENTS) {
+				dropped.add(element.id);
+			}
+		}
+	}
+	return {
+		elements: elements
+			.filter((element) => !dropped.has(element.id))
+			.map((element) =>
+				element.children.some((child) => dropped.has(child))
+					? { ...element, children: element.children.filter((child) => !dropped.has(child)) }
+					: element,
+			),
+		omitted: dropped.size,
+	};
+}
+
+/** A menu's items by title; an item that opens a submenu is `{ title: [its items] }`. Separators have no title. */
+type MenuItems = (string | { [title: string]: MenuItems })[];
+
+/**
+ * The app's menu bar as the paths invoke_menu takes, in place of one row per menu item: a few hundred items are
+ * about a fifth of the size this way, and a path is how a menu command is sent. Undefined when the tree has no menu
+ * bar; `rest` is the tree without it.
+ */
+function menuBarPaths(
+	elements: readonly AXTreeElement[],
+): { readonly menus: { [title: string]: MenuItems }; readonly rest: readonly AXTreeElement[] } | undefined {
+	const bars = elements.filter((element) => element.role === "AXMenuBar");
+	if (bars.length === 0) {
+		return undefined;
+	}
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const inBar = new Set<number>();
+	const itemsOf = (parent: AXTreeElement): MenuItems => {
+		const items: MenuItems = [];
+		for (const id of parent.children) {
+			const child = byId.get(id);
+			if (child === undefined) continue;
+			inBar.add(child.id);
+			if (child.role === "AXMenu") {
+				items.push(...itemsOf(child));
+				continue;
+			}
+			const inside = itemsOf(child);
+			const title = child.label ?? child.value;
+			if (title === null || title === "") continue;
+			items.push(inside.length === 0 ? title : { [title]: inside });
+		}
+		return items;
+	};
+	const menus: { [title: string]: MenuItems } = {};
+	for (const bar of bars) {
+		inBar.add(bar.id);
+		for (const entry of itemsOf(bar)) {
+			if (typeof entry !== "string") Object.assign(menus, entry);
+		}
+	}
+	return { menus, rest: elements.filter((element) => !inBar.has(element.id)) };
+}
+
+/** The app's other windows an agent can name, by id and title: the observed one and untitled helper windows are left out. */
+function otherWindowFields(state: AppState): Record<string, unknown> {
+	const named = (state.windowCandidates ?? []).filter((window) => window.id !== state.windowId && window.title !== "");
+	if (named.length === 0) {
+		return {};
+	}
+	return {
+		windowCandidates: named.slice(0, MAX_WINDOW_CANDIDATES).map(({ id, title }) => ({ id, title })),
+		...(named.length > MAX_WINDOW_CANDIDATES
+			? { windowCandidatesOmitted: named.length - MAX_WINDOW_CANDIDATES }
+			: {}),
+	};
+}
+
+/** What a row says of its element apart from its id, its place and what it holds. */
+function rowText(element: AXTreeElement): { readonly before: string; readonly actions: string } {
+	// A row carries no value of its own, so the cell says when it is part of the selection.
+	const value = tableCell(element.value ?? (element.selected === true ? "selected" : null));
+	return {
+		before: `${withoutAxPrefix(element.role)}\t${tableCell(element.label)}\t${value}`,
+		actions: element.actions.map(withoutAxPrefix).join(","),
+	};
+}
+
 function elementRow(element: AXTreeElement): string {
 	const { frame } = element;
 	const bounds = `${Math.round(frame.x)},${Math.round(frame.y)},${Math.round(frame.width)},${Math.round(frame.height)}`;
-	const actions = element.actions.map(withoutAxPrefix).join(",");
-	// A row carries no value of its own, so the cell says when it is part of the selection.
-	const value = tableCell(element.value ?? (element.selected === true ? "selected" : null));
-	return `${element.id}\t${withoutAxPrefix(element.role)}\t${tableCell(element.label)}\t${value}\t${bounds}\t${actions}\t${element.children.join(",")}`;
+	const text = rowText(element);
+	return `${element.id}\t${text.before}\t${bounds}\t${text.actions}\t${element.children.join(",")}`;
+}
+
+/** Containers that can be there only to hold something: with no label, value or action they say nothing themselves. */
+const WRAPPER_ROLES: ReadonlySet<string> = new Set([
+	"AXGroup",
+	"AXSplitGroup",
+	"AXScrollArea",
+	"AXLayoutArea",
+	"AXCell",
+]);
+/** Roles that are there to be read, so one that only says what the control beside it says adds nothing. */
+const READ_ONLY_TEXT_ROLES: ReadonlySet<string> = new Set(["AXStaticText", "AXImage", "AXUnknown"]);
+
+/** Ids in order as an id cell writes them: a run of ids that follow one another is `first-last`. */
+export function idList(ids: readonly number[]): string {
+	const parts: string[] = [];
+	for (let index = 0; index < ids.length; ) {
+		let end = index;
+		while (ids[end + 1] === (ids[end] ?? Number.NaN) + 1) end += 1;
+		parts.push(end === index ? String(ids[index]) : `${ids[index]}-${ids[end]}`);
+		index = end + 1;
+	}
+	return parts.join(",");
+}
+
+/**
+ * The rows an agent reads a window from: everything it can act on or read, and nothing that only repeats.
+ *
+ * - A wrapper (an unlabelled group, split group, scroll area, layout area or cell with no value and no action) that
+ *   holds one element is left out and that element takes its place. So is one that is its parent's only element and
+ *   has no label or the parent's: what it holds is then listed under the parent. Never both of two nested wrappers
+ *   where that would spill a group's elements among its parent's others.
+ * - A static text, image or unknown element with no action that says only what its parent's label or the label of
+ *   a control beside it says is left out.
+ * - Of elements that hold nothing and say the same (one role, label, value and actions), the first
+ *   {@link REPEATED_ROWS_LISTED} are listed and the rest named by id in one row without a frame; elements with no text
+ *   of their own are told apart only by where they are, so each keeps its row.
+ * - An element that holds nothing is listed with its centre, where a click on it lands; one that holds others with its
+ *   whole frame.
+ *
+ * An element in `pinned` (an overlay's own) always has its row. Ids left out stay valid: they are only not listed.
+ */
+function readingRows(
+	elements: readonly AXTreeElement[],
+	pinned: ReadonlySet<number>,
+): { readonly rows: string[]; readonly merged: boolean } {
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const parentOf = new Map<number, AXTreeElement>();
+	for (const element of elements) {
+		for (const child of element.children) {
+			if (byId.has(child) && !parentOf.has(child)) parentOf.set(child, element);
+		}
+	}
+	const heldBy = (element: AXTreeElement): number[] => element.children.filter((child) => byId.has(child));
+
+	// Parents come before what they hold, so a wrapper knows whether the one around it stays.
+	const leftOut = new Set<number>();
+	for (const element of elements) {
+		if (
+			pinned.has(element.id) ||
+			!WRAPPER_ROLES.has(element.role) ||
+			element.actions.length > 0 ||
+			element.value !== null ||
+			element.selected === true
+		) {
+			continue;
+		}
+		const label = element.label ?? "";
+		const parent = parentOf.get(element.id);
+		const onlyOfKeptParent =
+			parent !== undefined &&
+			!leftOut.has(parent.id) &&
+			heldBy(parent).length === 1 &&
+			(label === "" || label === parent.label);
+		if ((label === "" && heldBy(element).length === 1) || onlyOfKeptParent) leftOut.add(element.id);
+	}
+	const holds = new Map<number, number[]>();
+	const listedUnder = (element: AXTreeElement, seen: Set<number>): number[] =>
+		heldBy(element).flatMap((child) => {
+			const inside = byId.get(child);
+			if (inside === undefined || seen.has(child)) return [];
+			seen.add(child);
+			return leftOut.has(child) ? listedUnder(inside, seen) : [child];
+		});
+	const listedParent = new Map<number, AXTreeElement>();
+	const kept = elements.filter((element) => !leftOut.has(element.id));
+	for (const element of kept) {
+		const held = listedUnder(element, new Set([element.id]));
+		holds.set(element.id, held);
+		for (const child of held) listedParent.set(child, element);
+	}
+	const top = kept.filter((element) => !listedParent.has(element.id)).map((element) => element.id);
+
+	const repeats = new Set<number>();
+	for (const element of kept) {
+		if (
+			pinned.has(element.id) ||
+			!READ_ONLY_TEXT_ROLES.has(element.role) ||
+			element.actions.length > 0 ||
+			(holds.get(element.id)?.length ?? 0) > 0
+		) {
+			continue;
+		}
+		const said = [element.label, element.value].filter((text): text is string => text !== null && text !== "");
+		const parent = listedParent.get(element.id);
+		const beside = (parent === undefined ? top : (holds.get(parent.id) ?? [])).flatMap((id) => {
+			const other = byId.get(id);
+			return other === undefined || other === element || READ_ONLY_TEXT_ROLES.has(other.role) ? [] : [other.label];
+		});
+		const saidAlready = [parent?.label, ...beside].some(
+			(label) => label !== null && label !== undefined && said.every((text) => text === label),
+		);
+		if (said.length > 0 && saidAlready) repeats.add(element.id);
+	}
+
+	const listed = kept.filter((element) => !repeats.has(element.id));
+	const heldOf = (element: AXTreeElement): number[] =>
+		(holds.get(element.id) ?? []).filter((child) => !repeats.has(child));
+	const alike = new Map<string, AXTreeElement[]>();
+	for (const element of listed) {
+		const says = (element.label ?? "") !== "" || (element.value ?? "") !== "";
+		if (!says || pinned.has(element.id) || heldOf(element).length > 0) continue;
+		const text = rowText(element);
+		const key = `${text.before}\t${text.actions}`;
+		const group = alike.get(key);
+		if (group === undefined) {
+			alike.set(key, [element]);
+		} else {
+			group.push(element);
+		}
+	}
+	const restOf = new Map<number, readonly number[]>();
+	const inRest = new Set<number>();
+	for (const group of alike.values()) {
+		// One row for a single element more would save nothing.
+		if (group.length <= REPEATED_ROWS_LISTED + 1) continue;
+		const rest = group.slice(REPEATED_ROWS_LISTED).map((element) => element.id);
+		const first = rest[0];
+		if (first === undefined) continue;
+		restOf.set(first, rest);
+		for (const id of rest) inRest.add(id);
+	}
+
+	const rows: string[] = [];
+	for (const element of listed) {
+		const text = rowText(element);
+		const rest = restOf.get(element.id);
+		if (rest !== undefined) {
+			rows.push(`${idList(rest)}\t${text.before}\t\t${text.actions}\t`);
+			continue;
+		}
+		if (inRest.has(element.id)) continue;
+		const held = heldOf(element);
+		const { x, y, width, height } = element.frame;
+		const place =
+			held.length === 0
+				? `${Math.round(x + width / 2)},${Math.round(y + height / 2)}`
+				: `${Math.round(x)},${Math.round(y)},${Math.round(width)},${Math.round(height)}`;
+		rows.push(`${element.id}\t${text.before}\t${place}\t${text.actions}\t${held.join(",")}`);
+	}
+	return { rows, merged: restOf.size > 0 };
 }
 
 export function observedActionResult(
@@ -959,6 +1324,9 @@ const WINDOWLESS_NOTE =
 const APP_ONLY_NOTE =
 	"this is an app-level read (app_only): the app's menu bar, bound to none of its windows, with no image; the app does have windows (list_windows names them). Menu commands (invoke_menu, a script's menu()) work with this token; observe a window with window_id for any other input.";
 
+const UNBOUND_WINDOW_NOTE =
+	"unboundWindow is the app's focused window, a document no OpenCUA session opened or named (the person's own, most likely): a read that names no window never binds it, so this one is app-level. Pass its window_id only when the task is that document; otherwise open your own (File > New, or open_app with a file).";
+
 const WINDOW_MINIMIZED_SCREENSHOT_NOTE =
 	"no image: the window is minimized, so it has no current pixels and no capture was attempted. Elements and ids are complete.";
 
@@ -1002,23 +1370,50 @@ function listsNoChange(changes: AppState["axChanges"]): boolean {
 function stateToolResult(
 	state: AppState,
 	extra: Record<string, unknown>,
-	options: { readonly boundDiff?: boolean; readonly elementFormat?: ElementFormat | undefined } = {},
+	options: {
+		/** An action's answer: its diff is bounded, and what only an observation needs is left out. */
+		readonly boundDiff?: boolean;
+		readonly elementFormat?: ElementFormat | undefined;
+		readonly capOutOfView?: boolean | undefined;
+		/** Fields that go right after the token, ahead of the tree. */
+		readonly lead?: Readonly<Record<string, unknown>> | undefined;
+	} = {},
 	extraImages: readonly ToolContent[] = [],
 ): ToolResult {
+	// An action's tree is the table an observation's is: one JSON object per element was five times the size.
+	const format: ElementFormat = options.elementFormat ?? (options.boundDiff === true ? "table" : "json");
+	const imageAvailable = state.screenshotBase64.length > 0;
 	const payload: Record<string, unknown> = {
 		...state,
 		screenshotBase64: undefined,
 		focusedDialog: undefined,
+		// The walk's own key: it names nothing a caller can use, and a model sent it back as the token.
+		observationKey: undefined,
+		windowCandidates: undefined,
+		// A window on a Space a display shows is the usual case; only the other one changes what can be done with it.
+		...(state.space?.current === true ? { space: undefined } : {}),
+		// Which display, at what scale, is about pixels: an answer with no image leaves it to list_windows.
+		...(imageAvailable
+			? {}
+			: {
+					screenshotMimeType: undefined,
+					display: undefined,
+					displays: undefined,
+					windowDisplayId: undefined,
+					windowDisplayIds: undefined,
+					windowDisplayAmbiguous: undefined,
+				}),
+		// A window an action opened or closed is in its own fields (new_windows, followed_window, closed_windows).
+		...(options.boundDiff === true ? {} : otherWindowFields(state)),
 		...windowIdentity(state),
 	};
-	const imageAvailable = state.screenshotBase64.length > 0;
 	const bounds = state.windowBounds;
 	// Native window observations already map AX frames into screenshot pixels.
 	// OCR frames remain global logical points; never apply the AX mapping twice.
 	payload["visual_context"] = {
 		image_available: imageAvailable,
 		element_frame_space: bounds === undefined ? "screen-logical-points" : "window-screenshot-pixels",
-		ocr_frame_space: "screen-logical-points",
+		...(state.ocrText === undefined ? {} : { ocr_frame_space: "screen-logical-points" }),
 		tree_coverage:
 			state.treeSkipped === true
 				? "capture-only"
@@ -1036,10 +1431,34 @@ function stateToolResult(
 				}
 			: {}),
 	};
-	if (options.elementFormat === "table" && state.treeSkipped !== true && state.treeOmitted !== true) {
+	if (format === "table" && state.treeSkipped !== true && state.treeOmitted !== true) {
+		const menuBar = menuBarPaths(state.elements);
+		const listed = menuBar?.rest ?? state.elements;
 		payload["elements"] = undefined;
-		payload["element_columns"] = ELEMENT_TABLE_COLUMNS;
-		payload["element_rows"] = state.elements.map(elementRow);
+		// A caller that named its own element budget or subtree asked for every element: each then has its own whole row.
+		const inView = options.capOutOfView === false ? { elements: listed, omitted: 0 } : elementsInView(listed, state);
+		if (options.capOutOfView === false) {
+			payload["element_columns"] = ELEMENT_TABLE_COLUMNS;
+			payload["element_rows"] = inView.elements.map(elementRow);
+		} else {
+			const reading = readingRows(inView.elements, new Set(state.overlays?.map((overlay) => overlay.elementId)));
+			payload["element_columns"] = READING_TABLE_COLUMNS;
+			payload["element_rows"] = reading.rows;
+			if (reading.merged) {
+				payload["repeated_rows_note"] = REPEATED_ROWS_NOTE;
+			}
+		}
+		if (menuBar !== undefined) {
+			payload["menu_bar"] = menuBar.menus;
+		}
+		if (inView.omitted > 0) {
+			payload["elements_out_of_view_omitted"] = inView.omitted;
+			payload["out_of_view_note"] = OUT_OF_VIEW_NOTE;
+		}
+	}
+	if (state.treeOmitted !== true) {
+		// The tree itself is here: what changed since the last read is counted (axChangeSummary), not listed again.
+		payload["axChanges"] = undefined;
 	}
 	if (state.treeSkipped === true) {
 		payload["elements"] = undefined;
@@ -1047,7 +1466,10 @@ function stateToolResult(
 	} else if (state.treeOmitted === true) {
 		payload["elements"] = undefined;
 		payload["note"] = state.axChanges === undefined ? NO_CHANGE_LIST_NOTE : OMITTED_ELEMENTS_NOTE;
-		if (options.boundDiff === true) {
+		if (listsNoChange(state.axChanges)) {
+			// Nothing to list: the summary's zeros say so.
+			payload["axChanges"] = undefined;
+		} else if (options.boundDiff === true) {
 			const bounded = boundAxChanges(state.axChanges);
 			if (bounded !== undefined) {
 				payload["axChanges"] = bounded.changes;
@@ -1059,7 +1481,7 @@ function stateToolResult(
 			// An observation's diff. An explicit element_format=json asks for everything; otherwise each bucket
 			// is capped (counting what was left out) and, for table, written as the same rows a full tree uses.
 			const capped = options.elementFormat === "json" ? { changes: state.axChanges } : capAxChanges(state.axChanges);
-			if (options.elementFormat === "table") {
+			if (format === "table") {
 				payload["element_columns"] = ELEMENT_TABLE_COLUMNS;
 				payload["axChanges"] = {
 					added: capped.changes.added.map(elementRow),
@@ -1100,6 +1522,9 @@ function stateToolResult(
 	if (state.appOnly === true) {
 		payload["appOnlyNote"] = APP_ONLY_NOTE;
 	}
+	if (state.unboundWindow !== undefined) {
+		payload["unboundWindowNote"] = UNBOUND_WINDOW_NOTE;
+	}
 	if (state.axUnavailable !== undefined) {
 		payload["axNote"] = axUnavailableNote(state.axUnavailable, process.execPath);
 	}
@@ -1136,18 +1561,34 @@ function stateToolResult(
 		...(state.axChanges?.changed.flatMap((entry) => [entry.before, entry.after]) ?? []),
 	]);
 	if (warning !== undefined) payload["untrusted_content_warning"] = warning;
-	if (options.boundDiff !== true && state.treeOmitted === true && !imageAvailable && listsNoChange(state.axChanges)) {
-		// Nothing in this answer has coordinates, so what only says how coordinates map is left out; the read the
-		// changes are measured against said it, and a later change brings it back with the rows it is about.
+	if (
+		state.treeOmitted === true &&
+		!imageAvailable &&
+		(options.boundDiff === true || listsNoChange(state.axChanges))
+	) {
+		// Nothing in this answer has coordinates (an action's diff names controls without frames), so what only says
+		// how coordinates map is left out; the read the changes are measured against said it, and a later change brings
+		// it back with the rows it is about.
 		for (const field of COORDINATE_SPACE_FIELDS) {
 			payload[field] = undefined;
 		}
-		if (state.windowDisplayIds?.length === 1 && state.windowDisplayIds[0] === state.windowDisplayId) {
+		if (
+			options.boundDiff === true ||
+			(state.windowDisplayIds?.length === 1 && state.windowDisplayIds[0] === state.windowDisplayId)
+		) {
 			payload["windowDisplayIds"] = undefined;
 		}
+		if (options.boundDiff === true) {
+			payload["windowDisplayId"] = undefined;
+		}
 	}
+	// The token leads: it is what the next call needs, and at the end of a long tree a model reached for another field.
+	const lead = {
+		...(extra["observation_token"] === undefined ? {} : { observation_token: extra["observation_token"] }),
+		...options.lead,
+	};
 	// Unindented: an observation is read by a model, and indentation alone was about 45% of its size.
-	const text: ToolContent = { type: "text", text: JSON.stringify({ ...payload, ...extra }) };
+	const text: ToolContent = { type: "text", text: JSON.stringify({ ...lead, ...payload, ...extra }) };
 	const images: ToolContent[] = state.screenshotBase64.length === 0 ? [] : [stateImage(state)];
 	return { content: [...images, ...extraImages, text] };
 }
@@ -1272,20 +1713,24 @@ export function targetStateResult(
 		readonly includeElements?: boolean | undefined;
 	} = {},
 ): ToolResult {
+	const pictured = options.includeScreenshot === true && state.screenshotBase64.length > 0;
 	const payload: Record<string, unknown> = {
-		...observationContext(state),
+		...observationContext(state, pictured),
 		...extra,
 		...(options.token === undefined ? {} : { observation_token: options.token }),
-		...(options.includeElements === true ? { elements: state.elements } : {}),
+		...(options.includeElements === true
+			? { element_columns: ELEMENT_TABLE_COLUMNS, element_rows: state.elements.map(elementRow) }
+			: {}),
 	};
 	// Matches, near misses and alternatives quote the observed elements, so the whole observation is checked.
 	const warning = untrustedContentWarning(state.elements);
 	if (warning !== undefined) payload["untrusted_content_warning"] = warning;
 	const content: ToolContent[] = [];
-	if (options.includeScreenshot === true && state.screenshotBase64.length > 0) {
+	if (pictured) {
 		content.push(stateImage(state));
 	}
-	content.push({ type: "text", text: JSON.stringify(payload, null, 2) });
+	const lead = options.token === undefined ? {} : { observation_token: options.token };
+	content.push({ type: "text", text: JSON.stringify({ ...lead, ...payload }) });
 	return { content };
 }
 
@@ -1346,7 +1791,8 @@ function windowIdentity(state: AppState): Record<string, unknown> {
 	};
 }
 
-function observationContext(state: AppState): Record<string, unknown> {
+/** `pictured`: the answer carries the window's image, so it also says which display and scale the pixels are from. */
+function observationContext(state: AppState, pictured: boolean): Record<string, unknown> {
 	return {
 		app: state.app,
 		bundleId: state.bundleId,
@@ -1356,11 +1802,21 @@ function observationContext(state: AppState): Record<string, unknown> {
 		...(state.windowId === undefined ? {} : { windowId: state.windowId }),
 		...(state.windowTitle === undefined ? {} : { windowTitle: state.windowTitle }),
 		...windowIdentity(state),
+		...(state.unboundWindow === undefined
+			? {}
+			: { unboundWindow: state.unboundWindow, unboundWindowNote: UNBOUND_WINDOW_NOTE }),
 		...(state.windowBounds === undefined ? {} : { windowBounds: state.windowBounds }),
-		display: state.display,
-		...(state.displays === undefined ? {} : { displays: state.displays }),
-		...(state.windowDisplayId === undefined ? {} : { windowDisplayId: state.windowDisplayId }),
-		...(state.windowDisplayIds === undefined ? {} : { windowDisplayIds: state.windowDisplayIds }),
+		...(pictured
+			? {
+					display: state.display,
+					...(state.displays === undefined ? {} : { displays: state.displays }),
+					...(state.windowDisplayId === undefined ? {} : { windowDisplayId: state.windowDisplayId }),
+					...(state.windowDisplayIds === undefined ? {} : { windowDisplayIds: state.windowDisplayIds }),
+					...(state.windowDisplayAmbiguous === true ? { windowDisplayAmbiguous: true } : {}),
+				}
+			: {}),
+		...(state.space === undefined || state.space.current ? {} : { space: state.space }),
+		...(state.spaceUnknown === true ? { spaceUnknown: true } : {}),
 		...(state.contentKind === undefined ? {} : { contentKind: state.contentKind }),
 		...overlayFields(state, true),
 	};

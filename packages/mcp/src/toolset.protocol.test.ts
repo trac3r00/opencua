@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
-import { LEAN_TOOL_NAMES, TOOL_NAMES, toolNamesFor } from "./tool-names.js";
+import {
+	FULL_ONLY_TOOL_NAMES,
+	LEAN_TOOL_NAMES,
+	STANDARD_ONLY_TOOL_NAMES,
+	TOOL_NAMES,
+	toolNamesFor,
+} from "./tool-names.js";
 import type { McpServerOptions } from "./toolset.js";
 
 let closeHarness: (() => Promise<void>) | undefined;
@@ -69,6 +75,37 @@ describe("full toolset #given the default #when tools are listed #then desktop t
 	});
 });
 
+describe("standard toolset #given toolset=standard #when tools are listed #then one agent's tools are registered and no more", () => {
+	it("registers lean plus the element actions and the batch, and none of the worker, parallel or OS tools", async () => {
+		const { harness, names } = await connect({ toolset: "standard" });
+
+		expect(names).toEqual([...LEAN_TOOL_NAMES, ...STANDARD_ONLY_TOOL_NAMES].sort());
+		for (const name of FULL_ONLY_TOOL_NAMES) {
+			expect(names).not.toContain(name);
+		}
+		for (const name of mentionedTools(harness.client.getInstructions() ?? "")) {
+			expect(names).toContain(name);
+		}
+		const report = jsonPayload(await harness.client.callTool({ name: "get_capabilities", arguments: {} }));
+		expect(report["server"]).toMatchObject({ toolset: "standard", tools: names.length });
+	});
+
+	it("refuses a call to a tool only full registers", async () => {
+		const { harness } = await connect({ toolset: "standard" });
+
+		const result = await harness.client.callTool({ name: "run_applescript", arguments: { source: "return 1" } });
+
+		expect(result.isError).toBe(true);
+	});
+
+	it("is what a server offers when nothing names a profile", async () => {
+		vi.stubEnv("OPENCUA_TOOLSET", "");
+		const { names } = await connect();
+
+		expect(names).toEqual([...toolNamesFor("standard")].sort());
+	});
+});
+
 describe("toolset from the environment #given OPENCUA_TOOLSET=lean #when tools are listed #then the lean tools are registered", () => {
 	it("honours OPENCUA_TOOLSET=lean from the environment", async () => {
 		vi.stubEnv("OPENCUA_TOOLSET", "lean");
@@ -78,8 +115,8 @@ describe("toolset from the environment #given OPENCUA_TOOLSET=lean #when tools a
 	});
 });
 
-describe("unknown toolset #given an unrecognised OPENCUA_TOOLSET #when the server starts #then it falls back to full and says so once", () => {
-	it("serves the full toolset and warns on stderr a single time", async () => {
+describe("unknown toolset #given an unrecognised OPENCUA_TOOLSET #when the server starts #then it falls back to the default and says so once", () => {
+	it("serves the standard toolset and warns on stderr a single time", async () => {
 		vi.stubEnv("OPENCUA_TOOLSET", "tiny-unknown");
 		const write = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 
@@ -88,10 +125,10 @@ describe("unknown toolset #given an unrecognised OPENCUA_TOOLSET #when the serve
 		closeHarness = undefined;
 		const second = await connect();
 
-		expect(first.names).toEqual([...toolNamesFor("full")].sort());
+		expect(first.names).toEqual([...toolNamesFor("standard")].sort());
 		expect(second.names).toEqual(first.names);
 		const warnings = write.mock.calls.filter(([chunk]) => String(chunk).includes("tiny-unknown"));
 		expect(warnings).toHaveLength(1);
-		expect(String(warnings[0]?.[0])).toContain('using "full"');
+		expect(String(warnings[0]?.[0])).toContain('using "standard"');
 	});
 });

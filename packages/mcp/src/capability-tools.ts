@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { HostCapabilities, InputDelivery, StopStatus, StopStatusSource, UserPresence } from "@opencua/core";
+import { SYSTEM_UI_TARGETS } from "@opencua/core";
 import { z } from "zod/v4";
 import { type HostInfo, detectHost, spawnGuidance } from "./host-detection.js";
 import { SERVER_INFO } from "./server-info.js";
@@ -41,6 +42,8 @@ export interface CapabilitySources {
 	readonly toolUsage?: (() => ToolUsageSnapshot) | undefined;
 	/** Whether the person is at the Mac now (see readUserPresence). */
 	readonly presence?: (() => UserPresence) | undefined;
+	/** What the screen and the processes tell when asked: the Spaces of each display, the virtual machines running. */
+	readonly desktop?: (() => Promise<Record<string, unknown>>) | undefined;
 }
 
 type SessionMode = "console" | "remote" | "locked" | "unknown";
@@ -91,12 +94,18 @@ function adviceFor(
 	return advice;
 }
 
-/** The person's presence, compactly: at the Mac or not (and why not), idle seconds, and after how many they count as away. */
+/**
+ * The person's presence, compactly: at the Mac or not and why (their input, what shows them watching without any, or
+ * away still settling), idle seconds, after how many they count as away, and while away settles the seconds it has left.
+ */
 function presenceReport(presence: UserPresence): Record<string, unknown> {
 	return {
 		present: presence.present,
+		...(presence.reason === undefined ? {} : { reason: presence.reason }),
+		...(presence.watching === undefined ? {} : { watching: presence.watching }),
 		...(presence.idleSeconds === undefined ? {} : { idle_s: Math.round(presence.idleSeconds) }),
 		away_after_s: presence.thresholdSeconds,
+		...(presence.settlesInSeconds === undefined ? {} : { settles_in_s: Math.ceil(presence.settlesInSeconds) }),
 		...(presence.away === undefined ? {} : { away: presence.away }),
 	};
 }
@@ -106,8 +115,20 @@ function presenceAdvice(presence: UserPresence | undefined, delivery: InputDeliv
 	if (presence?.present !== true || delivery !== "background") {
 		return [];
 	}
+	const there =
+		presence.watching !== undefined
+			? `The person is at this Mac without giving input (${presence.watching})`
+			: presence.settlesInSeconds !== undefined
+				? "The person may still be at this Mac (what showed them there ended only a moment ago)"
+				: "The person is using this Mac";
+	const until =
+		presence.watching !== undefined
+			? `until that has ended and they have been idle ${presence.thresholdSeconds} s`
+			: presence.settlesInSeconds !== undefined
+				? `for about ${Math.ceil(presence.settlesInSeconds)} s more, if they stay away`
+				: `until they have been idle ${presence.thresholdSeconds} s`;
 	return [
-		`The person is using this Mac: an action that would bring a window over their front app (Finder's rename or new-folder name editor, Get Info, a popup menu) is refused with USER_PRESENT_WOULD_RAISE until they have been idle ${presence.thresholdSeconds} s; everything else runs in the background as usual. Call ask_user if one is needed now.`,
+		`${there}: an action that would bring a window over their front app (Finder's rename or new-folder name editor, Get Info, a popup or context menu) is refused with USER_PRESENT_WOULD_RAISE ${until}; everything else runs in the background as usual. Call ask_user if one is needed now.`,
 	];
 }
 
@@ -154,6 +175,14 @@ export function capabilityReport(sources: CapabilitySources): Record<string, unk
 			chord: STOP_CHORD,
 			resume: "opencua resume",
 		},
+		system_ui: {
+			targets: SYSTEM_UI_TARGETS,
+			tools: ["get_app_state", "find_elements", "click", "perform_secondary_action"],
+			shown_actions:
+				delivery === "attended" ? "allowed" : "only while the person is away (session.presence), else refused",
+			always: ["a press of a menu item (its command runs with the menu closed)", "AXCancel"],
+			pointer: "x,y or an element with no accessibility press: the real pointer, under the same condition",
+		},
 		advice: [...adviceFor(host, mode, sources.allowedBundleIds, stop), ...presenceAdvice(presence, delivery)],
 	};
 }
@@ -186,11 +215,13 @@ export function registerCapabilityTools(server: McpServer, sources: CapabilitySo
 		"get_capabilities",
 		{
 			description:
-				"Read-only, one call: what this server can do on this Mac right now, without raising a permission prompt. Reports Accessibility and Screen Recording permission, whether the screen is locked and whether the session owns the console or is reached remotely, the main display size, the input delivery mode and its focus guarantee, which apps are approved, whether the user has pressed the stop switch, and whether the person is at the Mac (session.presence). advice lists what blocks work and what to tell the user. Call it first when a task fails for an unclear reason, before retrying.",
-			inputSchema: z.object({}),
+				"What this server can do on this Mac now, read without raising a permission prompt: Accessibility and Screen Recording permission, screen lock, console or remote session, delivery mode, approved apps, the stop switch, and whether the person is at the Mac and why (session.presence). advice lists what blocks work and what to tell the user. Not needed before a task: call it when a call fails for an unclear reason, before retrying.",
+			inputSchema: z.object({
+				detail: z.boolean().optional().describe("Add the standing guide: system UI, Spaces, VMs, workers."),
+			}),
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
-		async () => textResult(JSON.stringify(capabilityReport(sources))),
+		async () => textResult(JSON.stringify({ ...capabilityReport(sources), ...(await sources.desktop?.()) })),
 	);
 }
 

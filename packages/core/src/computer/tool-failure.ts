@@ -55,7 +55,9 @@ export type WindowNotAccessibleReason = "other-space" | "not-in-ax";
 
 /**
  * A window-bound read refused because the window cannot be resolved to its own accessibility window. Nothing stands in
- * for it: neither the app's root nor another window, whose content would come back labelled as this window's.
+ * for it: neither the app's root nor another window, whose content would come back labelled as this window's. The
+ * message speaks of the read alone: the same refusal ends the read after an action, whose input did go out (a recorded
+ * run typed its text again on "nothing was sent"), so whether anything was sent is told by the fields, not the text.
  */
 export function windowNotAccessible(
 	window: { readonly app: string; readonly windowId: number; readonly title?: string | undefined },
@@ -64,8 +66,8 @@ export function windowNotAccessible(
 	const named = `window ${window.windowId}${window.title ? ` ("${window.title}")` : ""} of ${window.app}`;
 	return new ToolFailure(
 		reason === "other-space"
-			? `${named} is on another Space, and macOS keeps it out of accessibility there while ${window.app} is not active on that Space: none of its controls can be read or acted on from here. Nothing was read or sent, and no other window was read in its place.`
-			: `${named} is not among the windows ${window.app} exposes over accessibility (it may be closing or still opening). Nothing was read or sent, and no other window was read in its place.`,
+			? `${named} is on another Space, and macOS keeps it out of accessibility there while ${window.app} is not active on that Space: none of its controls can be read or acted on from here. Nothing was read, and no other window was read in its place.`
+			: `${named} is not among the windows ${window.app} exposes over accessibility (it may be closing or still opening). Nothing was read, and no other window was read in its place.`,
 		{
 			code: "WINDOW_NOT_ACCESSIBLE",
 			delivery: "not_sent",

@@ -1,6 +1,14 @@
 import { describe, expect, it } from "bun:test";
 
-import { type DrawnWindow, type StackingBounds, frontWindowCovers, stackWindows } from "./window-stacking.js";
+import {
+	type DrawnWindow,
+	type ScreenStack,
+	type StackedWindow,
+	type StackingBounds,
+	appWindowsSettled,
+	raisedOverPerson,
+	stackWindows,
+} from "./window-stacking.js";
 
 function window(id: number, x: number, y: number, width: number, height: number, ownerPid = id * 10): DrawnWindow {
 	return { id, ownerPid, ownerName: `app ${ownerPid}`, layer: 0, alpha: 1, bounds: { x, y, width, height } };
@@ -230,49 +238,161 @@ describe("stackWindows #given the frontmost app's pid", () => {
 	});
 });
 
-describe("frontWindowCovers #given every on-screen window front to back and the person's front app", () => {
-	const browser = window(1, 0, 0, 800, 600, 10);
+const TERMINAL = 10;
+const CODE = 30;
+const TEXTEDIT = 20;
 
-	it("#when no window lies in front of the front app's front window #then it has no covers", () => {
-		expect(frontWindowCovers([browser, window(2, 0, 0, 800, 600, 20)], 10)).toEqual({
-			frontPid: 10,
-			windowId: 1,
-			covers: [],
-		});
-	});
+/** A window on the person's screen: `appPid` is its owner unless a helper process draws it for an app. */
+function shown(
+	id: number,
+	pid: number,
+	x: number,
+	y: number,
+	width: number,
+	height: number,
+	title = "",
+): StackedWindow {
+	return { ...window(id, x, y, width, height, pid), title, appPid: pid };
+}
 
-	it("#when another app's window lies in front and overlaps it #then that window is a cover, named with its app", () => {
-		const sheet = { ...window(7, 100, 100, 400, 300, 20), title: "Save" };
+function screen(frontPid: number | undefined, ...frontToBack: StackedWindow[]): ScreenStack {
+	return { frontPid, windows: frontToBack };
+}
 
-		expect(frontWindowCovers([sheet, browser], 10)).toEqual({
-			frontPid: 10,
-			windowId: 1,
-			covers: [{ id: 7, pid: 20, app: "app 20", title: "Save" }],
-		});
-	});
+describe("raisedOverPerson #given the screen before and after a background action on TextEdit, the person typing in their terminal", () => {
+	const terminal = shown(1, TERMINAL, 0, 0, 600, 800, "zsh");
+	const code = shown(3, CODE, 600, 0, 600, 800, "main.ts");
+	const notes = shown(21, TEXTEDIT, 900, 500, 300, 300, "notes.txt");
+	const before = screen(TERMINAL, terminal, code, notes);
 
-	it("#when a window in front does not overlap it #then it is no cover", () => {
-		expect(frontWindowCovers([window(7, 900, 0, 100, 100, 20), browser], 10)?.covers).toEqual([]);
-	});
+	it("#when a document the action opened lands under their terminal but over their editor beside it (wave 11) #then it is named, with the app it covers", () => {
+		const letter = shown(22, TEXTEDIT, 700, 100, 400, 400, "letter.txt");
 
-	it("#when the window in front belongs to a helper process of an app (its Save panel service) #then the cover names that app", () => {
-		const panel = window(8, 100, 100, 400, 300, 77);
-
-		expect(frontWindowCovers([panel, browser], 10, (pid) => (pid === 77 ? 20 : pid))?.covers).toEqual([
-			{ id: 8, pid: 20, app: "app 77", title: "" },
+		expect(raisedOverPerson(before, screen(TERMINAL, terminal, letter, code, notes), new Set([TEXTEDIT]))).toEqual([
+			{ id: 22, pid: TEXTEDIT, app: "app 20", title: "letter.txt", over: ["app 30"] },
 		]);
 	});
 
-	it("#when the windows in front are OpenCUA's own overlay, the pointer or fully transparent #then none is a cover", () => {
-		const overlay = { ...window(3, 0, 0, 800, 600, 30), ownerName: "cursor-overlay", layer: 25 };
-		const pointer = { ...window(4, 10, 10, 20, 20, 40), layer: 2147483630 };
-		const clear = { ...window(5, 0, 0, 800, 600, 50), alpha: 0 };
+	it("#when the document comes up over the window they type in #then it is named too", () => {
+		const letter = shown(22, TEXTEDIT, 100, 100, 400, 400, "letter.txt");
 
-		expect(frontWindowCovers([overlay, pointer, clear, browser], 10)?.covers).toEqual([]);
+		expect(raisedOverPerson(before, screen(TERMINAL, letter, terminal, code, notes), new Set([TEXTEDIT]))).toEqual([
+			{ id: 22, pid: TEXTEDIT, app: "app 20", title: "letter.txt", over: ["app 10"] },
+		]);
 	});
 
-	it("#when the front app shows no ordinary window, or no app is known to be in front #then nothing is answered", () => {
-		expect(frontWindowCovers([window(2, 0, 0, 800, 600, 20)], 10)).toBeUndefined();
-		expect(frontWindowCovers([browser], undefined)).toBeUndefined();
+	it("#when the document opens behind every window of theirs it overlaps #then nothing is named", () => {
+		const letter = shown(22, TEXTEDIT, 700, 100, 400, 400, "letter.txt");
+
+		expect(raisedOverPerson(before, screen(TERMINAL, terminal, code, letter, notes), new Set([TEXTEDIT]))).toEqual(
+			[],
+		);
+	});
+
+	it("#when it opens only over what TextEdit's own window already hid from them #then nothing is named", () => {
+		const second = shown(22, TEXTEDIT, 950, 550, 200, 200, "letter.txt");
+		const covered = screen(TERMINAL, terminal, notes, code);
+
+		expect(raisedOverPerson(covered, screen(TERMINAL, terminal, second, notes, code), new Set([TEXTEDIT]))).toEqual(
+			[],
+		);
+	});
+
+	it("#when a window that already covered theirs is still where it was #then nothing is named", () => {
+		const covering = screen(TERMINAL, terminal, notes, code);
+
+		expect(raisedOverPerson(covering, covering, new Set([TEXTEDIT]))).toEqual([]);
+	});
+
+	it("#when the action moved a TextEdit window onto their editor (set_window_frame) #then it is named", () => {
+		const moved = { ...notes, bounds: { x: 700, y: 100, width: 300, height: 300 } };
+		const covering = screen(TERMINAL, terminal, notes, code);
+
+		expect(raisedOverPerson(covering, screen(TERMINAL, terminal, moved, code), new Set([TEXTEDIT]))).toEqual([
+			{ id: 21, pid: TEXTEDIT, app: "app 20", title: "notes.txt", over: ["app 30"] },
+		]);
+	});
+
+	it("#when the window that newly covers theirs is another app's, not the driven one's #then nothing is named", () => {
+		const other = shown(40, 400, 700, 100, 400, 400, "todo");
+
+		expect(raisedOverPerson(before, screen(TERMINAL, terminal, other, code, notes), new Set([TEXTEDIT]))).toEqual([]);
+	});
+
+	it("#when a Save panel's service process draws the window for TextEdit #then it counts as TextEdit's", () => {
+		const panel = { ...shown(50, 77, 700, 100, 400, 300, "Save"), appPid: TEXTEDIT };
+
+		expect(raisedOverPerson(before, screen(TERMINAL, terminal, panel, code, notes), new Set([TEXTEDIT]))).toEqual([
+			{ id: 50, pid: TEXTEDIT, app: "app 77", title: "Save", over: ["app 30"] },
+		]);
+	});
+
+	it("#when the action handed documents to another app (Finder's Open With) #then that app's new window over theirs is named", () => {
+		const preview = shown(60, 600, 700, 100, 400, 400, "scan.pdf");
+
+		expect(
+			raisedOverPerson(before, screen(TERMINAL, terminal, preview, code, notes), new Set([TEXTEDIT, 600])),
+		).toEqual([{ id: 60, pid: 600, app: "app 600", title: "scan.pdf", over: ["app 30"] }]);
+	});
+
+	it("#when the person moved their own window under a TextEdit window meanwhile #then nothing is named: the action raised nothing", () => {
+		const covering = screen(TERMINAL, terminal, notes, code);
+		const dragged = { ...code, bounds: { x: 800, y: 300, width: 600, height: 800 } };
+
+		expect(raisedOverPerson(covering, screen(TERMINAL, terminal, notes, dragged), new Set([TEXTEDIT]))).toEqual([]);
+	});
+
+	it("#when what lies over their window is OpenCUA's own overlay, the pointer or fully transparent #then none is named", () => {
+		const overlay = { ...shown(70, TEXTEDIT, 600, 0, 600, 800), ownerName: "cursor-overlay", layer: 25 };
+		const pointer = { ...shown(71, TEXTEDIT, 610, 10, 20, 20), layer: 2147483630 };
+		const clear = { ...shown(72, TEXTEDIT, 600, 0, 600, 800), alpha: 0 };
+
+		expect(
+			raisedOverPerson(
+				before,
+				screen(TERMINAL, overlay, pointer, clear, terminal, code, notes),
+				new Set([TEXTEDIT]),
+			),
+		).toEqual([]);
+	});
+
+	it("#when the driven app is the person's own front app #then nothing is named: its windows are theirs", () => {
+		const own = screen(TEXTEDIT, notes, terminal, code);
+		const letter = shown(22, TEXTEDIT, 100, 100, 400, 400, "letter.txt");
+
+		expect(raisedOverPerson(own, screen(TEXTEDIT, letter, notes, terminal, code), new Set([TEXTEDIT]))).toEqual([]);
+	});
+});
+
+describe("appWindowsSettled #given two reads of the screen a moment apart", () => {
+	const terminal = shown(1, TERMINAL, 0, 0, 600, 800);
+	const notes = shown(21, TEXTEDIT, 900, 500, 300, 300);
+	const letter = shown(22, TEXTEDIT, 700, 100, 400, 400);
+
+	it("#when the app's windows are the same, in the same places, between the same windows #then they have settled", () => {
+		expect(
+			appWindowsSettled(screen(TERMINAL, terminal, notes), screen(TERMINAL, terminal, notes), new Set([TEXTEDIT])),
+		).toBe(true);
+	});
+
+	it("#when one opened, moved in front of another app's window, or changed its frame #then they have not", () => {
+		const first = screen(TERMINAL, terminal, notes);
+		const grown = { ...notes, bounds: { ...notes.bounds, height: 400 } };
+
+		for (const next of [
+			screen(TERMINAL, terminal, letter, notes),
+			screen(TERMINAL, notes, terminal),
+			screen(TERMINAL, terminal, grown),
+		]) {
+			expect(appWindowsSettled(first, next, new Set([TEXTEDIT]))).toBe(false);
+		}
+	});
+
+	it("#when only another app's window changed #then the app's own have settled", () => {
+		const moved = { ...terminal, bounds: { ...terminal.bounds, x: 40 } };
+
+		expect(
+			appWindowsSettled(screen(TERMINAL, terminal, notes), screen(TERMINAL, moved, notes), new Set([TEXTEDIT])),
+		).toBe(true);
 	});
 });

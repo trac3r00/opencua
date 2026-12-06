@@ -146,7 +146,7 @@ describe("#given an app with no window #when it is observed #then the answer is 
 		expect(jsonPayload(result)).toMatchObject({
 			invokeMenu: { resolvedPath: ["Finder", "About Finder"] },
 			visual_context: expect.any(Object),
-			elements: expect.any(Array),
+			element_rows: expect.any(Array),
 		});
 	});
 

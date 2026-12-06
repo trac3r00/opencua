@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { HostCapabilities, StopStatus } from "@opencua/core";
 import { z } from "zod/v4";
+import { UserPresenceReader, userIdleThresholdSeconds } from "../../core/src/platform/user-presence.js";
 import {
 	type CapabilitySources,
 	DEFAULT_SKILL_DIR,
@@ -153,11 +154,84 @@ describe("#given whether the person is at the Mac #when get_capabilities is call
 			delivery: "background",
 			probeHost: () => GRANTED_HOST,
 			allowedBundleIds: undefined,
-			presence: () => ({ present: true, idleSeconds: 3.4, thresholdSeconds: 60 }),
+			presence: () => ({ present: true, reason: "input", idleSeconds: 3.4, thresholdSeconds: 60 }),
 		});
 
-		expect(body.session).toMatchObject({ presence: { present: true, idle_s: 3, away_after_s: 60 } });
+		expect(body.session).toMatchObject({
+			presence: { present: true, reason: "input", idle_s: 3, away_after_s: 60 },
+		});
 		expect(body.advice.filter((line) => line.includes("USER_PRESENT_WOULD_RAISE"))).toHaveLength(1);
+	});
+
+	it("#when they give no input but a video plays #then presence says present for the media and names what shows it", async () => {
+		const body = await report({
+			delivery: "background",
+			probeHost: () => GRANTED_HOST,
+			allowedBundleIds: undefined,
+			presence: () => ({
+				present: true,
+				reason: "media",
+				watching: "IINA keeps the display awake (IINA is playing video)",
+				idleSeconds: 300,
+				thresholdSeconds: 60,
+			}),
+		});
+
+		expect(body.session).toMatchObject({
+			presence: {
+				present: true,
+				reason: "media",
+				watching: "IINA keeps the display awake (IINA is playing video)",
+				idle_s: 300,
+				away_after_s: 60,
+			},
+		});
+		expect(body.advice.filter((line) => line.includes("USER_PRESENT_WOULD_RAISE"))).toHaveLength(1);
+	});
+
+	it("#when their input has only just gone past the threshold #then presence says present, settling, with the seconds left", async () => {
+		const body = await report({
+			delivery: "background",
+			probeHost: () => GRANTED_HOST,
+			allowedBundleIds: undefined,
+			presence: () => ({
+				present: true,
+				reason: "settling",
+				idleSeconds: 304.2,
+				thresholdSeconds: 300,
+				settlesInSeconds: 10.8,
+			}),
+		});
+
+		expect(body.session).toMatchObject({
+			presence: { present: true, reason: "settling", idle_s: 304, away_after_s: 300, settles_in_s: 11 },
+		});
+		expect(body.advice.filter((line) => line.includes("USER_PRESENT_WOULD_RAISE"))).toHaveLength(1);
+	});
+
+	it("#when no threshold is configured #then away_after_s is the 300 s default", async () => {
+		const now = 1_800_000_000_000;
+		const reader = new UserPresenceReader(
+			{
+				secondsSinceHidInput: () => 61,
+				screenLocked: () => false,
+				screenSaverRunning: () => false,
+				watching: () => undefined,
+				now: () => now,
+				ownInput: { posting: () => undefined, note: () => undefined, read: () => ({ posts: [], readings: [] }) },
+			},
+			() => userIdleThresholdSeconds({}),
+		);
+		const body = await report({
+			delivery: "background",
+			probeHost: () => GRANTED_HOST,
+			allowedBundleIds: undefined,
+			presence: () => reader.read(),
+		});
+
+		expect(body.session).toMatchObject({
+			presence: { present: true, reason: "input", idle_s: 61, away_after_s: 300 },
+		});
 	});
 
 	it("#when they are away #then presence says why, and nothing is advised", async () => {

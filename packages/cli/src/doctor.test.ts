@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,6 +12,8 @@ import {
 	macosSupported,
 	parseSelfCheckOutput,
 	readNativeInputs,
+	readRtk,
+	rtkVersionOutput,
 } from "./doctor.js";
 
 const nativeDir = join(dirname(fileURLToPath(import.meta.url)), "../../core/native");
@@ -185,6 +188,80 @@ describe("#given a fresh helper identity without grants #when the doctor evaluat
 	});
 });
 
+describe("#given a permission that reads off #when the doctor evaluates it #then it says whether the helper is missing from the list, left over from an earlier build, or switched off", () => {
+	const OLD_BUILD = { cdhash: "56e55346aaaa", requirement: 'cdhash H"56e55346aaaa"' };
+	const THIS_BUILD = { cdhash: "9f34b353bbbb", requirement: 'cdhash H"9f34b353bbbb"' };
+	const helperApp = "/Users/someone/.opencua/app/packages/mcp/dist/opencua-mcp.app";
+
+	function screenRecordingCheck(
+		decision: "denied" | "none" | undefined,
+		noted: { readonly cdhash: string; readonly requirement: string } | undefined,
+	) {
+		const facts = readyFacts();
+		const report = evaluateDoctor({
+			...facts,
+			helper: { ...facts.helper, app: helperApp, identity: THIS_BUILD },
+			entryNotes: noted === undefined ? {} : { ScreenCapture: { ...noted, granted: true } },
+			showPath: (path) => path.replace("/Users/someone", "~"),
+			selfCheck: {
+				ok: true,
+				report: {
+					permissions: { accessibility: true, screenRecording: false },
+					sessionMode: "console",
+					processArch: "arm64",
+					processNode: "v22.23.2",
+					nativeCapture: { available: true, error: "" },
+					automation: {},
+					...(decision === undefined
+						? {}
+						: { decisions: { accessibility: "granted" as const, screenRecording: decision } }),
+				},
+			},
+		});
+		const found = report.checks.find((item) => item.id === "permission:screen-recording");
+		if (found === undefined) throw new Error("the Screen Recording check should exist");
+		return { check: found, report };
+	}
+
+	it("calls a helper macOS never listed not-listed and gives the path to add with + (issue #69)", () => {
+		const { check, report } = screenRecordingCheck("none", undefined);
+
+		expect(check.entry).toBe("not-listed");
+		expect(check.status).toBe("fail");
+		expect(check.manual).toBe(true);
+		expect(check.fix).toContain("paste ~/.opencua/app/packages/mcp/dist/opencua-mcp.app, choose Open");
+		expect(report.onlyManualStepsRemain).toBe(true);
+	});
+
+	it("calls an entry noted for another CDHash earlier-build and names both builds (issue #70)", () => {
+		const { check } = screenRecordingCheck("denied", OLD_BUILD);
+
+		expect(check.entry).toBe("earlier-build");
+		expect(check.summary).toContain("CDHash 56e55346, now 9f34b353");
+		expect(check.manual).toBe(true);
+	});
+
+	it("calls an entry of this build off, and an entry of unknown origin unverified", () => {
+		expect(screenRecordingCheck("denied", THIS_BUILD).check.entry).toBe("off");
+		expect(screenRecordingCheck("denied", undefined).check.entry).toBe("unverified");
+		expect(screenRecordingCheck(undefined, undefined).check.entry).toBe("unverified");
+	});
+
+	it("reads the decisions from the helper's report, and an unknown word as unknown", () => {
+		const line = JSON.stringify({
+			permissions: { accessibility: true, screenRecording: false },
+			tccDecisions: { accessibility: "granted", screenRecording: "none" },
+		});
+		const odd = JSON.stringify({
+			permissions: { accessibility: true, screenRecording: false },
+			tccDecisions: { accessibility: "granted", screenRecording: "limited" },
+		});
+
+		expect(parseSelfCheckOutput(line)?.decisions).toEqual({ accessibility: "granted", screenRecording: "none" });
+		expect(parseSelfCheckOutput(odd)?.decisions).toEqual({ accessibility: "granted", screenRecording: "unknown" });
+	});
+});
+
 describe("#given a permission check that threw in the helper #when the doctor reports it #then it prints the error, not a missing grant", () => {
 	it("fails Accessibility with the binding error and a rebuild fix instead of a manual grant", () => {
 		const report = parseSelfCheckOutput(
@@ -341,6 +418,65 @@ describe("#given conditions that leave the install working #when the doctor eval
 		expect(report.checks.find((item) => item.id === "stop-switch")?.status).toBe("warn");
 		expect(report.checks.find((item) => item.id === "native-capture")?.status).toBe("warn");
 		expect(report.nextSteps).toHaveLength(2);
+	});
+});
+
+describe("#given rtk on PATH or not #when the doctor evaluates it #then a missing rtk is a suggestion, never a failure", () => {
+	it("reports the rtk version when it is installed", () => {
+		const report = evaluateDoctor({ ...readyFacts(), rtk: { version: "1.2.1" } });
+
+		const rtk = report.checks.find((item) => item.id === "rtk");
+		expect(rtk?.status).toBe("ok");
+		expect(rtk?.summary).toContain("rtk 1.2.1 on PATH");
+		expect(report.ready).toBe(true);
+	});
+
+	it("warns with the install command when rtk is missing, and stays ready", () => {
+		const report = evaluateDoctor({ ...readyFacts(), rtk: { version: undefined } });
+
+		const rtk = report.checks.find((item) => item.id === "rtk");
+		expect(rtk?.status).toBe("warn");
+		expect(rtk?.fix).toContain("brew install rtk && rtk init -g");
+		expect(report.ready).toBe(true);
+		expect(report.nextSteps).toHaveLength(1);
+		expect(report.nextSteps[0]).toBe(rtk?.fix);
+	});
+
+	it("looks rtk up by running rtk --version and keeps only the version", () => {
+		const calls: string[] = [];
+		const found = readRtk((file, args) => {
+			calls.push([file, ...args].join(" "));
+			return "rtk 1.2.1";
+		});
+
+		expect(calls).toEqual(["rtk --version"]);
+		expect(found).toEqual({ version: "1.2.1" });
+		expect(readRtk(() => undefined)).toEqual({ version: undefined });
+		expect(readRtk(() => "")).toEqual({ version: undefined });
+	});
+
+	it("reads the version from an rtk on PATH and gives up on one that hangs", () => {
+		const bin = mkdtempSync(join(tmpdir(), "opencua-doctor-rtk-"));
+		try {
+			const rtk = join(bin, "rtk");
+			writeFileSync(rtk, "#!/bin/sh\necho 'rtk 9.9.9'\n", { mode: 0o755 });
+			expect(rtkVersionOutput({ PATH: bin })).toBe("rtk 9.9.9");
+
+			writeFileSync(rtk, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+			const started = Date.now();
+			expect(rtkVersionOutput({ PATH: `${bin}:/bin:/usr/bin` }, 200)).toBeUndefined();
+			expect(Date.now() - started).toBeLessThan(5_000);
+
+			expect(rtkVersionOutput({ PATH: join(bin, "missing") })).toBeUndefined();
+		} finally {
+			rmSync(bin, { recursive: true, force: true });
+		}
+	});
+
+	it("adds no rtk check when rtk was not looked up", () => {
+		const report = evaluateDoctor(readyFacts());
+
+		expect(report.checks.some((item) => item.id === "rtk")).toBe(false);
 	});
 });
 

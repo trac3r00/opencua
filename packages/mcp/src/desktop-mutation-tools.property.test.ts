@@ -2,13 +2,16 @@ import { describe, expect, it, mock } from "bun:test";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { GuardedComputerInterface } from "@opencua/core";
 import { exhaustive } from "@opencua/test-support";
+import { MUTATION_CONTRACT } from "./desktop-mutation-tools.js";
 import type { GuardedSession } from "./guarded-session.js";
+import type { SystemUiSession } from "./system-ui-session.js";
 
 const clickActions: unknown[] = [];
 
 mock.module("@opencua/core", () => ({
 	parseElementIndex: (value: unknown) => Number(value),
 	parseKeyChord: () => ({ key: "", modifiers: [] }),
+	systemUiTargetOf: () => undefined,
 }));
 mock.module("./guarded-session.js", () => ({
 	assertEditableElement: () => undefined,
@@ -22,6 +25,15 @@ mock.module("./mutation-actions.js", () => ({
 	},
 	clickResolvedTarget: () => Promise.resolve({}),
 	drag: () => Promise.resolve({}),
+	performSecondaryAction: async (
+		computer: { performAction(pid: number, index: number, action: string): Promise<void> },
+		pid: number,
+		index: number,
+		action: string,
+	) => {
+		await computer.performAction(pid, index, action);
+		return { route: "accessibility", delivery: "background" };
+	},
 	pressKeys: () => Promise.resolve({}),
 	scroll: () => Promise.resolve({}),
 	selectText: () => Promise.resolve({}),
@@ -63,7 +75,7 @@ interface SessionCall {
 }
 type ActionCallback = (pid: number, observation: unknown, elements: unknown) => Promise<unknown>;
 
-const CONTRACT = "Needs the latest one-use observation_token; returns fresh state and the next token.";
+const CONTRACT = MUTATION_CONTRACT;
 
 function setup(elements: unknown, invokeActions: boolean) {
 	const tools: Registered[] = [];
@@ -104,6 +116,7 @@ function setup(elements: unknown, invokeActions: boolean) {
 		server as unknown as McpServer,
 		session as unknown as GuardedSession,
 		computer as unknown as GuardedComputerInterface,
+		{} as unknown as SystemUiSession,
 	);
 	const tool = (name: string): Handler => {
 		const found = tools.find((entry) => entry.name === name);

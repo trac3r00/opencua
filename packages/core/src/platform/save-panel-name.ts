@@ -19,7 +19,7 @@ export function savePanelPathRefused(tool: string, value: string): ToolFailure {
 			code: "SAVE_NAME_IS_PATH",
 			delivery: "not_sent",
 			retry: "never",
-			hint: "Nothing was sent. Go to the folder first: type / in the panel to open Go to Folder, set_value its path field to the folder and press Return (the panel's Where: popup then names the folder). Then give the name field just the file name.",
+			hint: "Nothing was sent. Go to the folder first: press_keys / in the panel opens Go to Folder (the name field is emptied for it), set_value its path field to the folder, then perform_secondary_action AXConfirm on that field or press_keys Return (the panel's Where: popup then names the folder). Then set_value the name field to just the file name.",
 			evidence: { value },
 		},
 	);

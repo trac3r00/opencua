@@ -2,11 +2,20 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
-import type { AutomationStatus, StopStatus } from "@opencua/core";
+import type { AutomationStatus, StopStatus, TccDecision } from "@opencua/core";
 import { StopSwitch } from "@opencua/core/light";
 import { missingSkillLink } from "./client-skills.js";
 import { CLIENT_NAMES, type ClientInspection, inspectClient } from "./clients.js";
 import { type Environment, type Layout, displayPath, homeDirectory, resolveLayout } from "./layout.js";
+import {
+	type CodeIdentity,
+	type EntryNotes,
+	type EntryState,
+	type TccService,
+	entryState,
+	readCodeIdentity,
+	readEntryNotes,
+} from "./permission-entries.js";
 import { loadSettings, plannedRegistration } from "./settings.js";
 
 /** The oldest macOS opencua supports: the latest major release and the one before it (Tahoe and Sequoia). */
@@ -60,6 +69,8 @@ export interface DoctorCheck {
 	readonly fix?: string;
 	/** Only a person can do it (a permission grant); the installation itself is complete. */
 	readonly manual?: boolean;
+	/** For a permission that is off: where its entry stands in System Settings. */
+	readonly entry?: EntryState;
 }
 
 export interface DoctorReport {
@@ -90,6 +101,8 @@ export interface HelperFacts {
 	readonly bundledNode: { readonly version: string } | { readonly error: string };
 	/** The inputs digest the helper was built from and the one this checkout would build now; undefined for a helper built before the stamp existed. */
 	readonly inputs?: { readonly built: string; readonly current: string | undefined } | undefined;
+	/** What macOS binds the helper's permission entries to; undefined when codesign could not read it. */
+	readonly identity?: CodeIdentity | undefined;
 }
 
 const PERMISSION_NAMES = ["accessibility", "screenRecording"] as const;
@@ -109,6 +122,13 @@ export interface SelfCheckReport {
 	readonly nativeCapture: { readonly available: boolean; readonly error: string } | undefined;
 	/** Automation permission per app the server sends Apple Events to; empty from a server that predates the check. */
 	readonly automation: Readonly<Record<string, AutomationStatus>>;
+	/** macOS's decision on record per permission; undefined from a server that predates the check. */
+	readonly decisions?: PermissionDecisions | undefined;
+}
+
+export interface PermissionDecisions {
+	readonly accessibility: TccDecision;
+	readonly screenRecording: TccDecision;
 }
 
 export type SelfCheckResult =
@@ -143,6 +163,10 @@ export interface DoctorFacts {
 	readonly selfCheck: SelfCheckResult | undefined;
 	readonly stop: StopStatus;
 	readonly config: ConfigFacts;
+	/** opencua's notes of the helper build each permission entry belongs to; none when absent. */
+	readonly entryNotes?: EntryNotes | undefined;
+	/** rtk (github.com/rtk-ai/rtk) on PATH, which compresses the shell output agents read; undefined when not looked up. */
+	readonly rtk?: { readonly version: string | undefined } | undefined;
 	/** Shortens paths under the home directory in summaries; identity when absent. */
 	readonly showPath?: ((path: string) => string) | undefined;
 }
@@ -410,8 +434,69 @@ function helperChecks(facts: DoctorFacts): DoctorCheck[] {
 	return checks;
 }
 
-function permissionFix(grant: string, pane: string): string {
-	return `Grant ${grant} to "${HELPER_DISPLAY_NAME}": run ${GRANT_COMMAND}, which shows macOS's dialog, opens System Settings > Privacy & Security > ${pane} and waits until it is on. If the switch there already shows on, it was granted to an earlier build of the helper, which macOS no longer accepts: ${GRANT_COMMAND} clears that entry first, so switch it on once more. Restart your MCP client afterwards.`;
+interface RequiredPermission {
+	readonly id: string;
+	readonly name: string;
+	readonly pane: string;
+	readonly need: string;
+	readonly service: TccService;
+}
+
+const ACCESSIBILITY: RequiredPermission = {
+	id: "permission:accessibility",
+	name: "Accessibility",
+	pane: "Accessibility",
+	need: "needed to observe apps and send input",
+	service: "Accessibility",
+};
+const SCREEN_RECORDING: RequiredPermission = {
+	id: "permission:screen-recording",
+	name: "Screen Recording",
+	pane: "Screen & System Audio Recording",
+	need: "needed for screenshots",
+	service: "ScreenCapture",
+};
+
+/**
+ * A required permission that reads off, told apart by where its entry stands in System Settings: each state has
+ * another way out, and "switch it on" helps nobody whose list does not show the helper.
+ */
+function missingPermission(
+	facts: DoctorFacts,
+	permission: RequiredPermission,
+	decision: TccDecision | undefined,
+): DoctorCheck {
+	const note = facts.entryNotes?.[permission.service];
+	const identity = facts.helper.identity;
+	const entry = entryState(decision, note, identity);
+	const helper = `"${HELPER_DISPLAY_NAME}"`;
+	const list = `System Settings > Privacy & Security > ${permission.pane}`;
+	const addByHand = `click + under the list, press Command-Shift-G, paste ${showOf(facts)(facts.helper.app)}, choose Open, then switch it on`;
+	const restart = "Restart your MCP client afterwards.";
+	const missing = `${permission.name} not granted to ${helper} (${permission.need})`;
+	const builds =
+		note === undefined || identity === undefined
+			? ""
+			: ` (CDHash ${note.cdhash.slice(0, 8)}, now ${identity.cdhash.slice(0, 8)})`;
+	const texts: Readonly<Record<EntryState, { readonly summary: string; readonly fix: string }>> = {
+		"not-listed": {
+			summary: `${missing}: macOS has no entry for it, so it is not in the ${permission.pane} list`,
+			fix: `Add ${helper} to ${list}: run ${GRANT_COMMAND}, which has the helper ask macOS to list it, opens the list and waits until it is on. If it is still not in the list, ${addByHand}. macOS takes this grant only from that list, so one step in System Settings cannot be avoided. ${restart}`,
+		},
+		"earlier-build": {
+			summary: `${missing}: its entry was made for an earlier build of the helper${builds}, so its switch can show on while macOS refuses this build`,
+			fix: `Grant ${permission.name} to this build of ${helper}: quit System Settings, then run ${GRANT_COMMAND}, which clears the old entry, has the helper ask macOS again, opens ${list} and waits until it is on. While System Settings stays open it clears nothing: switch ${helper} off and on once there instead. ${restart}`,
+		},
+		off: {
+			summary: `${missing}: it is in the ${permission.pane} list, switched off`,
+			fix: `Switch on ${helper} in ${list}: ${GRANT_COMMAND} opens it and waits until it is on. ${restart}`,
+		},
+		unverified: {
+			summary: missing,
+			fix: `Grant ${permission.name} to ${helper}: run ${GRANT_COMMAND}, which opens ${list} and waits until it is on. If the switch there already shows on, it was made for an earlier build of the helper: switch it off and on once. If ${helper} is not in the list, ${addByHand}. ${restart}`,
+		},
+	};
+	return { ...check(permission.id, "fail", texts[entry].summary, texts[entry].fix, true), entry };
 }
 
 function automationChecks(automation: SelfCheckReport["automation"]): DoctorCheck[] {
@@ -487,29 +572,18 @@ function selfCheckChecks(facts: DoctorFacts): DoctorCheck[] {
 		);
 	}
 	const errors = report.permissions.errors;
+	const required = (permission: RequiredPermission, name: (typeof PERMISSION_NAMES)[number]): DoctorCheck => {
+		if (report.permissions[name]) {
+			return check(permission.id, "ok", `${permission.name} granted to "${HELPER_DISPLAY_NAME}"`);
+		}
+		const error = errors?.[name];
+		return error !== undefined
+			? unreadPermission(permission.id, permission.name, error)
+			: missingPermission(facts, permission, report.decisions?.[name]);
+	};
 	checks.push(
-		report.permissions.accessibility
-			? check("permission:accessibility", "ok", `Accessibility granted to "${HELPER_DISPLAY_NAME}"`)
-			: errors?.accessibility !== undefined
-				? unreadPermission("permission:accessibility", "Accessibility", errors.accessibility)
-				: check(
-						"permission:accessibility",
-						"fail",
-						`Accessibility not granted to "${HELPER_DISPLAY_NAME}" (needed to observe apps and send input)`,
-						permissionFix("Accessibility", "Accessibility"),
-						true,
-					),
-		report.permissions.screenRecording
-			? check("permission:screen-recording", "ok", `Screen Recording granted to "${HELPER_DISPLAY_NAME}"`)
-			: errors?.screenRecording !== undefined
-				? unreadPermission("permission:screen-recording", "Screen Recording", errors.screenRecording)
-				: check(
-						"permission:screen-recording",
-						"fail",
-						`Screen Recording not granted to "${HELPER_DISPLAY_NAME}" (needed for screenshots)`,
-						permissionFix("Screen Recording", "Screen & System Audio Recording"),
-						true,
-					),
+		required(ACCESSIBILITY, "accessibility"),
+		required(SCREEN_RECORDING, "screenRecording"),
 		...automationChecks(report.automation),
 	);
 	if (report.nativeCapture !== undefined) {
@@ -636,6 +710,18 @@ function stopCheck(facts: DoctorFacts): DoctorCheck {
 	);
 }
 
+const INSTALL_RTK =
+	"Install rtk so agents read compressed shell output: brew install rtk && rtk init -g (https://github.com/rtk-ai/rtk)";
+
+function rtkChecks(facts: DoctorFacts): DoctorCheck[] {
+	if (facts.rtk === undefined) {
+		return [];
+	}
+	return facts.rtk.version === undefined
+		? [check("rtk", "warn", "rtk not found: agents read full shell output, which costs more tokens", INSTALL_RTK)]
+		: [check("rtk", "ok", `rtk ${facts.rtk.version} on PATH (rtk init --show lists the agents it is hooked into)`)];
+}
+
 /** Turns gathered facts into a verdict. Pure, so every outcome is testable without touching the Mac. */
 export function evaluateDoctor(facts: DoctorFacts): DoctorReport {
 	const checks: DoctorCheck[] = [
@@ -647,6 +733,7 @@ export function evaluateDoctor(facts: DoctorFacts): DoctorReport {
 		...selfCheckChecks(facts),
 		...clientChecks(facts),
 		stopCheck(facts),
+		...rtkChecks(facts),
 	];
 	const failures = checks.filter((item) => item.status === "fail");
 	const warnings = checks.filter((item) => item.status === "warn");
@@ -758,6 +845,14 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckReport | undefine
 	const processInfo = record["process"] as Record<string, unknown> | undefined;
 	const nativeCapture = record["nativeCapture"] as Record<string, unknown> | undefined;
 	const automation = record["automation"];
+	const rawDecisions = record["tccDecisions"];
+	const decisions =
+		typeof rawDecisions === "object" && rawDecisions !== null
+			? {
+					accessibility: tccDecisionOf(Reflect.get(rawDecisions, "accessibility")),
+					screenRecording: tccDecisionOf(Reflect.get(rawDecisions, "screenRecording")),
+				}
+			: undefined;
 	const rawErrors = permissions["errors"];
 	const errors =
 		typeof rawErrors === "object" && rawErrors !== null
@@ -793,7 +888,14 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckReport | undefine
 						}),
 					)
 				: {},
+		...(decisions === undefined ? {} : { decisions }),
 	};
+}
+
+const TCC_DECISIONS: readonly TccDecision[] = ["granted", "denied", "none", "unknown"];
+
+function tccDecisionOf(value: unknown): TccDecision {
+	return TCC_DECISIONS.find((candidate) => candidate === value) ?? "unknown";
 }
 
 function sha256(path: string): string | undefined {
@@ -802,6 +904,33 @@ function sha256(path: string): string | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+const RTK_LOOKUP_TIMEOUT_MS = 2_000;
+
+/** Runs `rtk --version` on the given PATH; undefined when rtk is missing, fails or answers too slowly. */
+export function rtkVersionOutput(
+	env: Environment = process.env,
+	timeoutMs = RTK_LOOKUP_TIMEOUT_MS,
+): string | undefined {
+	try {
+		return execFileSync("rtk", ["--version"], {
+			encoding: "utf8",
+			env,
+			timeout: timeoutMs,
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+	} catch {
+		return undefined;
+	}
+}
+
+/** Looks rtk up on PATH by running `rtk --version`; the version is undefined when it is missing or fails. */
+export function readRtk(
+	run: (file: string, args: readonly string[]) => string | undefined = () => rtkVersionOutput(),
+): DoctorFacts["rtk"] {
+	const output = run("rtk", ["--version"]);
+	return { version: output === undefined || output === "" ? undefined : output.replace(/^rtk\s+/, "") };
 }
 
 /** Compares packages/core/native/build-inputs.sha256 (written by build.sh) with the sources it names. */
@@ -956,10 +1085,13 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 			signature,
 			bundledNode,
 			inputs: present ? readHelperInputs(layout) : undefined,
+			identity: present ? readCodeIdentity(layout.helperApp) : undefined,
 		},
 		selfCheck,
 		stop: new StopSwitch().status(),
+		rtk: readRtk(),
 		config: readConfigFacts(layout, env),
+		entryNotes: readEntryNotes(layout.permissionEntriesPath),
 		showPath: (path) => displayPath(path, home),
 	};
 }

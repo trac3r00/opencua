@@ -1,5 +1,10 @@
 import type { SystemPrompt } from "../platform/system-prompts.js";
 export interface AXTreeElement {
+	/**
+	 * What the element is acted on by. From a one-shot read it is the element's position in that walk. A computer that
+	 * holds a session (MacOSHostComputerOptions.stableElementIds) gives an element one id for as long as it is in its
+	 * window: the id never names another role or label, and one whose element is gone names nothing.
+	 */
 	id: number;
 	role: string;
 	label: string | null;
@@ -15,6 +20,8 @@ export interface AXTreeElement {
 	children: number[];
 	/** A table or outline row that is part of the selection (a file picked in an Open panel); absent otherwise. */
 	selected?: true;
+	/** A field that hides what is typed into it (a password): nothing about it is ever learned; absent otherwise. */
+	secure?: true;
 }
 
 /**
@@ -45,6 +52,11 @@ export interface DisplayInventoryEntry extends DisplayInfo {
 	readonly id: number;
 	readonly x: number;
 	readonly y: number;
+}
+
+/** An online display and the Space it shows now, when the WindowServer says. */
+export interface DisplaySpaceEntry extends DisplayInventoryEntry {
+	readonly activeSpaceId?: number;
 }
 
 export interface AxTreeChangeSummary {
@@ -118,6 +130,7 @@ export interface AppState {
 	screenshotWidth: number;
 	screenshotHeight: number;
 	screenshotMimeType?: "image/png" | "image/jpeg";
+	/** The display the observed window is on (most of its area); the main display when there is no window on one. */
 	display: DisplayInfo;
 	/** Every online display in global logical coordinates; undefined if inventory is unavailable. */
 	displays?: readonly DisplayInventoryEntry[];
@@ -176,6 +189,12 @@ export interface AppState {
 	windowDisplayId?: number;
 	/** Displays intersecting the observed window, ordered by intersection area descending. */
 	windowDisplayIds?: readonly number[];
+	/** The window's two largest display overlaps are within 10% of each other, so `display` is a near tie. */
+	windowDisplayAmbiguous?: boolean;
+	/** The Spaces the observed window is on, and whether a display shows one of them now. */
+	space?: { readonly ids: readonly number[]; readonly current: boolean };
+	/** The WindowServer could not place the observed window on a Space (unreadable, or a window on every Space). */
+	spaceUnknown?: boolean;
 	/** WindowServer id of the window this observation was scoped to. */
 	windowId?: number;
 	/** Title of that window, when the window server reports one. */
@@ -213,6 +232,11 @@ export interface AppState {
 	 * commands work on it as on a windowless app's; input that needs a window is refused.
 	 */
 	appOnly?: true;
+	/**
+	 * The window a read that named none would have taken (the app's focused one) and left alone because it is the person's
+	 * own document: no OpenCUA session opened or named it. The read is app-level (appOnly) instead.
+	 */
+	unboundWindow?: { readonly windowId: number; readonly title: string };
 	/** Text recognized in the window image with its screen frame, present when window content is unavailable. */
 	ocrText?: readonly OcrTextEntry[];
 	/**
@@ -257,6 +281,8 @@ export interface AppInfo {
 	pid: number;
 	isRunning: boolean;
 	isFrontmost?: boolean;
+	/** The app bundle's path on disk (`/Applications/zoom.us.app`), when the platform reports one. */
+	path?: string;
 	lastUsedDate?: string;
 	useCount?: number;
 }

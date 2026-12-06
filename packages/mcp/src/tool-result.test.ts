@@ -32,7 +32,6 @@ describe("#given image and accessibility coordinates #when observed #then their 
 		expect(payload["visual_context"]).toEqual({
 			image_available: true,
 			element_frame_space: "window-screenshot-pixels",
-			ocr_frame_space: "screen-logical-points",
 			tree_coverage: "full",
 			image_to_screen: { origin: { x: -300, y: 150 }, scale: { x: 2, y: 4 } },
 		});
@@ -232,7 +231,8 @@ describe("#given a post-action state #when the tree was omitted #then the payloa
 			),
 		);
 
-		expect(payload["elements"]).toHaveLength(3);
+		expect(payload["element_rows"]).toHaveLength(3);
+		expect(payload).not.toHaveProperty("elements");
 		expect(payload).not.toHaveProperty("note");
 	});
 

@@ -13,6 +13,7 @@ const state = {
 	cg: true,
 	owned: false,
 	sent: false,
+	surfaceKeys: [] as { pid: number; kind: string; keyCode: number; flags: number; text?: string }[],
 };
 
 function reset(): void {
@@ -26,6 +27,7 @@ function reset(): void {
 	state.cg = true;
 	state.owned = false;
 	state.sent = false;
+	state.surfaceKeys.length = 0;
 }
 
 function step(name: string): void {
@@ -92,6 +94,10 @@ mock.module("./skylight.js", () => ({
 mock.module("../owned-surfaces.js", () => ({
 	isOwnedSurfacePid: () => state.owned,
 	nameSurfaceCursor: () => undefined,
+	sendSurfaceKey: (pid: number, event: { kind: string; keyCode: number; flags: number; text?: string }) => {
+		state.surfaceKeys.push({ pid, ...event });
+		return state.sent;
+	},
 	sendSurfacePointer: () => {
 		state.calls.push("sendSurfacePointer");
 		return state.sent;
@@ -153,6 +159,60 @@ it("#given a targeted keyboard event and any delivery outcomes #when postKeyboar
 		},
 	);
 	expect(run.cases).toBe(200);
+});
+
+it("#given an owned surface with its socket #when keys and text are posted to it #then they go to the socket whole and no event is posted to the process (issue #71)", () => {
+	reset();
+	state.owned = true;
+	state.sent = true;
+
+	mod.postKeyboardEvent({
+		keyCode: 36,
+		keyDown: true,
+		flags: 0,
+		text: undefined,
+		targetPid: 4242,
+		targetWindow: windowA,
+	});
+	mod.postKeyboardEvent({
+		keyCode: 56,
+		keyDown: true,
+		flags: 1 << 17,
+		text: undefined,
+		targetPid: 4242,
+		targetWindow: windowA,
+		flagsChanged: true,
+	});
+	mod.postUnicodeText("한", 4242, windowA);
+
+	expect(state.surfaceKeys).toEqual([
+		{ pid: 4242, kind: "down", keyCode: 36, flags: 0 },
+		{ pid: 4242, kind: "flags", keyCode: 56, flags: 1 << 17 },
+		{ pid: 4242, kind: "down", keyCode: 0, flags: 0, text: "한" },
+		{ pid: 4242, kind: "up", keyCode: 0, flags: 0 },
+	]);
+	expect(state.created).toEqual([]);
+	expect(state.calls).toEqual([]);
+});
+
+it("#given an owned surface that has no socket, or an app that is no surface #when a key is posted #then it is posted to the process as before", () => {
+	for (const owned of [true, false]) {
+		reset();
+		state.owned = owned;
+		state.sent = false;
+
+		mod.postKeyboardEvent({
+			keyCode: 36,
+			keyDown: true,
+			flags: 0,
+			text: undefined,
+			targetPid: 4242,
+			targetWindow: windowA,
+		});
+
+		expect(state.calls).toContain("auth");
+		expect(state.surfaceKeys.length).toBe(owned ? 1 : 0);
+	}
 });
 
 it("#given any unicode text #when postUnicodeText runs #then each code point is one keyDown with that text and one keyUp without text (fix 9ad7ca3)", () => {

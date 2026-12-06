@@ -653,6 +653,113 @@ static void SpeakFile(const char *path) {
   });
 }
 
+// The edit command a Command chord stands for. In an app the Edit menu turns
+// these chords into actions for the first responder; a surface has no menu and
+// is never active, so the chord's action is sent to the page's view directly.
+static SEL EditCommand(NSEvent *event) {
+  NSEventModifierFlags held =
+      event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+  if ((held & NSEventModifierFlagCommand) == 0 ||
+      (held & (NSEventModifierFlagControl | NSEventModifierFlagOption)) != 0) {
+    return NULL;
+  }
+  BOOL shift = (held & NSEventModifierFlagShift) != 0;
+  // With Command held `characters` is the Latin letter in every keyboard
+  // layout; `charactersIgnoringModifiers` is the layout's own (a Korean
+  // layout answers its jamo for the A key), which no chord is named by.
+  NSString *key = event.characters.lowercaseString;
+  if ([key isEqualToString:@"z"]) {
+    return shift ? @selector(redo:) : @selector(undo:);
+  }
+  if (shift) {
+    return NULL;
+  }
+  if ([key isEqualToString:@"a"]) {
+    return @selector(selectAll:);
+  }
+  if ([key isEqualToString:@"c"]) {
+    return @selector(copy:);
+  }
+  if ([key isEqualToString:@"x"]) {
+    return @selector(cut:);
+  }
+  if ([key isEqualToString:@"v"]) {
+    return @selector(paste:);
+  }
+  return NULL;
+}
+
+// "K <D|U|F> <keycode> <flags> [hex utf-8 text]": one key event of an agent,
+// a key going down or up or a modifier changing, with the text a press types
+// when it is sent as text. The window is never key, so AppKit hands a key
+// posted to this process to no view: the channel gives it to the page's view
+// itself, as it does pointer input. The view is made the window's first
+// responder and its input context the current one, both inside this process
+// only: nothing becomes key, active or frontmost for the person.
+static void DeliverKey(const char *arguments) {
+  WKWebView *web = gSurfaceWeb;
+  NSWindow *window = web.window;
+  char kind = 0;
+  unsigned code = 0;
+  unsigned long long flags = 0;
+  char hex[200] = {0};
+  int fields =
+      sscanf(arguments, "%c %u %llu %199s", &kind, &code, &flags, hex);
+  if (web == nil || window == nil || fields < 3 || code > 0xffff ||
+      (kind != 'D' && kind != 'U' && kind != 'F')) {
+    return;
+  }
+  CGEventRef cg = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, kind == 'D');
+  if (cg == NULL) {
+    return;
+  }
+  if (kind == 'F') {
+    CGEventSetType(cg, kCGEventFlagsChanged);
+  }
+  CGEventSetFlags(cg, (CGEventFlags)flags);
+  size_t hexLength = fields == 4 ? strlen(hex) : 0;
+  if (hexLength > 0 && hexLength % 2 == 0) {
+    NSMutableData *utf8 = [NSMutableData dataWithCapacity:hexLength / 2];
+    for (size_t index = 0; index < hexLength; index += 2) {
+      unsigned byte = 0;
+      if (sscanf(hex + index, "%2x", &byte) != 1) {
+        CFRelease(cg);
+        return;
+      }
+      unsigned char value = (unsigned char)byte;
+      [utf8 appendBytes:&value length:1];
+    }
+    NSString *text = [[NSString alloc] initWithData:utf8
+                                           encoding:NSUTF8StringEncoding];
+    unichar characters[100];
+    NSUInteger count = MIN(text.length, (NSUInteger)100);
+    if (count > 0) {
+      [text getCharacters:characters range:NSMakeRange(0, count)];
+      CGEventKeyboardSetUnicodeString(cg, count, characters);
+    }
+  }
+  NSEvent *event = [NSEvent eventWithCGEvent:cg];
+  CFRelease(cg);
+  if (event == nil) {
+    return;
+  }
+  if (window.firstResponder != web) {
+    [window makeFirstResponder:web];
+  }
+  [web.inputContext activate];
+  if (event.type == NSEventTypeFlagsChanged) {
+    [web flagsChanged:event];
+  } else if (kind == 'D') {
+    [web keyDown:event];
+    SEL command = EditCommand(event);
+    if (command != NULL) {
+      [NSApp sendAction:command to:web from:nil];
+    }
+  } else {
+    [web keyUp:event];
+  }
+}
+
 - (void)drain:(NSMutableData *)buffer {
   const char *bytes = buffer.bytes;
   NSUInteger start = 0;
@@ -670,6 +777,8 @@ static void SpeakFile(const char *path) {
     NSPoint point = NSZeroPoint;
     if (strncmp(line, "S ", 2) == 0) {
       SpeakFile(line + 2);
+    } else if (strncmp(line, "K ", 2) == 0) {
+      DeliverKey(line + 2);
     } else if (ParseAgentLine(line, &tag, &context, &kind, &point)) {
       _deliver(tag, context, kind, point);
     }

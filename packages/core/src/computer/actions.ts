@@ -45,26 +45,68 @@ export async function scrollElement(
 	}
 }
 
+const MAX_SIMILAR_APPS = 3;
+const MIN_SIMILAR_WORD_LENGTH = 3;
+
+type AppNaming = Pick<AppInfo, "name" | "bundleId" | "path">;
+
 /**
- * The app a name, bundle id, or partial app name refers to: an exact name or bundle-id match
- * wins, a partial match follows, and undefined means nothing in the list matches.
+ * The lowercase names a person sees for an app: its display name and its bundle file name without `.app`
+ * (Zoom's display name is "Zoom" but its bundle and process are "zoom.us").
+ */
+function appNames(candidate: Pick<AppInfo, "name" | "path">): string[] {
+	const names = [candidate.name.toLowerCase()];
+	const bundleFile = candidate.path
+		?.split("/")
+		.filter((part) => part.length > 0)
+		.pop();
+	if (bundleFile !== undefined) {
+		names.push(bundleFile.toLowerCase().replace(/\.app$/, ""));
+	}
+	return names;
+}
+
+/** Every lowercase key an app answers to: its names and its bundle id. */
+function appKeys(candidate: AppNaming): string[] {
+	return [...appNames(candidate), candidate.bundleId.toLowerCase()];
+}
+
+/**
+ * The app a name, bundle id, bundle file name, or partial name refers to: an exact match wins, a partial
+ * match follows, and undefined means nothing in the list matches.
  */
 export function findMatchingApp(apps: readonly AppInfo[], app: string): AppInfo | undefined {
 	const normalizedApp = app.trim().toLowerCase();
-	const exactMatch = apps.find((candidate) => namesAppExactly(candidate, app));
-	if (exactMatch !== undefined) {
-		return exactMatch;
-	}
-	return apps.find((candidate) => {
-		const name = candidate.name.toLowerCase();
-		const bundleId = candidate.bundleId.toLowerCase();
-		return name.includes(normalizedApp) || bundleId.includes(normalizedApp);
-	});
+	// "zoom.us.app" names the bundle file; the request as given is still tried first, since a bundle id can end in .app.
+	const withoutSuffix = normalizedApp.replace(/\.app$/, "");
+	const triesSuffixless = withoutSuffix.length > 0 && withoutSuffix !== normalizedApp;
+	return (
+		apps.find((candidate) => namesAppExactly(candidate, app)) ??
+		(triesSuffixless ? apps.find((candidate) => appKeys(candidate).includes(withoutSuffix)) : undefined) ??
+		apps.find((candidate) => appKeys(candidate).some((key) => key.includes(normalizedApp)))
+	);
 }
 
-function namesAppExactly(candidate: Pick<AppInfo, "name" | "bundleId">, app: string): boolean {
-	const wanted = app.trim().toLowerCase();
-	return candidate.name.toLowerCase() === wanted || candidate.bundleId.toLowerCase() === wanted;
+/**
+ * Running apps whose display or bundle file name shares a word with a request nothing matched, so the caller can
+ * retry with a real name. Bundle ids are left out: their vendor parts ("apple", "google") would match unrelated apps.
+ */
+function similarApps(apps: readonly AppInfo[], app: string): AppInfo[] {
+	const words = app
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((word) => word.length >= MIN_SIMILAR_WORD_LENGTH);
+	if (words.length === 0) {
+		return [];
+	}
+	return apps
+		.filter((candidate) => appNames(candidate).some((name) => words.some((word) => name.includes(word))))
+		.slice(0, MAX_SIMILAR_APPS);
+}
+
+/** Whether `app`, as given, is this app's display name, bundle file name or bundle id. */
+function namesAppExactly(candidate: AppNaming, app: string): boolean {
+	return appKeys(candidate).includes(app.trim().toLowerCase());
 }
 
 /**
@@ -93,7 +135,12 @@ export async function resolveAppPid(computer: ComputerInterface, app: string): P
 		computer.listAppIdentities === undefined ? await computer.listApps() : await computer.listAppIdentities();
 	const match = findMatchingApp(apps, app);
 	if (match === undefined) {
-		throw appNotRunning(`No running app matched "${app}"`);
+		const similar = similarApps(apps, app).map((candidate) => `${candidate.name} (${candidate.bundleId})`);
+		throw appNotRunning(
+			similar.length === 0
+				? `No running app matched "${app}"`
+				: `No running app matched "${app}"; running apps with a similar name: ${similar.join(", ")}`,
+		);
 	}
 	return match.pid;
 }
@@ -129,6 +176,30 @@ export async function withTargetedApp<TValue>(
 		},
 		action,
 	);
+}
+
+/**
+ * Set an element's value, by whichever way its control takes one. Every control but one is written over
+ * accessibility alone. A date picker that takes no value that way is left with the keyboard focus and the keys that
+ * enter the value (see {@link ComputerInterface.takeValueKeys}); they are typed to its app here, through the route and
+ * the guards of any other typing. `typed` says which happened, since keys are input the app can refuse or misplace
+ * where a write is not.
+ */
+export async function setElementValue(
+	computer: ComputerInterface,
+	targetPid: number,
+	elementIndex: number,
+	value: string,
+): Promise<{ readonly typed: boolean }> {
+	await computer.setValue(targetPid, elementIndex, value);
+	const keys = computer.takeValueKeys?.(targetPid);
+	if (keys === undefined) {
+		return { typed: false };
+	}
+	await withTargetedApp(computer, targetPid, async () => {
+		await computer.type(keys);
+	});
+	return { typed: true };
 }
 
 export async function resolvePointForElement(
