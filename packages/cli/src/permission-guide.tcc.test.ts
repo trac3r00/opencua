@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { PRIVACY_PANES } from "./doctor.js";
+import type { DragPanelOptions } from "./permission-drag.js";
 import type { CodeIdentity, EntryNotes, TccService } from "./permission-entries.js";
 import {
 	DRAG_PANEL_TITLE,
@@ -116,6 +117,7 @@ function guide(tcc: FakeTcc, run: GuideRun) {
 	const calls: string[] = [];
 	const printed: string[] = [];
 	const panelTitles: string[] = [];
+	const panelOptions: DragPanelOptions[] = [];
 	const answers = [...(run.answers ?? [])];
 	let notes: EntryNotes = run.notes ?? {};
 	let pane: TccService | undefined;
@@ -175,8 +177,9 @@ function guide(tcc: FakeTcc, run: GuideRun) {
 			printed.push(text);
 		},
 		dragPanel: {
-			show: (_app, title) => {
+			show: (_app, title, options) => {
 				panelTitles.push(title);
+				panelOptions.push(options);
 				return run.noDragPanel === true ? undefined : { close: () => undefined };
 			},
 			reveal: () => undefined,
@@ -184,7 +187,7 @@ function guide(tcc: FakeTcc, run: GuideRun) {
 	};
 	const start = () =>
 		grantPermissions({ mode: run.mode, openPanes: true, extraAutomationTargets: [], helperApp: HELPER_APP }, deps);
-	return { start, deps, calls, panelTitles, printed: () => printed.join("\n"), notes: () => notes };
+	return { start, deps, calls, panelTitles, panelOptions, printed: () => printed.join("\n"), notes: () => notes };
 }
 
 const changes = (calls: readonly string[]) =>
@@ -306,6 +309,28 @@ describe("#given a rebuilt helper whose grants belong to the earlier build (issu
 			Accessibility: { ...THIS_BUILD, granted: true },
 			ScreenCapture: { ...THIS_BUILD, granted: true },
 		});
+	});
+
+	it("offers the helper app at both lists and keeps it there while the list names the earlier build's entry", async () => {
+		const tcc = rebuiltHelper(true);
+		const run = guide(tcc, { mode: "watch", notes: GRANTED_TO_OLD_BUILD });
+
+		await run.start();
+
+		// The helper holds no Accessibility at its own pane, and holds it by the time Screen Recording opens.
+		expect(run.panelOptions).toEqual([
+			{ helperReadsLists: false, earlierBuildListed: true },
+			{ helperReadsLists: true, earlierBuildListed: true },
+		]);
+	});
+
+	it("offers it as an app to add once the old entries were cleared with System Settings closed", async () => {
+		const tcc = rebuiltHelper(false);
+		const run = guide(tcc, { mode: "watch", notes: GRANTED_TO_OLD_BUILD });
+
+		await run.start();
+
+		expect(run.panelOptions.map((options) => options.earlierBuildListed)).toEqual([false, false]);
 	});
 
 	it("quits System Settings only after a yes at the terminal, then clears both old entries before it opens a pane", async () => {

@@ -6,7 +6,7 @@ import {
 	type PermissionDecisions,
 	automationAppName,
 } from "./doctor.js";
-import { type DragPanel, type DragPanelLauncher, nativeDragPanel } from "./permission-drag.js";
+import { type DragPanel, type DragPanelLauncher, type DragPanelOptions, nativeDragPanel } from "./permission-drag.js";
 import {
 	type CodeIdentity,
 	type EntryNotes,
@@ -62,8 +62,8 @@ export interface GrantDependencies {
 	readonly waitFor: (granted: () => boolean) => Promise<boolean>;
 	readonly print: (text: string) => void;
 	/**
-	 * The panel attached to System Settings that a person drags the helper app from into a privacy list, used when
-	 * GrantOptions.helperApp is set. Defaults to the native permission-drag binary.
+	 * The panel at the bottom of a privacy list in System Settings that a person drags the helper app from into that
+	 * list, used when GrantOptions.helperApp is set. Defaults to the native permission-drag binary.
 	 */
 	readonly dragPanel?: DragPanelLauncher;
 }
@@ -97,12 +97,12 @@ export interface GrantOutcome {
 
 const NAME = `"${HELPER_DISPLAY_NAME}"`;
 
-/** The instruction line on the drag panel, which points up at the list from under System Settings. */
-export const DRAG_PANEL_TITLE = "Drag this into the list above, then switch it on.";
+/** The one line on the drag panel, which is the row under the list's last row (a card under the window otherwise). */
+export const DRAG_PANEL_TITLE = "Drag this into the list above";
 
 /**
  * The panel's line for an entry that may belong to an earlier build. Without a terminal the panel is the one place a
- * person at the Mac reads an instruction, and it holds two short lines.
+ * person at the Mac reads an instruction, and it holds one short line.
  */
 export const STALE_SWITCH_PANEL_TITLE = "Already on? Switch it off and on once.";
 
@@ -193,11 +193,13 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		launcher ??= deps.dragPanel ?? nativeDragPanel(deps.print);
 		return launcher;
 	};
-	const showHelperPanel = (title: string): DragPanel | undefined =>
-		options.helperApp !== undefined && options.openPanes ? dragPanel().show(options.helperApp, title) : undefined;
+	const showHelperPanel = (title: string, panel: DragPanelOptions): DragPanel | undefined =>
+		options.helperApp !== undefined && options.openPanes
+			? dragPanel().show(options.helperApp, title, panel)
+			: undefined;
 	let revealed = false;
-	// macOS can leave the helper out of the list: say how to drag it in from the panel, or else how to add it with +
-	// and show it selected in Finder.
+	// macOS can leave the helper out of the list: say how to drag it in from the panel at the list, or else how to add
+	// it with + and show it selected in Finder.
 	const describeHelperApp = (panelShown: boolean, listed: boolean) => {
 		const app = options.helperApp;
 		if (app === undefined) {
@@ -205,7 +207,9 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		}
 		const lead = listed ? `If ${NAME} is not in the list` : `macOS has not added ${NAME} to this list`;
 		if (panelShown) {
-			deps.print(`  ${lead}: drag it from the panel under System Settings into the list, then switch it on.`);
+			deps.print(
+				`  ${lead}: drag the ${NAME} row this guide shows at the bottom of the list (under the window where the list cannot be read) into the list, then switch it on.`,
+			);
 			return;
 		}
 		deps.print(`  ${lead}: click + below it, press Command-Shift-G, paste ${app}, choose Open, then switch it on.`);
@@ -330,7 +334,10 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 				`  If macOS then offers to Quit & Reopen ${NAME}, choose Later: this guide checks with a fresh process, and agents that are already running get Screen Recording once you restart your MCP clients.`,
 			);
 		}
-		const panel = showHelperPanel(mayBeStale ? STALE_SWITCH_PANEL_TITLE : DRAG_PANEL_TITLE);
+		const panel = showHelperPanel(mayBeStale ? STALE_SWITCH_PANEL_TITLE : DRAG_PANEL_TITLE, {
+			helperReadsLists: current?.accessibility === true,
+			earlierBuildListed: mayBeStale || entry === "earlier-build",
+		});
 		try {
 			describeHelperApp(panel !== undefined, entry !== "not-listed");
 			deps.print(waiting);

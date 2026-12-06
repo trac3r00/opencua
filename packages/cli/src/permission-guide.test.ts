@@ -1,9 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import type { AutomationStatus } from "@opencua/core";
 import { PRIVACY_PANES } from "./doctor.js";
-import type { DragPanelLauncher } from "./permission-drag.js";
+import type { DragPanelLauncher, DragPanelOptions } from "./permission-drag.js";
 import type { EntryNotes } from "./permission-entries.js";
-import { type GrantDependencies, type HelperPermissions, grantPermissions } from "./permission-guide.js";
+import {
+	DRAG_PANEL_TITLE,
+	type GrantDependencies,
+	type HelperPermissions,
+	grantPermissions,
+} from "./permission-guide.js";
 
 interface FakeMac {
 	state: {
@@ -30,14 +35,21 @@ function switchOnOpenedPane(mac: FakeMac): void {
 	}
 }
 
+interface ShownPanel {
+	readonly app: string;
+	readonly title: string;
+	readonly options: DragPanelOptions;
+}
+
 /** A drag panel launcher that records what it shows; `available: false` acts as a missing native binary. */
-function fakeDragPanel(calls: string[], available: boolean): DragPanelLauncher {
+function fakeDragPanel(calls: string[], available: boolean, shown: ShownPanel[] = []): DragPanelLauncher {
 	return {
-		show: (app) => {
+		show: (app, title, options) => {
 			if (!available) {
 				return undefined;
 			}
 			calls.push(`show panel ${app}`);
+			shown.push({ app, title, options });
 			return {
 				close: () => {
 					calls.push("close panel");
@@ -456,6 +468,42 @@ describe("#given an earlier Screen Recording decision on record #when the guide 
 	});
 });
 
+describe("#given a helper macOS left out of the Screen Recording list after it asked (issue #69) #when the guide opens that pane #then the helper app is offered at the list", () => {
+	it("starts the panel through the helper, which holds Accessibility by then, with the line that says to drag it in", async () => {
+		const helperApp = "/Users/someone/.opencua/app/packages/mcp/dist/opencua-mcp.app";
+		const mac: FakeMac = {
+			state: { accessibility: true, screenRecording: false, automation: {} },
+			onRequest: { "switch-on": () => switchOnOpenedPane(mac) },
+			switchesOn: [true],
+		};
+		const { deps, calls } = fake(mac);
+		const shown: ShownPanel[] = [];
+		// macOS answers the request and still holds no entry for the helper.
+		const read = (): HelperPermissions => ({
+			...mac.state,
+			automation: {},
+			decisions: { accessibility: "granted", screenRecording: mac.state.screenRecording ? "granted" : "none" },
+		});
+
+		const outcome = await grantPermissions(
+			{ mode: "watch", openPanes: true, extraAutomationTargets: [], helperApp },
+			{ ...deps, read, dragPanel: fakeDragPanel(calls, true, shown) },
+		);
+
+		expect(calls).toEqual([
+			"request screen-recording",
+			`open ${PRIVACY_PANES.screenRecording}`,
+			`show panel ${helperApp}`,
+			"wait",
+			"close panel",
+		]);
+		expect(shown).toEqual([
+			{ app: helperApp, title: DRAG_PANEL_TITLE, options: { helperReadsLists: true, earlierBuildListed: false } },
+		]);
+		expect(outcome.granted).toEqual(["Screen Recording"]);
+	});
+});
+
 describe("#given a helper missing from the privacy lists #when the guide opens each pane #then a drag panel is attached for each missing permission and closed once it is granted", () => {
 	const helperApp = "/Users/someone/src/opencua/packages/mcp/dist/opencua-mcp.app";
 
@@ -490,7 +538,7 @@ describe("#given a helper missing from the privacy lists #when the guide opens e
 			"close panel",
 		]);
 		expect(outcome.granted).toEqual(["Accessibility", "Screen Recording"]);
-		expect(printed()).toContain("drag it from the panel under System Settings into the list");
+		expect(printed()).toContain('drag the "opencua-mcp" row');
 		expect(printed()).not.toContain("Command-Shift-G");
 	});
 
@@ -525,6 +573,18 @@ describe("#given a helper missing from the privacy lists #when the guide opens e
 		expect(calls.filter((call) => call.startsWith("reveal "))).toEqual([`reveal ${helperApp}`]);
 		expect(printed()).toContain(`paste ${helperApp}, choose Open`);
 		expect(outcome.granted).toEqual(["Accessibility", "Screen Recording"]);
+	});
+
+	it("starts the panel from the CLI for Accessibility and through the helper once the helper holds Accessibility", async () => {
+		const { deps, calls } = fake(missingBoth([true, true]));
+		const shown: ShownPanel[] = [];
+
+		await grantPermissions(
+			{ mode: "watch", openPanes: true, extraAutomationTargets: [], helperApp },
+			{ ...deps, dragPanel: fakeDragPanel(calls, true, shown) },
+		);
+
+		expect(shown.map((panel) => panel.options.helperReadsLists)).toEqual([false, true]);
 	});
 
 	it("attaches nothing and opens no Finder window with --no-open or in report mode", async () => {
