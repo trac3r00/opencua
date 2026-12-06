@@ -42,36 +42,33 @@ const { withWindowLeases, appLeaseGate } = await import("./lease-gate.js");
 const stateDir = "/nonexistent-opencua-test";
 
 describe("lease-gate properties", () => {
-	it.failing(
-		"#given a lease guarded computer #when an Object.prototype method is called through the proxy #then it behaves as the plain method and is not gated (invariant inv-1381)",
-		() => {
-			scope = undefined;
-			decision = { code: "lease-required", detail: "none" };
-			const computer = {
-				preflightInput: async () => ({ ok: true }),
-				getInputObservation: () => undefined,
-			};
-			const proxy = withWindowLeases(computer as unknown as GuardedComputerInterface, {
-				holder: "h",
-				stateDir,
-				owned: () => false,
-			});
-			const run = exhaustive(
-				[["toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]],
-				(name: string) => {
-					const direct: unknown = Reflect.get(computer, name);
-					const via: unknown = Reflect.get(proxy, name);
-					if (typeof direct !== "function" || typeof via !== "function") throw new Error("not a function");
-					const expected: unknown = Reflect.apply(direct, computer, ["x"]);
-					const actual: unknown = Reflect.apply(via, proxy, ["x"]);
-					if (actual instanceof Promise) actual.catch(() => undefined);
-					expect(actual instanceof Promise).toBe(false);
-					expect(typeof actual).toBe(typeof expected);
-				},
-			);
-			expect(run.cases).toBe(6);
-		},
-	);
+	it("#given a lease guarded computer #when an Object.prototype method is called through the proxy #then it behaves as the plain method and is not gated (invariant inv-1381)", () => {
+		scope = undefined;
+		decision = { code: "lease-required", detail: "none" };
+		const computer = {
+			preflightInput: async () => ({ ok: true }),
+			getInputObservation: () => undefined,
+		};
+		const proxy = withWindowLeases(computer as unknown as GuardedComputerInterface, {
+			holder: "h",
+			stateDir,
+			owned: () => false,
+		});
+		const run = exhaustive(
+			[["toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"]],
+			(name: string) => {
+				const direct: unknown = Reflect.get(computer, name);
+				const via: unknown = Reflect.get(proxy, name);
+				if (typeof direct !== "function" || typeof via !== "function") throw new Error("not a function");
+				const expected: unknown = Reflect.apply(direct, computer, ["x"]);
+				const actual: unknown = Reflect.apply(via, proxy, ["x"]);
+				if (actual instanceof Promise) actual.catch(() => undefined);
+				expect(actual instanceof Promise).toBe(false);
+				expect(typeof actual).toBe(typeof expected);
+			},
+		);
+		expect(run.cases).toBe(6);
+	});
 
 	it("#given running processes of one app and no leases #when refuse is asked #then it allows only when every process is an owned surface (invariant inv-1383)", () => {
 		decision = { code: "lease-required", detail: "none" };

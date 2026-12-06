@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { parseElementIndex } from "@opencua/core";
+import { ToolFailure, parseElementIndex } from "@opencua/core";
 import {
 	type ScreenFrames,
 	activeSpaceId,
@@ -35,6 +35,7 @@ import type {
 } from "./script-protocol.js";
 import { createRunStepDriver } from "./step-actions.js";
 import type { TerminalGuardSession } from "./terminal-session.js";
+import { failurePayload } from "./tool-errors.js";
 import type { ToolContent, ToolResult } from "./tool-result.js";
 import {
 	MAX_RUN_STEPS,
@@ -54,6 +55,16 @@ const MAX_LOG_ENTRIES = 200;
 const MAX_LOG_CHARS = 2_000;
 const MAX_FIND_RESULTS = 25;
 const MAX_BATCH_STEPS = MAX_RUN_STEPS;
+/** The calls of a run that only read: a run made only of these (and refusals) sent nothing. */
+const READ_KINDS: ReadonlySet<string> = new Set([
+	"observe",
+	"find",
+	"verify",
+	"list_windows",
+	"list_apps",
+	"dock.observe",
+	"terminal.read",
+]);
 const dockRunTails = new WeakMap<DockGuardSession, Promise<void>>();
 const extrasRunTails = new WeakMap<ExtrasGuardSession, Promise<void>>();
 const observationOptionsSchema = z
@@ -115,11 +126,11 @@ Targets are observed ids or unique queries {role,label,label_contains,value_cont
 app.waitFor(target|{window_title},options); app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast; batch verifies intermediate targets by default); app.reveal(query,findOptions) only scrolls.
 app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{},intent:{keyboard,pointer,vision},expect}...]},{expect}) runs each chunk's lanes at once, chunk after chunk; pointer steps need observed ids or x/y. intent labels each hand's cursor; a chunk expect that misses stops the rest (hands.stoppedEarly).
 Find options: scrollWithin,maxPages,vision,direction. OCR needs Screen Recording; finds click targets only.
-const dock=apple.dock(); await dock.observe(); dock.click/showMenu/cancel(target). Dock actions need explicit approval and attended delivery.
+const dock=apple.dock(); await dock.observe(); dock.click/showMenu/cancel(target). Dock/menubar actions show on screen: attended, or person away.
 apple.terminal(): run/read; approval required. apple.osascript(source,{language,args,timeoutMs}): AppleScript/JXA; screen-taking statements refused.
-apple.arrange([a,b]) tiles windows; then use Promise.all. apple.cleanUp({keep}) when done.
-apple.spaces(): active()/displays() read-only; apple.menubar(): observe(), press(observedId), guarded.
-Refusals throw ScriptActionError; read_only forbids mutations. Timeout stops input. Background apps overlap. Returns {ok,value,log,actions}.`;
+apple.arrange([a,b]) tiles windows; then use Promise.all. apple.cleanUp({keep}) when done; it also cancels Open/Save panels the session left open.
+apple.spaces(): active()/displays()/layout() read; show(windowId) switches to its Space (attended, or person away). apple.menubar(): observe(), press(observedId).
+A step a check refuses before sending (e.g. SAVE_NAME_IS_PATH) returns {ok:false,refused,message,hint}: check it. Other refusals and errors throw ScriptActionError; read_only forbids mutations. Timeout stops input. Background apps overlap. Returns {ok,value,log,actions}.`;
 
 class ScriptActionError extends Error {
 	readonly kind: string;
@@ -227,6 +238,21 @@ function parseResult(result: ToolResult): { readonly payload: unknown; readonly 
 	}
 }
 
+/** Whether a call's answer proves it sent nothing: it says so, or its typed failure does. */
+function provenNotSent(payload: unknown): boolean {
+	return pick(payload, "actionDispatched") === false || pick(pick(payload, "failure"), "delivery") === "not_sent";
+}
+
+/** The refusal a batch stopped at: a step a check refused before anything was sent, with its code and hint. */
+function stepRefusal(payload: unknown): { readonly code: string; readonly hint: string } | undefined {
+	const steps = pick(pick(payload, "runSteps"), "steps");
+	const failed = Array.isArray(steps) ? steps.find((step) => pick(step, "status") === "failed") : undefined;
+	const refusal = pick(failed, "refusal");
+	const code = pick(refusal, "code");
+	const hint = pick(refusal, "hint");
+	return typeof code === "string" && typeof hint === "string" ? { code, hint } : undefined;
+}
+
 function stepFailureReason(runSteps: unknown): string | undefined {
 	const steps = pick(runSteps, "steps");
 	if (!Array.isArray(steps)) {
@@ -310,8 +336,12 @@ function needsObservedIds(step: RunStep): boolean {
 		case "set_window_frame":
 		case "clipboard_write":
 			return false;
-		default:
-			return !("target" in step && step.target !== undefined) || typeof step.find?.scroll_within === "string";
+		default: {
+			// A described target and a named control are both matched against the read their step runs on.
+			const described =
+				("target" in step && step.target !== undefined) || ("control" in step && step.control !== undefined);
+			return !described || typeof step.find?.scroll_within === "string";
+		}
 	}
 }
 
@@ -412,6 +442,8 @@ class ScriptRun {
 	logDropped = 0;
 	lastImage: ToolContent | undefined;
 	lastFailure: ActionRecord | undefined;
+	/** False while every call of the run only read or was refused before sending: a failure then sent nothing. */
+	mayHaveSent = false;
 	private readonly tokens = new Map<string, { readonly token: string; readonly windowId: number | undefined }>();
 	private dockToken: string | undefined;
 	private dockElements: DockSnapshot["elements"] | undefined;
@@ -495,11 +527,36 @@ class ScriptRun {
 			throw this.refuseDock("read-only", "run_script is read_only: cleanUp was not run");
 		}
 		const names = Array.isArray(keep) ? keep.filter((entry): entry is string => typeof entry === "string") : [];
+		this.mayHaveSent = true;
 		return await cleanupLedger.cleanUp(cleanupDeps(), names);
 	}
 
 	visibleFrames(): readonly ScreenFrames[] {
 		return visibleFramesSource() ?? [];
+	}
+
+	async spacesLayout(): Promise<unknown> {
+		return await this.session.spacesLayout();
+	}
+
+	async spacesShow(windowId: unknown): Promise<unknown> {
+		if (this.options.readOnly) {
+			throw this.refuseDock("read-only", "run_script is read_only: the Space was not switched");
+		}
+		if (typeof windowId !== "number" || !Number.isSafeInteger(windowId) || windowId <= 0) {
+			throw this.refuseDock("invalid-argument", "apple.spaces().show(windowId) takes a window id from list_windows");
+		}
+		try {
+			const shown = await this.session.showSpaceOf(windowId);
+			if (shown["already"] !== true) this.mayHaveSent = true;
+			return shown;
+		} catch (error: unknown) {
+			// A refusal (the person is at the Mac, the stop switch) keeps its code and that nothing was done.
+			throw new ScriptActionError(errorMessage(error), {
+				kind: "error",
+				...(error instanceof ToolFailure ? { payload: failurePayload(error) } : {}),
+			});
+		}
 	}
 
 	spacesDisplays(): ReturnType<typeof managedDisplaySpaces> {
@@ -545,6 +602,7 @@ class ScriptRun {
 				throw this.refuseDock("needs-observation", "call apple.menubar().observe() before pressing an id");
 			if (observed !== true)
 				throw this.refuseDock("menubar-element-not-observed", "press only an observed menu extra id");
+			this.mayHaveSent = true;
 			const result = await this.queueExtrasSession(
 				this.extrasSession,
 				() => this.extrasSession?.act(token, elementId) ?? Promise.resolve({ content: [] }),
@@ -578,6 +636,7 @@ class ScriptRun {
 	): Promise<unknown> {
 		const startedAt = Date.now();
 		const n = this.nextAction++;
+		if (!READ_KINDS.has(kind)) this.mayHaveSent = true;
 		const result = await call();
 		const payload = parseResult(result).payload;
 		const failure = describeFailure(result, isRecord(payload) ? payload : {});
@@ -703,6 +762,7 @@ class ScriptRun {
 		if (this.signal.aborted) throw this.stopped();
 		const n = this.nextAction++;
 		const startedAt = Date.now();
+		if (!READ_KINDS.has(kind)) this.mayHaveSent = true;
 		let result: ToolResult;
 		try {
 			result = await call();
@@ -813,6 +873,7 @@ class ScriptRun {
 			this.actions.push(entry);
 			return entry;
 		};
+		const reads = READ_KINDS.has(kind);
 		let result: ToolResult;
 		try {
 			result = await call();
@@ -820,10 +881,15 @@ class ScriptRun {
 			if (scope.keepsTokens !== true) {
 				this.tokens.delete(key);
 			}
+			if (!reads && !(error instanceof ToolFailure && error.delivery === "not_sent")) this.mayHaveSent = true;
 			this.lastFailure = record("error");
-			throw new ScriptActionError(errorMessage(error), { kind: "error" });
+			throw new ScriptActionError(errorMessage(error), {
+				kind: "error",
+				...(error instanceof ToolFailure ? { payload: failurePayload(error) } : {}),
+			});
 		}
 		const { payload, image } = parseResult(result);
+		if (!reads && !provenNotSent(payload)) this.mayHaveSent = true;
 		if (scope.keepsTokens !== true) {
 			const token = pick(payload, "observation_token");
 			if (typeof token === "string") {
@@ -836,6 +902,12 @@ class ScriptRun {
 			this.lastImage = image;
 		}
 		const failure = describeFailure(result, payload);
+		const refusal = failure === undefined ? undefined : stepRefusal(payload);
+		if (failure !== undefined && refusal !== undefined) {
+			// A check refused before anything was sent: the script gets that as a value and decides, rather than ending.
+			record(`refused:${refusal.code}`);
+			return { ok: false, refused: refusal.code, message: failure.message, hint: refusal.hint };
+		}
 		if (failure !== undefined) {
 			this.lastFailure = record(failure.refused === undefined ? "failed" : `refused:${failure.refused}`);
 			throw new ScriptActionError(failure.message, {
@@ -1294,6 +1366,10 @@ async function perform(
 			return run.spacesActive();
 		case "spacesDisplays":
 			return run.spacesDisplays();
+		case "spacesLayout":
+			return await run.spacesLayout();
+		case "spacesShow":
+			return await run.spacesShow(first);
 		case "visibleFrames":
 			return run.visibleFrames();
 		case "cleanUp":
@@ -1377,6 +1453,11 @@ function runInWorker(code: string, run: ScriptRun, signal: AbortSignal, timeoutM
 	});
 }
 
+function pickFailure(payload: Record<string, unknown>): { readonly failure?: unknown } {
+	const failure = payload["failure"];
+	return failure === undefined ? {} : { failure };
+}
+
 function jsonResult(body: Record<string, unknown>, isError: boolean, image: ToolContent | undefined): ToolResult {
 	const content: ToolContent[] = [{ type: "text", text: JSON.stringify(body) }];
 	if (image !== undefined) {
@@ -1452,11 +1533,17 @@ export function registerScriptTools(
 						image,
 					);
 				}
+				// A run that only read (or was refused before sending) sent nothing, whatever ended it: retrying it is safe, and
+				// the typed failure of the call that ended it (APP_BUSY) is the run's.
+				const sentNothing = run.mayHaveSent
+					? {}
+					: { actionDispatched: false, ...(isRecord(outcome.payload) ? pickFailure(outcome.payload) : {}) };
 				return jsonResult(
 					{
 						ok: false,
 						kind: outcome.kind,
 						error: outcome.error,
+						...sentNothing,
 						...(run.lastFailure === undefined ? {} : { failedAction: run.lastFailure }),
 						...(outcome.payload === undefined ? {} : { payload: outcome.payload }),
 						...common,

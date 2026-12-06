@@ -50,6 +50,8 @@ async function setup(
 		terminalDelivery?: "attended" | "background";
 		extrasApproved?: boolean;
 		expireToken?: boolean;
+		/** The person is at the Mac: background delivery then refuses what shows on their screen. */
+		present?: boolean;
 	} = {},
 ) {
 	let generation = 0;
@@ -66,7 +68,6 @@ async function setup(
 	let clock = 0;
 	const extrasSnapshot: MenuExtraSnapshot = {
 		pid: 9001,
-		observationKey: "extras:1",
 		items: [
 			{
 				id: 17,
@@ -124,6 +125,12 @@ async function setup(
 		},
 		{
 			toolset: "lean",
+			systemUi: {
+				presence: () =>
+					options.present === true
+						? { present: true, reason: "input", idleSeconds: 2, thresholdSeconds: 60 }
+						: { present: false, idleSeconds: 600, thresholdSeconds: 60, away: "idle" },
+			},
 			dockSource: source,
 			dockHostProbe: () => host,
 			terminalHostProbe: () => host,
@@ -357,18 +364,35 @@ describe("run_script Dock handle", () => {
 
 	it.each([
 		{ name: "unapproved", approved: false, code: "await apple.dock().observe();" },
-		{ name: "background", delivery: "background" as const, code: `await apple.dock().click({label:"Finder"});` },
+		{
+			name: "background while the person is at the Mac",
+			delivery: "background" as const,
+			present: true,
+			code: `await apple.dock().click({label:"Finder"});`,
+		},
 		{ name: "read only", code: `await apple.dock().click({label:"Finder"});`, readOnly: true },
 		{ name: "malformed", code: `await apple.dock().click({label:"Finder",extra:true});` },
-	])("refuses $name without input", async ({ approved, delivery, code, readOnly }) => {
+	])("refuses $name without input", async ({ approved, delivery, present, code, readOnly }) => {
 		const h = await setup({
 			...(approved === undefined ? {} : { approved }),
 			...(delivery === undefined ? {} : { delivery }),
+			...(present === undefined ? {} : { present }),
 		});
 		live.push(h.close);
 		const result = await call(h, code, readOnly);
 		expect(result.isError).toBe(true);
 		expect(h.effects).toEqual([]);
+	});
+
+	it("#given background delivery #when the person is away #then a Dock item is pressed over accessibility", async () => {
+		const h = await setup({ delivery: "background" });
+		live.push(h.close);
+
+		const result = await call(h, `return await apple.dock().click({label:"Finder"});`);
+
+		expect(result.isError).not.toBe(true);
+		expect(payload(result)).toMatchObject({ ok: true, value: { actionDispatched: true, delivery: "background" } });
+		expect(h.effects).toEqual(["3:AXPress"]);
 	});
 
 	it("keeps Dock out of the catalog and refuses calls after stop or close", async () => {

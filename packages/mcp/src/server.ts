@@ -5,6 +5,7 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PERMISSION_REQUEST_FLAG, SELF_CHECK_FLAG } from "./entry-flags.js";
+import { armProcessDeadline } from "./process-deadline.js";
 import { SUPERVISED_CHILD_FLAG, nodeSupervisorOptions, startSupervisor } from "./supervisor.js";
 
 /**
@@ -44,6 +45,12 @@ function isEntryPoint(): boolean {
 	}
 }
 
+/**
+ * How long a self-check may run. It answers in about a second; whoever started it stops waiting well within this
+ * (the supervisors end it with their session, `opencua doctor` after 30 s), so past it nobody reads the answer.
+ */
+const SELF_CHECK_DEADLINE_MS = 20_000;
+
 /** The server's one-file build, written by scripts/bundle-server.mjs beside the compiled modules. */
 export const SERVER_BUNDLE = "mcp-server.bundle.js";
 
@@ -70,6 +77,7 @@ function serverModuleUrl(): URL {
 async function run(): Promise<void> {
 	const requestIndex = process.argv.indexOf(PERMISSION_REQUEST_FLAG);
 	if (process.argv.includes(SELF_CHECK_FLAG)) {
+		armProcessDeadline(SELF_CHECK_DEADLINE_MS);
 		const { selfCheckReport } = await import("./self-check.js");
 		process.stdout.write(`${JSON.stringify(selfCheckReport())}\n`, () => process.exit(0));
 	} else if (requestIndex !== -1) {

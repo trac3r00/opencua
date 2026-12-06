@@ -20,6 +20,8 @@ function okDeps(
 ): CleanupDeps {
 	return {
 		nameOf: (pid) => names.get(pid) ?? `pid ${pid}`,
+		cancelPanel: () => "closed",
+		stalePanels: () => [],
 		frontmostPid: () => front,
 		isRunning: () => true,
 		quit: () => true,
@@ -53,6 +55,8 @@ describe("cleanup-ledger properties", () => {
 						if (s.nameThrows) throw new Error("nameOf");
 						return `pid ${pid}`;
 					},
+					cancelPanel: () => "closed",
+					stalePanels: () => [],
 					frontmostPid: () => {
 						if (s.frontThrows) throw new Error("front");
 						return undefined;

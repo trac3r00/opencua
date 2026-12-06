@@ -14,6 +14,11 @@ const FAKE_SERVER = `
 const fs = require("node:fs");
 const log = process.env.FAKE_LOG;
 if (process.argv.includes("--doctor")) {
+	if (process.env.FAKE_DOCTOR_STARTED) {
+		// A self-check stuck in a native call: it says it started, then never answers and runs no JavaScript again.
+		fs.writeFileSync(process.env.FAKE_DOCTOR_STARTED, String(process.pid));
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+	}
 	process.stdout.write(JSON.stringify({ permissions: {} }) + "\\n");
 	process.exit(0);
 }
@@ -196,6 +201,25 @@ describe("#given a session that started before #when the next session starts #th
 		expect(session.received.some((message) => message["id"] === 1)).toBe(false);
 		session.child.stdin.end();
 		await session.child.exited;
+	});
+});
+
+describe("#given a self-check that never answers #when the session ends #then the launcher leaves no --doctor process behind", () => {
+	it("ends the stuck permission probe with the session", async () => {
+		const started = join(scratch, "doctor-started.fifo");
+		expect(await Bun.spawn(["mkfifo", started]).exited).toBe(0);
+		// Opening the pipe for reading waits for the probe to open it for writing: its pid arrives when it has started.
+		const doctorPid = readFile(started, "utf8").then(Number);
+		const session = startLauncher("doctor-leak", { FAKE_DOCTOR_STARTED: started });
+		await session.call(1, "initialize", initialize);
+		await session.call(2, "tools/list");
+		const pid = await doctorPid;
+		expect(() => process.kill(pid, 0)).not.toThrow();
+
+		session.child.stdin.end();
+		expect(await session.child.exited).toBe(0);
+
+		expect(() => process.kill(pid, 0)).toThrow();
 	});
 });
 

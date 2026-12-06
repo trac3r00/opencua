@@ -7,8 +7,9 @@ import {
 	probeHostCapabilities,
 	requestAccessibility,
 	requestScreenRecording,
+	tccDecision,
 } from "@opencua/core";
-import type { AutomationStatus, HostCapabilities, StopStatusSource } from "@opencua/core";
+import type { AutomationStatus, HostCapabilities, StopStatusSource, TccDecision } from "@opencua/core";
 import { capabilityReport } from "./capability-tools.js";
 import { PERMISSION_REQUEST_FLAG, SELF_CHECK_FLAG } from "./entry-flags.js";
 import { allowedBundleIdsFromProcessEnvironment, deliveryFromProcessEnvironment } from "./native-policy.js";
@@ -36,6 +37,8 @@ export interface SelfCheckSources {
 	readonly nativeCapture: () => NativeCaptureStatus;
 	/** Reads the Automation permission for an app without asking. */
 	readonly automation: (bundleId: string) => AutomationStatus;
+	/** Reads macOS's decision on record for a permission without asking. */
+	readonly tccDecision: (permission: "accessibility" | "screen-recording") => TccDecision;
 }
 
 /**
@@ -43,6 +46,8 @@ export interface SelfCheckSources {
  * Recording come from AXIsProcessTrusted and CGPreflightScreenCaptureAccess, which only report. Launched through
  * the signed helper app, the answers describe the helper's identity ("opencua-mcp"), the one MCP clients run the
  * server under, which is why `opencua doctor` reads its permissions from here rather than from its own process.
+ * `tccDecisions` adds what those two cannot say: whether a permission that reads false is switched off or was never
+ * asked for, in which case System Settings does not list the helper at all.
  */
 export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSources()): Record<string, unknown> {
 	const { toolset } = resolveServerOptions();
@@ -58,6 +63,10 @@ export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSourc
 		process: { node: process.version, arch: process.arch, execPath: process.execPath, pid: process.pid },
 		nativeCapture: sources.nativeCapture(),
 		automation: Object.fromEntries(AUTOMATION_TARGETS.map((bundleId) => [bundleId, sources.automation(bundleId)])),
+		tccDecisions: {
+			accessibility: sources.tccDecision("accessibility"),
+			screenRecording: sources.tccDecision("screen-recording"),
+		},
 	};
 }
 
@@ -151,5 +160,6 @@ function nativeSelfCheckSources(): SelfCheckSources {
 		stop: new StopSwitch(),
 		nativeCapture: () => ({ available: isSckitAvailable(), error: getSckitLoadError() }),
 		automation: (bundleId) => automationPermission(bundleId, false),
+		tccDecision,
 	};
 }

@@ -1,14 +1,10 @@
 import {
 	type GuardedComputerInterface,
-	type InputObservation,
 	type LeaseDecision,
 	type LeaseProbes,
 	type LeaseTool,
-	type PreflightOptions,
-	type PreflightResult,
 	ToolFailure,
 	appendLeaseAudit,
-	currentInputScope,
 	getRunningApplications,
 	isOwnedSurfacePid,
 	leaseHolderFromEnvironment,
@@ -19,6 +15,7 @@ import {
 	resolveStateDir,
 	withLease,
 } from "@opencua/core";
+import { type InputMethod, gateInput } from "./input-gate.js";
 
 /**
  * Window leases for one server: the person named a holder in the server's environment, so this server sends input
@@ -73,38 +70,28 @@ function hostProbes(): LeaseProbes {
 	};
 }
 
-interface InputMethod {
-	readonly tool: LeaseTool;
-	/** Whether the method's first argument names the target process; otherwise the input scope does. */
-	readonly targetArgument: boolean;
-}
-
-const scoped = (tool: LeaseTool): InputMethod => ({ tool, targetArgument: false });
-const addressed = (tool: LeaseTool): InputMethod => ({ tool, targetArgument: true });
-
 /**
- * Every method of a computer that sends input to an app, and the lease tool that allows it. A press, however it is
- * delivered (pointer, accessibility action, menu item), is a click; writing a field's value or its selection is
- * set_value.
+ * The lease tool that allows each input method of a computer. A press, however it is delivered (pointer, accessibility
+ * action, menu item), is a click; writing a field's value or its selection is set_value.
  */
-const INPUT_METHODS: Readonly<Record<string, InputMethod>> = {
-	click: scoped("click"),
-	rightClick: scoped("click"),
-	middleClick: scoped("click"),
-	doubleClick: scoped("click"),
-	move: scoped("click"),
-	drag: scoped("drag"),
-	scroll: scoped("scroll"),
-	key: scoped("key"),
-	type: scoped("type"),
-	performAction: addressed("click"),
-	pressAtPosition: addressed("click"),
-	focusWebPage: addressed("click"),
-	invokeMenu: addressed("click"),
-	scrollElementIntoView: addressed("scroll"),
-	typeIntoFocused: addressed("type"),
-	setValue: addressed("set_value"),
-	selectText: addressed("set_value"),
+const LEASE_TOOL_OF: Readonly<Record<InputMethod, LeaseTool>> = {
+	click: "click",
+	rightClick: "click",
+	middleClick: "click",
+	doubleClick: "click",
+	move: "click",
+	drag: "drag",
+	scroll: "scroll",
+	key: "key",
+	type: "type",
+	performAction: "click",
+	pressAtPosition: "click",
+	focusWebPage: "click",
+	invokeMenu: "click",
+	scrollElementIntoView: "scroll",
+	typeIntoFocused: "type",
+	setValue: "set_value",
+	selectText: "set_value",
 };
 
 type Denial = Exclude<LeaseDecision, { readonly lease: unknown }>;
@@ -255,60 +242,28 @@ function leaseGuardedComputer<T extends GuardedComputerInterface>(computer: T, o
 			attempt.tool ?? "<tools>",
 		);
 
-	const preflightInput = async (
-		expected: InputObservation,
-		preflightOptions?: PreflightOptions,
-	): Promise<PreflightResult> => {
-		// The computer's own refusals come first: a window that is gone or an app that is not approved needs no lease.
-		const result = await computer.preflightInput(expected, preflightOptions);
-		if (!result.ok) return result;
-		const attempt: Attempt = {
-			pid: expected.pid,
-			windowId: expected.windowId,
-			tool: undefined,
-			bundleId: expected.bundleId,
-		};
-		const decision = decide(attempt);
-		return decision === undefined || "lease" in decision
-			? result
-			: { ok: false, reason: decision.code, detail: explainAttempt(attempt, decision) };
-	};
-
-	/** The window an input method is aimed at: the dispatch's own scope, else the app's latest observation. */
-	const attemptOf = (method: InputMethod, firstArgument: unknown): Attempt | undefined => {
-		const scope = currentInputScope()?.target;
-		const pid = method.targetArgument ? firstArgument : scope?.pid;
-		if (typeof pid !== "number") return undefined;
-		const scopedWindow = scope?.pid === pid ? scope.windowId : undefined;
-		return { pid, windowId: scopedWindow ?? computer.getInputObservation(pid)?.windowId, tool: method.tool };
-	};
-
-	const gated = (method: InputMethod, send: (...sent: unknown[]) => unknown) => {
-		return async (...sent: unknown[]): Promise<unknown> => {
-			const attempt = attemptOf(method, sent[0]);
-			if (attempt === undefined) {
+	return gateInput(computer, {
+		preflight(expected) {
+			const attempt: Attempt = {
+				pid: expected.pid,
+				windowId: expected.windowId,
+				tool: undefined,
+				bundleId: expected.bundleId,
+			};
+			const decision = decide(attempt);
+			return decision === undefined || "lease" in decision
+				? { ok: true }
+				: { ok: false, reason: decision.code, detail: explainAttempt(attempt, decision) };
+		},
+		async send(method, target, send) {
+			if (target === undefined) {
 				throw refusal("lease-required: input with no target app cannot be matched to a window lease");
 			}
+			const attempt: Attempt = { ...target, tool: LEASE_TOOL_OF[method] };
 			const decision = decide(attempt);
-			if (decision === undefined) return await send(...sent);
+			if (decision === undefined) return await send();
 			if ("code" in decision) throw refusal(explainAttempt(attempt, decision), decision.code);
-			return await withLease(decision.lease, async () => await send(...sent));
-		};
-	};
-
-	const methods = new Map<PropertyKey, { readonly source: unknown; readonly method: unknown }>();
-	return new Proxy(computer, {
-		get(target, property) {
-			const source: unknown = Reflect.get(target, property, target);
-			if (typeof source !== "function") return source;
-			const known = methods.get(property);
-			if (known?.source === source) return known.method;
-			const send = (...sent: unknown[]): unknown => Reflect.apply(source, target, sent);
-			const input = typeof property === "string" ? INPUT_METHODS[property] : undefined;
-			const method =
-				property === "preflightInput" ? preflightInput : input === undefined ? send : gated(input, send);
-			methods.set(property, { source, method });
-			return method;
+			return await withLease(decision.lease, send);
 		},
 	});
 }

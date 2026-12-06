@@ -208,3 +208,79 @@ describe("#given a click that opens a sheet a service process draws for the app 
 		expect(payload["effect"]).toBe("observed_change");
 	});
 });
+
+describe("#given File > Close on a Finder window, which background delivery's listing keeps a moment ordered out on no Space", () => {
+	it("#when run_steps runs it and nothing else changed #then the closed window is its evidence, not a suspected no-op", async () => {
+		const computer = new FakeGuardedComputer();
+		const window = (id: number, onSpace: boolean): TopLevelWindow => ({
+			id,
+			ownerPid: 1234,
+			ownerName: "Finder",
+			title: id === 71 ? "Documents" : "Downloads",
+			bounds: { x: 300, y: 150, width: 600, height: 400 },
+			...(onSpace ? { space: { spaceIds: [1], current: true } } : {}),
+		});
+		let listed: TopLevelWindow[] = [window(71, true), window(72, true)];
+		const harness = await start(computer, async () => listed);
+		const token = await observe(harness);
+		const original = computer.invokeMenu.bind(computer);
+		computer.invokeMenu = async (pid, path) => {
+			const result = await original(pid, path);
+			listed = [window(71, false), window(72, true)];
+			return result;
+		};
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "run_steps",
+				arguments: {
+					app: "Finder",
+					observation_token: token,
+					steps: [{ type: "invoke_menu", path: ["File", "Close"] }],
+				},
+			}),
+		);
+
+		expect(payload["runSteps"]).toMatchObject({ closed_windows: [{ window_id: 71 }] });
+		expect(payload["effect"]).toBe("observed_change");
+	});
+});
+
+/** Finder's Copy: the press returns first, and the pasteboard is written a moment later. */
+class LateCopy extends FakeGuardedComputer {
+	override async invokeMenu(pid: number, path: readonly string[]) {
+		const result = await super.invokeMenu(pid, path);
+		if (path.at(-1) === "Copy") {
+			setTimeout(() => {
+				this.clipboardChanges += 1;
+			}, 40);
+		}
+		return result;
+	}
+}
+
+describe("#given Edit > Copy whose pasteboard write lands a moment after the press returns", () => {
+	it.each(["invoke_menu", "run_steps"])(
+		"#when %s runs it #then the late change still confirms the copy",
+		async (tool) => {
+			const computer = new LateCopy();
+			const harness = await start(computer);
+			const token = await observe(harness);
+			const path = ["Edit", "Copy"];
+
+			const payload = jsonPayload(
+				await harness.client.callTool(
+					tool === "invoke_menu"
+						? { name: tool, arguments: { app: "Finder", observation_token: token, path } }
+						: {
+								name: tool,
+								arguments: { app: "Finder", observation_token: token, steps: [{ type: "invoke_menu", path }] },
+							},
+				),
+			);
+
+			expect(payload).toMatchObject({ effect: "confirmed" });
+			expect(payload["evidence"]).toContainEqual({ kind: "clipboard_change" });
+		},
+	);
+});

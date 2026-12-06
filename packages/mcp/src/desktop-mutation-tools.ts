@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
-import { parseElementIndex } from "@opencua/core";
+import { parseElementIndex, systemUiTargetOf } from "@opencua/core";
 import type { ElementQuery, GuardedComputerInterface } from "@opencua/core";
 import { cancelsDialog, hasCommandChord, selectionCommandOfKeys } from "./finder-items.js";
 import type { GuardedSession, RunControl } from "./guarded-session.js";
@@ -10,18 +10,22 @@ import {
 	click,
 	clickResolvedTarget,
 	drag,
+	performSecondaryAction,
 	pressKeys,
 	scroll,
 	selectText,
+	setValue,
 	typeText,
 	validateClick,
 	validateDrag,
 } from "./mutation-actions.js";
 import { createRunStepDriver, expectFromInput } from "./step-actions.js";
+import type { SystemUiSession } from "./system-ui-session.js";
 import {
 	clickSchema,
 	clickTargetSchema,
 	dragSchema,
+	keySequenceEntries,
 	parseRunSteps,
 	performSecondaryActionSchema,
 	pressKeysSchema,
@@ -34,7 +38,7 @@ import {
 } from "./tool-schemas.js";
 
 /** The fuller contract (full_state, include_screenshot, the no-token case) is stated once in the server instructions. */
-const MUTATION_CONTRACT = "Needs the latest one-use observation_token; returns fresh state and the next token.";
+export const MUTATION_CONTRACT = "Takes the latest observation_token; answers what changed and the next token.";
 
 export function elementQueryFromInput(input: {
 	readonly role?: string | undefined;
@@ -99,6 +103,7 @@ export function registerDesktopMutationTools(
 	server: McpServer,
 	session: GuardedSession,
 	resolvedComputer: GuardedComputerInterface,
+	systemUi: SystemUiSession,
 ): void {
 	server.registerTool(
 		"click",
@@ -109,8 +114,16 @@ export function registerDesktopMutationTools(
 			inputSchema: clickSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
-		async (input) =>
-			await session.mutate(
+		async (input) => {
+			const systemUiTarget = systemUiTargetOf(input.app);
+			if (systemUiTarget !== undefined) {
+				return await systemUi.click(systemUiTarget, input.observation_token, {
+					...(input.element_index === undefined ? {} : { elementId: parseElementIndex(input.element_index) }),
+					...(input.x === undefined || input.y === undefined ? {} : { point: { x: input.x, y: input.y } }),
+					...(input.mouse_button === undefined ? {} : { button: input.mouse_button }),
+				});
+			}
+			return await session.mutate(
 				input.observation_token,
 				input.app,
 				(observation) => validateClick(input, observation),
@@ -128,8 +141,16 @@ export function registerDesktopMutationTools(
 					...outcomeOptions(input),
 					screenPoints: input.element_index === undefined,
 					...targetElementOf(input.element_index),
+					learn: {
+						type: "click",
+						element_index: input.element_index,
+						mouse_button: input.mouse_button,
+						click_count: input.click_count,
+						modifiers: input.modifiers,
+					},
 				},
-			),
+			);
+		},
 	);
 
 	server.registerTool(
@@ -175,15 +196,19 @@ export function registerDesktopMutationTools(
 		},
 		async (input) => {
 			const index = () => parseElementIndex(input.element_index);
+			const systemUiTarget = systemUiTargetOf(input.app);
+			if (systemUiTarget !== undefined) {
+				return await systemUi.act(systemUiTarget, input.observation_token, index(), input.action);
+			}
 			return await session.mutate(
 				input.observation_token,
 				input.app,
 				(observation) => validateElement(observation, index()),
-				async (targetPid) => {
-					await resolvedComputer.performAction(targetPid, index(), input.action);
-					return { route: "accessibility", delivery: "background" } as const;
+				async (targetPid) => await performSecondaryAction(resolvedComputer, targetPid, index(), input.action),
+				{
+					...outcomeOptions(input),
+					learn: { type: "perform_secondary_action", element_index: input.element_index, action: input.action },
 				},
-				outcomeOptions(input),
 			);
 		},
 	);
@@ -206,11 +231,12 @@ export function registerDesktopMutationTools(
 					validateElement(observation, index());
 					assertEditableElement(index(), elements?.get(index()));
 				},
-				async (targetPid) => {
-					await resolvedComputer.setValue(targetPid, index(), input.value);
-					return { route: "accessibility", delivery: "background" } as const;
+				async (targetPid) => await setValue(resolvedComputer, targetPid, index(), input.value),
+				{
+					...outcomeOptions(input),
+					valueCheck: { elementIndex: index(), value: input.value },
+					learn: { type: "set_value", element_index: input.element_index, value: input.value },
 				},
-				{ ...outcomeOptions(input), valueCheck: { elementIndex: index(), value: input.value } },
 			);
 		},
 	);
@@ -232,7 +258,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Run up to 20 ordered steps; type selects fields. Use element_index (rechecked) or target (resolved before action, including newly created UI). wait_for pauses for target/window_title (any part, any case); gone=true waits for disappearance. All steps validate before dispatch; stops at first failure, no match, or timeout with step status and reason. Cancellable between steps; progress needs progressToken. expect verifies outcome; pace=fast uses cheap guards between actions.",
+				"Run up to 20 ordered steps in one call: a known flow costs one turn. A step names its element by element_index (rechecked) or target (resolved right before it, so UI an earlier step opened is reached); wait_for pauses until a target or window_title shows. All steps validate before dispatch; stops at the first failure, no match or timeout with that step's status and reason. Cancellable between steps; progress needs progressToken. expect verifies the outcome; pace=fast uses cheap guards between actions.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -265,7 +291,10 @@ export function registerDesktopMutationTools(
 				input.app,
 				(observation) => validateElement(observation, index()),
 				async (targetPid) => await selectText(resolvedComputer, targetPid, index(), input),
-				outcomeOptions(input),
+				{
+					...outcomeOptions(input),
+					learn: { type: "select_text", text: input.text, prefix: input.prefix, suffix: input.suffix },
+				},
 			);
 		},
 	);
@@ -323,7 +352,7 @@ export function registerDesktopMutationTools(
 				input.app,
 				(observation) => validateKeyboardTarget(observation, resolvedComputer.delivery),
 				async (targetPid) => await typeText(resolvedComputer, targetPid, input.text),
-				outcomeOptions(input),
+				{ ...outcomeOptions(input), learn: { type: "type_text", text: input.text } },
 			),
 	);
 
@@ -346,6 +375,7 @@ export function registerDesktopMutationTools(
 					...(selectionCommand === undefined ? {} : { selectionCommand }),
 					...(hasCommandChord(input.keys) ? { shortcut: true } : {}),
 					...(cancelsDialog(input.keys) ? { dismissesDialog: true } : {}),
+					learn: { type: "press_keys", keys: keySequenceEntries(input.keys) },
 				},
 			);
 		},

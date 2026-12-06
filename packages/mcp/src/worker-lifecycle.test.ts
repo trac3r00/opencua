@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { WindowClaims } from "@opencua/core";
 import { GuardedSession } from "./guarded-session.js";
 import { Deferred, FakeGuardedComputer } from "./protocol-test-harness.js";
+import { withWindowClaims } from "./window-claim-gate.js";
 import { WorkerCoordinator } from "./worker-coordinator.js";
 import { type SharedWorkerClaim, type WorkerRegistry, fileWorkerRegistry } from "./worker-registry.js";
 
@@ -41,6 +43,21 @@ function processAt(pid: number): {
 	const session = new GuardedSession(computer);
 	const registry = registryFor(pid);
 	return { computer, session, coordinator: new WorkerCoordinator(session, computer, registry), registry };
+}
+
+/** A process whose computer shares window claims with the others through the same directory. */
+function claimingProcessAt(pid: number): ReturnType<typeof processAt> & { readonly claims: WindowClaims } {
+	const computer = new FakeGuardedComputer();
+	computer.delivery = "background";
+	const claims = new WindowClaims({
+		stateDir: () => directory,
+		identify: (candidate) => (dead.has(candidate) ? undefined : "boot"),
+		ownerPid: pid,
+	});
+	const gated = withWindowClaims(computer, claims);
+	const session = new GuardedSession(gated);
+	const registry = registryFor(pid);
+	return { computer, session, coordinator: new WorkerCoordinator(session, gated, registry), registry, claims };
 }
 
 const claimOf = (worker_id: string, ownerPid: number, appPid = FINDER_PID): SharedWorkerClaim => ({
@@ -106,6 +123,38 @@ describe("#given a worker running in its assigning process #when another process
 			gate.open();
 			await a.coordinator.close();
 			await b.coordinator.close();
+		}
+	});
+});
+
+describe("#given a worker one process assigned #when another process observes and runs it", () => {
+	it("#then both draw it with one cursor and hold its window as that one worker, until it is released", async () => {
+		const a = claimingProcessAt(1);
+		const b = claimingProcessAt(2);
+		const beside = claimingProcessAt(3);
+		try {
+			const [assigned] = await a.coordinator.assign([{ worker_id: "w", task: "task", app: "Finder" }]);
+
+			const adopted = await b.coordinator.observe("w");
+			const ran = await b.coordinator.run(
+				"w",
+				adopted.observation_token ?? "",
+				[{ type: "type_text", text: "typed by the adopter" }],
+				undefined,
+			);
+
+			expect(assigned?.cursor_id).toBe(adopted.cursor_id);
+			expect(ran.result.isError).not.toBe(true);
+			expect(sent(b.computer, "typed by the adopter")).toBe(true);
+			expect(beside.claims.holderOf(71)).toMatchObject({ session: "w", pid: 2 });
+
+			a.coordinator.release("w");
+
+			expect(beside.claims.holderOf(71)).toBeUndefined();
+		} finally {
+			await a.coordinator.close();
+			await b.coordinator.close();
+			await beside.coordinator.close();
 		}
 	});
 });

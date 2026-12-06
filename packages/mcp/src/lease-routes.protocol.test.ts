@@ -90,7 +90,6 @@ async function server(windowLeases: WindowLeaseOptions | undefined) {
 	});
 	const extrasSnapshot: MenuExtraSnapshot = {
 		pid: 9001,
-		observationKey: "extras:1",
 		items: [{ ...element, id: 17, role: "AXStatusBarItem", label: "Wi-Fi", actions: ["AXPress"] }],
 		truncated: false,
 	};

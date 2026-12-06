@@ -12,15 +12,34 @@ function host(front?: number): {
 	readonly quit: number[];
 	readonly frames: { pid: number; windowId: number; frame: Rect }[];
 	readonly running: Set<number>;
+	readonly cancelled: [number, number][];
+	/** Panel window ids that are no longer open, and those whose Cancel cannot be pressed. */
+	readonly closedPanels: Set<number>;
+	readonly stuckPanels: Set<number>;
+	readonly unseenPanels: Map<number, { windowId: number; title: string }[]>;
 } {
 	const quit: number[] = [];
 	const frames: { pid: number; windowId: number; frame: Rect }[] = [];
 	const running = new Set([NOTES.pid, CHROME.pid, FINDER_PID]);
+	const cancelled: [number, number][] = [];
+	const closedPanels = new Set<number>();
+	const stuckPanels = new Set<number>();
+	const unseenPanels = new Map<number, { windowId: number; title: string }[]>();
 	return {
 		quit,
 		frames,
 		running,
+		cancelled,
+		closedPanels,
+		stuckPanels,
+		unseenPanels,
 		deps: {
+			cancelPanel: (pid, windowId) => {
+				if (closedPanels.has(windowId)) return "closed";
+				cancelled.push([pid, windowId]);
+				return stuckPanels.has(windowId) ? "failed" : "cancelled";
+			},
+			stalePanels: (pid) => unseenPanels.get(pid) ?? [],
 			nameOf: (pid) => (pid === FINDER_PID ? "Finder" : `pid ${pid}`),
 			frontmostPid: () => front,
 			isRunning: (pid) => running.has(pid),
@@ -54,6 +73,36 @@ describe("#given a task holding the apps it drove #when it cleans up #then the t
 
 		expect(order).toEqual(["ended before quit: true", "second hook", "ended before quit: false"]);
 		expect(quit).toEqual([NOTES.pid]);
+	});
+});
+
+describe("#given Open and Save panels this server's actions opened and left open", () => {
+	it("#when it cleans up #then each one still open is cancelled, and the panels its app still keeps unseen are reported", async () => {
+		const ledger = new CleanupLedger();
+		const { deps, cancelled, closedPanels, stuckPanels, unseenPanels } = host();
+		ledger.notePanel({ pid: FINDER_PID, windowId: 501 });
+		ledger.notePanel({ pid: FINDER_PID, windowId: 502 });
+		ledger.notePanel({ pid: FINDER_PID, windowId: 504 });
+		closedPanels.add(504);
+		stuckPanels.add(502);
+		unseenPanels.set(FINDER_PID, [
+			{ windowId: 502, title: "Save" },
+			{ windowId: 503, title: "Open" },
+		]);
+
+		expect(ledger.empty).toBe(false);
+		const report = await ledger.cleanUp(deps);
+
+		expect(cancelled).toEqual([
+			[FINDER_PID, 501],
+			[FINDER_PID, 502],
+		]);
+		expect(report.cancelledPanels).toEqual([
+			{ app: "Finder", windowId: 501, ok: true },
+			{ app: "Finder", windowId: 502, ok: false },
+		]);
+		expect(report.leftPanels).toEqual([{ app: "Finder", windowIds: [502, 503] }]);
+		expect(ledger.empty).toBe(true);
 	});
 });
 

@@ -30,6 +30,8 @@ export type CallMethod =
 	| "osascript"
 	| "spacesActive"
 	| "spacesDisplays"
+	| "spacesLayout"
+	| "spacesShow"
 	| "visibleFrames"
 	| "cleanUp"
 	| "menubarObserve"

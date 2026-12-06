@@ -49,6 +49,7 @@ function laneSteps(
 		}
 		if (
 			("target" in step && step.target !== undefined) ||
+			("control" in step && step.control !== undefined) ||
 			("find" in step && step.find !== undefined) ||
 			(step.type === "click" && step.element_index === undefined && (step.x === undefined || step.y === undefined))
 		) {

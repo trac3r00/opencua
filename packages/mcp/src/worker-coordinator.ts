@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { currentCursorIdentity, resolveAppPid, splitAppByWindow, withCursorIdentity } from "@opencua/core";
-import type { CursorOwner, GuardedComputerInterface } from "@opencua/core";
+import {
+	currentCursorIdentity,
+	resolveAppPid,
+	splitAppByWindow,
+	withClaimHolder,
+	withCursorIdentity,
+} from "@opencua/core";
+import type { ClaimHolderScope, CursorOwner, GuardedComputerInterface } from "@opencua/core";
 import type {
 	GuardedSession,
 	MutationOptions,
@@ -131,6 +137,17 @@ type WorkerState = {
 	activeRun: AbortController | undefined;
 	lastRun: WorkerRunSummary | undefined;
 };
+
+/**
+ * Who holds the windows a worker works in: the worker, under the lease its assignment was claimed with, which every
+ * opencua process acting for it shares; without a shared lease, its cursor.
+ */
+function claimHolder(worker: WorkerState): ClaimHolderScope {
+	return {
+		key: `worker:${worker.lease ?? worker.assignment.cursor_id}`,
+		label: worker.assignment.cursor_owner.agentName,
+	};
+}
 
 function payload(result: ToolResult): Record<string, unknown> {
 	const text = result.content.find((content) => content.type === "text");
@@ -266,10 +283,14 @@ export class WorkerCoordinator {
 		}
 
 		const registry = this.registry;
+		// One cursor per worker in every process that acts for it: a process that adopts the worker draws its cursor
+		// and its window's border in the color the assigning process drew them in.
+		const cursors = new Map(resolved.map(({ assignment }) => [assignment.worker_id, randomUUID()] as const));
 		const leased =
 			registry?.claim(
 				resolved.map(({ assignment, pid }) => ({
 					worker_id: workerKey(sessionId, assignment.worker_id),
+					cursor_id: cursors.get(assignment.worker_id) ?? randomUUID(),
 					task: assignment.task,
 					app: assignment.app,
 					...(assignment.agent_name === undefined ? {} : { agent_name: assignment.agent_name }),
@@ -282,10 +303,15 @@ export class WorkerCoordinator {
 				})),
 			) ?? [];
 		const provisional = resolved.map(({ assignment, pid }) => {
+			// The session hands the worker the windows it observed while planning the assignment.
+			const claims = this.computer.windowClaims;
+			for (const held of assignment.window_id === undefined ? (claims?.own(pid) ?? []) : [assignment.window_id]) {
+				claims?.release(held);
+			}
 			const worker: WorkerState = {
 				assignment: {
 					...assignment,
-					cursor_id: randomUUID(),
+					cursor_id: cursors.get(assignment.worker_id) ?? randomUUID(),
 					cursor_owner: {
 						agentName: assignment.agent_name ?? assignment.worker_id,
 						sessionId: this.sessionId,
@@ -356,8 +382,10 @@ export class WorkerCoordinator {
 				};
 			});
 		} catch (error: unknown) {
+			const claims = this.computer.windowClaims;
 			for (const worker of provisional) {
 				this.workers.delete(workerKey(sessionId, worker.assignment.worker_id));
+				if (claims !== undefined) withClaimHolder(claimHolder(worker), () => claims.releaseHolder());
 				worker.unsplit?.();
 				this.registry?.release(workerKey(sessionId, worker.assignment.worker_id));
 			}
@@ -445,6 +473,8 @@ export class WorkerCoordinator {
 			throw new Error(`session "${sessionId}" has a busy worker "${busy.assignment.worker_id}"`);
 		}
 		for (const worker of workers) this.forget(worker);
+		// The session's own windows go back too: releasing the default session hands over everything it held.
+		if (sessionId === DEFAULT_WORKER_SESSION) this.computer.windowClaims?.releaseHolder();
 	}
 
 	/**
@@ -458,6 +488,8 @@ export class WorkerCoordinator {
 		if (worker.assignment.observation_token !== undefined) {
 			this.session.revokeToken(worker.assignment.observation_token);
 		}
+		const claims = this.computer.windowClaims;
+		if (claims !== undefined) withClaimHolder(claimHolder(worker), () => claims.releaseHolder());
 		worker.unsplit?.();
 		this.workers.delete(key);
 		this.adopted.delete(key);
@@ -537,10 +569,12 @@ export class WorkerCoordinator {
 				withCursorIdentity(
 					worker.assignment.cursor_id,
 					() =>
-						this.session.runSteps(token, String(worker.pid), steps, expect, driver, resultOptions, {
-							...executionOptions,
-							signal,
-						}),
+						withClaimHolder(claimHolder(worker), () =>
+							this.session.runSteps(token, String(worker.pid), steps, expect, driver, resultOptions, {
+								...executionOptions,
+								signal,
+							}),
+						),
 					// The cursor shows what this worker is for next to its name.
 					{ ...worker.assignment.cursor_owner, purpose: worker.assignment.task },
 				);
@@ -703,7 +737,7 @@ export class WorkerCoordinator {
 				...(shared.agent_name === undefined ? {} : { agent_name: shared.agent_name }),
 				...(shared.parent_agent_name === undefined ? {} : { parent_agent_name: shared.parent_agent_name }),
 				...(shared.windowId === undefined ? {} : { window_id: shared.windowId }),
-				cursor_id: randomUUID(),
+				cursor_id: shared.cursor_id ?? randomUUID(),
 				cursor_owner: {
 					agentName: shared.agent_name ?? workerId,
 					sessionId: this.sessionId,
@@ -757,14 +791,16 @@ export class WorkerCoordinator {
 		const result = await withCursorIdentity(
 			worker.assignment.cursor_id,
 			() =>
-				this.session.observe({
-					...options,
-					app: String(worker.pid),
-					...(worker.assignment.window_id === undefined ? {} : { windowId: worker.assignment.window_id }),
-					diffOnly: options.diffOnly ?? false,
-					includeAccessibilityTree: true,
-					includeScreenshot: options.includeScreenshot ?? false,
-				}),
+				withClaimHolder(claimHolder(worker), () =>
+					this.session.observe({
+						...options,
+						app: String(worker.pid),
+						...(worker.assignment.window_id === undefined ? {} : { windowId: worker.assignment.window_id }),
+						diffOnly: options.diffOnly ?? false,
+						includeAccessibilityTree: true,
+						includeScreenshot: options.includeScreenshot ?? false,
+					}),
+				),
 			worker.assignment.cursor_owner,
 		);
 		const previous = worker.assignment.observation;

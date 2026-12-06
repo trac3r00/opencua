@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AXTreeElement } from "@opencua/core";
 import { createHarness, jsonPayload, observe } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -721,5 +724,119 @@ describe("#given Finder renaming its selected item with File > Rename", () => {
 
 		expect(payload["name_editor"]).toBe("closed");
 		expect(payload["name_editor_hint"]).toContain("File > Rename");
+	});
+});
+
+describe("#given a Finder drag of notes.txt onto the Repairs_2026 row, whose list lags behind the move", () => {
+	const dragOnto = { from_x: 100, from_y: 260, to_x: 100, to_y: 220 };
+	let folder: string | undefined;
+
+	afterEach(() => {
+		if (folder !== undefined) rmSync(folder, { recursive: true, force: true });
+		folder = undefined;
+	});
+
+	it("#when the file is in the folder it was dropped on while the list still shows it #then the drag reports that it moved", async () => {
+		const shown = mkdtempSync(join(tmpdir(), "opencua-drag-"));
+		folder = shown;
+		mkdirSync(join(shown, "Repairs_2026"));
+		class LaggingFinder extends FakeGuardedComputer {
+			documentFile(): string {
+				return shown;
+			}
+
+			override async drag(options: Parameters<FakeGuardedComputer["drag"]>[0]): Promise<void> {
+				await super.drag(options);
+				writeFileSync(join(shown, "Repairs_2026", "notes.txt"), "notes");
+			}
+		}
+		const harness = await start(new LaggingFinder());
+		showList(harness.computer, FILES, ["notes.txt"]);
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "drag",
+				arguments: { app: "Finder", observation_token: token, ...dragOnto },
+			}),
+		);
+
+		expect(payload).toMatchObject({ dragged_items: { items: ["notes.txt"], moved: true, to: "Repairs_2026" } });
+		expect(payload["effect"]).not.toBe("no_change");
+	});
+
+	it("#when the file leaves the list a moment after the drag returned #then a run_steps drag reports that it moved", async () => {
+		class LateFinder extends FakeGuardedComputer {
+			override async drag(options: Parameters<FakeGuardedComputer["drag"]>[0]): Promise<void> {
+				await super.drag(options);
+				setTimeout(() => showList(this, ["Repairs_2026", "trip_research.txt"], []), 60);
+			}
+		}
+		const harness = await start(new LateFinder());
+		showList(harness.computer, FILES, ["notes.txt"]);
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "run_steps",
+				arguments: { app: "Finder", observation_token: token, steps: [{ type: "drag", ...dragOnto }] },
+			}),
+		);
+
+		expect(JSON.stringify(payload)).not.toContain("nothing moved");
+		expect(payload["runSteps"]).toMatchObject({
+			steps: [{ status: "dispatched", detail: { dragged_items: { moved: true, to: "Repairs_2026" } } }],
+		});
+	});
+});
+
+describe("#given Finder with alpha.txt selected, and an agent command-clicking notes.txt to add it", () => {
+	it("#when the row's name field is command-clicked by id #then the row joins the selection through select_add, with no pointer click", async () => {
+		const computer = new RowFieldFinder();
+		showList(computer, ["alpha.txt", "notes.txt"], ["alpha.txt"]);
+		computer.elementFrames.set(422, { x: 0, y: 240, width: 400, height: 40 });
+		const harness = await start(computer);
+		const token = await observe(harness);
+
+		await harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: token, element_index: 422, modifiers: ["cmd"] },
+		});
+
+		expect(computer.effects).toContainEqual({ kind: "performAction", pid: 1234, id: 422, action: "select_add" });
+		expect(computer.effects.filter((effect) => effect.kind === "click")).toEqual([]);
+	});
+
+	it("#when a pointer command-click on the row replaces the selection instead #then the step fails saying so, never an observed change", async () => {
+		class ReplacingFinder extends RowFieldFinder {
+			override async click(
+				point: Parameters<FakeGuardedComputer["click"]>[0],
+				options?: Parameters<FakeGuardedComputer["click"]>[1],
+			) {
+				await super.click(point, options);
+				showList(this, ["alpha.txt", "notes.txt"], ["notes.txt"]);
+			}
+		}
+		const computer = new ReplacingFinder();
+		showList(computer, ["alpha.txt", "notes.txt"], ["alpha.txt"]);
+		computer.elementFrames.set(420, { x: 0, y: 240, width: 400, height: 40 });
+		const harness = await start(computer);
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "run_steps",
+				arguments: {
+					app: "Finder",
+					observation_token: token,
+					steps: [{ type: "click", element_index: "420", modifiers: ["command"] }],
+				},
+			}),
+		);
+
+		expect(payload["runSteps"]).toMatchObject({
+			steps: [{ status: "failed", reason: expect.stringContaining("replaced the selection") }],
+		});
+		expect(payload["effect"]).not.toBe("observed_change");
 	});
 });

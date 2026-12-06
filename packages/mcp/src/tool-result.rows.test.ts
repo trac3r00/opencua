@@ -3,7 +3,10 @@ import type { AXTreeElement, AppState } from "@opencua/core";
 import { seededPicker } from "./seeded-tool-results.js";
 import { stateResult } from "./tool-result.js";
 
-/** A row as the table format defines it: seven tab-separated columns, line breaks and tabs in text folded to a space. */
+/**
+ * A row as the table format defines it when every element has its own whole row (a read that names its own element
+ * budget, a diff): seven tab-separated columns, line breaks and tabs in text folded to a space.
+ */
 function referenceRow(element: AXTreeElement): string {
 	const cell = (value: string | null): string => (value ?? "").replace(/[\t\r\n]+/g, " ");
 	const frame = [element.frame.x, element.frame.y, element.frame.width, element.frame.height].map(Math.round);
@@ -32,7 +35,7 @@ const base: AppState = {
 };
 
 function payloadOf(state: AppState): Record<string, unknown> {
-	const text = stateResult(state, "token", "table").content.at(-1);
+	const text = stateResult(state, "token", "table", undefined, false).content.at(-1);
 	return text?.type === "text" ? JSON.parse(text.text) : {};
 }
 
@@ -60,11 +63,19 @@ describe("#given 400 seeded trees #when written as table rows #then each row equ
 				treeOmitted: true,
 				axChanges: { added: elements, removed: elements.slice(0, 1), changed },
 			})["axChanges"];
-			expect(diff).toEqual({
-				added: elements.map(referenceRow),
-				removed: elements.slice(0, 1).map(referenceRow),
-				changed: changed.map((entry) => ({ before: referenceRow(entry.before), after: referenceRow(entry.after) })),
-			});
+			// A diff with nothing in it is not listed: the summary's zeros say so.
+			expect(diff).toEqual(
+				elements.length === 0
+					? undefined
+					: {
+							added: elements.map(referenceRow),
+							removed: elements.slice(0, 1).map(referenceRow),
+							changed: changed.map((entry) => ({
+								before: referenceRow(entry.before),
+								after: referenceRow(entry.after),
+							})),
+						},
+			);
 		}
 	});
 });

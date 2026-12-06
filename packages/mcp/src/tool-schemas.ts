@@ -176,6 +176,7 @@ export const clickSchema = z.object({
 	app: appSchema,
 	observation_token: observationTokenSchema,
 	...clickFields,
+	hover_first: z.boolean().optional().describe("Hover first, for hover-only controls."),
 	full_state: fullStateSchema,
 	include_screenshot: includeScreenshotSchema,
 });
@@ -432,6 +433,11 @@ const stepTargetFields = {
 	target: elementQuerySchema.optional(),
 	target_index: z.number().int().nonnegative().optional(),
 	find: findSchema.optional(),
+	/**
+	 * A control by the name an observation's `known` section gave it (its label, or label|role): matched against the
+	 * live window right before the step, like target. A name knowledge does not hold is matched as a plain label.
+	 */
+	control: z.string().min(1).optional(),
 };
 const optionalElementIndex = { element_index: elementIndexSchema.optional() };
 
@@ -542,66 +548,106 @@ const STEP_TYPES = [
 ] as const;
 
 /**
- * The step shape a client sees: one flat object listing every step field once, so the published schema stays
- * small. It is deliberately permissive; {@link parseRunSteps} checks each step against the strict per-type
- * {@link runStepSchema} before anything is dispatched.
+ * The step shape a client sees: one object naming what only a step has (how it finds its element, what a wait waits
+ * for) and the fields most steps carry. Every other field is the one the tool named by `type` takes, published once
+ * on that tool, so the list a model carries every turn does not repeat them. It is deliberately permissive;
+ * {@link parseRunSteps} checks each step against the strict per-type {@link runStepSchema} before anything is
+ * dispatched.
  */
-export const compactStepSchema = z.object({
-	type: z
-		.enum(STEP_TYPES)
-		.describe(
-			"Element steps use element_index or target, not both; target resolves before dispatch. reveal only scrolls.",
-		),
-	element_index: elementIndexSchema.optional(),
-	target: compactQuerySchema.optional(),
-	target_index: z.number().int().nonnegative().optional(),
-	find: compactFindSchema.optional(),
-	x: coordinateSchema.optional().describe("click: screenshot x; set_window_frame: window x."),
-	y: coordinateSchema.optional(),
-	click_count: z.number().int().positive().optional(),
-	mouse_button: z.enum(["left", "right", "middle"]).optional(),
-	context: z.boolean().optional().describe("click: tool/color pick, re-applied in a shared window."),
-	modifiers: modifiersSchema,
-	action: z.string().optional(),
-	value: z.string().optional(),
-	text: z.string().optional(),
-	prefix: z.string().optional(),
-	suffix: z.string().optional(),
-	selection: z.enum(["text", "before", "after"]).optional(),
-	from_x: coordinateSchema.optional(),
-	from_y: coordinateSchema.optional(),
-	to_x: coordinateSchema.optional(),
-	to_y: coordinateSchema.optional(),
-	duration_ms: dragFields.duration_ms,
-	waypoints: z
-		.array(z.object({ x: z.number().finite(), y: z.number().finite() }).strict())
-		.max(MAX_DRAG_WAYPOINTS)
-		.optional()
-		.describe("Screenshot-local drag waypoints."),
-	direction: directions.optional(),
-	pages: z.number().positive().optional(),
-	gone: z.boolean().optional(),
-	window_title: z.string().optional(),
-	timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),
-	keys: keySequenceSchema.optional(),
-	hold_seconds: z.number().nonnegative().optional(),
-	interval_seconds: z.number().nonnegative().optional(),
-	path: z.array(z.string()).optional().describe('Menu path, e.g. ["File","New Tab"].'),
-	width: z.number().optional(),
-	height: z.number().optional(),
-	image_path: z.string().optional(),
-	file_path: z.string().optional(),
-});
+export const compactStepSchema = z
+	.looseObject({
+		type: z.enum(STEP_TYPES),
+		element_index: elementIndexSchema.optional(),
+		target: compactQuerySchema
+			.optional()
+			.describe(
+				"Instead of element_index: resolved right before the step, so it reaches UI an earlier step opened.",
+			),
+		control: z.string().optional(),
+		target_index: z.number().int().nonnegative().optional(),
+		find: compactFindSchema.optional(),
+		value: z.string().optional(),
+		text: z.string().optional(),
+		keys: z.union([z.string(), z.array(z.unknown())]).optional(),
+		path: z.array(z.string()).optional().describe('Menu path, e.g. ["File","New Tab"].'),
+		gone: z.boolean().optional().describe("wait_for: until the target is gone."),
+		window_title: z.string().optional().describe("wait_for: any part, any case."),
+		timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),
+	})
+	.describe("{type, ...the fields of the tool that type names}. reveal only scrolls its target into view.");
 
-export const compactStepsSchema = z.array(compactStepSchema).min(1).max(MAX_RUN_STEPS);
+/** The arguments a short step lists after its type, in order; a type not listed here is written as an object. */
+const SHORT_STEP_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
+	click: ["element"],
+	set_value: ["element", "value"],
+	perform_secondary_action: ["element", "action"],
+	select_text: ["element", "text"],
+	scroll: ["element", "direction", "pages"],
+	reveal: ["element"],
+	type_text: ["text"],
+	press_keys: ["keys"],
+	wait_for: ["awaited", "timeout_ms"],
+};
+
+const SHORT_STEP_NOTE =
+	'Short step [type, ...args]: ["click", el], ["set_value", el, value], ["type_text", text], ["press_keys", keys], ["invoke_menu", ...path], ["wait_for", target or window title, timeout_ms], ["perform_secondary_action", el, action], ["select_text", el, text], ["scroll", el, direction, pages], ["reveal", target]. el is an element id or a target object.';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A short step written out as the object the strict schema checks, or why it cannot be. Nothing is guessed: an
+ * element is an id (a string or a number) or a target (an object), a wait names a window title (a string) or a
+ * target, and a value in the wrong place is left for the strict schema to refuse by name.
+ */
+export function expandShortStep(step: readonly unknown[]): Record<string, unknown> | string {
+	const [type, ...values] = step;
+	if (type === "invoke_menu") {
+		return { type, path: values.length === 1 && Array.isArray(values[0]) ? values[0] : values };
+	}
+	const names = typeof type === "string" ? SHORT_STEP_ARGUMENTS[type] : undefined;
+	if (names === undefined) {
+		return `a short step starts with one of ${Object.keys(SHORT_STEP_ARGUMENTS).join(", ")}, invoke_menu; write any other step as an object`;
+	}
+	if (values.length > names.length) {
+		return `a short ${String(type)} step takes at most ${names.length} argument(s) after its type; write the rest as an object`;
+	}
+	const expanded: Record<string, unknown> = { type };
+	values.forEach((value, index) => {
+		const name = names[index];
+		if (name === "element") {
+			expanded[isRecord(value) ? "target" : "element_index"] = value;
+		} else if (name === "awaited") {
+			if (isRecord(value) && ("window_title" in value || "target" in value)) Object.assign(expanded, value);
+			else expanded[isRecord(value) ? "target" : "window_title"] = value;
+		} else if (name !== undefined) {
+			expanded[name] = value;
+		}
+	});
+	return expanded;
+}
+
+export const compactStepsSchema = z
+	.array(z.union([z.array(z.unknown()).describe(SHORT_STEP_NOTE), compactStepSchema]))
+	.min(1)
+	.max(MAX_RUN_STEPS);
 const workerStepsSchema = z.array(z.unknown()).min(1).max(MAX_RUN_STEPS);
 
 /**
  * Validate every step of a batch against the strict per-type schema, before anything is dispatched. A bad step
  * refuses the whole call (an invalid-params error naming where it sits and what is wrong) instead of failing midway.
+ * A short step is written out first, so it passes the same checks an object step does.
  */
 export function parseRunSteps(steps: readonly unknown[], tool: string, where = "steps"): RunStep[] {
-	return steps.map((step, index) => {
+	return steps.map((given, index) => {
+		const step = Array.isArray(given) ? expandShortStep(given) : given;
+		if (typeof step === "string") {
+			throw new McpError(
+				ErrorCode.InvalidParams,
+				`Input validation error: Invalid arguments for tool ${tool}: ${where}[${index}]: ${step}`,
+			);
+		}
 		const parsed = runStepSchema.safeParse(step);
 		if (parsed.success) {
 			return parsed.data;

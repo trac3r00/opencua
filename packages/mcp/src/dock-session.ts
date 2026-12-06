@@ -1,6 +1,19 @@
 import { randomUUID } from "node:crypto";
-import type { DockAction, DockSnapshot, DockSource, HostCapabilities, StopStatusSource } from "@opencua/core";
-import { createNativeDockSource, describeUserStop } from "@opencua/core";
+import type {
+	DockAction,
+	DockSnapshot,
+	DockSource,
+	HostCapabilities,
+	StopStatusSource,
+	UserPresence,
+} from "@opencua/core";
+import {
+	createNativeDockSource,
+	describeUserStop,
+	readUserPresence,
+	systemUiActionShows,
+	userPresentWouldRaise,
+} from "@opencua/core";
 import type { AppLeaseGate } from "./lease-gate.js";
 import type { ToolResult } from "./tool-result.js";
 import { refusalResult, textResult } from "./tool-result.js";
@@ -21,6 +34,12 @@ export interface DockGuardOptions {
 	readonly stopSwitch?: StopStatusSource;
 	readonly now?: () => number;
 	readonly ttlMs?: number;
+	/**
+	 * Whether the person is at the Mac, read right before an action that shows on their screen (a Dock item's press
+	 * brings its app forward, its menu opens over what they look at): background delivery sends one only while they are
+	 * away. Pressing a menu item and closing a menu show nothing new, so they need no such answer.
+	 */
+	readonly presence?: () => UserPresence;
 	/**
 	 * Window leases are on: pressing an item of an app's Dock menu (Quit, Hide, New Window, Options) acts on that app,
 	 * so it needs the holder's `click` lease on it. Pressing a Dock item launches or brings forward its app, as open_app
@@ -92,7 +111,8 @@ export class DockGuardSession {
 			if (element === undefined || !DOCK_ROLES.has(element.role)) return refusalResult("dock-element-not-observed");
 			if (!element.actions.includes(action)) return refusalResult("dock-action-not-advertised");
 
-			const refusal = this.policyRefusal(true);
+			const shows = systemUiActionShows({ kind: element.role === "AXMenuItem" ? "menu_item" : "dock_item" }, action);
+			const refusal = this.policyRefusal(true, shows);
 			if (refusal !== undefined) return refusal;
 			const leases = this.options.leases;
 			if (leases !== undefined && element.role === "AXMenuItem" && action === "AXPress") {
@@ -121,7 +141,7 @@ export class DockGuardSession {
 							actionAttempted: true,
 							effect: "unverifiable",
 							route: "accessibility",
-							delivery: "attended",
+							delivery: this.options.delivery,
 							surface: "dock",
 							message: `Dock action attempt failed; dispatch status is unknown and it will not be replayed: ${errorMessage(error)}`,
 						}),
@@ -139,7 +159,7 @@ export class DockGuardSession {
 							actionDispatched: true,
 							effect: "unverifiable",
 							route: "accessibility",
-							delivery: "attended",
+							delivery: this.options.delivery,
 							surface: "dock",
 							message:
 								nextRefusal === undefined
@@ -157,7 +177,7 @@ export class DockGuardSession {
 						actionDispatched: true,
 						effect: changed ? "observed_change" : "unverifiable",
 						route: "accessibility",
-						delivery: "attended",
+						delivery: this.options.delivery,
 						surface: "dock",
 						elements: fresh.elements.map(({ id, role, label, value, actions, frame }) => ({
 							id,
@@ -177,7 +197,7 @@ export class DockGuardSession {
 						actionDispatched: true,
 						effect: "unverifiable",
 						route: "accessibility",
-						delivery: "attended",
+						delivery: this.options.delivery,
 						surface: "dock",
 						message: `Dock action was dispatched, but fresh state could not be read: ${errorMessage(error)}`,
 					}),
@@ -202,7 +222,7 @@ export class DockGuardSession {
 		this.invalidate();
 	}
 
-	private policyRefusal(mutation: boolean): ToolResult | undefined {
+	private policyRefusal(mutation: boolean, shows = false): ToolResult | undefined {
 		if (this.stopped) return refusalResult("dock-session-closed");
 		const stop = this.options.stopSwitch?.status();
 		if (stop?.stopped === true) return refusalResult("user-stopped", describeUserStop(stop));
@@ -214,8 +234,16 @@ export class DockGuardSession {
 		const host = this.options.probeHost();
 		if (!host.permissions.accessibility) return refusalResult("accessibility-permission-required");
 		if (host.session.screenLocked) return refusalResult("screen-locked");
-		if (mutation && (host.session.onConsole !== true || this.options.delivery !== "attended"))
-			return refusalResult("dock-mutation-unavailable");
+		if (mutation && host.session.onConsole !== true) return refusalResult("dock-mutation-unavailable");
+		if (shows && this.options.delivery !== "attended") {
+			const presence = (this.options.presence ?? readUserPresence)();
+			if (presence.present) {
+				return refusalResult(
+					"user-present-would-raise",
+					userPresentWouldRaise("The Dock action", presence, "system-ui").message,
+				);
+			}
+		}
 		return undefined;
 	}
 

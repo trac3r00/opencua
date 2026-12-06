@@ -139,12 +139,14 @@ function errorMetadata(payload: Record<string, unknown>, message: string, readOn
 				: "Delivery is unconfirmed. Observe and verify the target before retrying.",
 		};
 	}
-	return readOnly
+	return readOnly || notDispatched
 		? {
 				code: "TOOL_ERROR",
 				retry: "safe",
 				delivery: "not_sent",
-				suggestion: "Nothing was sent: this tool only reads. Correct the arguments or the app state, then retry.",
+				suggestion: readOnly
+					? "Nothing was sent: this tool only reads. Correct the arguments or the app state, then retry."
+					: "Nothing was sent: the call only read before it failed. Correct the arguments or the app state, then retry.",
 			}
 		: {
 				code: "TOOL_ERROR",

@@ -74,9 +74,12 @@ interface PowerComputerExtensions {
 	documentFile?(pid: number, windowId: number): string | undefined;
 }
 
-/** How often, and how far apart, a saved document's file is looked at for the write the save makes. */
-const SAVE_POLLS = 10;
-const SAVE_POLL_MILLISECONDS = 30;
+/**
+ * How often, and how far apart, the evidence of a command that lands after its press returns is looked at: the write a
+ * save makes to its file, the pasteboard write of Finder's Copy (read live: after the press had answered).
+ */
+const SETTLE_POLLS = 10;
+const SETTLE_POLL_MILLISECONDS = 30;
 
 /** When a file was last written, in ms; undefined when it cannot be read (gone, or no file at all). */
 function modifiedAt(file: string): number | undefined {
@@ -87,14 +90,19 @@ function modifiedAt(file: string): number | undefined {
 	}
 }
 
-/** Whether `file` was written after `before`, waiting a little for a save the app finishes after it answered. */
-async function written(file: string, before: number): Promise<boolean> {
-	for (let poll = 0; poll < SAVE_POLLS; poll += 1) {
-		const now = modifiedAt(file);
-		if (now !== undefined && now !== before) return true;
-		await new Promise((resolve) => setTimeout(resolve, SAVE_POLL_MILLISECONDS));
+/** Whether `landed` holds, waiting a little for a command the app finishes after it answered. */
+async function settles(landed: () => boolean): Promise<boolean> {
+	for (let poll = 0; poll < SETTLE_POLLS; poll += 1) {
+		if (landed()) return true;
+		await new Promise((resolve) => setTimeout(resolve, SETTLE_POLL_MILLISECONDS));
 	}
 	return false;
+}
+
+/** Whether `file` was written after `before`. */
+function writtenSince(file: string, before: number): boolean {
+	const now = modifiedAt(file);
+	return now !== undefined && now !== before;
 }
 
 type PowerComputer = GuardedComputerInterface & PowerComputerExtensions;
@@ -118,14 +126,18 @@ async function runMenu(
 	const document = path.at(-1) === "Save" ? computer.documentFile?.(pid, windowId) : undefined;
 	const savedBefore = document === undefined ? undefined : modifiedAt(document);
 	const report = await (computer.invokeMenu?.(pid, path, options) ?? invokeMenu(pid, path, undefined, options));
-	const after = before === undefined ? undefined : computer.clipboardChangeCount?.();
-	const saved = document !== undefined && savedBefore !== undefined && (await written(document, savedBefore));
+	const changed =
+		before !== undefined &&
+		report.copied !== "other_window" &&
+		(await settles(() => computer.clipboardChangeCount?.() !== before));
+	const saved =
+		document !== undefined && savedBefore !== undefined && (await settles(() => writtenSince(document, savedBefore)));
 	// A copy is confirmed only by the clipboard holding what the bound window had selected: AppKit sends Copy to the
 	// app's key window, which can be another agent's.
 	const copied =
 		report.copied === "other_window"
 			? { clipboard: "not_from_bound_window" as const }
-			: after !== undefined && after !== before
+			: changed
 				? { confirmed: "clipboard_change" as const }
 				: {};
 	return {
@@ -153,6 +165,7 @@ export async function dispatchPowerStep(
 				detail: report,
 				...(report.clipboard === undefined ? {} : { clipboard: report.clipboard }),
 				...(report.confirmed === undefined ? {} : { confirmed: report.confirmed }),
+				...(report.shortcut === undefined ? {} : { shortcut: report.shortcut }),
 			};
 		}
 		case "set_window_frame": {
@@ -201,11 +214,13 @@ export function registerPowerTools(
 						delivery: "background",
 						...(ran.clipboard === undefined ? {} : { clipboard: ran.clipboard }),
 						...(ran.confirmed === undefined ? {} : { confirmed: ran.confirmed }),
+						...(ran.shortcut === undefined ? {} : { shortcut: ran.shortcut }),
 					} as const;
 				},
 				{
 					fullState: input.full_state === true,
 					appLevel: true,
+					learn: { type: "invoke_menu", path: input.path },
 					...(selectionCommand === undefined ? {} : { selectionCommand }),
 					...(opensFinderNameEditor(input.path) ? { opensNameEditor: true } : {}),
 					...(opensIn === undefined ? {} : { opensIn }),
@@ -300,7 +315,15 @@ export function registerPowerTools(
 					report = powerComputer.writeClipboard?.(writeInput) ?? writeClipboard(writeInput);
 					return { route: "synthetic_events", delivery: "not_applicable" } as const;
 				},
-				{ fullState: input.full_state === true },
+				{
+					fullState: input.full_state === true,
+					learn: {
+						type: "clipboard_write",
+						text: input.text,
+						image_path: input.image_path,
+						file_path: input.file_path,
+					},
+				},
 			);
 			return appendReport(result, "clipboardWrite", report);
 		},

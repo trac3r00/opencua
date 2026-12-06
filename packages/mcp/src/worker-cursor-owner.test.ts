@@ -4,6 +4,7 @@ import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
 import { z } from "zod/v4";
 import { currentCursorOwner, withCursorIdentity } from "../../core/src/computer/cursor-scope.js";
+import { withClaimHolder } from "../../core/src/platform/window-claims.js";
 
 // Run the real coordinator class with explicitly supplied fake boundaries.
 // Its native package imports are not loaded or executed.
@@ -19,6 +20,7 @@ const declarations = source.statements.filter(
 			(statement.name?.text === "WorkerCoordinator" || statement.name?.text === "WorkerLeaseLost")) ||
 		(ts.isFunctionDeclaration(statement) &&
 			(statement.name?.text === "payload" ||
+				statement.name?.text === "claimHolder" ||
 				statement.name?.text === "workerKey" ||
 				statement.name?.text === "delayMilliseconds")) ||
 		(ts.isVariableStatement(statement) &&
@@ -55,6 +57,7 @@ describe("#given named workers #when assigned #then virtual cursor ownership use
 				exports: {},
 				randomUUID: () => `test-id-${++nextId}`,
 				withCursorIdentity,
+				withClaimHolder,
 				currentCursorIdentity: () => undefined,
 				WorkerLeaseRefusal: class extends Error {},
 				setTimeout,
