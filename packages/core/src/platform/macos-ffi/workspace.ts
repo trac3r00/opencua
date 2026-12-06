@@ -44,6 +44,9 @@ const msgCString = objc.func("objc_msgSend", "str", ["void *", "void *"]) as Kof
 const msgBoolUnsignedInteger = objc.func("objc_msgSend", "bool", ["void *", "void *", "uint64_t"]) as KoffiFunc<
 	(receiver: object, selector: object, value: number) => boolean
 >;
+const msgBoolObject = objc.func("objc_msgSend", "bool", ["void *", "void *", "void *"]) as KoffiFunc<
+	(receiver: object, selector: object, value: object) => boolean
+>;
 
 /** NSApplicationActivateIgnoringOtherApps. */
 const ACTIVATE_IGNORING_OTHER_APPS = 1 << 1;
@@ -66,6 +69,8 @@ const fullPathForApplicationSelector = requireSelector("fullPathForApplication:"
 const initSelector = requireSelector("init");
 const isActiveSelector = requireSelector("isActive");
 const localizedNameSelector = requireSelector("localizedName");
+const objectForInfoDictionaryKeySelector = requireSelector("objectForInfoDictionaryKey:");
+const isKindOfClassSelector = requireSelector("isKindOfClass:");
 const objectAtIndexSelector = requireSelector("objectAtIndex:");
 const pathSelector = requireSelector("path");
 const processIdentifierSelector = requireSelector("processIdentifier");
@@ -143,6 +148,30 @@ export function applicationRunning(bundleId: string): boolean {
 }
 
 /**
+ * The process running under bundle id `bundleId`, whether or not it counts as an app: the Dock, the menu bar's host and
+ * the system's panels draw the system UI, yet none is an app an agent can name (see isDiscoverableApplication).
+ * Undefined when none runs, and when AppKit's index answers empty (see applicationRunning).
+ */
+export function systemProcess(bundleId: string): { readonly pid: number; readonly name: string } | undefined {
+	deliverWorkspaceUpdates();
+	return withAutoreleasePool(() => {
+		const matches = runningApplicationsWithBundleIdentifier(bundleId);
+		if (matches === null || msgUnsignedInteger(matches, countSelector) === 0) {
+			return undefined;
+		}
+		const application = msgPointerInteger(matches, objectAtIndexSelector, 0);
+		if (application === null) {
+			return undefined;
+		}
+		const pid = msgProcessIdentifier(application, processIdentifierSelector);
+		if (!Number.isSafeInteger(pid) || pid <= 0) {
+			return undefined;
+		}
+		return { pid, name: readStringProperty(application, localizedNameSelector) };
+	});
+}
+
+/**
  * Ask an app to quit the way Quit in its menu does: it saves or asks about unsaved work itself, so nothing is lost,
  * and it may decline. False when the app is not running or refused the request.
  */
@@ -157,6 +186,40 @@ export function terminateApplication(pid: number): boolean {
 			pid,
 		);
 		return application === null ? false : msgBool(application, terminateSelector);
+	});
+}
+
+/**
+ * The version of the app running as `pid`, as its bundle states it: the marketing version and the build
+ * ("14.2+2731"), either alone when only one is there. Undefined for a process with no bundle or no version in it.
+ * What OpenCUA learned about an app is tied to this, so an update is noticed by either number changing.
+ */
+export function runningApplicationVersion(pid: number): string | undefined {
+	if (!Number.isSafeInteger(pid) || pid <= 0) {
+		return undefined;
+	}
+	return withAutoreleasePool(() => {
+		const application = msgPointerProcessIdentifier(
+			runningApplicationClass,
+			runningApplicationWithProcessIdentifierSelector,
+			pid,
+		);
+		const bundleUrl = application === null ? null : msgPointer(application, bundleUrlSelector);
+		const path = bundleUrl === null ? "" : readStringProperty(bundleUrl, pathSelector);
+		const bundle = path.length === 0 ? null : msgPointerObject(bundleClass, bundleWithPathSelector, nsString(path));
+		if (bundle === null) {
+			return undefined;
+		}
+		const versions = ["CFBundleShortVersionString", "CFBundleVersion"].flatMap((key) => {
+			const value = msgPointerObject(bundle, objectForInfoDictionaryKeySelector, nsString(key));
+			// A plist may hold a number here; only a string answers UTF8String.
+			const text =
+				value !== null && msgBoolObject(value, isKindOfClassSelector, stringClass)
+					? (msgCString(value, utf8StringSelector) ?? "")
+					: "";
+			return text.length === 0 ? [] : [text];
+		});
+		return versions.length === 0 ? undefined : versions.join("+");
 	});
 }
 

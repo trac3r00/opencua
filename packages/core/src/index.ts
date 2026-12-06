@@ -2,7 +2,9 @@ import "./env-compat.js";
 export type * from "./accessibility/types.js";
 export { classifyContentKind, type ContentKind } from "./accessibility/content-kind.js";
 export { axUnavailableNote } from "./accessibility/ax-unavailable.js";
-export { diffAxTreeChanges, type AxTreeChanges } from "./accessibility/diff.js";
+export { diffAxTreeChanges, diffAxTreeChangesById, type AxTreeChanges } from "./accessibility/diff.js";
+export { normalizeAxTree } from "./accessibility/normalize.js";
+export { dateTimeValueMatches, isDateTimePickerRole } from "./accessibility/date-time-value.js";
 export {
 	type ElementMatch,
 	type ElementQuery,
@@ -11,6 +13,25 @@ export {
 	normalizeText,
 	suggestNearMisses,
 } from "./accessibility/element-query.js";
+export {
+	type ActedStep,
+	type ActionOutcome,
+	AppKnowledge,
+	type AppKnowledgeOptions,
+	type AppKnowledgeRecord,
+	KNOWN_MAX_BYTES,
+	type KnowledgeApp,
+	type KnowledgeListing,
+	KnowledgeStore,
+	type KnownControl,
+	type KnownSection,
+	type KnownTarget,
+	type LearnableStep,
+	type SeenControl,
+	learningEnabled,
+	locateControl,
+	parseControlName,
+} from "./knowledge/index.js";
 export {
 	AX_PRESS_ACTION,
 	axScrollActionFor,
@@ -25,6 +46,7 @@ export {
 	resolveAppPid,
 	resolvePointForElement,
 	scrollElement,
+	setElementValue,
 	stillNamesApp,
 	withTargetedApp,
 	type ComputerUseMouseButton,
@@ -42,6 +64,7 @@ export {
 } from "./computer/cursor-scope.js";
 export { hasCursorLanes, splitAppByWindow } from "./platform/cursor-lanes.js";
 export { CursorKeyedObservations } from "./platform/cursor-observations.js";
+export { ObservedElementIds } from "./platform/observed-element-ids.js";
 export {
 	HandsCoordinator,
 	measureOverlapMs,
@@ -84,19 +107,32 @@ export {
 	listTopLevelWindows,
 	markPrivateWindows,
 	placeOnSpaces,
-	readFrontWindowCovers,
+	readScreenStack,
 } from "./platform/macos-top-level-windows.js";
-export { type FrontWindowCover, type FrontWindowCovers, frontWindowCovers } from "./platform/window-stacking.js";
+export {
+	type RaisedWindow,
+	type ScreenStack,
+	type StackedWindow,
+	appWindowsSettled,
+	raisedOverPerson,
+} from "./platform/window-stacking.js";
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
 export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
-export { applicationIsHidden, getRunningApplications, terminateApplication } from "./platform/macos-ffi/workspace.js";
+export {
+	applicationIsHidden,
+	getRunningApplications,
+	runningApplicationVersion,
+	terminateApplication,
+} from "./platform/macos-ffi/workspace.js";
 export { frontProcessPid } from "./platform/macos-ffi/skylight.js";
 export { axErrorAfterActing, isAxMessagingTimeout } from "./platform/macos-ffi/ax-timeout.js";
 export {
 	ForegroundKeeper,
 	type ForegroundKeeperDeps,
+	type ForegroundLeft,
 	type ForegroundRestore,
 	LAUNCH_WATCH_MILLISECONDS,
+	OWN_INPUT_MILLISECONDS,
 } from "./platform/foreground-keeper.js";
 export { startNativeForegroundKeeper } from "./platform/macos-foreground-keeper.js";
 export { captureWindowViaSck } from "./platform/macos-ffi/sckit.js";
@@ -139,6 +175,18 @@ export {
 	appTurnQueuePath,
 } from "./platform/app-turn.js";
 export {
+	type ClaimHolderScope,
+	type WindowClaimHolder,
+	type WindowClaimOptions,
+	type WindowClaimTarget,
+	type WindowClaimVia,
+	WINDOW_CLAIMS_FILE,
+	WindowClaims,
+	windowClaimIdleMilliseconds,
+	windowLeased,
+	withClaimHolder,
+} from "./platform/window-claims.js";
+export {
 	type SpawnStopMenu,
 	type StopMenu,
 	type StopMenuProcess,
@@ -156,10 +204,13 @@ export { type HostCapabilities, probeHostCapabilities } from "./platform/host-ca
 export { getSckitLoadError, isSckitAvailable } from "./platform/macos-ffi/sckit.js";
 export {
 	type AutomationStatus,
+	type TccDecision,
 	automationPermission,
 	automationStatusFromCode,
 	requestAccessibility,
 	requestScreenRecording,
+	tccDecision,
+	tccDecisionFromCode,
 } from "./platform/macos-ffi/permission-prompts.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";
 export type { PermissionInterface, PermissionKind, PermissionStatus } from "./permission/interface.js";
@@ -189,6 +240,18 @@ export {
 	createNativeDockSource,
 } from "./platform/macos-dock.js";
 export { type MenuExtraSnapshot, createNativeMenuExtrasSource } from "./platform/macos-menu-extras.js";
+export {
+	type SystemUiElement,
+	type SystemUiSnapshot,
+	type SystemUiSource,
+	type SystemUiTarget,
+	SYSTEM_UI_TARGETS,
+	systemUiActionShows,
+	systemUiTargetOf,
+} from "./platform/system-ui.js";
+export { clickSystemUiPoint, createNativeSystemUiSource } from "./platform/macos-system-ui.js";
+export { type DisplaySpaces, type SpaceEntry, type SpaceKind, layoutSpaces, spaceOfWindow } from "./platform/spaces.js";
+export { readSpacesLayout, showSpaceOfWindow } from "./platform/macos-spaces.js";
 export {
 	type TerminalApplication,
 	type TerminalCapture,
@@ -232,7 +295,13 @@ export {
 	startStopChordDetector,
 } from "./platform/stop-chord.js";
 export { readHidModifierFlags } from "./platform/macos-ffi/event-flags.js";
-export { type UserPresence, readUserPresence, userPresentWouldRaise } from "./platform/user-presence.js";
+export {
+	type PresenceReason,
+	type ShownToPerson,
+	type UserPresence,
+	readUserPresence,
+	userPresentWouldRaise,
+} from "./platform/user-presence.js";
 export {
 	type ClipboardReadResult,
 	type ClipboardWriteInput,
@@ -257,10 +326,22 @@ export {
 	cursorMotionFromEnvironment,
 	parseCursorMotion,
 } from "./platform/macos-ffi/cursor-motion-config.js";
-export { VMComputer, type VMComputerOptions } from "./platform/vm.js";
+export {
+	type DetectedVm,
+	type VmCliCapability,
+	type VmHostWindow,
+	type VmProcess,
+	type VmTool,
+	type VmWindowTarget,
+	VMWindowComputer,
+	detectVirtualMachines,
+	vmCliCapabilities,
+} from "./platform/vm.js";
+export { readVirtualMachines, readVmCliCapabilities } from "./platform/macos-vm.js";
 export {
 	type AxRestoreResult,
 	DEFAULT_AX_MESSAGING_TIMEOUT_SECONDS,
+	cancelFilePanel,
 	resolveAxMessagingTimeoutSeconds,
 	restoreAxActivation,
 } from "./platform/macos-ffi/accessibility.js";
@@ -290,7 +371,10 @@ export {
 	ToolFailure,
 	windowNotAccessible,
 } from "./computer/tool-failure.js";
+export { appNotAnswering } from "./platform/ax-unanswered.js";
+export { type StaleFilePanel, staleFilePanels } from "./platform/stale-file-panels.js";
 export {
+	OWNED_SURFACE_BUNDLE_ID,
 	type OwnedSurface,
 	boardPageUrl,
 	closeOwnedSurface,

@@ -85,7 +85,18 @@ export interface ComputerInterface {
 	 * process, so confirming a pid resolved earlier costs a fraction of enumerating every app again.
 	 */
 	appWithPid?(pid: number): Promise<AppInfo | undefined>;
+	/**
+	 * Write a value to an element over accessibility, never with keys. A date picker takes a date, a time or both in
+	 * any usual form (`2027-01-15`, `9:00 AM`, `2027-01-15 09:00`) and reads back as the first of those forms.
+	 */
 	setValue(targetPid: number, elementIndex: number, value: string): Promise<void>;
+	/**
+	 * The keys the latest {@link ComputerInterface.setValue} on app `pid` left to be typed, since this was last asked: a
+	 * date picker that takes no value over accessibility was given the keyboard focus instead, and these keys enter the
+	 * value. Asking clears them. A computer without the method leaves none: {@link setElementValue} is the write that
+	 * types them.
+	 */
+	takeValueKeys?(pid: number): string | undefined;
 	/**
 	 * Resolves to whether the element reported the requested range as its selection afterwards, when the driver read
 	 * that back; a driver that does not resolves to undefined.
@@ -116,6 +127,11 @@ export interface ComputerInterface {
 	 */
 	filePanelDefaultButton?(targetPid: number, elementIndex: number): Promise<boolean>;
 	/**
+	 * Whether this current observed element is the path field of a file panel's Go to Folder sheet: confirming it means
+	 * Return on the sheet, which goes to the folder, since the field's own AXConfirm only ends its editing.
+	 */
+	goToFolderPathField?(targetPid: number, elementIndex: number): Promise<boolean>;
+	/**
 	 * Whether this current observed element is the text a list row shows its name in, not the row: a press of it selects
 	 * nothing, the row's selection (`select`) is what a click on it means.
 	 */
@@ -130,6 +146,12 @@ export interface ComputerInterface {
 	 * sheet to the Save sheet under it. Undefined when it cannot be read.
 	 */
 	sheetOwners?(pid: number): ReadonlyMap<number, number> | undefined;
+	/**
+	 * Whether the app names window `windowId` among its accessibility windows. A popover or a menu is a window to the
+	 * WindowServer and none to accessibility: it cannot be observed by its own id, and its controls are read through the
+	 * window it belongs to.
+	 */
+	accessibilityWindow?(pid: number, windowId: number): boolean;
 	/**
 	 * What the app's own hit test finds at a screen point (global logical points), relative to an observed element:
 	 * the element or part of it, something of the app covering it (a sheet, popover or overlay), or unknown.

@@ -20,6 +20,8 @@ export interface FocusRestoreToken {
 	readonly previousPsn: Buffer;
 	/** Process serial number the lease focused, so the holder can tell whether it still holds focus. */
 	readonly targetPsn: Buffer;
+	/** The target's pid, where it was read: what tells one of its windows under the person's pointer. */
+	readonly targetPid?: number;
 }
 
 const skyLight = koffi.load("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight");
@@ -267,7 +269,13 @@ export function focusGuardFor(window: SkyLightTargetWindow): FocusRestoreToken |
 	if (previousPsn === null || targetPsn === null || previousPsn.equals(targetPsn)) {
 		return null;
 	}
-	return { previousPsn, targetPsn };
+	const targetPid = pidOfProcessSerialNumber(targetPsn);
+	return { previousPsn, targetPsn, ...(targetPid === undefined ? {} : { targetPid }) };
+}
+
+function pidOfProcessSerialNumber(psn: Buffer): number | undefined {
+	const pid = [0];
+	return GetProcessPID(psn, pid) === 0 && pid[0] !== undefined && pid[0] > 0 ? pid[0] : undefined;
 }
 
 /**
@@ -276,8 +284,7 @@ export function focusGuardFor(window: SkyLightTargetWindow): FocusRestoreToken |
  */
 export function frontProcessPid(): number | undefined {
 	const psn = frontProcessSerialNumber();
-	const pid = [0];
-	return psn !== null && GetProcessPID(psn, pid) === 0 && pid[0] !== undefined && pid[0] > 0 ? pid[0] : undefined;
+	return psn === null ? undefined : pidOfProcessSerialNumber(psn);
 }
 
 export function processSerialNumbersMatch(left: Buffer, right: Buffer): boolean {

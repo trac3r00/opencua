@@ -1,0 +1,190 @@
+import { describe, expect, it } from "bun:test";
+import {
+	Taint,
+	chromeLabel,
+	chromeTitle,
+	isContentContainerRole,
+	isControlRole,
+	isSecureElement,
+	safeMenuPath,
+	scopedLabel,
+} from "./privacy.js";
+
+const scope = (titles: readonly string[], taint = new Taint(), appName = "Notes") => ({ appName, titles, taint });
+
+describe("chromeLabel #given a label that names a control #when filtered #then it is kept as written", () => {
+	it.each(["Save…", "Save As...", "Don't Save", "New Folder", "저장", "Zoom In", "Heading 1", "Page 3", "Wi-Fi"])(
+		"keeps %s",
+		(label) => {
+			expect(chromeLabel(label)).toBe(label);
+		},
+	);
+
+	it("collapses whitespace around and inside a label", () => {
+		expect(chromeLabel("  New   Folder ")).toBe("New Folder");
+	});
+});
+
+describe("chromeLabel #given content shaped as a label #when filtered #then it is refused", () => {
+	it.each([
+		["an absolute path", "/Users/kim/Secret plan.txt"],
+		["a home path", "~/Documents"],
+		["a Windows path", "C:\\Users\\kim"],
+		["a relative path", "Documents/taxes"],
+		["a URL", "https://bank.example/login?u=1"],
+		["a host", "www.example.com"],
+		["a subdomain", "mail.example.co.kr"],
+		["an e-mail address", "kim@example.com"],
+		["a file name", "report-final.docx"],
+		["a dotted file name", "budget.v2.xlsx"],
+		["a card number", "4111 1111 1111 1111"],
+		["a phone number", "010-1234-5678"],
+		["a date", "2026-12-05"],
+		["a time", "12:30 PM"],
+		["a date picker's month", "2027-01"],
+		["a date picker's time", "09:00"],
+		["a date picker's time to the second", "09:00:30"],
+		["a date picker's date and time", "2027-01-15 09:00"],
+		["an alert naming a document", "Save changes to “Q4 plan”?"],
+		["a quoted name", 'Delete "draft"'],
+		["a sentence", "Remember to call the dentist before Friday noon"],
+		["an over-long label", "A".repeat(49)],
+		["two lines", "Buy milk\nCall mom"],
+		["an empty label", ""],
+		["blank space", "   "],
+	])("refuses %s", (_what, label) => {
+		expect(chromeLabel(label)).toBeUndefined();
+	});
+
+	it("refuses a missing label", () => {
+		expect(chromeLabel(null)).toBeUndefined();
+		expect(chromeLabel(undefined)).toBeUndefined();
+	});
+});
+
+describe("chromeTitle #given a dialog title #when filtered #then only a short title of the app's own is kept", () => {
+	it("keeps a sheet's own title and refuses one that reads as a sentence or a file", () => {
+		expect(chromeTitle("Save")).toBe("Save");
+		expect(chromeTitle("Go to Folder")).toBe("Go to Folder");
+		expect(chromeTitle("Do you want to keep this")).toBeUndefined();
+		expect(chromeTitle("Q4 plan.numbers")).toBeUndefined();
+	});
+});
+
+describe("scopedLabel #given the window titles on screen #when a label repeats one #then it is refused", () => {
+	it("refuses a label that is, holds or is part of a document title", () => {
+		const titles = ["Wedding speech — Edited"];
+		expect(scopedLabel("Wedding speech — Edited", scope(titles))).toBeUndefined();
+		expect(scopedLabel("Close Wedding speech — Edited", scope(titles))).toBeUndefined();
+		expect(scopedLabel("Wedding speech", scope(titles))).toBeUndefined();
+		expect(scopedLabel("Share", scope(titles))).toBe("Share");
+	});
+
+	it("keeps a label equal to a window title that is only the app's name", () => {
+		expect(scopedLabel("Reminders", scope(["Reminders"], new Taint(), "Reminders"))).toBe("Reminders");
+	});
+
+	it("refuses a label that only repeats the element's own value", () => {
+		expect(scopedLabel("Helvetica Neue", scope([]), "Helvetica Neue")).toBeUndefined();
+		expect(scopedLabel("Font", scope([]), "Helvetica Neue")).toBe("Font");
+	});
+});
+
+describe("Taint #given text the agent typed or a file it named #when a label carries it #then the label is refused", () => {
+	it("covers the literal, a label holding it and a cut-off piece of it", () => {
+		const taint = new Taint();
+		taint.add("Operation Bluebird");
+
+		expect(taint.covers("Operation Bluebird")).toBe(true);
+		expect(taint.covers("Open Operation Bluebird")).toBe(true);
+		expect(taint.covers("operation  bluebird")).toBe(true);
+		expect(taint.covers("Operation Blu…")).toBe(true);
+		expect(taint.covers("Share")).toBe(false);
+	});
+
+	it("covers a file's name with and without its extension, and the folders on its path", () => {
+		const taint = new Taint();
+		taint.addPath("/Users/kim/Clients/Wedding speech.pages");
+
+		expect(taint.covers("Wedding speech")).toBe(true);
+		expect(taint.covers("Wedding speech.pages")).toBe(true);
+		expect(taint.covers("Clients")).toBe(true);
+		expect(taint.covers("Share")).toBe(false);
+	});
+
+	it("does not let a one- or two-letter literal refuse every label that holds those letters", () => {
+		const taint = new Taint();
+		taint.add("ok");
+
+		expect(taint.covers("Look Up")).toBe(false);
+		expect(taint.covers("OK")).toBe(true);
+	});
+
+	it("makes scopedLabel refuse a tainted label", () => {
+		const taint = new Taint();
+		taint.add("Operation Bluebird");
+
+		expect(scopedLabel("Operation Bluebird", scope([], taint))).toBeUndefined();
+	});
+});
+
+describe("isSecureElement #given a field that holds a secret #when classified #then it is secure whatever it is called", () => {
+	const field = (role: string, label: string | null, secure?: true) => ({
+		role,
+		label,
+		...(secure === undefined ? {} : { secure }),
+	});
+
+	it("takes the walk's own flag, a secure role and a secret-sounding entry field", () => {
+		expect(isSecureElement(field("AXTextField", "Name", true))).toBe(true);
+		expect(isSecureElement(field("AXSecureTextField", null))).toBe(true);
+		expect(isSecureElement(field("AXTextField", "Password"))).toBe(true);
+		expect(isSecureElement(field("AXTextField", "비밀번호"))).toBe(true);
+		expect(isSecureElement(field("AXTextField", "Verification code"))).toBe(true);
+	});
+
+	it("leaves an ordinary field and a button that only mentions a password", () => {
+		expect(isSecureElement(field("AXTextField", "Search"))).toBe(false);
+		expect(isSecureElement(field("AXButton", "Show Password"))).toBe(false);
+	});
+});
+
+describe("roles #given an element's role #when classified #then controls and content holders are told apart", () => {
+	it("counts what a person operates as a control", () => {
+		for (const role of ["AXButton", "AXCheckBox", "AXPopUpButton", "AXTextField", "AXRadioButton", "AXSlider"]) {
+			expect(isControlRole(role)).toBe(true);
+		}
+	});
+
+	it("counts no text, row or menu item as a control", () => {
+		for (const role of ["AXStaticText", "AXRow", "AXCell", "AXImage", "AXMenuItem", "AXLink", "AXGroup"]) {
+			expect(isControlRole(role)).toBe(false);
+		}
+	});
+
+	it("names the roles whose descendants are a person's content", () => {
+		for (const role of ["AXRow", "AXCell", "AXTable", "AXOutline", "AXList", "AXWebArea", "AXTextArea"]) {
+			expect(isContentContainerRole(role)).toBe(true);
+		}
+		expect(isContentContainerRole("AXToolbar")).toBe(false);
+	});
+});
+
+describe("safeMenuPath #given a menu path an agent ran #when filtered #then menus that list a person's things are refused", () => {
+	it("keeps a command path", () => {
+		expect(safeMenuPath(["File", "Export…"])).toEqual(["File", "Export…"]);
+		expect(safeMenuPath(["Edit", "Paste"])).toEqual(["Edit", "Paste"]);
+	});
+
+	it.each([
+		["a recent document", ["File", "Open Recent", "Q4 plan.numbers"]],
+		["anything under Open Recent", ["File", "Open Recent", "Clear Menu"]],
+		["a visited page", ["History", "Example Bank Sign in"]],
+		["a bookmark", ["Bookmarks", "Favorites", "Payroll"]],
+		["an open document", ["Window", "Wedding speech"]],
+		["a path segment that is a file", ["File", "notes.txt"]],
+		["an empty path", []],
+	])("refuses %s", (_what, path) => {
+		expect(safeMenuPath(path)).toBeUndefined();
+	});
+});

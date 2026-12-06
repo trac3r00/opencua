@@ -1,24 +1,37 @@
+import {
+	type DeliberateSwitchDetector,
+	type PersonSignal,
+	type PhysicalInputProbe,
+	SWITCH_SLACK_MILLISECONDS,
+	createDeliberateSwitchDetector,
+} from "./person-switch.js";
+
 /**
- * Background delivery must leave the person's app in front, but some apps take the foreground on their own
- * after OpenCUA touches them: Chrome activates itself after launch (measured 8 s after a launch on a busy Mac) and
- * again when a page navigates. The keeper remembers the app the person had in front when OpenCUA sent input to (or
- * opened) another app, and for a while afterwards puts that app back if a touched app took its place. Only a switch
- * the person made themselves is left alone: a mouse press or the Command key just before the touched app came
- * forward (a click on it or its Dock icon, Command-Tab). Typing, or clicking inside their own app, is not a switch;
- * a person typing in their app while another takes the front is exactly the case the keeper exists for. A press
- * counts as a switch unless the pointer is over the person's own app, so a click in their app is told from one on
- * the touched app.
+ * Background delivery must leave the person's app in front, but some apps take the foreground on their own after
+ * OpenCUA touches them: Chrome activates itself after launch (measured 8 s after a launch on a busy Mac), Finder when
+ * a panel opens. The keeper remembers the app the person had in front when OpenCUA sent input to (or opened) another
+ * app, and puts that app back if the touched app took its place.
+ *
+ * It never takes the front back from an app the person brought forward. A touched app in front is put back only when
+ * both hold:
+ * - it is OpenCUA's doing: input to that app is going out or went out within OWN_INPUT_MILLISECONDS, or OpenCUA opened
+ *   it within LAUNCH_WATCH_MILLISECONDS (a launch answers late). An app that comes forward with nothing sent to it
+ *   just before is the person's;
+ * - nothing shows the person at it: no mouse button or switch key down, the pointer at rest, and not on the Dock or
+ *   on a window of that app (see person-switch.ts). Typing in their own app is no such sign: a person typing while
+ *   another app takes the front is the case the keeper exists for.
+ * Otherwise the app stays in front, the watch ends and the next reply says so (takeLeftInFront): in doubt the front
+ * is never taken back.
  */
 export interface ForegroundKeeperDeps {
 	frontmostPid(): number | undefined;
-	/** Seconds since the person's last physical mouse button press. */
-	secondsSinceMouseDown(): number;
-	/** Whether the physical Command key is down right now. */
-	commandHeld(): boolean;
-	/** The app owning the topmost normal window under the physical pointer; undefined when unknown. */
-	pidUnderPointer(): number | undefined;
-	/** Bring `pid` back to the front; false when it was not done. */
-	restore(pid: number): Promise<boolean>;
+	/** The person's keyboard, mouse and pointer as they are now. */
+	readonly person: PhysicalInputProbe;
+	/**
+	 * Bring `pid` back to the front; false when it was not done. An app that takes the front again is sent back again
+	 * only while `unopposed` answers true: it turns false once something shows the person at the app in front.
+	 */
+	restore(pid: number, unopposed: () => boolean): Promise<boolean>;
 	now(): number;
 }
 
@@ -28,64 +41,114 @@ export interface ForegroundRestore {
 	readonly ok: boolean;
 }
 
+/** An app OpenCUA drives that came forward and was left in front. */
+export interface ForegroundLeft {
+	readonly pid: number;
+	/** What showed the person at it, or `no_own_input`: OpenCUA had sent the app nothing just before. */
+	readonly reason: PersonSignal | "no_own_input";
+}
+
 const DEFAULT_WATCH_MILLISECONDS = 8_000;
 /** How long after a launch the launched app is watched: slow apps finish launching and activate late. */
 export const LAUNCH_WATCH_MILLISECONDS = 30_000;
 const DEFAULT_POLL_MILLISECONDS = 50;
-/** A press this long before the front was last seen held by another app still counts as the switch. */
-const SWITCH_SLACK_MILLISECONDS = 300;
+/** How long after OpenCUA's input to an app that app coming forward still counts as its answer to the input. */
+export const OWN_INPUT_MILLISECONDS = 300;
 
 interface Watch {
 	readonly personPid: number;
 	readonly touched: ReadonlySet<number>;
-	readonly since: number;
 	readonly until: number;
+	readonly person: DeliberateSwitchDetector;
+}
+
+/** What OpenCUA sent one app: how many inputs are still going out, and until when the app coming forward answers them. */
+interface Sent {
+	inFlight: number;
+	until: number;
 }
 
 export class ForegroundKeeper {
 	private watch: Watch | undefined;
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private checking = false;
-	/** When the front was last seen held by an app OpenCUA did not touch, and when Command was last seen down. */
+	/** When the front was last seen held by an app OpenCUA did not touch. */
 	private lastOtherFrontAt = 0;
-	private lastCommandAt = Number.NEGATIVE_INFINITY;
+	private readonly sent = new Map<number, Sent>();
+	private left: ForegroundLeft | undefined;
 
 	constructor(
 		private readonly deps: ForegroundKeeperDeps,
 		private readonly options: { readonly watchMs?: number; readonly pollMs?: number; readonly poll?: boolean } = {},
 	) {}
 
+	/** OpenCUA starts sending input to `pid`. The caller calls what is returned once that input has gone out. */
+	noteInput(pid: number): () => void {
+		const sent = this.touch(
+			pid,
+			undefined,
+			this.options.watchMs ?? DEFAULT_WATCH_MILLISECONDS,
+			OWN_INPUT_MILLISECONDS,
+		);
+		if (sent === undefined) {
+			return () => undefined;
+		}
+		sent.inFlight += 1;
+		let goingOut = true;
+		return () => {
+			if (!goingOut) {
+				return;
+			}
+			goingOut = false;
+			sent.inFlight -= 1;
+			sent.until = Math.max(sent.until, this.deps.now() + OWN_INPUT_MILLISECONDS);
+		};
+	}
+
 	/**
-	 * OpenCUA is about to send input to, or has opened, `pid`. `frontBefore` names the app that was in front
-	 * before a launch, which a fast-activating app may already have replaced.
+	 * OpenCUA opened `pid` (launched it, or had it open a file). `frontBefore` names the app that was in front before,
+	 * which a fast-activating app may already have replaced.
 	 */
-	noteTouched(pid: number, frontBefore?: number, watchMs?: number): void {
+	noteOpened(pid: number, frontBefore: number | undefined): void {
+		this.touch(pid, frontBefore, LAUNCH_WATCH_MILLISECONDS, LAUNCH_WATCH_MILLISECONDS);
+	}
+
+	/** Watch `pid` for `watchMs`; its coming forward within `ownMs` is OpenCUA's doing. Undefined when nothing is watched. */
+	private touch(pid: number, frontBefore: number | undefined, watchMs: number, ownMs: number): Sent | undefined {
 		const now = this.deps.now();
 		const front = frontBefore ?? this.deps.frontmostPid();
 		const previous = this.watch !== undefined && now <= this.watch.until ? this.watch : undefined;
 		const personPid =
 			front !== undefined && front !== pid && previous?.touched.has(front) !== true ? front : previous?.personPid;
 		if (personPid === undefined) {
-			this.watch = undefined;
-			return;
+			this.stop();
+			return undefined;
 		}
-		const until = now + (watchMs ?? this.options.watchMs ?? DEFAULT_WATCH_MILLISECONDS);
+		if (personPid === pid) {
+			// Input to the app the person has in front: it cannot take the front from itself, so it is never a thief.
+			return undefined;
+		}
+		if (previous === undefined) {
+			this.lastOtherFrontAt = now;
+			this.sent.clear();
+		}
 		this.watch = {
 			personPid,
 			touched: new Set([...(previous?.touched ?? []), pid]),
-			since: previous?.since ?? now,
-			until: Math.max(until, previous?.until ?? until),
+			until: Math.max(now + watchMs, previous?.until ?? 0),
+			person: previous?.person ?? createDeliberateSwitchDetector(this.deps.person, () => this.deps.now()),
 		};
-		if (previous === undefined) {
-			this.lastOtherFrontAt = now;
-		}
+		const sent = this.sent.get(pid) ?? { inFlight: 0, until: 0 };
+		sent.until = Math.max(sent.until, now + ownMs);
+		this.sent.set(pid, sent);
 		if (this.options.poll !== false && this.timer === undefined) {
 			this.timer = setInterval(() => void this.check(), this.options.pollMs ?? DEFAULT_POLL_MILLISECONDS);
 			this.timer.unref?.();
 		}
+		return sent;
 	}
 
-	/** Put the person's app back if a touched app took the front; undefined when nothing was done. */
+	/** Put the person's app back if a touched app took the front from them; undefined when nothing was done. */
 	async check(): Promise<ForegroundRestore | undefined> {
 		const watch = this.watch;
 		if (watch === undefined || this.checking) {
@@ -96,31 +159,44 @@ export class ForegroundKeeper {
 			this.stop();
 			return undefined;
 		}
-		if (this.deps.commandHeld()) {
-			this.lastCommandAt = now;
-		}
+		watch.person.sample();
 		const front = this.deps.frontmostPid();
 		if (front === undefined || !watch.touched.has(front)) {
 			this.lastOtherFrontAt = now;
 			return undefined;
 		}
-		const switchWindow = now - this.lastOtherFrontAt + SWITCH_SLACK_MILLISECONDS;
-		const pressedOutsidePersonApp =
-			this.deps.secondsSinceMouseDown() * 1000 < switchWindow && this.deps.pidUnderPointer() !== watch.personPid;
-		if (pressedOutsidePersonApp || this.lastCommandAt >= this.lastOtherFrontAt - SWITCH_SLACK_MILLISECONDS) {
+		const since = this.lastOtherFrontAt - SWITCH_SLACK_MILLISECONDS;
+		const reason = this.ownInput(front, now) ? watch.person.signal(front, since) : "no_own_input";
+		if (reason !== undefined) {
+			this.left = { pid: front, reason };
 			this.stop();
 			return undefined;
 		}
 		this.checking = true;
 		try {
-			return { thief: front, restored: watch.personPid, ok: await this.deps.restore(watch.personPid) };
+			const unopposed = (): boolean => watch.person.signal(front, since) === undefined;
+			return { thief: front, restored: watch.personPid, ok: await this.deps.restore(watch.personPid, unopposed) };
 		} finally {
 			this.checking = false;
 		}
 	}
 
+	/** Whether app `pid` coming forward now is OpenCUA's doing: input to it is going out, or went out just before. */
+	private ownInput(pid: number, now: number): boolean {
+		const sent = this.sent.get(pid);
+		return sent !== undefined && (sent.inFlight > 0 || now <= sent.until);
+	}
+
+	/** The app last left in front, told once and only while it is still in front: what the next reply says. */
+	takeLeftInFront(): ForegroundLeft | undefined {
+		const left = this.left;
+		this.left = undefined;
+		return left !== undefined && this.deps.frontmostPid() === left.pid ? left : undefined;
+	}
+
 	stop(): void {
 		this.watch = undefined;
+		this.sent.clear();
 		if (this.timer !== undefined) {
 			clearInterval(this.timer);
 			this.timer = undefined;

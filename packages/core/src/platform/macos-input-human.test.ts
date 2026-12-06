@@ -65,10 +65,11 @@ function overlay() {
 			log.events.push(`glide:${point.x},${point.y}`);
 		}),
 		highlight: vi.fn(),
-		frame: vi.fn((rect: { x: number; y: number; width: number; height: number }, pid: number) =>
-			log.events.push(`frame:${pid}:${rect.x},${rect.y},${rect.width},${rect.height}`),
+		frame: vi.fn((rect: { x: number; y: number; width: number; height: number }, pid: number, windowId?: number) =>
+			log.events.push(`frame:${pid}:${rect.x},${rect.y},${rect.width},${rect.height}:${String(windowId)}`),
 		),
-		setMode: vi.fn(),
+		setMode: vi.fn((mode: string) => log.events.push(`mode:${mode}`)),
+		setKeyboardMode: vi.fn((intent: string) => log.events.push(`keyboard:${intent}`)),
 		hide: vi.fn(),
 		close: vi.fn(),
 	};
@@ -99,6 +100,7 @@ beforeEach(() => {
 
 afterEach(() => {
 	input.setCaretFrameSourceForTesting(undefined);
+	input.setFocusedFrameSourceForTesting(undefined);
 	Reflect.deleteProperty(process.env, "OPENCUA_TYPE_CHARACTER_DELAY_MS");
 	Reflect.deleteProperty(process.env, "OPENCUA_TYPE_RHYTHM");
 });
@@ -117,12 +119,12 @@ describe("#given background delivery with the drawn cursor #when the agent acts 
 		controller.close();
 	});
 
-	it("#when acting on a window #then that window is marked with its bounds before the press", async () => {
+	it("#when acting on a window #then that window is marked, by its id and bounds, before the press", async () => {
 		const drawn = overlay();
 		const controller = controllerWith(drawn);
 		await controller.click({ x: 50, y: 70 });
 
-		const frame = log.events.indexOf("frame:1234:10,20,300,200");
+		const frame = log.events.indexOf("frame:1234:10,20,300,200:99");
 		expect(frame).toBeGreaterThanOrEqual(0);
 		expect(frame).toBeLessThan(log.events.indexOf("mouse:down:50"));
 		controller.close();
@@ -139,6 +141,125 @@ describe("#given background delivery with the drawn cursor #when the agent acts 
 		const glide = log.events.indexOf("glide:120,88");
 		expect(glide).toBeGreaterThanOrEqual(0);
 		expect(log.events.indexOf("text:h")).toBeGreaterThan(glide);
+		controller.close();
+	});
+});
+
+describe("#given background delivery with the drawn cursor #when the keyboard acts #then the keyboard cue shows where the keys go", () => {
+	it("#when pressing a chord after a click elsewhere #then the cue turns to the keyboard and goes to the caret, not back to the click", async () => {
+		const drawn = overlay();
+		const controller = controllerWith(drawn);
+		await controller.click({ x: 50, y: 70 });
+		log.events.length = 0;
+
+		await controller.pressKey("s", { modifiers: ["cmd"] });
+
+		const keyboard = log.events.indexOf("keyboard:⌘S");
+		const atCaret = log.events.indexOf("set:120,88");
+		expect(keyboard).toBeGreaterThanOrEqual(0);
+		expect(atCaret).toBeGreaterThan(keyboard);
+		expect(log.events.indexOf("key:1:down")).toBeGreaterThan(atCaret);
+		expect(log.events).not.toContain("set:50,70");
+		expect(log.events).not.toContain("mode:pointer");
+		expect(log.events).not.toContain("mode:click");
+		expect(log.events).toContain("frame:1234:10,20,300,200:99");
+		controller.close();
+	});
+
+	it("#when no pointer action came before #then the cue never appears at the person's pointer", async () => {
+		const drawn = overlay();
+		const controller = controllerWith(drawn);
+
+		await controller.pressKey("tab");
+		await controller.typeText("a");
+
+		expect(log.events.filter((event) => event.startsWith("keyboard:"))).toEqual(["keyboard:Tab", "keyboard:Typing"]);
+		expect(log.events).not.toContain("set:1,2");
+		expect(drawn.glide.mock.calls.every(([point]) => point.x !== 1 || point.y !== 2)).toBe(true);
+		// The cue is not drawn yet, so it appears at the caret: its glide starts where it ends.
+		expect(drawn.glide).toHaveBeenCalledWith({ x: 120, y: 88 }, { x: 120, y: 88 }, 1234);
+		controller.close();
+	});
+
+	it("#when the app reports no caret #then the cue goes to the middle of the focused element", async () => {
+		input.setCaretFrameSourceForTesting(() => undefined);
+		input.setFocusedFrameSourceForTesting(() => ({ x: 40, y: 60, width: 100, height: 20 }));
+		const drawn = overlay();
+		const controller = controllerWith(drawn);
+
+		await controller.pressKey("return");
+
+		expect(log.events).toContain("set:90,70");
+		controller.close();
+	});
+
+	it("#when the app reports neither caret nor focused element #then the cue goes to the middle of the window the keys go to", async () => {
+		input.setCaretFrameSourceForTesting(() => undefined);
+		input.setFocusedFrameSourceForTesting(() => undefined);
+		const drawn = overlay();
+		const controller = controllerWith(drawn);
+
+		await controller.pressKey("return");
+
+		expect(log.events).toContain("set:160,120");
+		controller.close();
+	});
+
+	it("#when the caret the app reports lies in another window #then the cue stays in the window the keys go to", async () => {
+		input.setCaretFrameSourceForTesting(() => ({ x: 900, y: 500, width: 1, height: 16 }));
+		input.setFocusedFrameSourceForTesting(() => ({ x: 880, y: 480, width: 200, height: 60 }));
+		const drawn = overlay();
+		const controller = controllerWith(drawn);
+
+		await controller.pressKey("return");
+
+		expect(log.events).toContain("set:160,120");
+		expect(log.events).not.toContain("set:900,508");
+		controller.close();
+	});
+
+	it("#when the focus lookup fails #then the keys still go out and the cue shows on the window", async () => {
+		input.setCaretFrameSourceForTesting(() => {
+			throw new Error("the app did not answer");
+		});
+		const drawn = overlay();
+		const controller = controllerWith(drawn);
+
+		await controller.pressKey("return");
+
+		expect(log.events).toContain("set:160,120");
+		expect(log.events).toContain("key:36:down");
+		controller.close();
+	});
+});
+
+describe("#given a keyboard action came before #when the pointer acts again #then the drawn cursor is a pointer before it moves", () => {
+	it("#when clicking after typing under attended delivery #then pointer mode is set before the move goes out", async () => {
+		const drawn = overlay();
+		const controller = new input.MacOSInputController(undefined, drawn, () => false, undefined, "attended");
+		await controller.typeText("a");
+		log.events.length = 0;
+
+		await controller.click({ x: 50, y: 70 });
+
+		const pointer = log.events.indexOf("mode:pointer");
+		expect(pointer).toBeGreaterThanOrEqual(0);
+		expect(log.events.indexOf("mouse:move:50")).toBeGreaterThan(pointer);
+		expect(log.events.some((event) => event.startsWith("keyboard:"))).toBe(false);
+		controller.close();
+	});
+
+	it("#when moving the pointer after typing under background delivery #then pointer mode is set before it is tracked", async () => {
+		const drawn = { ...overlay(), track: vi.fn((point: { x: number }) => log.events.push(`track:${point.x}`)) };
+		const controller = controllerWith(drawn);
+		await controller.typeText("a");
+		log.events.length = 0;
+
+		await controller.move({ x: 60, y: 80 });
+
+		const pointer = log.events.indexOf("mode:pointer");
+		expect(pointer).toBeGreaterThanOrEqual(0);
+		expect(log.events.findIndex((event) => event.startsWith("track:"))).toBeGreaterThan(pointer);
 		controller.close();
 	});
 });

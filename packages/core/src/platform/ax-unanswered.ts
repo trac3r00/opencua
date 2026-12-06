@@ -1,5 +1,37 @@
 import { ToolFailure } from "../computer/tool-failure.js";
-import { isAxMessagingTimeout } from "./macos-ffi/ax-timeout.js";
+import {
+	AX_ERROR_CANNOT_COMPLETE,
+	isAxMessagingTimeout,
+	resolveAxMessagingTimeoutSeconds,
+} from "./macos-ffi/ax-timeout.js";
+import type { StaleFilePanel } from "./stale-file-panels.js";
+
+/**
+ * A read the app left unanswered past the messaging timeout, before anything was pressed or typed: the app is busy, and
+ * nothing was sent. When it keeps Open or Save panels off every display, those are named as the cause (see
+ * staleFilePanelsAmong); otherwise the usual causes are. The message keeps the AX error, so it still reads as a
+ * messaging timeout (isAxMessagingTimeout).
+ */
+export function appNotAnswering(pid: number, panels: readonly StaleFilePanel[], what = "the read"): ToolFailure {
+	const ids = panels.map((panel) => panel.windowId);
+	const cause =
+		panels.length === 0
+			? "it may be busy loading, or showing a sheet only a person can clear"
+			: `it holds ${panels.length} stale Open/Save panel${panels.length === 1 ? "" : "s"} off screen (window ids ${ids.join(", ")}), which AppKit lays out again on every pass; close them`;
+	return new ToolFailure(
+		`${what}: the app (pid ${pid}) did not answer within the accessibility messaging timeout of ${resolveAxMessagingTimeoutSeconds()}s (AXError ${AX_ERROR_CANNOT_COMPLETE}); ${cause}. Nothing was sent.`,
+		{
+			code: "APP_BUSY",
+			delivery: "not_sent",
+			retry: "safe",
+			hint:
+				panels.length === 0
+					? "Nothing was sent. Retry in a moment; if the app keeps not answering, call ask_user: it may show a sheet only a person can clear."
+					: "Nothing was sent. Panels this session opened are closed by their Cancel button (apple.cleanUp() cancels the ones it left open); the rest were left by earlier runs: ask the person to close them, then retry.",
+			evidence: { pid, ...(panels.length === 0 ? {} : { stale_panels: ids }) },
+		},
+	);
+}
 
 /**
  * How long an app whose accessibility action went unanswered is spared another. A press the app left waiting on a

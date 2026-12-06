@@ -1,36 +1,40 @@
-import { K_CG_EVENT_FLAG_MASK_COMMAND } from "./macos-ffi/coregraphics-types.js";
+import { K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL } from "./macos-ffi/coregraphics-types.js";
 import {
 	K_CG_EVENT_KEY_DOWN,
-	K_CG_EVENT_LEFT_MOUSE_DOWN,
-	K_CG_EVENT_OTHER_MOUSE_DOWN,
-	K_CG_EVENT_RIGHT_MOUSE_DOWN,
+	readHidKeyDown,
 	readHidModifierFlags,
+	readHidMouseButtonDown,
+	readPointerLocation,
 	readSecondsSinceHidEvent,
 } from "./macos-ffi/event-flags.js";
+import { windowAtScreenPoint } from "./macos-ffi/skylight.js";
+import { listWindows } from "./macos-ffi/window-list.js";
+import type { PhysicalInputProbe } from "./person-switch.js";
+import { DOCK_LAYER } from "./window-stacking.js";
 
-/** What the physical keyboard and mouse are doing, read from the HID system state. */
-export interface PhysicalInputProbe {
-	/** Seconds since the last physical mouse button press of any button; Infinity when there was none. */
-	readonly secondsSinceMouseDown: () => number;
-	/** Whether the physical Command key is down right now. */
-	readonly commandHeld: () => boolean;
-}
+/** Virtual key codes of Return and the keypad's Enter, which bring forward the app picked in Spotlight or a launcher. */
+const RETURN_KEY_CODES: readonly number[] = [36, 76];
+/** Command (Command-Tab, Spotlight) and Control (the Space and Mission Control shortcuts). */
+const SWITCH_MODIFIER_FLAGS = K_CG_EVENT_FLAG_MASK_COMMAND | K_CG_EVENT_FLAG_MASK_CONTROL;
 
-export interface DeliberateSwitchDetector {
-	/** Look at the keyboard now; call it on every tick so a short Command press is not missed. */
-	readonly sample: () => void;
-	/** Whether the person has used the mouse or Command since the detector was created. */
-	readonly deliberate: () => boolean;
-}
-
+/**
+ * The person's devices read from the HID system state, and what lies under their pointer from the WindowServer's own
+ * hit test: the window it would hand a click there to, which is the Dock's on its bar and never an overlay that lets
+ * clicks through.
+ */
 export const hidPhysicalInputProbe: PhysicalInputProbe = {
-	secondsSinceMouseDown: () =>
-		Math.min(
-			sanitizeSeconds(readSecondsSinceHidEvent(K_CG_EVENT_LEFT_MOUSE_DOWN)),
-			sanitizeSeconds(readSecondsSinceHidEvent(K_CG_EVENT_RIGHT_MOUSE_DOWN)),
-			sanitizeSeconds(readSecondsSinceHidEvent(K_CG_EVENT_OTHER_MOUSE_DOWN)),
-		),
-	commandHeld: () => (readHidModifierFlags() & K_CG_EVENT_FLAG_MASK_COMMAND) !== 0,
+	mouseButtonDown: readHidMouseButtonDown,
+	switchKeyDown: () => (readHidModifierFlags() & SWITCH_MODIFIER_FLAGS) !== 0 || RETURN_KEY_CODES.some(readHidKeyDown),
+	pointer: readPointerLocation,
+	targetAt: (point) => {
+		const windowId = windowAtScreenPoint(point);
+		const window =
+			windowId === undefined ? undefined : listWindows({ onScreenOnly: true })?.find(({ id }) => id === windowId);
+		if (window === undefined) {
+			return undefined;
+		}
+		return window.layer === DOCK_LAYER ? { kind: "dock" } : { kind: "app", pid: window.ownerPid };
+	},
 };
 
 /** Seconds since the person last pressed a key on the physical keyboard; Infinity when unknown. */
@@ -65,33 +69,4 @@ export async function waitForTypingPause(
 
 function sanitizeSeconds(seconds: number): number {
 	return Number.isFinite(seconds) && seconds >= 0 ? seconds : Number.POSITIVE_INFINITY;
-}
-
-/**
- * Tells a person's own switch to the target (a click on it or its Dock icon, Command-Tab) from the
- * target taking the front because of our background input. Both look the same in the front-process
- * record; only the physical devices differ. A mouse press or a Command key seen after the detector
- * was created counts. Plain key presses do not: the person typing in their own app while the target
- * steals the front is the very case the watcher exists for. Input from before creation never counts.
- */
-export function createDeliberateSwitchDetector(
-	probe: PhysicalInputProbe,
-	nowMilliseconds: () => number,
-): DeliberateSwitchDetector {
-	const startedAt = nowMilliseconds();
-	let commandSeen = false;
-	const sample = (): void => {
-		commandSeen ||= probe.commandHeld();
-	};
-	return {
-		sample,
-		deliberate: () => {
-			sample();
-			if (commandSeen) {
-				return true;
-			}
-			const elapsedSeconds = (nowMilliseconds() - startedAt) / 1000;
-			return probe.secondsSinceMouseDown() < elapsedSeconds;
-		},
-	};
 }

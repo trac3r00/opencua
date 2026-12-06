@@ -8,6 +8,7 @@ import {
 	denyHostInteraction,
 	requireAttendedHostDelivery,
 	setAttendedHostDelivery,
+	whileUserAway,
 } from "./host-interaction-policy.js";
 
 const operations: readonly HostInteraction[] = [
@@ -176,6 +177,36 @@ describe("#given attended delivery #when the focus, HID and pointer wrappers run
 	});
 });
 
+describe("#given background delivery and the person away #when the HID and pointer wrappers run inside whileUserAway #then they reach their native primitive only there", () => {
+	const pointerWrappers = nativeWrappers.filter(({ module }) => module === "coregraphics-bindings");
+
+	it.each(pointerWrappers)(
+		"routes $name inside the allowance and refuses it again after",
+		({ module, name, input }) => {
+			const { dispatch, effects } = fakeNativeWrapper(module, name);
+
+			whileUserAway(() => dispatch(input));
+
+			expect(effects()).toBe(1);
+			expect(() => dispatch(input)).toThrow(HostInteractionDenied);
+			expect(effects()).toBe(1);
+		},
+	);
+
+	it("ends the allowance when the action throws", () => {
+		const { dispatch, effects } = fakeNativeWrapper("coregraphics-bindings", "postToHidEventTap");
+
+		expect(() =>
+			whileUserAway(() => {
+				throw new Error("the action failed");
+			}),
+		).toThrow("the action failed");
+
+		expect(() => dispatch({})).toThrow(HostInteractionDenied);
+		expect(effects()).toBe(0);
+	});
+});
+
 describe("#given the person's Terminal #when the native terminal session runs a command #then it reaches the native seam", () => {
 	// Host control is allowed by default (owner decision 2026-11-08): approval and window leases gate it, not a refusal.
 	it("dispatches through the native access instead of refusing", async () => {
@@ -231,6 +262,7 @@ describe("#given host app resources #when their native default is used #then it 
 			types: ["public.utf8-plain-text"],
 			text: "copied",
 			fileUrls: [],
+			paths: [],
 		});
 	});
 

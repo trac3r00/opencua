@@ -5,11 +5,8 @@ import {
 	processSerialNumbersMatch,
 	restoreFrontProcessNoWindows,
 } from "./macos-ffi/skylight.js";
-import {
-	type PhysicalInputProbe,
-	createDeliberateSwitchDetector,
-	hidPhysicalInputProbe,
-} from "./macos-physical-intent.js";
+import { hidPhysicalInputProbe } from "./macos-physical-intent.js";
+import { type PhysicalInputProbe, SWITCH_SLACK_MILLISECONDS, createDeliberateSwitchDetector } from "./person-switch.js";
 
 /**
  * While the target holds the front the person's keystrokes land in it, so the watcher polls on a
@@ -19,8 +16,8 @@ import {
 const FOCUS_POLL_INTERVAL_MILLISECONDS = 10;
 const FOCUS_POLL_WINDOW_MILLISECONDS = 300;
 const FOCUS_LATE_CHECK_MILLISECONDS = 800;
-/** A Command-Tab can start after the poll window ends, so the keyboard is sampled until the late check. */
-const FOCUS_COMMAND_SAMPLE_INTERVAL_MILLISECONDS = 50;
+/** A click or a Command-Tab can start after the poll window ends, so the devices are sampled until the late check. */
+const FOCUS_DEVICE_SAMPLE_INTERVAL_MILLISECONDS = 50;
 
 export interface FocusWatchOptions {
 	/** Physical keyboard and mouse state; the HID system state unless a test supplies one. */
@@ -31,15 +28,16 @@ export interface FocusWatchOptions {
 /**
  * Send the person's app back as soon as the target takes the front. It never fights the person:
  * once the front is neither the target nor the app it started from (they switched apps), or the
- * target took the front right after the person's own mouse press or Command key (they switched to
- * it), it stops for good. This runs on this thread's timers; use {@link startFocusStealWatch} to
- * keep it off a busy event loop.
+ * target took the front with something showing the person at it (a mouse button or switch key down,
+ * the pointer moving, or resting on the Dock or on a window of the target: see person-switch.ts), it
+ * stops for good. This runs on this thread's timers; use {@link startFocusStealWatch} to keep it off
+ * a busy event loop.
  */
 export function watchForFocusSteal(guard: FocusRestoreToken, options: FocusWatchOptions = {}): void {
-	const detector = createDeliberateSwitchDetector(
-		options.physicalInput ?? hidPhysicalInputProbe,
-		options.nowMilliseconds ?? Date.now,
-	);
+	const now = options.nowMilliseconds ?? Date.now;
+	const detector = createDeliberateSwitchDetector(options.physicalInput ?? hidPhysicalInputProbe, now);
+	/** When the front was last seen held by the app the watch started from. */
+	let elsewhereAt = now();
 	const timers: NodeJS.Timeout[] = [];
 	const stop = (): void => {
 		for (const timer of timers) {
@@ -53,26 +51,28 @@ export function watchForFocusSteal(guard: FocusRestoreToken, options: FocusWatch
 			return;
 		}
 		if (processSerialNumbersMatch(front, guard.targetPsn)) {
-			if (detector.deliberate()) {
+			if (detector.signal(guard.targetPid, elsewhereAt - SWITCH_SLACK_MILLISECONDS) !== undefined) {
 				stop();
 			} else {
 				restoreFrontProcessNoWindows(guard);
 			}
 		} else if (!processSerialNumbersMatch(front, guard.previousPsn)) {
 			stop();
+		} else {
+			elsewhereAt = now();
 		}
 	};
 	const poller = setInterval(() => {
 		detector.sample();
 		check();
 	}, FOCUS_POLL_INTERVAL_MILLISECONDS);
-	const commandSampler = setInterval(detector.sample, FOCUS_COMMAND_SAMPLE_INTERVAL_MILLISECONDS);
+	const deviceSampler = setInterval(detector.sample, FOCUS_DEVICE_SAMPLE_INTERVAL_MILLISECONDS);
 	timers.push(
 		poller,
-		commandSampler,
+		deviceSampler,
 		setTimeout(() => clearInterval(poller), FOCUS_POLL_WINDOW_MILLISECONDS),
 		setTimeout(() => {
-			clearInterval(commandSampler);
+			clearInterval(deviceSampler);
 			check();
 		}, FOCUS_LATE_CHECK_MILLISECONDS),
 	);
@@ -84,6 +84,7 @@ export function watchForFocusSteal(guard: FocusRestoreToken, options: FocusWatch
 export interface FocusWatchJob {
 	readonly previousPsn: Uint8Array;
 	readonly targetPsn: Uint8Array;
+	readonly targetPid?: number;
 }
 
 /**
@@ -124,6 +125,10 @@ export function startFocusStealWatch(guard: FocusRestoreToken): void {
 		watchForFocusSteal(guard);
 		return;
 	}
-	const job: FocusWatchJob = { previousPsn: guard.previousPsn, targetPsn: guard.targetPsn };
+	const job: FocusWatchJob = {
+		previousPsn: guard.previousPsn,
+		targetPsn: guard.targetPsn,
+		...(guard.targetPid === undefined ? {} : { targetPid: guard.targetPid }),
+	};
 	worker.postMessage(job);
 }

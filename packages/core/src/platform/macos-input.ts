@@ -31,6 +31,7 @@ import { readRealCursorPosition } from "./macos-cursor.js";
 import {
 	focusWindowInApp,
 	focusedCaretFrame,
+	focusedElementFrame,
 	focusedElementInWebArea,
 	focusedWindowIdForPid,
 	focusedWindowIdsForObservationPid,
@@ -77,7 +78,7 @@ import {
 	postDragSequence,
 	primerPosition,
 } from "./macos-input-pointer.js";
-import { modifierFlags, virtualKeyCodeFor } from "./macos-keycodes.js";
+import { TYPING_INTENT, keyPressIntent, modifierFlags, virtualKeyCodeFor } from "./macos-keycodes.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
 import { gestureFocusSettleMilliseconds } from "./macos-targeted-gesture.js";
 import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.js";
@@ -106,6 +107,39 @@ let caretFrameSource: (pid: number) => Rect | undefined = focusedCaretFrame;
 /** Test seam for where the text caret is; production asks the app over accessibility. */
 export function setCaretFrameSourceForTesting(source: ((pid: number) => Rect | undefined) | undefined): void {
 	caretFrameSource = source ?? focusedCaretFrame;
+}
+
+let focusedFrameSource: (pid: number) => Rect | undefined = focusedElementFrame;
+
+/** Test seam for where the app's focused element is; production asks the app over accessibility. */
+export function setFocusedFrameSourceForTesting(source: ((pid: number) => Rect | undefined) | undefined): void {
+	focusedFrameSource = source ?? focusedElementFrame;
+}
+
+/**
+ * Where the keys for `keyboardPid` act, for the keyboard cue: the text caret, else the middle of the focused element,
+ * else the middle of `window`, the window the keys go to. A caret or element outside that window is another window's
+ * and is not used. Undefined when the app names no focus and no window is known.
+ */
+function keyboardAnchor(keyboardPid: number | undefined, window: SkyLightTargetWindow | undefined): Point | undefined {
+	const inWindow = (point: Point): boolean => window === undefined || containsPoint(window, point);
+	if (keyboardPid !== undefined) {
+		try {
+			const caret = caretFrameSource(keyboardPid);
+			if (caret !== undefined && inWindow({ x: caret.x, y: caret.y + caret.height / 2 })) {
+				return { x: caret.x, y: caret.y + caret.height / 2 };
+			}
+			const focused = focusedFrameSource(keyboardPid);
+			if (focused !== undefined && focused.width > 0 && focused.height > 0) {
+				const middle = { x: focused.x + focused.width / 2, y: focused.y + focused.height / 2 };
+				if (inWindow(middle)) return middle;
+			}
+		} catch {
+			// Display only: the keys go out whether or not the app answers where its focus is, and the cue shows on the window.
+		}
+	}
+	if (window === undefined) return undefined;
+	return { x: window.bounds.x + window.bounds.width / 2, y: window.bounds.y + window.bounds.height / 2 };
 }
 
 export function setOnscreenWindowIdsSourceForTesting(source: () => readonly number[] | undefined): void {
@@ -146,16 +180,28 @@ let keyboardWindowFocuser: (pid: number, windowId: number) => Promise<void> = as
 	}
 };
 
+type WindowFocus = ReturnType<typeof focusedWindowIdsForObservationPid>;
+
+/**
+ * Whether `windowId` is the app's focused window or one a focused sheet hangs from: the window or sheet it is attached
+ * to, or the window at the bottom of a chain of sheets. Keys for any of them go to the sheet on top, as a person's do.
+ * A call that observed a Save sheet is such a caller while Go to Folder is open on that sheet: its Return was refused
+ * as another window's while only the document under both was counted.
+ */
+function inFocusChain(focus: WindowFocus, windowId: number): boolean {
+	return (
+		focus.focusedWindowId === windowId ||
+		focus.sheetOwnerWindowId === windowId ||
+		focus.sheetRootWindowId === windowId
+	);
+}
+
 /**
  * Whether the app's focused window takes the keys of `windowId`: it is that window, or a sheet attached to it (a Save
- * sheet, an alert), which is part of the window the caller observed.
+ * sheet, an alert, Go to Folder on a Save sheet), which is part of the window the caller observed.
  */
 function focusTakesKeysFor(pid: number, windowId: number): boolean {
-	if (focusedWindowIdForPid(pid) === windowId) {
-		return true;
-	}
-	const focus = focusedWindowIdsForObservationPid(pid);
-	return (focus.sheetRootWindowId ?? focus.sheetOwnerWindowId) === windowId;
+	return focusedWindowIdForPid(pid) === windowId || inFocusChain(focusedWindowIdsForObservationPid(pid), windowId);
 }
 
 /**
@@ -266,7 +312,7 @@ function isNonModalPanel(dialog: KeyFocusHolder["dialog"]): boolean {
 export function keyFocusElsewhere(pid: number, windowId: number): KeyFocusHolder | undefined {
 	const focus = focusedWindowIdsForObservationPid(pid);
 	const holder = focus.sheetRootWindowId ?? focus.sheetOwnerWindowId ?? focus.focusedWindowId;
-	if (holder === undefined || holder === windowId || focus.focusedWindowId === windowId) {
+	if (holder === undefined || inFocusChain(focus, windowId)) {
 		return undefined;
 	}
 	return focus.dialog === undefined ? { windowId: holder } : { windowId: holder, dialog: focus.dialog };
@@ -282,7 +328,7 @@ export function keysHeldElsewhere(pid: number, windowId: number): boolean {
 	const focus = focusedWindowIdsForObservationPid(pid);
 	const holder = focus.sheetRootWindowId ?? focus.sheetOwnerWindowId ?? focus.focusedWindowId;
 	if (holder !== undefined) {
-		return holder !== windowId && focus.focusedWindowId !== windowId;
+		return !inFocusChain(focus, windowId);
 	}
 	return focus.focusedElementWindowId !== undefined && focus.focusedElementWindowId !== windowId;
 }
@@ -385,11 +431,7 @@ function panelServiceKeyWindow(pid: number, service: number, windowId: number | 
 	if (appFocus === undefined) {
 		return { kind: "unknown" };
 	}
-	if (
-		windowId !== undefined &&
-		appFocus !== windowId &&
-		(focus.sheetRootWindowId ?? focus.sheetOwnerWindowId) !== windowId
-	) {
+	if (windowId !== undefined && !inFocusChain(focus, windowId)) {
 		return { kind: "other" };
 	}
 	if (!focusedWindowShowsFilePanel(pid, service)) {
@@ -1211,7 +1253,7 @@ export class MacOSInputController {
 			// An Open panel standing alone is not modal (an app shows two side by side): it is switched away from like
 			// any other window of the app. A dialog that is modal for the whole app keeps the keys whatever is named.
 			const otherPanel = sheetOwner === undefined && isNonModalPanel(focus?.dialog);
-			if (!otherPanel && (sheetOwner === undefined || sheetOwner === window.id)) {
+			if (!otherPanel && (sheetOwner === undefined || (focus !== undefined && inFocusChain(focus, window.id)))) {
 				return;
 			}
 		} else if (focusedId !== undefined && (await isUntitledHelperWindow(pid, focusedId, window))) {
@@ -1392,9 +1434,11 @@ export class MacOSInputController {
 	 * behind the person's is told it is active with `window` as its key window (see activateBehind) before
 	 * `command` runs, when `wantsActivation()` says the command can use that (and always while this
 	 * controller already holds the app); the person's own frontmost app is told nothing. `command` learns
-	 * whether the app is held active. The hold ends the moment `command` returns, pressed or failed: a command
-	 * runs inside its press, and the sheet or panel it asks for arrives after it, in an app that is told it is
-	 * not active again and so orders it behind the person's app. `shows` says what the command brings over the
+	 * whether the app is held active. The hold ends the moment `command` returns, pressed or failed, so what the
+	 * command sets off afterwards is ordered as an inactive app's, behind the person's app. A sheet or panel is not
+	 * that: it opens inside the press, and an app told it is active orders it, with the window it is attached to,
+	 * over the person's app, so a command that opens one is sent with the app told nothing while they are at the Mac
+	 * (see panelStaysBehind). `shows` says what the command brings over the
 	 * person's front app while its app is told so (see WindowCommandShows). A menu closes when its app stops being
 	 * active, so the hold then lasts until the next call on the app ends; an inline name editor keeps it while the editor
 	 * stays open (see editorHolds). Anything shown that way comes up over the person's front app, so while they are at
@@ -1693,6 +1737,16 @@ export class MacOSInputController {
 	}
 
 	/**
+	 * Whether a command for `window` that opens a sheet or panel (Save…, Export…, Print…) has to go out with its app
+	 * told nothing: the person is at the Mac, and an app told it is active orders the sheet, and the window it is
+	 * attached to, over their front app (see claimCanRaise). While they are away the app is told, as for any command
+	 * that shows a window (see requireAwayToShow).
+	 */
+	panelStaysBehind(pid: number, window: SkyLightTargetWindow): boolean {
+		return this.claimCanRaise(pid, window) && readUserPresence().present;
+	}
+
+	/**
 	 * Whether keys for `window` may tell its app it is active (see requireSessionWindow). Web and WebView content drops
 	 * keys otherwise, so there they may. A native window takes keys without it, and an app told it is active orders
 	 * whatever the keys open or close (Return, Escape, a shortcut) over the person's front app, so while the person is at
@@ -1871,9 +1925,7 @@ export class MacOSInputController {
 			}
 			const duration = pointerTravelDuration(from, position);
 			const steps = dragSteps(duration);
-			if (this.delivery !== "background") {
-				this.overlay.setMode("pointer", call.pid);
-			}
+			this.pointerCue(call.pid);
 			for (let step = 1; step <= steps; step += 1) {
 				this.checkpoint(call);
 				const at = interpolatePointEased(from, position, step / steps);
@@ -1927,6 +1979,11 @@ export class MacOSInputController {
 			this.beforeInput();
 			const targetWindow = await this.pointerWindow(call, position);
 			this.requirePointerWindow(call, targetWindow);
+			if (button === "right" && call.pid !== undefined && targetWindow !== undefined) {
+				// A right click opens a context menu, and a menu shows only while its app is told it is active, over the
+				// person's front app: whether it may is decided before anything is drawn or sent, as for AXShowMenu.
+				this.requireAwayToShow(call.pid, targetWindow, "menu");
+			}
 			this.frameWindow(call.pid, targetWindow);
 			// Read after waiting for the gesture before this one and for the window lookup: nothing goes down once stopped.
 			this.checkpoint(call);
@@ -1934,6 +1991,7 @@ export class MacOSInputController {
 			if (call.pid !== undefined && targetWindow !== undefined) await this.bringForward(call.pid, targetWindow);
 			await this.holdModifiers(call, modifiers, targetWindow, "pointer", async (flags) => {
 				if (call.pid === undefined) {
+					this.pointerCue(call.pid);
 					await post("move", position, "left", undefined, targetWindow);
 					await postClick(post, position, button, 1, targetWindow, flags);
 					this.markPointer(position);
@@ -1944,6 +2002,7 @@ export class MacOSInputController {
 						this.showPointer(position, true, call.pid);
 						return;
 					}
+					this.pointerCue(call.pid);
 					await post("move", position, "left", undefined, targetWindow);
 					await postClick(post, position, button, 1, targetWindow, flags);
 					this.markPointer(position, call.pid);
@@ -1963,6 +2022,7 @@ export class MacOSInputController {
 			if (call.pid !== undefined && targetWindow !== undefined) await this.bringForward(call.pid, targetWindow);
 			await this.holdModifiers(call, modifiers, targetWindow, "pointer", async (flags) => {
 				if (call.pid === undefined) {
+					this.pointerCue(call.pid);
 					await post("move", position, "left", undefined, targetWindow);
 					await postDoubleClick(post, position, targetWindow, flags);
 					this.markPointer(position);
@@ -1973,6 +2033,7 @@ export class MacOSInputController {
 						this.showPointer(position, true, call.pid);
 						return;
 					}
+					this.pointerCue(call.pid);
 					await post("move", position, "left", undefined, targetWindow);
 					await postDoubleClick(post, position, targetWindow, flags);
 					this.markPointer(position, call.pid);
@@ -1991,9 +2052,8 @@ export class MacOSInputController {
 		const targetWindow = await this.requireSessionWindow(call, "keyboard");
 		const keyboardPid = await this.keyboardPid(call);
 		this.frameWindow(call.pid, targetWindow);
-		// The drawn cursor goes to the line being typed on first, the way a person looks at where they type.
-		await this.followCaret(keyboardPid, call.pid, true);
-		this.showKeyboard();
+		// The keyboard cue goes to the line being typed on first, the way a person looks at where they type.
+		await this.cueKeyboard(TYPING_INTENT, call.pid, keyboardPid, targetWindow, true);
 		// Pace keystrokes: posting characters back-to-back outruns the target app's
 		// event processing and drops characters ("https://example.com" -> "https://e").
 		// A small inter-character delay lets each keystroke be consumed before the next,
@@ -2028,7 +2088,7 @@ export class MacOSInputController {
 					? humanCharacterDelay(segment, next, humanBase, Math.random, pacing)
 					: pacing;
 			if (segment === "\n" || (i + 1) % CARET_FOLLOW_INTERVAL === 0) {
-				await this.followCaret(keyboardPid, call.pid, false);
+				this.followCaret(keyboardPid, call.pid);
 			}
 			if (delay > 0 && i < segments.length - 1) {
 				await delayMilliseconds(delay);
@@ -2050,7 +2110,9 @@ export class MacOSInputController {
 		const flags = modifierFlags(options?.modifiers ?? []);
 		const targetWindow = await this.requireSessionWindow(call, "keyboard");
 		const keyboardPid = await this.keyboardPid(call);
-		this.showKeyboard();
+		this.frameWindow(call.pid, targetWindow);
+		// Read before the key goes out: the key itself can move the focus (Tab) or close what holds it (Return).
+		await this.cueKeyboard(keyPressIntent(key, options?.modifiers), call.pid, keyboardPid, targetWindow, false);
 		this.checkpoint(call);
 		this.assertDeliverable(keyboardPid);
 		postKeyboardEvent({
@@ -2092,14 +2154,16 @@ export class MacOSInputController {
 	 * Run `work` with keyboard input aimed at the observed window, without posting a key for that: an accessibility
 	 * action that stands in for a key (Select All on the focused field) must act on that window's focused element,
 	 * not on whichever window of the app happened to be focused. The app is told for the aim what keys tell it (see
-	 * requireSessionWindow), and that lasts through `work` and ends with it.
+	 * requireSessionWindow), and that lasts through `work` and ends with it. `intent` is what the keyboard cue says
+	 * the keys do (see keyPressIntent).
 	 */
-	async withKeyboardTarget<T>(work: () => Promise<T>): Promise<T> {
+	async withKeyboardTarget<T>(work: () => Promise<T>, intent: string): Promise<T> {
 		const call = this.beginCall("press keys");
 		return await this.keepingActivation(call, async () => {
 			this.beforeInput();
-			await this.requireSessionWindow(call, "keyboard");
-			this.showKeyboard();
+			const targetWindow = await this.requireSessionWindow(call, "keyboard");
+			this.frameWindow(call.pid, targetWindow);
+			await this.cueKeyboard(intent, call.pid, await this.keyboardPid(call), targetWindow, false);
 			return await work();
 		});
 	}
@@ -2257,6 +2321,11 @@ export class MacOSInputController {
 		this.overlay.close();
 	}
 
+	/** The drawn cursor is the pointer again before a pointer action moves it: it may still be the keyboard cue. */
+	private pointerCue(pid: number | undefined): void {
+		if (!this.isBackground || this.backgroundCues) this.overlay.setMode("pointer", pid);
+	}
+
 	private markPointer(position: Point, pid = this.currentTargetPid): void {
 		this.pointerFor(pid).moveTo(position);
 		if (!this.isBackground || this.backgroundCues) {
@@ -2281,14 +2350,13 @@ export class MacOSInputController {
 	}
 
 	/**
-	 * Move the drawn cursor to `position` and wait until it is there, so the input that follows lands under it the
-	 * way a person's click follows their hand. Without a drawn cursor only the logical pointer moves.
+	 * Keep the window being driven marked while input goes to it. The overlay is told which window it is, so the mark
+	 * follows that window when it moves, resizes or is raised after this.
 	 */
-	/** Keep the window being driven marked, at its current bounds, while input goes to it. */
 	private frameWindow(pid: number | undefined, window: SkyLightTargetWindow | undefined): void {
 		if (pid === undefined || window === undefined || (this.isBackground && !this.backgroundCues)) return;
 		this.markedPids.add(pid);
-		this.overlay.frame?.(window.bounds, pid);
+		this.overlay.frame?.(window.bounds, pid, window.id);
 	}
 
 	/**
@@ -2303,6 +2371,10 @@ export class MacOSInputController {
 		this.aims.set(pid, { point: position, arrival: this.glidePointer(position, pid).catch(() => undefined) });
 	}
 
+	/**
+	 * Move the drawn cursor to `position` and wait until it is there, so the input that follows lands under it the
+	 * way a person's click follows their hand. Without a drawn cursor only the logical pointer moves.
+	 */
 	async glidePointer(position: Point, pid: number | undefined): Promise<void> {
 		const aim = pid === undefined ? undefined : this.aims.get(pid);
 		if (pid !== undefined && aim !== undefined) {
@@ -2324,17 +2396,13 @@ export class MacOSInputController {
 		await this.overlay.glide(position, from, pid);
 	}
 
-	/** Put the drawn cursor on the text caret: glide there before typing, then keep up with it while typing. */
-	private async followCaret(keyboardPid: number | undefined, pid: number | undefined, wait: boolean): Promise<void> {
+	/** Keep the keyboard cue up with the text caret while typing. */
+	private followCaret(keyboardPid: number | undefined, pid: number | undefined): void {
 		if (keyboardPid === undefined || (this.isBackground && !this.backgroundCues)) return;
 		const caret = caretFrameSource(keyboardPid);
 		if (caret === undefined) return;
 		const position = { x: caret.x, y: caret.y + caret.height / 2 };
-		if (wait) {
-			await this.glidePointer(position, pid);
-			return;
-		}
-		this.pointerFor(pid).moveTo(position);
+		this.moveCueTo(position, pid);
 		this.overlay.set(position, pid);
 	}
 
@@ -2378,13 +2446,78 @@ export class MacOSInputController {
 		}
 	}
 
-	/** Show keyboard activity on the drawn cursor in either delivery mode. */
-	showKeyboard(): void {
-		if (!this.isBackground || this.backgroundCues) {
-			const pid = this.currentTargetPid;
-			this.overlay.setMode("keyboard", pid);
-			this.overlay.set(this.pointerFor(pid).position(), pid);
+	/**
+	 * Show the keyboard acting for the calling flow's app, in either delivery mode: the drawn cursor becomes the
+	 * keyboard cue, labelled with `intent` (what the keyboard does: "Typing", "Paste"). `focus` takes it to the app's
+	 * text caret or focused element, for a write that went to the focus; `here` leaves it where the cursor is, for a
+	 * command whose field is not known to be the focused one.
+	 */
+	showKeyboard(intent: string, where: "focus" | "here" = "here"): void {
+		if (this.isBackground && !this.backgroundCues) return;
+		const pid = this.currentTargetPid;
+		const move = this.aimKeyboard(intent, pid, where === "focus" ? keyboardAnchor(pid, undefined) : undefined);
+		if (move !== undefined) this.overlay.set(move.to, pid);
+	}
+
+	/** Take the keyboard cue to `position` and wait until it is there, as glidePointer does for a press. */
+	async glideKeyboard(intent: string, position: Point, pid: number | undefined): Promise<void> {
+		if (this.isBackground && !this.backgroundCues) return;
+		await this.moveKeyboard(pid, this.aimKeyboard(intent, pid, position), true);
+	}
+
+	/**
+	 * Show the keyboard acting where the keys of a call go (see keyboardAnchor). `wait` holds the keys until the cue is
+	 * there; a key press does not wait, since the cue is on its way while the key is handled.
+	 */
+	private async cueKeyboard(
+		intent: string,
+		pid: number | undefined,
+		keyboardPid: number | undefined,
+		window: SkyLightTargetWindow | undefined,
+		wait: boolean,
+	): Promise<void> {
+		if (this.isBackground && !this.backgroundCues) return;
+		await this.moveKeyboard(pid, this.aimKeyboard(intent, pid, keyboardAnchor(keyboardPid, window)), wait);
+	}
+
+	/**
+	 * Turn the drawn cursor into the keyboard cue, before it moves, so no arrow travels for a key action, and say where
+	 * it goes. It never goes back to where the pointer last was: with no anchor it stays where it is, except under
+	 * attended delivery to no app, whose keys go wherever the real pointer and the person's focus are. A cue not drawn
+	 * yet appears at its anchor instead of flying in from the person's pointer.
+	 */
+	private aimKeyboard(
+		intent: string,
+		pid: number | undefined,
+		anchor: Point | undefined,
+	): { readonly from: Point; readonly to: Point } | undefined {
+		if (this.overlay.setKeyboardMode === undefined) this.overlay.setMode("keyboard", pid);
+		else this.overlay.setKeyboardMode(intent, pid);
+		const pointer = this.pointerFor(pid);
+		if (anchor === undefined) {
+			return this.postsGlobally(pid) ? { from: pointer.position(), to: pointer.position() } : undefined;
 		}
+		const from = pointer.isVisible() ? pointer.position() : anchor;
+		this.moveCueTo(anchor, pid);
+		return { from, to: anchor };
+	}
+
+	/**
+	 * The keyboard cue is drawn at `position`. The pointer model goes with it only where the drawn cursor is all the
+	 * pointer there is; under attended delivery it stands for the real pointer, which keys do not move.
+	 */
+	private moveCueTo(position: Point, pid: number | undefined): void {
+		if (!this.postsGlobally(pid)) this.pointerFor(pid).moveTo(position);
+	}
+
+	private async moveKeyboard(
+		pid: number | undefined,
+		move: { readonly from: Point; readonly to: Point } | undefined,
+		wait: boolean,
+	): Promise<void> {
+		if (move === undefined) return;
+		if (wait && this.overlay.glide !== undefined) await this.overlay.glide(move.to, move.from, pid);
+		else this.overlay.set(move.to, pid);
 	}
 
 	/** Mouse events of one call, addressed to its app; with no app they would take the HID tap (see assertDeliverable). */
@@ -2556,8 +2689,9 @@ export class MacOSInputController {
 		let resolved = this.keyboardPids.get(call);
 		if (resolved === undefined) {
 			resolved =
-				call.pid === undefined
-					? Promise.resolve(undefined)
+				// An owned surface shows no file panel and names no key window: its keys go to the surface process itself.
+				call.pid === undefined || isOwnedSurfacePid(call.pid)
+					? Promise.resolve(call.pid)
 					: Promise.resolve(
 							keyboardPidResolver(
 								call.pid,
@@ -2582,6 +2716,10 @@ export class MacOSInputController {
 		keyboardPid: number | undefined,
 	): Promise<void> {
 		if (!this.isBackground || call.pid === undefined || call.windowId === undefined || window === undefined) {
+			return;
+		}
+		// An owned surface never held its app's keys to begin with (see requireSessionWindow).
+		if (isOwnedSurfacePid(call.pid)) {
 			return;
 		}
 		// Text for a panel goes to its service, whose key window can move to another panel of the app on its own.
@@ -2644,6 +2782,12 @@ export class MacOSInputController {
 			);
 		}
 		this.targetWindowsByPid.set(pid, targetWindow);
+		// An owned surface is one window that is never its app's key or focused window, by design: nothing of the
+		// person's is in that process for keys to stray into, so they go to it as its pointer input does, with no key
+		// window made, no app told it is active and nothing raised.
+		if (isOwnedSurfacePid(pid)) {
+			return targetWindow;
+		}
 		if (action === "keyboard") {
 			if (this.isBackground && !currentOnscreenWindowIds()?.includes(targetWindow.id)) {
 				await this.keyWindowBehind(pid, targetWindow);

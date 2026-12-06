@@ -13,6 +13,13 @@ export {
 	readLeases,
 	writeLeases,
 } from "./computer/window-lease.js";
+export {
+	type AppKnowledgeRecord,
+	type KnowledgeListing,
+	KnowledgeStore,
+	describeEffect,
+	learningEnabled,
+} from "./knowledge/index.js";
 export { AppApprovalStore } from "./permission/app-approval.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";
 export {

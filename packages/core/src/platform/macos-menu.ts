@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { KoffiFunc } from "koffi";
 import { ToolFailure } from "../computer/tool-failure.js";
+import { appNotAnswering } from "./ax-unanswered.js";
 import {
 	type AXUIElementRef,
 	copyAttributeValue,
@@ -25,6 +26,7 @@ import {
 	isCFString,
 } from "./macos-ffi/corefoundation.js";
 import { koffi } from "./macos-ffi/koffi.js";
+import { type StaleFilePanel, staleFilePanels } from "./stale-file-panels.js";
 import type { WindowEditReport } from "./window-edit.js";
 
 const MENU_SETTLE_MILLISECONDS = 80;
@@ -59,6 +61,8 @@ export interface MenuAccessibility {
 	perform(element: AXUIElementRef, action: string): void;
 	release(element: AXUIElementRef): void;
 	delay(milliseconds: number): Promise<void>;
+	/** The Open and Save panels app `pid` keeps off every display (see staleFilePanels), named when it does not answer. */
+	panelsLeftOpen?(pid: number): readonly StaleFilePanel[];
 }
 
 export interface InvokeMenuResult {
@@ -73,6 +77,8 @@ export interface InvokeMenuResult {
 	 * window's selection could not be read.
 	 */
 	readonly copied?: "bound_window" | "other_window";
+	/** The item's key equivalent as the app publishes it ("cmd+shift+e"); absent for an item without one. */
+	readonly shortcut?: string;
 }
 
 /** `index` picks one of several items sharing the last segment's title, counted from 0 in menu order. */
@@ -91,18 +97,25 @@ export async function invokeMenu(
 	// An enabled item is pressed directly, the way a key equivalent runs it: no menu opens over the
 	// person's screen, and the app never enters menu tracking, where it stops answering. Opening the
 	// menus hop by hop is what a menu-bar item or a submenu that must be shown first still needs.
+	// Nothing was pressed while the menu bar went unanswered: the app is busy, and its stale panels are the usual cause.
+	const named = (error: unknown): unknown =>
+		error instanceof MenuBarUnanswered
+			? appNotAnswering(pid, accessibility.panelsLeftOpen?.(pid) ?? [], "invoke_menu")
+			: error;
 	if (normalizedPath.length > 1) {
 		try {
-			if (pressLeafDirectly(application, normalizedPath, accessibility, options)) {
+			const pressed = pressLeafDirectly(application, normalizedPath, accessibility, options);
+			if (pressed !== undefined) {
 				accessibility.release(application);
-				return { resolvedPath: normalizedPath, action: "AXPress" };
+				return { resolvedPath: normalizedPath, action: "AXPress", ...pressed };
 			}
 		} catch (error) {
 			accessibility.release(application);
-			throw error;
+			throw named(error);
 		}
 	}
 	let finalAction = "";
+	let shortcut: string | undefined;
 	// Pressing a menu-bar item opens its menu and puts the app in menu tracking, where it answers
 	// neither AppleScript nor most accessibility requests until the menu closes. A later hop that
 	// fails must close that menu again, or the app stays wedged with a menu open.
@@ -127,6 +140,9 @@ export async function invokeMenu(
 				if (action === undefined) {
 					throw menuFailure(depth, normalizedPath, "has no usable native menu action");
 				}
+				if (leaf) {
+					shortcut = keyEquivalentOf(target, accessibility);
+				}
 				try {
 					accessibility.perform(target, action);
 				} catch (error: unknown) {
@@ -149,16 +165,16 @@ export async function invokeMenu(
 			const details = error instanceof Error ? error.message : String(error);
 			throw new Error(`${details}; the menu it opened could not be closed, so the app may stay busy until Escape`);
 		}
-		throw error;
+		throw named(error);
 	} finally {
 		accessibility.release(application);
 	}
-	return { resolvedPath: normalizedPath, action: finalAction };
+	return { resolvedPath: normalizedPath, action: finalAction, ...(shortcut === undefined ? {} : { shortcut }) };
 }
 
 /**
- * Press the item at the end of the path without opening its menus. True when it ran; false when the
- * item could not be resolved without opening a menu (the hop-by-hop walk is then the route). A
+ * Press the item at the end of the path without opening its menus. Answers the item's key equivalent when it ran;
+ * undefined when the item could not be resolved without opening a menu (the hop-by-hop walk is then the route). A
  * disabled item is refused here, the same refusal the walk gives, so no menu is opened for it.
  */
 function pressLeafDirectly(
@@ -166,16 +182,17 @@ function pressLeafDirectly(
 	path: readonly string[],
 	accessibility: MenuAccessibility,
 	options: InvokeMenuOptions,
-): boolean {
+): Pick<InvokeMenuResult, "shortcut"> | undefined {
 	let item: AXUIElementRef;
 	try {
 		item = resolvePrefix(application, path, accessibility, options);
 	} catch (error: unknown) {
-		// Duplicate titles are what the menu holds, not something opening it changes: no menu is opened for them.
-		if (isAmbiguity(error)) {
+		// Duplicate titles are what the menu holds, not something opening it changes: no menu is opened for them. An app
+		// that did not answer for its menu bar would not answer the walk either.
+		if (isAmbiguity(error) || error instanceof MenuBarUnanswered) {
 			throw error;
 		}
-		return false;
+		return undefined;
 	}
 	try {
 		assertLeafRunsCommand(item, path, accessibility);
@@ -183,10 +200,12 @@ function pressLeafDirectly(
 			throw menuFailure(path.length - 1, path, disabledReason(application, accessibility));
 		}
 		if (!accessibility.actionNames(item).includes("AXPress")) {
-			return false;
+			return undefined;
 		}
+		// Read before the press: once pressed, the app may be busy opening what the command opens.
+		const shortcut = keyEquivalentOf(item, accessibility);
 		accessibility.perform(item, "AXPress");
-		return true;
+		return shortcut === undefined ? {} : { shortcut };
 	} finally {
 		accessibility.release(item);
 	}
@@ -468,11 +487,12 @@ export async function waitForKeyEquivalentEnabled(
 /**
  * Runs a window command for the window it is meant for (MacOSInputController.withWindowCommand): it asks
  * `wantsActivation` whether an app behind the person's should be told it is active first, and tells
- * `command` whether the app is held active while it runs.
+ * `command` whether the app is held active while it runs. With the app held active, `command` asks
+ * `beforePress` once the item has re-validated and right before the press: a throw there leaves it unpressed.
  */
 export type WindowMenuRunner = (
 	wantsActivation: () => boolean,
-	command: (held: boolean) => Promise<InvokeMenuResult>,
+	command: (held: boolean, beforePress?: () => void) => Promise<InvokeMenuResult>,
 ) => Promise<InvokeMenuResult>;
 
 /**
@@ -494,9 +514,10 @@ export async function invokeWindowMenu(
 	const normalizedPath = normalizeMenuPath(path);
 	return await runWindowCommand(
 		() => menuItemEnabled(pid, normalizedPath.slice(0, 1), accessibility) !== undefined,
-		async (held) => {
+		async (held, beforePress) => {
 			if (held) {
 				await waitForMenuItemEnabled(pid, normalizedPath, accessibility, options);
+				beforePress?.();
 			}
 			return await invokeMenu(pid, normalizedPath, accessibility, options);
 		},
@@ -665,14 +686,17 @@ function ordersWindowFront(action: string): boolean {
  * What a window command shows over the person's front app while its app is told it is active (see
  * MacOSInputController.withWindowCommand): Finder's inline name editor for Rename and New Folder; a window for Finder's
  * Get Info, Show Inspector and New Finder Window, and for any item whose AppKit action orders a window or panel front;
- * otherwise nothing that outlasts the press (a sheet arrives after it, once the app is told it is not active again).
+ * a sheet or panel ("panel") for an item its menu shows with an ellipsis (Save…, Save As…, Export…, Print…), which is
+ * how a menu marks a command that asks for more before it runs, in every language. An app told it is active orders
+ * that sheet, and the window it is attached to, front as it opens: TextEdit's Save sheet and its untitled document
+ * came up over the person's app that way. Otherwise nothing that outlasts the press.
  */
 export function windowCommandShows(
 	pid: number,
 	path: readonly string[],
 	bundleId: string | undefined,
 	accessibility: MenuAccessibility = nativeMenuAccessibility,
-): "command" | "window" | "editor" {
+): "command" | "window" | "editor" | "panel" {
 	const title = path.at(-1) ?? "";
 	if (bundleId === FINDER_BUNDLE_ID) {
 		if (FINDER_EDITOR_COMMAND.test(title)) {
@@ -682,8 +706,14 @@ export function windowCommandShows(
 			return "window";
 		}
 	}
-	const action = menuItemNames(pid, path, accessibility)?.action;
-	return action !== undefined && ordersWindowFront(action) ? "window" : "command";
+	const item = menuItemNames(pid, path, accessibility);
+	if (item?.action !== undefined && ordersWindowFront(item.action)) {
+		return "window";
+	}
+	// The title the menu shows now decides (an app retitles Save as its main window changes); the path's own title
+	// stands in only for an item that cannot be read without opening its menu.
+	const shown = item?.title ?? title;
+	return withoutTrailingEllipsis(shown) !== shown ? "panel" : "command";
 }
 
 /**
@@ -897,6 +927,10 @@ function resolvePrefix(
 ): AXUIElementRef {
 	const menuBar = accessibility.elementAttribute(application, "AXMenuBar");
 	if (menuBar === null) {
+		// Every app element answers its role; one that names none did not answer at all, which is no missing menu bar.
+		if (accessibility.stringAttribute(application, "AXRole") === null) {
+			throw new MenuBarUnanswered();
+		}
 		throw new Error("invoke_menu: target exposes no AXMenuBar; failed at hop 0");
 	}
 	let current = menuBar;
@@ -1011,6 +1045,13 @@ function nearMenuTitles(wanted: string, titles: readonly string[]): string[] {
 	return [...listed.filter(shares), ...listed.filter((title) => !shares(title))].slice(0, MAX_NEAR_MENU_TITLES);
 }
 
+/** The app answered neither for its menu bar nor for its own role: it did not answer, so nothing was pressed. */
+class MenuBarUnanswered extends Error {
+	constructor() {
+		super("invoke_menu: the app did not answer for its menu bar; failed at hop 0. Nothing was sent.");
+	}
+}
+
 /** A menu path that named no single item. It fails while the path is still being read, so nothing was pressed. */
 class MenuPathError extends ToolFailure {
 	constructor(
@@ -1056,6 +1097,22 @@ function ambiguityReason(
 		return `has no occurrence at index ${index}: ${shared}`;
 	}
 	return atLeaf ? `is ambiguous: ${shared}; pass index to choose one` : `is ambiguous: ${shared}`;
+}
+
+/** An item's key equivalent as a press_keys combo ("cmd+shift+e"); undefined for an item that publishes none. */
+function keyEquivalentOf(item: AXUIElementRef, accessibility: MenuAccessibility): string | undefined {
+	const character = accessibility.stringAttribute(item, "AXMenuItemCmdChar");
+	if (character === null || character.trim().length === 0) {
+		return undefined;
+	}
+	const modifiers = accessibility.numberAttribute(item, "AXMenuItemCmdModifiers") ?? 0;
+	return [
+		...((modifiers & MENU_MODIFIER_NO_COMMAND) === 0 ? ["cmd"] : []),
+		...((modifiers & MENU_MODIFIER_CONTROL) === 0 ? [] : ["ctrl"]),
+		...((modifiers & MENU_MODIFIER_OPTION) === 0 ? [] : ["option"]),
+		...((modifiers & MENU_MODIFIER_SHIFT) === 0 ? [] : ["shift"]),
+		character.toLowerCase(),
+	].join("+");
 }
 
 /** An item's shortcut and state, which is what tells same-titled items apart. */
@@ -1208,4 +1265,5 @@ const nativeMenuAccessibility: MenuAccessibility = {
 	perform: (element, action) => performAction(element, action),
 	release: (element) => releaseAXElement(element),
 	delay: async (milliseconds) => await sleep(milliseconds),
+	panelsLeftOpen: (pid) => staleFilePanels(pid),
 };

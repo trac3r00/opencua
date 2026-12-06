@@ -56,6 +56,16 @@ const accessibilityMock = vi.hoisted(() => ({
 	performActionByIndex: vi.fn(),
 	pressElementAtScreenPoint: vi.fn(),
 	setValueByIndex: vi.fn(),
+	elementFrameByIndex: vi.fn(),
+	isWebElementByIndex: vi.fn(),
+	filePanelRowByIndex: vi.fn(),
+	filePanelDefaultButtonByIndex: vi.fn(),
+	goToFolderPathFieldByIndex: vi.fn(),
+	rowTextFieldByIndex: vi.fn(),
+	focusWebAreaOfElement: vi.fn(),
+	scrollToVisibleByIndex: vi.fn(),
+	relocatedElementFrame: vi.fn(),
+	rebaselineObservedElement: vi.fn(),
 	typeIntoFocusedAXElement: vi.fn(),
 	windowTitlesForPid: vi.fn<() => ReadonlyMap<number, string>>(() => new Map()),
 	windowMinimizedForPid: vi.fn<(pid: number, windowId: number) => boolean | undefined>(() => false),
@@ -74,6 +84,16 @@ const screenshotMock = vi.hoisted(() => ({
 vi.mock("./macos-ffi/screenshot.js", () => screenshotMock);
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
+const hitTestMock = vi.hoisted(() => ({ elementHitAtPoint: vi.fn() }));
+vi.mock("./macos-ffi/ax-hit-test.js", () => hitTestMock);
+const selectTextMock = vi.hoisted(() => ({
+	selectTextByIndex: vi.fn(),
+	selectAllInFocusedTextElement: vi.fn(),
+	replaceSelectionInFocusedTextElement: vi.fn(),
+	selectedTextOfFocusedElement: vi.fn(),
+	createCFRangeValue: vi.fn(),
+}));
+vi.mock("./macos-ffi/select-text.js", () => selectTextMock);
 
 const { MacOSInputController, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { observedWindowForPid, setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
@@ -369,6 +389,121 @@ describe("#given an injected overlay #when observing in background #then the dra
 			expect(state.elements).not.toHaveLength(0);
 			// Background cues are on by default: observing highlights the read region on the drawn marker.
 			expect(overlay.highlight).toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given an owned surface, whose page reaches accessibility only after it was first asked for (issue #71)", () => {
+	const titleBar = {
+		id: 1,
+		role: "AXButton",
+		label: "Close",
+		value: null,
+		frame: WINDOW_BOUNDS,
+		actions: ["AXPress"],
+		children: [],
+	};
+	const page = [
+		{ id: 2, role: "AXWebArea", label: "page", value: null, frame: WINDOW_BOUNDS, actions: [], children: [3] },
+		{ id: 3, role: "AXTextField", label: "probe field", value: "", frame: WINDOW_BOUNDS, actions: [], children: [] },
+	];
+	const walks = (pageFromWalk: number): void => {
+		let walk = 0;
+		accessibilityMock.extractAccessibilityTree.mockImplementation(() => {
+			walk += 1;
+			return {
+				axAvailable: true,
+				truncated: false,
+				walkKey: "surface-window",
+				elements: walk >= pageFromWalk ? [titleBar, ...page] : [titleBar],
+			};
+		});
+	};
+
+	it("#when the first walk shows the window alone #then the window is walked again and the read answers with the page", async () => {
+		const ownedSurfaces = await import("./owned-surfaces.js");
+		const owned = vi.spyOn(ownedSurfaces, "isOwnedSurfacePid").mockImplementation((pid) => pid === TARGET_PID);
+		walks(3);
+		const computer = new MacOSHostComputer();
+		try {
+			const state = await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+			expect(state.elements.map((element) => [element.role, element.label])).toEqual([
+				["AXButton", "Close"],
+				["AXWebArea", "page"],
+				["AXTextField", "probe field"],
+			]);
+			expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledTimes(3);
+		} finally {
+			owned.mockRestore();
+			await computer.close();
+		}
+	});
+
+	it("#when the same tree is another app's #then it is walked once: a window without a web page is the whole answer", async () => {
+		walks(3);
+		const computer = new MacOSHostComputer();
+		try {
+			const state = await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+			expect(state.elements.map((element) => element.role)).toEqual(["AXButton"]);
+			expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledTimes(1);
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given window claims #when a session reads a window #then only the session holding it marks it", () => {
+	const framingOverlay = () => ({
+		set: vi.fn(),
+		track: vi.fn(),
+		highlight: vi.fn(),
+		frame: vi.fn(),
+		setMode: vi.fn(),
+		hide: vi.fn(),
+		close: vi.fn(),
+	});
+
+	it("#when the window is free or this session's own #then its border is drawn", async () => {
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({
+			delivery: "background",
+			overlay,
+			windowClaims: { holderOf: () => undefined },
+		});
+		try {
+			await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+			expect(overlay.frame).toHaveBeenCalledWith(WINDOW_BOUNDS, TARGET_PID, 99);
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("#when another session holds the window #then the read is whole and nothing of this session's is drawn on it", async () => {
+		const overlay = framingOverlay();
+		const asked: number[] = [];
+		const computer = new MacOSHostComputer({
+			delivery: "background",
+			overlay,
+			windowClaims: {
+				holderOf: (windowId) => {
+					asked.push(windowId);
+					return { pid: 4242, session: "other-agent", heldMs: 1_000, idleMs: 0, via: "acted" };
+				},
+			},
+		});
+		try {
+			const state = await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+			expect(state.windowId).toBe(99);
+			expect(state.elements).not.toHaveLength(0);
+			expect(asked).toEqual([99]);
+			expect(overlay.frame).not.toHaveBeenCalled();
+			expect(overlay.highlight).not.toHaveBeenCalled();
 		} finally {
 			await computer.close();
 		}
@@ -886,6 +1021,232 @@ describe("#given two get_app_state calls #when the second runs #then it reports 
 	});
 });
 
+describe("#given a server that keeps element ids across reads #when a window's tree changes between reads #then each id stays with its element", () => {
+	const button = (id: number, label: string, y: number) => ({
+		id,
+		role: "AXButton",
+		label,
+		value: null,
+		frame: { x: 800, y, width: 200, height: 40 },
+		actions: ["AXPress"],
+		children: [],
+	});
+	/** One walk per read, each numbering its elements by their position in it, as the accessibility layer does. */
+	function walks(...reads: readonly (readonly string[])[]): void {
+		childProcessMock.execFile.mockReset();
+		accessibilityMock.extractAccessibilityTree.mockReset();
+		for (const labels of reads) {
+			childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+				callback(
+					null,
+					JSON.stringify([{ name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: true }]),
+					"",
+				);
+			});
+			childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+				callback(null, fakePng(2560, 1600), "");
+			});
+			accessibilityMock.extractAccessibilityTree.mockReturnValueOnce({
+				axAvailable: true,
+				truncated: false,
+				walkKey: "window-99",
+				elements: labels.map((label, index) => button(index, label, 200 + index * 50)),
+			});
+		}
+	}
+	const ids = (state: { readonly elements: readonly { readonly id: number; readonly label: string | null }[] }) =>
+		Object.fromEntries(state.elements.map((element) => [element.label, element.id]));
+
+	it("keeps the ids of the elements a newcomer pushed down the walk, and lists the newcomer alone as changed", async () => {
+		walks(["Save", "Cancel"], ["Replace", "Save", "Cancel"]);
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+
+		const first = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		const second = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		expect(ids(first)).toEqual({ Save: 0, Cancel: 1 });
+		expect(ids(second)).toEqual({ Replace: 2, Save: 0, Cancel: 1 });
+		// Save and Cancel each moved 50 points down: they are the same elements, not ones removed and added.
+		expect(second.axChanges?.added.map((element) => element.label)).toEqual(["Replace"]);
+		expect(second.axChangeSummary).toEqual({ added: 1, removed: 0, changed: 0 });
+		expect([...(computer.getInputObservation(TARGET_PID)?.observedElementIds ?? [])].sort()).toEqual([0, 1, 2]);
+	});
+
+	it("sends an action to where the element is in the latest walk", async () => {
+		walks(["Save", "Cancel"], ["Replace", "Save", "Cancel"]);
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		await computer.performAction(TARGET_PID, 1, "AXPress");
+
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 2, "AXPress");
+		await computer.close();
+	});
+
+	it("refuses an id whose element is gone or changed its label, with nothing sent", async () => {
+		walks(["Play", "Cancel"], ["Pause"]);
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		const second = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		expect(ids(second)).toEqual({ Pause: 2 });
+		for (const stale of [0, 1]) {
+			await expect(computer.performAction(TARGET_PID, stale, "AXPress")).rejects.toThrow(
+				`element ${stale} is not part of the current observation`,
+			);
+		}
+		expect(accessibilityMock.performActionByIndex).not.toHaveBeenCalled();
+		await computer.close();
+	});
+
+	it("names the id the caller used when the accessibility layer refuses the element as changed since", async () => {
+		walks(["Save", "Cancel"], ["Replace", "Save", "Cancel"]);
+		accessibilityMock.performActionByIndex.mockImplementation((_pid: number, index: number) => {
+			throw new Error(`element ${index} is now AXButton "Other", not the observed control; observe the app again`);
+		});
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		await expect(computer.performAction(TARGET_PID, 1, "AXPress")).rejects.toThrow(
+			'element 1 is now AXButton "Other", not the observed control',
+		);
+		await computer.close();
+	});
+
+	it("reaches the element in the latest walk from every call that names one", async () => {
+		walks(["Save", "Cancel"], ["Replace", "Save", "Cancel"]);
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		const frame = { x: 1, y: 2, width: 3, height: 4 };
+		accessibilityMock.relocatedElementFrame.mockReturnValue(frame);
+		accessibilityMock.scrollToVisibleByIndex.mockReturnValue(true);
+		accessibilityMock.setValueByIndex.mockReturnValue({ beganEdit: true });
+		const cancel = 1;
+
+		await computer.isWebElement(TARGET_PID, cancel);
+		await computer.filePanelRow(TARGET_PID, cancel);
+		await computer.filePanelDefaultButton(TARGET_PID, cancel);
+		await computer.goToFolderPathField(TARGET_PID, cancel);
+		await computer.rowTextField(TARGET_PID, cancel);
+		await computer.focusWebPage(TARGET_PID, cancel);
+		await computer.elementFrame(TARGET_PID, cancel);
+		await computer.elementHitAt(TARGET_PID, cancel, { x: 5, y: 6 });
+		await computer.selectText(TARGET_PID, cancel, { selection: "text", text: "a" });
+		await computer.scrollElementIntoView(TARGET_PID, cancel);
+		await computer.setValue(TARGET_PID, cancel, "typed");
+
+		const inLatestWalk = 2;
+		for (const native of [
+			accessibilityMock.isWebElementByIndex,
+			accessibilityMock.filePanelRowByIndex,
+			accessibilityMock.filePanelDefaultButtonByIndex,
+			accessibilityMock.goToFolderPathFieldByIndex,
+			accessibilityMock.rowTextFieldByIndex,
+			accessibilityMock.focusWebAreaOfElement,
+			accessibilityMock.elementFrameByIndex,
+			accessibilityMock.scrollToVisibleByIndex,
+			accessibilityMock.relocatedElementFrame,
+			accessibilityMock.rebaselineObservedElement,
+		]) {
+			expect(native.mock.calls.map((call) => call.slice(0, 2))).toContainEqual([TARGET_PID, inLatestWalk]);
+			expect(native.mock.calls.map((call) => call[1])).not.toContain(cancel);
+		}
+		expect(hitTestMock.elementHitAtPoint).toHaveBeenCalledWith(TARGET_PID, inLatestWalk, { x: 5, y: 6 });
+		expect(selectTextMock.selectTextByIndex).toHaveBeenCalledWith(TARGET_PID, inLatestWalk, {
+			selection: "text",
+			text: "a",
+		});
+		expect(accessibilityMock.setValueByIndex).toHaveBeenCalledWith(TARGET_PID, inLatestWalk, "typed");
+		// The edit a write began is told by the id the caller holds.
+		expect(computer.takeBegunEdit(TARGET_PID)).toBe(cancel);
+		await computer.close();
+	});
+
+	it("walks a subtree from where its root is in the latest walk, and numbers it as the window was", async () => {
+		walks(["Save"], ["Replace", "Save"], []);
+		const holder = (id: number, role: string, label: string, children: number[]) => ({
+			...button(id, label, 100),
+			role,
+			actions: [],
+			children,
+		});
+		// Format holds Bold inside the window: positions 2 and 3, then 3 and 4 once Replace comes first.
+		accessibilityMock.extractAccessibilityTree.mockReset();
+		accessibilityMock.extractAccessibilityTree
+			.mockReturnValueOnce({
+				axAvailable: true,
+				walkKey: "w",
+				elements: [
+					holder(0, "AXWindow", "Doc", [1, 2]),
+					button(1, "Save", 200),
+					holder(2, "AXGroup", "Format", [3]),
+					button(3, "Bold", 320),
+				],
+			})
+			.mockReturnValueOnce({
+				axAvailable: true,
+				walkKey: "w",
+				elements: [
+					holder(0, "AXWindow", "Doc", [1, 2, 3]),
+					button(1, "Replace", 200),
+					button(2, "Save", 250),
+					holder(3, "AXGroup", "Format", [4]),
+					button(4, "Bold", 320),
+				],
+			})
+			.mockReturnValueOnce({
+				axAvailable: true,
+				walkKey: "subtree",
+				elements: [holder(0, "AXGroup", "Format", [1, 2]), button(1, "Italic", 310), button(2, "Bold", 320)],
+			});
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+		const first = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		const subtree = await computer.getAppState(TARGET_PID, { settleMs: 0, subtreeOf: ids(first)["Format"] ?? -1 });
+
+		expect(accessibilityMock.extractAccessibilityTree.mock.calls.at(-1)?.[1]).toMatchObject({ subtreeOf: 3 });
+		expect(ids(first)).toEqual({ Doc: 0, Save: 1, Format: 2, Bold: 3 });
+		expect(ids(subtree)).toEqual({ Format: 2, Italic: 5, Bold: 3 });
+	});
+
+	it("names an overlay by the id its element was given", async () => {
+		walks(["Save"], ["Replace", "Save"]);
+		const overlay = { role: "AXSheet", title: "Save", frame: { x: 800, y: 550, width: 200, height: 160 } };
+		accessibilityMock.extractAccessibilityTree.mockReset();
+		accessibilityMock.extractAccessibilityTree
+			.mockReturnValueOnce({ axAvailable: true, walkKey: "w", elements: [button(0, "Save", 200)] })
+			.mockReturnValueOnce({
+				axAvailable: true,
+				walkKey: "w",
+				elements: [button(0, "Replace", 200), button(1, "Save", 250)],
+				overlays: [{ ...overlay, elementId: 1 }],
+			});
+		const computer = new MacOSHostComputer({ stableElementIds: true });
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		const second = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		expect(second.overlays?.map((entry) => entry.elementId)).toEqual([0]);
+	});
+
+	it("numbers elements by their position in each walk when ids are not kept, as a one-shot command needs", async () => {
+		walks(["Save", "Cancel"], ["Replace", "Save", "Cancel"]);
+		const computer = new MacOSHostComputer();
+		await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		const second = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+		await computer.performAction(TARGET_PID, 1, "AXPress");
+
+		expect(ids(second)).toEqual({ Replace: 0, Save: 1, Cancel: 2 });
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 1, "AXPress");
+		await computer.close();
+	});
+});
+
 describe("#given diff_only mode #when a prior snapshot exists #then the full tree is omitted and only the diff returned", () => {
 	it("returns the full tree on the first call and only axChanges on the second", async () => {
 		childProcessMock.execFile.mockReset();
@@ -1204,11 +1565,14 @@ describe("#given an observed AX app #when the host closes #then its retained acc
 });
 
 describe("#given an inactive observed app #when opening a native menu #then the app is held active only behind the front app", () => {
+	// The element table shows an action without its AX prefix, so a caller names it that way too.
 	it.each([
-		["AXPopUpButton", "AXPress"],
-		["AXMenuButton", "AXPress"],
-		["AXTextArea", "AXShowMenu"],
-	])("activates %s for %s before dispatch", async (role, action) => {
+		["AXPopUpButton", "AXPress", "AXPress"],
+		["AXMenuButton", "AXPress", "AXPress"],
+		["AXTextArea", "AXShowMenu", "AXShowMenu"],
+		["AXPopUpButton", "AXPress", "Press"],
+		["AXTextArea", "AXShowMenu", "ShowMenu"],
+	])("activates %s for %s before dispatch when it is asked for as %s", async (role, action, asked) => {
 		accessibilityMock.extractAccessibilityTree.mockReturnValue({
 			axAvailable: true,
 			truncated: false,
@@ -1242,7 +1606,7 @@ describe("#given an inactive observed app #when opening a native menu #then the 
 			expect(held).toBe(true);
 		});
 		try {
-			await computer.performAction(TARGET_PID, 5, action);
+			await computer.performAction(TARGET_PID, 5, asked);
 			expect(activation).toHaveBeenCalledWith(
 				TARGET_PID,
 				{ id: 99, bounds: WINDOW_BOUNDS },

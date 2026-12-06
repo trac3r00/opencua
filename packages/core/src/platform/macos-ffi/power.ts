@@ -17,7 +17,8 @@ export const NOOP_DISPLAY_SLEEP: DisplaySleepAssertion = {
 	release(): void {},
 };
 
-const ASSERTION_REASON = "opencua Computer Use";
+/** The name of the task's hold on the display, the same in every OpenCUA process: presence leaves it out by this. */
+export const DISPLAY_SLEEP_ASSERTION_NAME = "opencua Computer Use";
 
 export function createDisplaySleepAssertion(
 	binding: AssertionBinding = bindingFor(DISPLAY_SLEEP_ASSERTION_TYPE),
@@ -29,7 +30,7 @@ export function createDisplaySleepAssertion(
 				return;
 			}
 			try {
-				assertionId = binding.create(ASSERTION_REASON);
+				assertionId = binding.create(DISPLAY_SLEEP_ASSERTION_NAME);
 			} catch {
 				assertionId = undefined;
 			}

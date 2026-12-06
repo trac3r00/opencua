@@ -10,27 +10,31 @@ import { frontmostPid } from "./macos-frontmost.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
 import {
 	type DrawnWindow,
-	type FrontWindowCovers,
+	type ScreenStack,
 	type StackingBounds,
 	type WindowStacking,
-	frontWindowCovers,
 	stackWindows,
 } from "./window-stacking.js";
 
 /**
- * What is drawn over the front window of the person's front app now, or of app `frontPid` when given (the app that was
- * in front before an action brought another forward), read from the WindowServer (see frontWindowCovers). A window of
- * a Save or Open panel's service counts as its app's. Undefined when the listing cannot be read.
+ * Every window drawn now, front to back, with the app in front, in one read of the WindowServer (see raisedOverPerson).
+ * A window of a Save or Open panel's service counts as its app's. Undefined when the listing cannot be read.
  */
-export function readFrontWindowCovers(frontPid?: number): FrontWindowCovers | undefined {
+export function readScreenStack(): ScreenStack | undefined {
 	const drawn = listWindows({ onScreenOnly: true });
-	return drawn === undefined
-		? undefined
-		: frontWindowCovers(
-				drawn,
-				frontPid ?? frontmostPid(),
-				(ownerPid) => filePanelServiceClient(ownerPid) ?? ownerPid,
-			);
+	if (drawn === undefined) {
+		return undefined;
+	}
+	const apps = new Map<number, number>();
+	const appOf = (ownerPid: number): number => {
+		let app = apps.get(ownerPid);
+		if (app === undefined) {
+			app = filePanelServiceClient(ownerPid) ?? ownerPid;
+			apps.set(ownerPid, app);
+		}
+		return app;
+	};
+	return { frontPid: frontmostPid(), windows: drawn.map((window) => ({ ...window, appPid: appOf(window.ownerPid) })) };
 }
 
 export interface TopLevelWindow {

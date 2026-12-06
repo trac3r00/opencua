@@ -36,5 +36,7 @@ describe("#given agent speech samples #when packed as WAV #then an independent W
 			frames: [0, 32767, -32767, 16384, -16383, 32767, -32767, 0, 0, 0],
 		});
 		expect(() => pcmWav(samples, 100)).toThrow(RangeError);
-	});
+		// A cold python3 start (a pyenv shim resolves the interpreter first) passed 5 s on a loaded runner; this only
+		// catches a hang.
+	}, 30_000);
 });

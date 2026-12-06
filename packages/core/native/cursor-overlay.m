@@ -42,9 +42,16 @@ static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerHighlights = nil;
 // The window each app's agent is working in: a lasting border with an OpenCUA
 // badge, so the person can tell at a glance which window is being driven.
 static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerFrames = nil;
-// The window rect (Quartz, top-left) each frame was asked to mark; the frame's
-// own window animates in and its size is not the marked window's.
-static NSMutableDictionary<NSNumber *, NSValue *> *gMarkerFrameTargets = nil;
+// The window each frame follows, by its window id. Where that window is, its
+// level and its place in the stack are read from the window server on every
+// tick of gFrameFollowTimer, so the frame moves, resizes and is raised with
+// its window, and comes back with it after it was off the screen.
+static NSMutableDictionary<NSNumber *, NSNumber *> *gMarkerFrameWindowIds = nil;
+static NSTimer *gFrameFollowTimer = nil;
+// One display frame: a window dragged or resized by hand keeps its border.
+// Each tick is one window list read, and the timer runs only while a frame
+// is up.
+static const NSTimeInterval kFrameFollowInterval = 1.0 / 60.0;
 // The frame's badge sits this far above the window it marks.
 static const CGFloat kFrameBadgeRise = 11.0;
 static CGFloat primary_screen_height(void);
@@ -502,6 +509,25 @@ static void remove_status_item(void) {
 }
 
 static void start_ripple(NSPoint windowOrigin);
+static void refresh_label(NSNumber *markerKey, NSPoint origin);
+
+// Redraws the session's own cursor through one key press flash; a newer press
+// takes over with its own timer.
+static void animate_key_press(void) {
+  NSTimeInterval start = gKeyPressStart;
+  [NSTimer
+      scheduledTimerWithTimeInterval:1.0 / kThemeFps
+                             repeats:YES
+                               block:^(NSTimer *timer) {
+                                 [gPointerView setNeedsDisplay:YES];
+                                 if (gKeyPressStart != start ||
+                                     [NSDate timeIntervalSinceReferenceDate] -
+                                             start >=
+                                         kKeyPressDuration) {
+                                   [timer invalidate];
+                                 }
+                               }];
+}
 
 static void start_marker_cue(OverlayPointerView *view) {
   [view.cueTimer invalidate];
@@ -602,6 +628,8 @@ static void apply_mode(const char *name, NSNumber *markerKey) {
       view.clickStart = 0.0;
     }
     [view setNeedsDisplay:YES];
+    // The label sits further out beside the keyboard cue than beside the arrow.
+    refresh_label(markerKey, marker_window(markerKey, NO).frame.origin);
     return;
   }
   // "click" is an event, not a mode: ripple at the tip where the cursor is
@@ -636,7 +664,7 @@ static void apply_mode(const char *name, NSNumber *markerKey) {
                      if (generation == gGeneration && gShown) {
                        gKeyPressStart = [NSDate timeIntervalSinceReferenceDate];
                        gGeneration++;
-                       [gPointerView setNeedsDisplay:YES];
+                       animate_key_press();
                      }
                    });
     return;
@@ -681,6 +709,7 @@ static void apply_mode(const char *name, NSNumber *markerKey) {
   if (window != nil && (markerKey != nil || gShown)) {
     [window orderFrontRegardless];
     [view setNeedsDisplay:YES];
+    refresh_label(markerKey, window.frame.origin);
   }
 }
 
@@ -857,32 +886,65 @@ static NSBezierPath *observe_arcs_path(void) {
   return path;
 }
 
-static NSBezierPath *keyboard_path(void) {
-  NSBezierPath *path = round_path();
-  [path appendBezierPathWithRoundedRect:NSMakeRect(22, 46, 72, 42)
-                                xRadius:7
-                                yRadius:7];
-  for (int row = 0; row < 2; row++) {
-    int keys = row == 0 ? 7 : 6;
-    CGFloat keyWidth = row == 0 ? 5 : 6;
-    CGFloat gap = row == 0 ? 4 : 5;
-    CGFloat start = row == 0 ? 29 : 31;
-    for (int key = 0; key < keys; key++) {
-      NSRect rect = NSMakeRect(start + key * (keyWidth + gap), 53 + row * 11,
-                               keyWidth, 5);
-      [path appendBezierPathWithRoundedRect:rect xRadius:1.5 yRadius:1.5];
-    }
-  }
-  [path appendBezierPathWithRoundedRect:NSMakeRect(43, 76, 30, 5)
-                                xRadius:1.5
-                                yRadius:1.5];
-  return path;
-}
-
 static void stroke_path(NSBezierPath *path, CGFloat width, NSColor *color) {
   [path setLineWidth:width];
   [color setStroke];
   [path stroke];
+}
+
+// The keyboard cue stands in for the arrow while the keyboard acts: a
+// keyboard badge hanging below and right of the hotspot, where the arrow's
+// body would be, and a dot on the hotspot itself, the point the keys go to.
+// In view points (top-left origin), not on the theme canvas.
+static const CGFloat kKeyboardBadgeX = 6.0;
+static const CGFloat kKeyboardBadgeY = 4.0;
+static const CGFloat kKeyboardBadgeWidth = 32.0;
+static const CGFloat kKeyboardBadgeHeight = 20.0;
+
+// A shape in the cursor's own look: its fill inside a white outline with a
+// dark edge, readable on any background.
+static void draw_cursor_shape(NSBezierPath *shape) {
+  [cua_fill(1.0) setFill];
+  [shape fill];
+  stroke_path(shape, 3.0, cursor_edge(1.0));
+  stroke_path(shape, 1.5, cua_ink(1.0));
+}
+
+// `flash` (0..1) lights the badge up for one key press.
+static void draw_keyboard_cue(CGFloat flash) {
+  NSRect body = NSMakeRect(kHotspotX + kKeyboardBadgeX,
+                           kHotspotY + kKeyboardBadgeY, kKeyboardBadgeWidth,
+                           kKeyboardBadgeHeight);
+  NSBezierPath *badge = [NSBezierPath bezierPathWithRoundedRect:body
+                                                        xRadius:5.0
+                                                        yRadius:5.0];
+  draw_cursor_shape(badge);
+  // Three rows of keys, the last one with the space bar.
+  static const CGFloat pad = 4.0;
+  static const CGFloat keyWidth = 3.6;
+  static const CGFloat keyHeight = 3.0;
+  static const CGFloat gap = 1.5;
+  NSBezierPath *keys = [NSBezierPath bezierPath];
+  for (int row = 0; row < 3; row++) {
+    CGFloat y = NSMinY(body) + pad + row * (keyHeight + gap);
+    for (int key = 0; key < 5; key++) {
+      // The space bar takes the place of the three middle keys.
+      int span = row == 2 && key == 1 ? 3 : 1;
+      NSRect cap = NSMakeRect(NSMinX(body) + pad + key * (keyWidth + gap), y,
+                              span * keyWidth + (span - 1) * gap, keyHeight);
+      [keys appendBezierPathWithRoundedRect:cap xRadius:0.8 yRadius:0.8];
+      key += span - 1;
+    }
+  }
+  [cua_ink(1.0) setFill];
+  [keys fill];
+  if (flash > 0.001) {
+    [cua_ink(0.5 * flash) setFill];
+    [badge fill];
+  }
+  draw_cursor_shape([NSBezierPath
+      bezierPathWithOvalInRect:NSMakeRect(kHotspotX - 3.0, kHotspotY - 3.0, 6.0,
+                                          6.0)]);
 }
 
 // cursor_layers: eight widening, fading Cua-blue glow strokes under a blue body
@@ -940,6 +1002,19 @@ static NSBezierPath *drag_anchor_path(void) {
 }
 - (void)drawRect:(NSRect)dirtyRect {
   (void)dirtyRect;
+  int mode =
+      self.markerKey == nil ? gMode : [gMarkerModes[self.markerKey] intValue];
+  if (mode == 3) {
+    // No arrow and no click rays: nothing here says "pointer".
+    double keyAge =
+        [NSDate timeIntervalSinceReferenceDate] -
+        (self.markerKey == nil ? gKeyPressStart : self.keyPressStart);
+    static const Keyframe flash[4] = {{0, 0}, {3, 1}, {5, 1}, {8, 0}};
+    draw_keyboard_cue(keyAge >= 0.0 && keyAge < kKeyPressDuration
+                          ? keyframe_value(flash, 4, keyAge * 30.0)
+                          : 0.0);
+    return;
+  }
   CGContextRef ctx = NSGraphicsContext.currentContext.CGContext;
   CGContextSaveGState(ctx);
   // Theme canvas -> view: the canvas tip lands on the window hotspot.
@@ -948,8 +1023,6 @@ static NSBezierPath *drag_anchor_path(void) {
   CGContextScaleCTM(ctx, artScale, artScale);
   CGContextTranslateCTM(ctx, -kThemeTipX, -kThemeTipY);
 
-  int mode =
-      self.markerKey == nil ? gMode : [gMarkerModes[self.markerKey] intValue];
   NSInteger scrollDirection =
       self.markerKey == nil ? gScrollDirection : self.scrollDirection;
   BOOL clicking =
@@ -998,16 +1071,6 @@ static NSBezierPath *drag_anchor_path(void) {
     static const Keyframe a[5] = {{0, 0}, {7, 1}, {34, 1}, {44, 0}, {48, 0}};
     draw_cue(ctx, observe_arcs_path(), 72, 54, keyframe_value(s, 3, loopFrame),
              keyframe_value(a, 5, loopFrame));
-  } else if (mode == 3) {
-    draw_cue(ctx, keyboard_path(), 150, 78, 0.75, 1.0);
-    double keyAge =
-        [NSDate timeIntervalSinceReferenceDate] -
-        (self.markerKey == nil ? gKeyPressStart : self.keyPressStart);
-    if (keyAge >= 0.0 && keyAge < kKeyPressDuration) {
-      static const Keyframe flash[4] = {{0, 0}, {3, 1}, {5, 1}, {8, 0}};
-      draw_cue(ctx, keyboard_path(), 150, 78, 0.82,
-               keyframe_value(flash, 4, keyAge * 30.0));
-    }
   } else if (mode == 4) {
     draw_cue(ctx, click_rays_path(), 74, 67, 1.0, 1.0);
     NSBezierPath *line = round_path();
@@ -1041,66 +1104,162 @@ static NSBezierPath *drag_anchor_path(void) {
 // any window the user brings in front of that app also covers its cursor, and a
 // target with no on-screen window (hidden, minimized, another Space) hides it.
 // `windows` is a front-to-back CGWindowListCopyWindowInfo result.
-// The app window a marker belongs to, in Quartz coordinates (top-left origin):
-// the frontmost of the app's normal windows that holds the marker's centre, or
-// for a frame, the window whose bounds the frame was drawn around. A frame
-// whose window is gone (a dialog that closed) has no target and is hidden.
+typedef struct {
+  CGWindowID number;
+  pid_t owner;
+  int layer;
+  CGRect bounds;
+} WindowEntry;
+
+// One window of that result; NO for an entry without a number, an owner, a
+// layer or bounds.
+static BOOL window_entry(NSDictionary *info, WindowEntry *entry) {
+  NSNumber *owner = info[(__bridge NSString *)kCGWindowOwnerPID];
+  NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
+  NSNumber *number = info[(__bridge NSString *)kCGWindowNumber];
+  NSDictionary *boundsInfo = info[(__bridge NSString *)kCGWindowBounds];
+  if (![owner isKindOfClass:[NSNumber class]] ||
+      ![layer isKindOfClass:[NSNumber class]] ||
+      ![number isKindOfClass:[NSNumber class]] ||
+      ![boundsInfo isKindOfClass:[NSDictionary class]] ||
+      number.unsignedIntValue == kCGNullWindowID ||
+      !CGRectMakeWithDictionaryRepresentation(
+          (__bridge CFDictionaryRef)boundsInfo, &entry->bounds)) {
+    return NO;
+  }
+  entry->number = (CGWindowID)number.unsignedIntValue;
+  entry->owner = (pid_t)owner.intValue;
+  entry->layer = layer.intValue;
+  return YES;
+}
+
+// Whether two windows lie at the same place, to the rounding of a sent rect.
+static BOOL same_rect(CGRect a, CGRect b) {
+  return fabs(a.origin.x - b.origin.x) <= 2.0 &&
+         fabs(a.origin.y - b.origin.y) <= 2.0 &&
+         fabs(a.size.width - b.size.width) <= 2.0 &&
+         fabs(a.size.height - b.size.height) <= 2.0;
+}
+
+// The window a marker of app `pid` is stacked above, in Quartz coordinates
+// (top-left origin): the frontmost of the app's normal windows that holds the
+// marker's centre, or `frame`, the app's own window frame, where that is in
+// front of them there (a frame is already above everything drawn for the
+// window it follows, a Save panel's service window included). With
+// `exactBounds` it is the app's window at exactly `markerRect`: the window a
+// frame command means when it names none.
 static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
                                        pid_t pid, NSRect markerRect,
-                                       BOOL exactBounds) {
+                                       BOOL exactBounds, CGWindowID frame) {
   if (pid <= 0) {
     return kCGNullWindowID;
   }
-  NSPoint centre = NSMakePoint(NSMidX(markerRect), NSMidY(markerRect));
+  CGPoint centre = CGPointMake(NSMidX(markerRect), NSMidY(markerRect));
   CGWindowID frontmost = kCGNullWindowID;
   for (NSDictionary *info in windows) {
-    NSNumber *owner = info[(__bridge NSString *)kCGWindowOwnerPID];
-    NSNumber *layer = info[(__bridge NSString *)kCGWindowLayer];
-    NSNumber *number = info[(__bridge NSString *)kCGWindowNumber];
-    NSDictionary *boundsInfo = info[(__bridge NSString *)kCGWindowBounds];
-    if (![owner isKindOfClass:[NSNumber class]] ||
-        ![layer isKindOfClass:[NSNumber class]] ||
-        ![number isKindOfClass:[NSNumber class]] ||
-        ![boundsInfo isKindOfClass:[NSDictionary class]]) {
+    WindowEntry window;
+    if (!window_entry(info, &window)) {
       continue;
     }
-    if (owner.intValue != pid || layer.intValue != 0 ||
-        number.unsignedIntValue == kCGNullWindowID) {
-      continue;
+    if (!exactBounds && frame != kCGNullWindowID && window.number == frame &&
+        CGRectContainsPoint(window.bounds, centre)) {
+      return frame;
     }
-    CGRect bounds;
-    if (!CGRectMakeWithDictionaryRepresentation(
-            (__bridge CFDictionaryRef)boundsInfo, &bounds)) {
+    if (window.owner != pid || window.layer != 0) {
       continue;
     }
     if (exactBounds) {
-      if (fabs(bounds.origin.x - markerRect.origin.x) <= 2.0 &&
-          fabs(bounds.origin.y - markerRect.origin.y) <= 2.0 &&
-          fabs(bounds.size.width - markerRect.size.width) <= 2.0 &&
-          fabs(bounds.size.height - markerRect.size.height) <= 2.0) {
-        return (CGWindowID)number.unsignedIntValue;
+      if (same_rect(window.bounds, NSRectToCGRect(markerRect))) {
+        return window.number;
       }
       continue;
     }
     if (frontmost == kCGNullWindowID) {
-      frontmost = (CGWindowID)number.unsignedIntValue;
+      frontmost = window.number;
     }
-    if (CGRectContainsPoint(bounds, NSPointToCGPoint(centre))) {
-      return (CGWindowID)number.unsignedIntValue;
+    if (CGRectContainsPoint(window.bounds, centre)) {
+      return window.number;
     }
   }
   return exactBounds ? kCGNullWindowID : frontmost;
 }
 
-// A marker window's rect in Quartz coordinates; a frame's rect is the target
-// window's bounds, without the badge that rises above it.
-static NSRect marker_quartz_rect(NSWindow *window, BOOL isFrame) {
+// Whether process `owner` draws windows for app `app`. AppKit's Save and Open
+// panels are drawn by a service process of the app's, in a window of the
+// service's lying exactly over the app's panel window.
+typedef BOOL (*DrawsFor)(pid_t owner, pid_t app);
+
+extern pid_t responsibility_get_pid_responsible_for_pid(pid_t pid);
+
+static BOOL draws_for(pid_t owner, pid_t app) {
+  return responsibility_get_pid_responsible_for_pid(owner) == app;
+}
+
+// Where a frame belongs now.
+typedef struct {
+  BOOL onScreen;    // the window it follows is on screen
+  CGRect bounds;    // that window's bounds now (Quartz, top-left origin)
+  CGWindowID above; // the window the frame is stacked directly above
+  int level;        // that window's level
+  BOOL inPlace;     // the frame already sits there
+} FrameFollow;
+
+// A frame is stacked directly above the window it follows, and above the
+// windows another process draws for that window's app exactly over it: so a
+// Save panel wears its border on top of the service's window, not under it.
+// The frame is in place while nothing but overlay windows (cursors, labels,
+// other frames) lies between it and that window. Those are told by `overlay`,
+// the overlay's process name, so another session's overlay counts too: two
+// frames on one window would otherwise each move above the other on every
+// tick. `frame` is the frame's own window number.
+static FrameFollow frame_follow(NSArray<NSDictionary *> *windows,
+                                CGWindowID followed, CGWindowID frame,
+                                NSString *overlay, DrawsFor drawsFor) {
+  FrameFollow follow = {NO, CGRectZero, kCGNullWindowID, 0, NO};
+  WindowEntry target;
+  NSUInteger index = 0;
+  while (index < windows.count &&
+         !(window_entry(windows[index], &target) &&
+           target.number == followed)) {
+    index++;
+  }
+  if (followed == kCGNullWindowID || index == windows.count) {
+    return follow;
+  }
+  follow.onScreen = YES;
+  follow.bounds = target.bounds;
+  follow.above = target.number;
+  follow.level = target.layer;
+  while (index-- > 0) {
+    WindowEntry front;
+    if (!window_entry(windows[index], &front)) {
+      continue;
+    }
+    NSString *owner = windows[index][(__bridge NSString *)kCGWindowOwnerName];
+    if (front.number == frame) {
+      follow.inPlace = YES;
+    } else if ([owner isKindOfClass:[NSString class]] &&
+               [owner isEqualToString:overlay]) {
+      continue;
+    } else if (front.owner != target.owner &&
+               same_rect(front.bounds, target.bounds) &&
+               drawsFor(front.owner, target.owner)) {
+      follow.above = front.number;
+      follow.level = front.layer;
+      follow.inPlace = NO;
+    } else {
+      break;
+    }
+  }
+  return follow;
+}
+
+// A cursor or highlight window's rect in Quartz coordinates.
+static NSRect marker_quartz_rect(NSWindow *window) {
   NSRect frame = window.frame;
-  CGFloat height =
-      isFrame ? frame.size.height - kFrameBadgeRise : frame.size.height;
   return NSMakeRect(frame.origin.x,
-                    primary_screen_height() - frame.origin.y - height,
-                    frame.size.width, height);
+                    primary_screen_height() - NSMaxY(frame), frame.size.width,
+                    frame.size.height);
 }
 
 static void stack_marker_window(NSWindow *window, NSNumber *key,
@@ -1108,19 +1267,19 @@ static void stack_marker_window(NSWindow *window, NSNumber *key,
   if (window == nil || key == nil) {
     return;
   }
-  BOOL isFrame = gMarkerFrames[key] == window;
-  NSValue *marked = isFrame ? gMarkerFrameTargets[key] : nil;
-  CGWindowID target = marker_target_window(
-      windows, (pid_t)key.intValue,
-      marked != nil ? marked.rectValue : marker_quartz_rect(window, isFrame),
-      isFrame);
+  NSWindow *frame = gMarkerFrames[key];
+  CGWindowID frameNumber =
+      frame.isVisible ? (CGWindowID)frame.windowNumber : kCGNullWindowID;
+  CGWindowID target =
+      marker_target_window(windows, (pid_t)key.intValue,
+                           marker_quartz_rect(window), NO, frameNumber);
   if (target == kCGNullWindowID) {
     [window orderOut:nil];
     return;
   }
   // Stacked just above the window the agent works in: visible exactly where
   // that window is, and covered with it by whatever the person keeps in front.
-  [window setLevel:NSNormalWindowLevel];
+  [window setLevel:target == frameNumber ? frame.level : NSNormalWindowLevel];
   [window orderWindow:NSWindowAbove relativeTo:(NSInteger)target];
 }
 
@@ -1137,8 +1296,7 @@ static void stack_marker(NSWindow *window, NSNumber *key) {
 // The user can raise, hide or move the target app at any time; re-stack every
 // marker and per-app highlight so each stays just above its own app.
 static void restack_markers(void) {
-  if (gMarkerWindows.count == 0 && gMarkerHighlights.count == 0 &&
-      gMarkerFrames.count == 0) {
+  if (gMarkerWindows.count == 0 && gMarkerHighlights.count == 0) {
     return;
   }
   NSArray<NSDictionary *> *windows = onscreen_windows();
@@ -1148,13 +1306,56 @@ static void restack_markers(void) {
     if (gMarkerHighlights[key].isVisible)
       stack_marker_window(gMarkerHighlights[key], key, windows);
   }
-  for (NSNumber *key in gMarkerFrames.allKeys) {
-    if (gMarkerFrames[key].isVisible)
-      stack_marker_window(gMarkerFrames[key], key, windows);
-  }
   for (NSNumber *key in gMarkerWindows.allKeys) {
     if (gMarkerWindows[key].isVisible)
       stack_marker_window(gMarkerWindows[key], key, windows);
+  }
+}
+
+// Puts the frame of `key` on the window it follows, as that window is now:
+// its bounds, its level, and directly above it in the stack. The frame is
+// hidden only while that window is off the screen (closed, minimized, on
+// another Space). YES when the frame was ordered.
+static BOOL place_frame(NSNumber *key, NSArray<NSDictionary *> *windows) {
+  NSWindow *window = gMarkerFrames[key];
+  FrameFollow at =
+      frame_follow(windows, gMarkerFrameWindowIds[key].unsignedIntValue,
+                   (CGWindowID)window.windowNumber,
+                   NSProcessInfo.processInfo.processName, draws_for);
+  if (!at.onScreen) {
+    [window orderOut:nil];
+    return NO;
+  }
+  NSRect frame = NSMakeRect(
+      at.bounds.origin.x, primary_screen_height() - CGRectGetMaxY(at.bounds),
+      at.bounds.size.width, at.bounds.size.height + kFrameBadgeRise);
+  if (!NSEqualRects(window.frame, frame)) {
+    [window setFrame:frame display:YES];
+    [window.contentView setNeedsDisplay:YES];
+  }
+  if (at.inPlace) {
+    return NO;
+  }
+  [window setLevel:at.level];
+  [window orderWindow:NSWindowAbove relativeTo:(NSInteger)at.above];
+  return YES;
+}
+
+// One tick: every frame goes where its window is now. A cursor rides on its
+// app's frame, so the cursors are stacked again once a frame was ordered.
+static void follow_frames(void) {
+  if (gMarkerFrames.count == 0) {
+    [gFrameFollowTimer invalidate];
+    gFrameFollowTimer = nil;
+    return;
+  }
+  NSArray<NSDictionary *> *windows = onscreen_windows();
+  BOOL ordered = NO;
+  for (NSNumber *key in gMarkerFrames.allKeys) {
+    ordered = place_frame(key, windows) || ordered;
+  }
+  if (ordered) {
+    restack_markers();
   }
 }
 
@@ -1324,6 +1525,11 @@ static const CGFloat kLabelPadding = 8.0;
 static const CGFloat kLabelGap = 18.0;
 static const CGFloat kLabelDrop = 4.0;
 
+// Beside the keyboard cue the pill starts past the badge, in line with it.
+static CGFloat label_gap(int mode) {
+  return mode == 3 ? kKeyboardBadgeX + kKeyboardBadgeWidth + 6.0 : kLabelGap;
+}
+
 // Label windows by marker pid; NSNull keys the session's own cursor.
 static NSMutableDictionary<id, NSWindow *> *gLabelWindows = nil;
 
@@ -1402,10 +1608,11 @@ static NSSize label_size(NSString *text) {
   return NSMakeSize(ceil(size.width) + 2.0 * kLabelPadding, kLabelHeight);
 }
 
-// The pill for an arrow tip (Cocoa coordinates): right of the arrow, or left of
-// the tip when the right side would run off `screen` (empty: no limit).
-static NSRect label_rect(NSPoint tip, NSSize size, NSRect screen) {
-  CGFloat x = tip.x + kLabelGap;
+// The pill for an arrow tip (Cocoa coordinates): `gap` right of the tip, clear
+// of the cursor, or left of the tip when the right side would run off `screen`
+// (empty: no limit).
+static NSRect label_rect(NSPoint tip, NSSize size, NSRect screen, CGFloat gap) {
+  CGFloat x = tip.x + gap;
   if (!NSIsEmptyRect(screen) && x + size.width > NSMaxX(screen)) {
     x = tip.x - kLabelGap / 2.0 - size.width;
   }
@@ -1433,7 +1640,9 @@ static void refresh_label(NSNumber *markerKey, NSPoint origin) {
     return;
   }
   NSPoint tip = tip_for_origin(origin);
-  NSRect target = label_rect(tip, label.frame.size, visible_screen_at(tip));
+  int mode = markerKey == nil ? gMode : [gMarkerModes[markerKey] intValue];
+  NSRect target = label_rect(tip, label.frame.size, visible_screen_at(tip),
+                             label_gap(mode));
   NSPoint now = cursor.frame.origin;
   [label setFrameOrigin:NSMakePoint(NSMinX(target) + now.x - origin.x,
                                     NSMinY(target) + now.y - origin.y)];
@@ -1679,8 +1888,11 @@ static void apply_highlight(double x, double y, double w, double h,
 }
 
 // Mark the window an app's agent works in until that agent's cursor is hidden
-// or the overlay goes idle; repeated frames only follow the window.
-static void apply_frame(double x, double y, double w, double h, NSNumber *key) {
+// or the overlay goes idle. `followed` is that window's id; a sender that
+// names none means the app's window at exactly this rect. From here on the
+// frame follows the window itself, not the rect it had when this was sent.
+static void apply_frame(double x, double y, double w, double h,
+                        CGWindowID followed, NSNumber *key) {
   if (key == nil || w <= 0.0 || h <= 0.0) {
     return;
   }
@@ -1695,21 +1907,31 @@ static void apply_frame(double x, double y, double w, double h, NSNumber *key) {
     [window setHasShadow:NO];
     [window setIgnoresMouseEvents:YES];
     [window setCollectionBehavior:gHighlightWindow.collectionBehavior];
+    // No order-in or order-out transition: the frame appears and goes with
+    // its window, not a third of a second after it.
+    [window setAnimationBehavior:NSWindowAnimationBehaviorNone];
     [window setContentView:[[FrameView alloc] initWithFrame:NSZeroRect]];
     gMarkerFrames[key] = window;
   }
-  if (gMarkerFrameTargets == nil) {
-    gMarkerFrameTargets = [NSMutableDictionary dictionary];
+  NSArray<NSDictionary *> *windows = onscreen_windows();
+  if (followed == kCGNullWindowID) {
+    followed = marker_target_window(windows, (pid_t)key.intValue,
+                                    NSMakeRect(x, y, w, h), YES,
+                                    kCGNullWindowID);
   }
-  gMarkerFrameTargets[key] = [NSValue valueWithRect:NSMakeRect(x, y, w, h)];
-  CGFloat screenHeight = primary_screen_height();
-  NSRect frame = NSMakeRect(x, screenHeight - y - h, w, h + kFrameBadgeRise);
-  if (!NSEqualRects(window.frame, frame)) {
-    [window setFrame:frame display:YES];
-    [window.contentView setNeedsDisplay:YES];
-  }
+  gMarkerFrameWindowIds[key] = @(followed);
   [window setAlphaValue:1.0];
-  stack_marker(window, key);
+  place_frame(key, windows);
+  if (gFrameFollowTimer == nil) {
+    gFrameFollowTimer = [NSTimer timerWithTimeInterval:kFrameFollowInterval
+                                               repeats:YES
+                                                 block:^(NSTimer *timer) {
+                                                   (void)timer;
+                                                   follow_frames();
+                                                 }];
+    [[NSRunLoop mainRunLoop] addTimer:gFrameFollowTimer
+                              forMode:NSRunLoopCommonModes];
+  }
 }
 
 static void apply_hide(NSNumber *markerKey) {
@@ -1724,7 +1946,7 @@ static void apply_hide(NSNumber *markerKey) {
     [gMarkerHighlights removeObjectForKey:markerKey];
     [gMarkerFrames[markerKey] orderOut:nil];
     [gMarkerFrames removeObjectForKey:markerKey];
-    [gMarkerFrameTargets removeObjectForKey:markerKey];
+    [gMarkerFrameWindowIds removeObjectForKey:markerKey];
     [gMarkerTimers[markerKey] invalidate];
     [gMarkerTimers removeObjectForKey:markerKey];
     NSWindow *window = marker_window(markerKey, NO);
@@ -1959,15 +2181,24 @@ static void write_state(int fd, NSNumber *markerKey) {
                                 dataWithJSONObject:label
                                            options:NSJSONWritingFragmentsAllowed
                                              error:NULL];
-  char out[320];
+  // The window rect (Quartz, top-left) this app's frame is drawn around now.
+  NSWindow *frameWindow = markerKey == nil ? nil : gMarkerFrames[markerKey];
+  char frame[96] = "null";
+  if (frameWindow.isVisible) {
+    NSRect drawn = frameWindow.frame;
+    snprintf(frame, sizeof(frame), "[%.1f,%.1f,%.1f,%.1f]", drawn.origin.x,
+             primary_screen_height() - NSMaxY(drawn) + kFrameBadgeRise,
+             drawn.size.width, drawn.size.height - kFrameBadgeRise);
+  }
+  char out[448];
   int length = snprintf(
       out, sizeof(out),
       "{\"x\":%.6f,\"y\":%.6f,\"shown\":%s,\"visible\":%s,"
       "\"mode\":\"%s\",\"scrollDirection\":\"%s\",\"reducedMotion\":%s,"
-      "\"color\":\"%02x%02x%02x\",\"label\":",
+      "\"color\":\"%02x%02x%02x\",\"frame\":%s,\"label\":",
       x, y, shown ? "true" : "false", visible ? "true" : "false", modeName,
       directionName, reduced ? "true" : "false", (int)lround(gFill[0] * 255.0),
-      (int)lround(gFill[1] * 255.0), (int)lround(gFill[2] * 255.0));
+      (int)lround(gFill[1] * 255.0), (int)lround(gFill[2] * 255.0), frame);
   if (length > 0 && labelJson != nil) {
     write_all(fd, out, (size_t)length);
     write_all(fd, labelJson.bytes, labelJson.length);
@@ -2155,9 +2386,12 @@ static int dispatch_command_line(const char *line, int replyFd) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) {
       return 0;
     }
+    // The window's id follows its bounds; older senders stop at the bounds.
+    unsigned int followed = kCGNullWindowID;
+    sscanf(command, "frame %*lf %*lf %*lf %*lf %u", &followed);
     NSNumber *markerKey = key;
     dispatch_async(dispatch_get_main_queue(), ^{
-      apply_frame(x, y, w, h, markerKey);
+      apply_frame(x, y, w, h, (CGWindowID)followed, markerKey);
       reset_idle_timer();
     });
   } else if (sscanf(command, "highlight %lf %lf %lf %lf", &x, &y, &w, &h) ==
@@ -2363,10 +2597,11 @@ static void *socket_reader(void *arg) {
   return NULL;
 }
 
-// --snapshot <file>: draws the arrow (with the --label pill beside it), a
-// window outline with its badge and the highlight ring in this cursor's colour
-// into a PNG (or BMP for a .bmp path), offscreen; no window is ever ordered
-// front, so checks leave the screen alone.
+// --snapshot <file>: draws the cursor (the arrow, or with --mode keyboard the
+// keyboard cue, and the --label pill beside it), a window outline with its
+// badge and the highlight ring in this cursor's colour into a PNG (or BMP for
+// a .bmp path), offscreen; no window is ever ordered front, so checks leave
+// the screen alone.
 static int write_snapshot(const char *path, const char *labelArgument) {
   NSRect bounds = NSMakeRect(0, 0, 680, 220);
   NSWindow *window =
@@ -2389,7 +2624,7 @@ static int write_snapshot(const char *path, const char *labelArgument) {
     NSSize size = label_size(text);
     LabelView *label = [[LabelView alloc]
         initWithFrame:label_rect(tip_for_origin(NSMakePoint(10, 110)), size,
-                                 NSZeroRect)];
+                                 NSZeroRect, label_gap(gMode))];
     label.text = text;
     [canvas addSubview:label];
   }
@@ -2419,6 +2654,8 @@ int main(int argc, const char *argv[]) {
       snapshotPath = argv[++i];
     } else if (strcmp(argv[i], "--label") == 0 && i + 1 < argc) {
       snapshotLabel = argv[++i];
+    } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+      gMode = strcmp(argv[++i], "keyboard") == 0 ? 3 : 0;
     } else if (strcmp(argv[i], "--status-only") == 0) {
       gStatusOnly = YES;
     } else if (strcmp(argv[i], "--parent") == 0 && i + 1 < argc) {
@@ -2475,6 +2712,7 @@ int main(int argc, const char *argv[]) {
     gMarkerHighlights = [NSMutableDictionary dictionary];
     gMarkerHighlightTimers = [NSMutableDictionary dictionary];
     gMarkerFrames = [NSMutableDictionary dictionary];
+    gMarkerFrameWindowIds = [NSMutableDictionary dictionary];
     gLabelWindows = [NSMutableDictionary dictionary];
 
     NSRect frame = NSMakeRect(0, 0, kOverlaySize, kOverlaySize);

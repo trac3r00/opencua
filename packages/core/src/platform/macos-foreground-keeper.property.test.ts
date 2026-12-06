@@ -10,7 +10,7 @@ interface FakeWindow {
 }
 
 interface KeeperOptions {
-	readonly restore: (pid: number) => Promise<boolean>;
+	readonly restore: (pid: number, unopposed?: () => boolean) => Promise<boolean>;
 }
 
 const state: {
@@ -38,11 +38,13 @@ mock.module("./macos-ffi/window-list.js", () => ({
 mock.module("./macos-ffi/workspace.js", () => ({
 	getRunningApplications: () => [],
 }));
-mock.module("./macos-ffi/coregraphics.js", () => ({
-	getCurrentCursorPosition: () => ({ x: 0, y: 0 }),
-}));
 mock.module("./macos-physical-intent.js", () => ({
-	hidPhysicalInputProbe: { secondsSinceMouseDown: () => undefined, commandHeld: () => false },
+	hidPhysicalInputProbe: {
+		mouseButtonDown: () => false,
+		switchKeyDown: () => false,
+		pointer: () => ({ x: 0, y: 0 }),
+		targetAt: () => undefined,
+	},
 }));
 mock.module("../computer/input-scope.js", () => ({
 	onInputTarget: () => undefined,
@@ -52,11 +54,38 @@ mock.module("./foreground-keeper.js", () => ({
 		constructor(options: KeeperOptions) {
 			state.captured = options;
 		}
-		noteTouched(): void {}
+		noteInput(): () => void {
+			return () => undefined;
+		}
 	},
 }));
 
 const { startNativeForegroundKeeper } = await import("./macos-foreground-keeper.js");
+
+it("#given a thief that takes the front back after the first hand-back #when something shows the person at it by then #then the front is not handed back a second time", async () => {
+	startNativeForegroundKeeper();
+	const restore = state.captured?.restore;
+	if (restore === undefined) throw new Error("keeper options not captured");
+	state.windows = [{ id: 7, ownerPid: 42, layer: 0, bounds: { x: 0, y: 0, width: 100, height: 100 } }];
+	state.front = () => 43;
+	state.events = [];
+	const original = globalThis.setTimeout;
+	const fake = (handler: () => void, ms?: number): number => {
+		state.events.push(`wait:${ms ?? 0}`);
+		queueMicrotask(handler);
+		return 0;
+	};
+	globalThis.setTimeout = fake as unknown as typeof setTimeout;
+	let result: boolean;
+	try {
+		result = await restore(42, () => false);
+	} finally {
+		globalThis.setTimeout = original;
+	}
+
+	expect(state.events).toEqual(["set:7", "wait:25"]);
+	expect(result).toBe(false);
+});
 
 it("#given a launching app that takes the front back after each of k re-asserts #when restorePersonApp runs #then it re-asserts once per 25 ms poll and returns true after k+1 calls within 24 (fix dd2f857)", async () => {
 	startNativeForegroundKeeper();

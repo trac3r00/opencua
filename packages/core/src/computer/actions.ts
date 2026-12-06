@@ -131,6 +131,30 @@ export async function withTargetedApp<TValue>(
 	);
 }
 
+/**
+ * Set an element's value, by whichever way its control takes one. Every control but one is written over
+ * accessibility alone. A date picker that takes no value that way is left with the keyboard focus and the keys that
+ * enter the value (see {@link ComputerInterface.takeValueKeys}); they are typed to its app here, through the route and
+ * the guards of any other typing. `typed` says which happened, since keys are input the app can refuse or misplace
+ * where a write is not.
+ */
+export async function setElementValue(
+	computer: ComputerInterface,
+	targetPid: number,
+	elementIndex: number,
+	value: string,
+): Promise<{ readonly typed: boolean }> {
+	await computer.setValue(targetPid, elementIndex, value);
+	const keys = computer.takeValueKeys?.(targetPid);
+	if (keys === undefined) {
+		return { typed: false };
+	}
+	await withTargetedApp(computer, targetPid, async () => {
+		await computer.type(keys);
+	});
+	return { typed: true };
+}
+
 export async function resolvePointForElement(
 	computer: ComputerInterface,
 	targetPid: number,

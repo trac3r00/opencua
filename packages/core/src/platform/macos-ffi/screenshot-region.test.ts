@@ -8,6 +8,9 @@ import {
 } from "./screenshot.js";
 
 const FULL_HD = { width: 1920, height: 1080 };
+// While another process holds in-process capture (a second test run, an OpenCUA server), the first capture here
+// waits out CoreGraphics' ~5 s refusal before the screencapture command answers.
+const REAL_CAPTURE_TIMEOUT_MS = 15_000;
 const RETINA = { width: 3840, height: 2160 };
 
 const screenRecordingGranted = ((): boolean => {
@@ -139,46 +142,58 @@ describe("#given an unusable region #when a crop is computed #then a clear error
 });
 
 describe("#given screen recording permission #when a display region is captured #then the requested encoding is returned", () => {
-	it.skipIf(!screenRecordingGranted)("returns PNG bytes no larger than the requested cap", () => {
-		const captured = captureDisplayRegionImage(
-			getMainDisplayId(),
-			{ x: 0, y: 0, width: 400, height: 300 },
-			320,
-			320,
-			"png",
-			72,
-		);
+	it.skipIf(!screenRecordingGranted)(
+		"returns PNG bytes no larger than the requested cap",
+		() => {
+			const captured = captureDisplayRegionImage(
+				getMainDisplayId(),
+				{ x: 0, y: 0, width: 400, height: 300 },
+				320,
+				320,
+				"png",
+				72,
+			);
 
-		const dimensions = imageDimensions(captured.data, "png");
-		expect(dimensions).toEqual({ width: captured.width, height: captured.height });
-		expect(captured.width).toBeLessThanOrEqual(320);
-		expect(captured.height).toBeLessThanOrEqual(320);
-		expect(captured.width / captured.height).toBeCloseTo(400 / 300, 1);
-	});
+			const dimensions = imageDimensions(captured.data, "png");
+			expect(dimensions).toEqual({ width: captured.width, height: captured.height });
+			expect(captured.width).toBeLessThanOrEqual(320);
+			expect(captured.height).toBeLessThanOrEqual(320);
+			expect(captured.width / captured.height).toBeCloseTo(400 / 300, 1);
+		},
+		REAL_CAPTURE_TIMEOUT_MS,
+	);
 
-	it.skipIf(!screenRecordingGranted)("does not upscale a region that is smaller than the cap", () => {
-		const captured = captureDisplayRegionImage(
-			getMainDisplayId(),
-			{ x: 0, y: 0, width: 400, height: 100 },
-			1_000_000,
-			1_000_000,
-			"png",
-			72,
-		);
+	it.skipIf(!screenRecordingGranted)(
+		"does not upscale a region that is smaller than the cap",
+		() => {
+			const captured = captureDisplayRegionImage(
+				getMainDisplayId(),
+				{ x: 0, y: 0, width: 400, height: 100 },
+				1_000_000,
+				1_000_000,
+				"png",
+				72,
+			);
 
-		const dimensions = imageDimensions(captured.data, "png");
-		expect(dimensions).toEqual({ width: captured.width, height: captured.height });
-		expect(captured.width / captured.height).toBeCloseTo(4, 1);
-	});
+			const dimensions = imageDimensions(captured.data, "png");
+			expect(dimensions).toEqual({ width: captured.width, height: captured.height });
+			expect(captured.width / captured.height).toBeCloseTo(4, 1);
+		},
+		REAL_CAPTURE_TIMEOUT_MS,
+	);
 
-	it.skipIf(!screenRecordingGranted)("encodes the same region as JPEG when asked", () => {
-		const region = { x: 0, y: 0, width: 600, height: 400 };
-		const jpeg = captureDisplayRegionImage(getMainDisplayId(), region, 1200, 1200, "jpeg", 72);
+	it.skipIf(!screenRecordingGranted)(
+		"encodes the same region as JPEG when asked",
+		() => {
+			const region = { x: 0, y: 0, width: 600, height: 400 };
+			const jpeg = captureDisplayRegionImage(getMainDisplayId(), region, 1200, 1200, "jpeg", 72);
 
-		expect(jpeg.data.subarray(0, 2).toString("hex")).toBe("ffd8");
-		const dimensions = imageDimensions(jpeg.data, "jpeg");
-		expect(dimensions).toEqual({ width: jpeg.width, height: jpeg.height });
-	});
+			expect(jpeg.data.subarray(0, 2).toString("hex")).toBe("ffd8");
+			const dimensions = imageDimensions(jpeg.data, "jpeg");
+			expect(dimensions).toEqual({ width: jpeg.width, height: jpeg.height });
+		},
+		REAL_CAPTURE_TIMEOUT_MS,
+	);
 
 	it.skipIf(!screenRecordingGranted)("rejects an unknown display id", () => {
 		expect(() =>

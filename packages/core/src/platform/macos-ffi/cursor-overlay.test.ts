@@ -59,6 +59,18 @@ describe("#given an overlay transport #when highlighting a window #then it forwa
 	});
 });
 
+describe("#given an overlay transport #when marking the window an agent works in #then the frame names that window", () => {
+	it("sends the window id after its bounds so the overlay follows the window itself", () => {
+		const transport = fakeTransport();
+		const overlay = createCursorOverlay(() => transport);
+
+		overlay.frame?.({ x: 100.4, y: 200.6, width: 800, height: 600 }, 7, 4242);
+		overlay.frame?.({ x: 100, y: 200, width: 800, height: 600 }, 7);
+
+		expect(transport.sends).toEqual(["pid 7 frame 100 201 800 600 4242\n", "pid 7 frame 100 200 800 600\n"]);
+	});
+});
+
 describe("#given keyboard mode #when selected #then it serializes the native mode", () => {
 	it("sends the keyboard mode command", () => {
 		const transport = fakeTransport();
@@ -75,6 +87,51 @@ describe("#given keyboard mode #when selected #then it serializes the native mod
 			"pid 7 mode scroll left\n",
 			"pid 7 mode keypress\n",
 		]);
+	});
+});
+
+describe("#given a keyboard action #when its mode names what the keys do #then the cursor's label says so until the pointer acts", () => {
+	it("leads the label with the intent, keeps the purpose after it, and drops it with the next pointer mode", () => {
+		const transport = fakeTransport();
+		const overlay = createCursorOverlay(() => transport);
+
+		overlay.setKeyboardMode?.("⌘S", 7);
+		withCursorPurpose("Save the draft", () => overlay.setKeyboardMode?.("Typing", 7));
+		overlay.setMode("keyboard", 7);
+		overlay.setMode("pointer", 7);
+		overlay.setKeyboardMode?.("Tab", 7);
+		overlay.hide(7);
+		overlay.set({ x: 1, y: 2 }, 7);
+
+		expect(transport.sends).toEqual([
+			"pid 7 label ⌘S\n",
+			"pid 7 mode keyboard\n",
+			"pid 7 label Typing · Save the draft\n",
+			"pid 7 mode keyboard\n",
+			"pid 7 label Typing\n",
+			"pid 7 mode keyboard\n",
+			"pid 7 label\n",
+			"pid 7 mode pointer\n",
+			"pid 7 label Tab\n",
+			"pid 7 mode keyboard\n",
+			"pid 7 hide\n",
+			"pid 7 set 1 2\n",
+		]);
+	});
+
+	it("keeps each worker's keyboard intent on its own cursor", () => {
+		const transports = new Map<string | undefined, ReturnType<typeof fakeTransport>>();
+		const overlay = createCursorOverlay((identity) => {
+			const transport = fakeTransport();
+			transports.set(identity, transport);
+			return transport;
+		});
+
+		withCursorIdentity("worker-a", () => overlay.setKeyboardMode?.("⌘S", 7));
+		withCursorIdentity("worker-b", () => overlay.set({ x: 1, y: 2 }, 7));
+
+		expect(transports.get("worker-a")?.sends).toEqual(["pid 7 label ⌘S\n", "pid 7 mode keyboard\n"]);
+		expect(transports.get("worker-b")?.sends).toEqual(["pid 7 set 1 2\n"]);
 	});
 });
 

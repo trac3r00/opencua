@@ -215,6 +215,49 @@ export function fromCFBoolean(reference: CFBooleanRef): boolean {
 	return CFBooleanGetValue(reference);
 }
 
+/** Seconds from the Unix epoch to 1 January 2001 UTC, which a CFDate counts its seconds from. */
+const CF_ABSOLUTE_TIME_EPOCH_SECONDS = 978_307_200;
+
+let cfDateBindings:
+	| {
+			readonly typeId: KoffiFunc<() => number>;
+			readonly absoluteTime: KoffiFunc<(date: CFTypeRef) => number>;
+			readonly create: KoffiFunc<(allocator: null, absoluteTime: number) => CFTypeRef | null>;
+	  }
+	| undefined;
+
+/** Bound on first use, like CFDictionaryGetValue: only a date picker's value is a CFDate. */
+function cfDateFunctions(): NonNullable<typeof cfDateBindings> {
+	cfDateBindings ??= {
+		typeId: coreFoundation.func("CFDateGetTypeID", "ulong", []) as NonNullable<typeof cfDateBindings>["typeId"],
+		absoluteTime: coreFoundation.func("CFDateGetAbsoluteTime", "double", ["void *"]) as NonNullable<
+			typeof cfDateBindings
+		>["absoluteTime"],
+		create: coreFoundation.func("CFDateCreate", CF_TYPE_REF, ["void *", "double"]) as NonNullable<
+			typeof cfDateBindings
+		>["create"],
+	};
+	return cfDateBindings;
+}
+
+export function isCFDate(reference: CFTypeRef): boolean {
+	return cfGetTypeId(reference) === cfDateFunctions().typeId();
+}
+
+/** A CFDate's instant, as epoch milliseconds. */
+export function fromCFDate(reference: CFTypeRef): number {
+	return Math.round((cfDateFunctions().absoluteTime(reference) + CF_ABSOLUTE_TIME_EPOCH_SECONDS) * 1_000);
+}
+
+/** A CFDate at an instant given as epoch milliseconds; the caller releases it. */
+export function toCFDate(epochMilliseconds: number): CFTypeRef {
+	const reference = cfDateFunctions().create(null, epochMilliseconds / 1_000 - CF_ABSOLUTE_TIME_EPOCH_SECONDS);
+	if (reference === null) {
+		throw new Error("CFDateCreate failed");
+	}
+	return reference;
+}
+
 export function cfArrayLength(reference: CFArrayRef): number {
 	return CFArrayGetCount(reference);
 }
@@ -235,6 +278,35 @@ export function cfArrayValueAt(reference: CFArrayRef, index: number): CFTypeRef 
 /** Borrowed value from a dictionary: the containing collection still owns it. */
 export function cfDictionaryValue(dictionary: CFTypeRef, key: CFStringRef): CFTypeRef | null {
 	return getCFDictionaryGetValue()(dictionary, key);
+}
+
+let cfDictionaryGetCountBinding: KoffiFunc<(dictionary: CFTypeRef) => number> | undefined;
+let cfDictionaryGetKeysAndValuesBinding:
+	| KoffiFunc<(dictionary: CFTypeRef, keys: null, values: Buffer) => void>
+	| undefined;
+const POINTER_BYTES = 8;
+
+/**
+ * Every value of a dictionary, borrowed (the dictionary still owns them), for one whose keys are not strings:
+ * IOPMCopyAssertionsByProcess keys its answer by pid, as CFNumbers. Bound on first use, like CFDictionaryGetValue.
+ */
+export function cfDictionaryValues(dictionary: CFTypeRef): CFTypeRef[] {
+	cfDictionaryGetCountBinding ??= coreFoundation.func("CFDictionaryGetCount", "long", ["void *"]) as KoffiFunc<
+		(dictionary: CFTypeRef) => number
+	>;
+	cfDictionaryGetKeysAndValuesBinding ??= coreFoundation.func("CFDictionaryGetKeysAndValues", "void", [
+		"void *",
+		"void *",
+		"void *",
+	]) as KoffiFunc<(dictionary: CFTypeRef, keys: null, values: Buffer) => void>;
+	const count = cfDictionaryGetCountBinding(dictionary);
+	if (count <= 0) {
+		return [];
+	}
+	const values = Buffer.alloc(count * POINTER_BYTES);
+	cfDictionaryGetKeysAndValuesBinding(dictionary, null, values);
+	const decoded: readonly (CFTypeRef | null)[] = koffi.decode(values, koffi.array("void *", count));
+	return decoded.filter((value): value is CFTypeRef => value !== null);
 }
 
 export function isCFString(reference: CFTypeRef): reference is CFStringRef {

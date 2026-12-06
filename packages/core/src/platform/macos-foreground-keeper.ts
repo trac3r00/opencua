@@ -2,7 +2,6 @@ import { spawn } from "node:child_process";
 
 import { onInputTarget } from "../computer/input-scope.js";
 import { ForegroundKeeper } from "./foreground-keeper.js";
-import { getCurrentCursorPosition } from "./macos-ffi/coregraphics.js";
 import { setFrontProcessOfWindowNoWindows } from "./macos-ffi/skylight.js";
 import { listWindows } from "./macos-ffi/window-list.js";
 import { getRunningApplications } from "./macos-ffi/workspace.js";
@@ -12,22 +11,14 @@ import { hidPhysicalInputProbe } from "./macos-physical-intent.js";
 const FAST_RESTORE_ATTEMPTS = 24;
 const FAST_RESTORE_POLL_MILLISECONDS = 25;
 
-/** The owner of the topmost app window under the physical pointer, which a press there would have hit. */
-function pidUnderPointer(): number | undefined {
-	const { x, y } = getCurrentCursorPosition();
-	return listWindows({ onScreenOnly: true })?.find(
-		({ layer, bounds }) =>
-			layer === 0 && x >= bounds.x && x < bounds.x + bounds.width && y >= bounds.y && y < bounds.y + bounds.height,
-	)?.ownerPid;
-}
-
 /**
  * The person's app is handed the front straight through the WindowServer (no windows raised), which takes effect in
  * tens of milliseconds; when that does not hold, it is brought back through LaunchServices, which delivers a reopen
  * event and took over a second when measured. An app without an on-screen window would answer the reopen by opening
- * one, so it is left alone.
+ * one, so it is left alone. The first hand-back is the keeper's decision; every later one is made only while
+ * `unopposed` still answers true, so a person who clicks the other app meanwhile keeps it.
  */
-async function restorePersonApp(pid: number): Promise<boolean> {
+async function restorePersonApp(pid: number, unopposed: () => boolean = () => true): Promise<boolean> {
 	const window = listWindows({ onScreenOnly: true })?.find(
 		(candidate) => candidate.ownerPid === pid && candidate.layer === 0,
 	);
@@ -40,6 +31,9 @@ async function restorePersonApp(pid: number): Promise<boolean> {
 		await new Promise((resolve) => setTimeout(resolve, FAST_RESTORE_POLL_MILLISECONDS));
 		if (frontmostPid() === pid) {
 			return true;
+		}
+		if (!unopposed()) {
+			return false;
 		}
 	}
 	const application = getRunningApplications().find((candidate) => candidate.pid === pid);
@@ -57,12 +51,10 @@ async function restorePersonApp(pid: number): Promise<boolean> {
 export function startNativeForegroundKeeper(): ForegroundKeeper {
 	const keeper = new ForegroundKeeper({
 		frontmostPid,
-		secondsSinceMouseDown: hidPhysicalInputProbe.secondsSinceMouseDown,
-		commandHeld: hidPhysicalInputProbe.commandHeld,
-		pidUnderPointer,
+		person: hidPhysicalInputProbe,
 		restore: restorePersonApp,
 		now: () => Date.now(),
 	});
-	onInputTarget((pid) => keeper.noteTouched(pid));
+	onInputTarget((pid) => keeper.noteInput(pid));
 	return keeper;
 }

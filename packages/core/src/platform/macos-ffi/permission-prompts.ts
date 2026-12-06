@@ -1,10 +1,11 @@
 import type { KoffiFunc } from "koffi";
-import { type CFTypeRef, cfBooleanTrue, cfRelease } from "./corefoundation.js";
+import { type CFTypeRef, cfBooleanTrue, cfRelease, toCFString } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
 
-// The calls that put macOS's own permission dialogs on screen for this process, and the one read-only check the
-// preflight functions elsewhere do not cover (Automation). Run inside the signed helper, the dialogs and the System
-// Settings entries they create name "opencua-mcp" instead of the terminal that started setup.
+// The calls that put macOS's own permission dialogs on screen for this process, and the read-only checks the
+// preflight functions elsewhere do not cover (Automation, and whether macOS holds a decision at all). Run inside the
+// signed helper, the dialogs and the System Settings entries they create name "opencua-mcp" instead of the terminal
+// that started setup.
 
 const coreFoundation = koffi.load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
 const coreGraphics = koffi.load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
@@ -92,6 +93,57 @@ export function requestAccessibility(): boolean {
 		return AXIsProcessTrustedWithOptions(options);
 	} finally {
 		cfRelease(options);
+	}
+}
+
+/**
+ * macOS's decision on record for this process and one permission. `none`: no decision, so the app is not in that
+ * list in System Settings; `unknown`: it could not be read.
+ */
+export type TccDecision = "granted" | "denied" | "none" | "unknown";
+
+const TCC_SERVICES = {
+	accessibility: "kTCCServiceAccessibility",
+	"screen-recording": "kTCCServiceScreenCapture",
+} as const;
+
+/** TCCAccessPreflight's answers: 0 granted, 1 denied, 2 no decision on record. */
+export function tccDecisionFromCode(code: number): TccDecision {
+	switch (code) {
+		case 0:
+			return "granted";
+		case 1:
+			return "denied";
+		case 2:
+			return "none";
+		default:
+			return "unknown";
+	}
+}
+
+let tccAccessPreflight: KoffiFunc<(service: CFTypeRef, options: null) => number> | undefined;
+
+/**
+ * Reads the decision without raising a prompt. AXIsProcessTrusted and CGPreflightScreenCaptureAccess answer only yes
+ * or no; the preflight they are built on also tells "denied" from "never asked", which is the difference between a
+ * switch that is off and an app missing from the list. It lives in the private TCC framework, so it is bound on first
+ * use and every failure reads as `unknown` instead of breaking the caller.
+ */
+export function tccDecision(permission: keyof typeof TCC_SERVICES): TccDecision {
+	try {
+		tccAccessPreflight ??= koffi
+			.load("/System/Library/PrivateFrameworks/TCC.framework/TCC")
+			.func("TCCAccessPreflight", "int", ["void *", "void *"]) as KoffiFunc<
+			(service: CFTypeRef, options: null) => number
+		>;
+		const service = toCFString(TCC_SERVICES[permission]);
+		try {
+			return tccDecisionFromCode(tccAccessPreflight(service, null));
+		} finally {
+			cfRelease(service);
+		}
+	} catch {
+		return "unknown";
 	}
 }
 

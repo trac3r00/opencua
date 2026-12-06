@@ -52,6 +52,7 @@ const koffiMock = vi.hoisted(() => {
 	};
 	const coreGraphicsFunctions = {
 		CGMainDisplayID: vi.fn(() => 1),
+		CGDisplayBounds: vi.fn(() => ({ origin: { x: 0, y: 0 }, size: { width: 1440, height: 900 } })),
 		CGDisplayCreateImage: vi.fn(() => ({ type: "cg-image" })),
 		CGImageGetWidth: vi.fn(() => 2880),
 		CGImageGetHeight: vi.fn(() => 1800),

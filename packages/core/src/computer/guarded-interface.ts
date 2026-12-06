@@ -1,7 +1,9 @@
 import type { InputTurnKeeper } from "../platform/app-turn.js";
-import type { FrontWindowCovers } from "../platform/window-stacking.js";
+import type { WindowClaims } from "../platform/window-claims.js";
+import type { ScreenStack } from "../platform/window-stacking.js";
 import type { Rect } from "../types/index.js";
 import type { ComputerInterface } from "./interface.js";
+import type { ToolFailureFields } from "./tool-failure.js";
 import type { LeaseRefusalCode } from "./window-lease.js";
 
 export interface InputObservation {
@@ -32,6 +34,7 @@ type PreflightRefusalReason =
 	| "window-changed"
 	| "window-bounds-changed"
 	| "observation-replaced"
+	| "window-leased"
 	| LeaseRefusalCode;
 
 interface PreflightRefusal {
@@ -39,6 +42,8 @@ interface PreflightRefusal {
 	readonly reason: PreflightRefusalReason;
 	/** What was refused and how it is lifted, when the reason alone does not say (a window lease names its grant). */
 	readonly detail?: string;
+	/** The refusal's own code, retry rule, hint and evidence, when the reason alone would lose them (WINDOW_LEASED). */
+	readonly failure?: ToolFailureFields;
 }
 
 export type PreflightResult = { readonly ok: true } | PreflightRefusal;
@@ -59,22 +64,33 @@ export interface GuardedComputerInterface extends ComputerInterface {
 	getInputObservation(targetPid: number): InputObservation | undefined;
 	preflightInput(expected: InputObservation, options?: PreflightOptions): Promise<PreflightResult>;
 	/**
+	 * The window claims this computer's input is checked against, shared with every other opencua process (see
+	 * WindowClaims): what observes for it claims and releases through the same ones. A computer without them shares its
+	 * windows with whoever else drives them.
+	 */
+	readonly windowClaims?: WindowClaims;
+	/**
 	 * Input turns on this computer's apps, for a host where agents of several processes share an app's one key window
 	 * (the macOS host, see AppTurns): each action, batch or script sends its input to an app inside a turn on it. A
 	 * computer without the method takes no turns.
 	 */
 	keepInputTurns?(): InputTurnKeeper;
 	/**
-	 * What is drawn over the front window of the person's front app now, read before and after a background action so
-	 * that a window of the driven app ending up over the person's work is reported (raised_over_user); given `frontPid`,
-	 * over the front window of that app instead (the person's, after the action brought the driven app forward). A
-	 * computer without the method reports none.
+	 * Every window drawn now, front to back, with the app in front: read before a background action and, once the
+	 * windows it opened or closed have settled, after it, so that a window left over what the person could see of their
+	 * own windows is reported (raised_over_user, see raisedOverPerson). A computer without the method reports none.
 	 */
-	frontWindowCovers?(frontPid?: number): FrontWindowCovers | undefined;
+	screenStack?(): ScreenStack | undefined;
 	/**
 	 * Whether an action on `pid` took a path that can bring a window of the app over the person's front app since this
 	 * was last asked, allowed because the person was away from the Mac (user_away in the reply). Asking clears it. A
 	 * computer without the method reports none.
 	 */
 	takeUserAway?(pid: number): boolean;
+	/**
+	 * The element of app `pid` that the latest value write made the field being edited, since this was last asked: the
+	 * field holds the written text as an edit its app has yet to take (pending_edit in the reply). Asking clears it. A
+	 * computer without the method reports none.
+	 */
+	takeBegunEdit?(pid: number): number | undefined;
 }

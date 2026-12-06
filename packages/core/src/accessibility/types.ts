@@ -1,5 +1,10 @@
 import type { SystemPrompt } from "../platform/system-prompts.js";
 export interface AXTreeElement {
+	/**
+	 * What the element is acted on by. From a one-shot read it is the element's position in that walk. A computer that
+	 * holds a session (MacOSHostComputerOptions.stableElementIds) gives an element one id for as long as it is in its
+	 * window: the id never names another role or label, and one whose element is gone names nothing.
+	 */
 	id: number;
 	role: string;
 	label: string | null;
@@ -15,6 +20,8 @@ export interface AXTreeElement {
 	children: number[];
 	/** A table or outline row that is part of the selection (a file picked in an Open panel); absent otherwise. */
 	selected?: true;
+	/** A field that hides what is typed into it (a password): nothing about it is ever learned; absent otherwise. */
+	secure?: true;
 }
 
 /**
@@ -213,6 +220,11 @@ export interface AppState {
 	 * commands work on it as on a windowless app's; input that needs a window is refused.
 	 */
 	appOnly?: true;
+	/**
+	 * The window a read that named none would have taken (the app's focused one) and left alone because it is the person's
+	 * own document: no OpenCUA session opened or named it. The read is app-level (appOnly) instead.
+	 */
+	unboundWindow?: { readonly windowId: number; readonly title: string };
 	/** Text recognized in the window image with its screen frame, present when window content is unavailable. */
 	ocrText?: readonly OcrTextEntry[];
 	/**

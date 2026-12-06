@@ -20,6 +20,7 @@ type PidPath = KoffiFunc<(pid: number, buffer: Buffer, size: number) => number>;
 
 let pidInfo: PidInfo | undefined;
 let pidPath: PidPath | undefined;
+let responsibleFor: KoffiFunc<(pid: number) => number> | undefined;
 
 /** Each function is bound on its first use, so a platform without libproc can still load this module. */
 function libSystem(): ReturnType<typeof koffi.load> {
@@ -50,4 +51,22 @@ export function processExecutablePath(pid: number): string | undefined {
 	const path = Buffer.alloc(PATH_BUFFER_BYTES);
 	const length = pidPath(pid, path, path.byteLength);
 	return length > 0 ? path.subarray(0, length).toString("utf8") : undefined;
+}
+
+/**
+ * The process `pid` runs for, as the system attributes it: an XPC service's parent is launchd, while this names the
+ * app that asked for it (read live: the virtualization service of Docker Desktop runs for com.docker.backend).
+ * Undefined when the system names none, or the process itself.
+ */
+export function responsibleProcess(pid: number): number | undefined {
+	if (process.platform !== "darwin" || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
+	try {
+		responsibleFor ??= libSystem().func(
+			"int32_t responsibility_get_pid_responsible_for_pid(int32_t pid)",
+		) as KoffiFunc<(pid: number) => number>;
+		const owner = responsibleFor(pid);
+		return owner > 0 && owner !== pid ? owner : undefined;
+	} catch {
+		return undefined;
+	}
 }

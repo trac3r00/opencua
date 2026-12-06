@@ -68,7 +68,7 @@ describe("invokeMenu #given duplicate exact titles #when resolving a hop #then a
 
 		const result = await invokeMenu(42, ["File", "Close Window"], fake.accessibility, { index: 0 });
 
-		expect(result).toEqual({ resolvedPath: ["File", "Close Window"], action: "AXPress" });
+		expect(result).toEqual({ resolvedPath: ["File", "Close Window"], action: "AXPress", shortcut: "cmd+shift+w" });
 		expect(fake.pressed.map((pressed) => pressed.cmdModifiers)).toEqual([1]);
 	});
 
@@ -450,7 +450,7 @@ describe("invokeWindowMenu #given a window command for an app behind the person'
 		const result = await invokeWindowMenu(42, ["File", "Save"], run, fake.accessibility);
 
 		expect(asked).toEqual([true]);
-		expect(result).toEqual({ resolvedPath: ["File", "Save"], action: "AXPress" });
+		expect(result).toEqual({ resolvedPath: ["File", "Save"], action: "AXPress", shortcut: "cmd+s" });
 		expect(fake.performed).toEqual(["Save:AXPress"]);
 	});
 
@@ -526,6 +526,42 @@ describe("invokeWindowMenu #given a window command for an app behind the person'
 		expect(fake.performed).toEqual(["Save:AXPress"]);
 	});
 
+	it("#when the app is held active #then the runner's check runs once the item has re-validated and before the press, and a refusal there leaves it unpressed", async () => {
+		const { save, menu } = saveMenu(false, "Save");
+		const fake = fakeAccessibility(menu, false);
+		const seen: string[] = [];
+		const held: WindowMenuRunner = async (_wantsActivation, command) => {
+			save.title = "Save…";
+			save.enabled = true;
+			return await command(true, () => {
+				seen.push(save.title);
+				throw new Error("it opens a sheet over the person's app");
+			});
+		};
+
+		await expect(invokeWindowMenu(42, ["File", "Save"], held, fake.accessibility)).rejects.toThrow(
+			"it opens a sheet over the person's app",
+		);
+
+		expect(seen).toEqual(["Save…"]);
+		expect(fake.performed).toEqual([]);
+	});
+
+	it("#when the app is told nothing #then the runner's check is not asked: nothing re-validated", async () => {
+		const { menu } = saveMenu(true);
+		const fake = fakeAccessibility(menu, false);
+		let asked = 0;
+		const untold: WindowMenuRunner = async (_wantsActivation, command) =>
+			await command(false, () => {
+				asked += 1;
+			});
+
+		await invokeWindowMenu(42, ["File", "Save"], untold, fake.accessibility);
+
+		expect(asked).toBe(0);
+		expect(fake.performed).toEqual(["Save:AXPress"]);
+	});
+
 	it("#when the app has no such menu #then no activation is asked for and the path is refused", async () => {
 		const { menu } = saveMenu(true);
 		const fake = fakeAccessibility(menu, false);
@@ -570,6 +606,37 @@ describe("invokeMenu #given a leaf that only opens (no press action) #when the p
 
 		expect(result.action).toBe("AXOpen");
 		expect(fake.performed).toEqual(["File:AXPress", "Recent:AXOpen"]);
+	});
+});
+
+describe("invokeMenu #given an item with a key equivalent #when it is invoked #then the answer names the shortcut the app publishes", () => {
+	const fileMenu = node("AXMenuBar", undefined, [
+		node("AXMenuBarItem", "File", [
+			node("AXMenu", undefined, [
+				item("Export…", "E", 1, true),
+				item("Print…", "p", 0, true),
+				item("Plain Key", "k", 8, true),
+				node("AXMenuItem", "Revert", []),
+			]),
+		]),
+	]);
+
+	it("spells Command first, then the other modifiers, then the key in lower case", async () => {
+		expect((await invokeMenu(42, ["File", "Export…"], fakeAccessibility(fileMenu).accessibility)).shortcut).toBe(
+			"cmd+shift+e",
+		);
+		expect((await invokeMenu(42, ["File", "Print…"], fakeAccessibility(fileMenu).accessibility)).shortcut).toBe(
+			"cmd+p",
+		);
+	});
+
+	it("names none for an item without one, and leaves Command out of a key that takes none", async () => {
+		expect(
+			(await invokeMenu(42, ["File", "Revert"], fakeAccessibility(fileMenu).accessibility)).shortcut,
+		).toBeUndefined();
+		expect((await invokeMenu(42, ["File", "Plain Key"], fakeAccessibility(fileMenu).accessibility)).shortcut).toBe(
+			"k",
+		);
 	});
 });
 
@@ -822,12 +889,77 @@ describe("windowCommandShows #given a window command #when asked what it shows o
 		expect(windowCommandShows(42, ["Format", "서체 보기"], "com.apple.TextEdit", accessibility)).toBe("window");
 	});
 
-	it("#when another command, or Finder's titles in another app #then nothing that outlasts its press", () => {
-		const accessibility = menuOf("File", named("Save…", "saveDocument:"), named("Get Info"), named("Rename"));
+	it("#when the menu shows the item with an ellipsis (Save…, Save As…, Export…, Print…) #then a sheet or panel, in any language and under either spelling", () => {
+		const accessibility = menuOf(
+			"File",
+			named("Save…", "_NS:359"),
+			named("Save As…"),
+			named("Export as PDF…"),
+			named("Print..."),
+			named("별도 저장…"),
+		);
 
-		expect(windowCommandShows(42, ["File", "Save…"], "com.apple.TextEdit", accessibility)).toBe("command");
+		for (const title of ["Save…", "Save As…", "Export as PDF…", "Print...", "별도 저장…"]) {
+			expect(windowCommandShows(42, ["File", title], "com.apple.TextEdit", accessibility)).toBe("panel");
+		}
+	});
+
+	it("#when the path names it without the ellipsis the menu shows now (Save for a document never saved) #then the title the menu shows decides", () => {
+		const untitled = menuOf("File", named("Save…"));
+		const saved = menuOf("File", named("Save"));
+
+		expect(windowCommandShows(42, ["File", "Save"], "com.apple.TextEdit", untitled)).toBe("panel");
+		expect(windowCommandShows(42, ["File", "Save…"], "com.apple.TextEdit", saved)).toBe("command");
+	});
+
+	it("#when another command, or Finder's titles in another app #then nothing that outlasts its press", () => {
+		const accessibility = menuOf("File", named("Save", "saveDocument:"), named("Get Info"), named("Rename"));
+
+		expect(windowCommandShows(42, ["File", "Save"], "com.apple.TextEdit", accessibility)).toBe("command");
 		expect(windowCommandShows(42, ["File", "Get Info"], "com.apple.TextEdit", accessibility)).toBe("command");
 		expect(windowCommandShows(42, ["File", "Rename"], "com.apple.TextEdit", accessibility)).toBe("command");
 		expect(windowCommandShows(42, ["File", "Missing"], FINDER, accessibility)).toBe("command");
+	});
+});
+
+describe("invokeMenu #given an app that answers no accessibility request (busy laying out stale Save panels)", () => {
+	function busyApp(panels: readonly { readonly windowId: number; readonly title: string }[]): MenuAccessibility {
+		const silent = fakeAccessibility(node("AXMenuBar", undefined, [])).accessibility;
+		return {
+			...silent,
+			elementAttribute: () => null,
+			stringAttribute: () => null,
+			panelsLeftOpen: () => panels,
+		};
+	}
+
+	it("#when a menu path is invoked #then it fails as APP_BUSY with nothing sent, naming the stale panels by window id", async () => {
+		const failure = await invokeMenu(
+			42,
+			["File", "Save"],
+			busyApp([
+				{ windowId: 501, title: "Save" },
+				{ windowId: 502, title: "Open" },
+			]),
+		).catch((error: unknown) => error);
+
+		expect(failure).toMatchObject({
+			code: "APP_BUSY",
+			delivery: "not_sent",
+			retry: "safe",
+			evidence: { pid: 42, stale_panels: [501, 502] },
+		});
+		expect(String(failure)).toContain("did not answer");
+		expect(String(failure)).toContain("2 stale Open/Save panels");
+		expect(String(failure)).not.toContain("exposes no AXMenuBar");
+	});
+
+	it("#when the app answers but shows no menu bar #then the failure still says it exposes none", async () => {
+		const answering: MenuAccessibility = {
+			...fakeAccessibility(node("AXMenuBar", undefined, [])).accessibility,
+			elementAttribute: () => null,
+		};
+
+		await expect(invokeMenu(42, ["File", "Save"], answering)).rejects.toThrow("exposes no AXMenuBar");
 	});
 });

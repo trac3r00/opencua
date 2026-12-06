@@ -335,7 +335,7 @@ describe("#given an app behind the person's #when background input needs it told
 		try {
 			await controller.withKeyboardTarget(async () => {
 				log.events.push("work");
-			});
+			}, "⌘A");
 
 			expect(log.events).toEqual([ACTIVE, "work", RELEASED]);
 		} finally {

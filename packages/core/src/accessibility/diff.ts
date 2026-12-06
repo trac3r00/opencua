@@ -85,6 +85,30 @@ export function diffAxTreeChanges(
 	return { added, removed, changed };
 }
 
+/**
+ * {@link diffAxTreeChanges} for two snapshots whose ids stay with their element across reads (see StableElementIds):
+ * an id only one of them has was added or removed, and an id both have changed when its value or selection did. An
+ * element that only moved is the same element, so it is listed as nothing.
+ */
+export function diffAxTreeChangesById(
+	previous: readonly AXTreeElement[],
+	current: readonly AXTreeElement[],
+): AxTreeChanges {
+	const before = new Map(previous.map((element) => [element.id, element] as const));
+	const after = new Set(current.map((element) => element.id));
+	const added: AXTreeElement[] = [];
+	const changed: Array<{ before: AXTreeElement; after: AXTreeElement }> = [];
+	for (const element of current) {
+		const prior = before.get(element.id);
+		if (prior === undefined) {
+			added.push(element);
+		} else if (elementState(prior) !== elementState(element)) {
+			changed.push({ before: prior, after: element });
+		}
+	}
+	return { added, removed: previous.filter((element) => !after.has(element.id)), changed };
+}
+
 export function diffAxTrees(
 	previous: readonly AXTreeElement[],
 	current: readonly AXTreeElement[],

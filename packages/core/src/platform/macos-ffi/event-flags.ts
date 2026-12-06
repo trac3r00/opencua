@@ -1,5 +1,5 @@
 import type { KoffiFunc } from "koffi";
-import { K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE } from "./coregraphics-types.js";
+import { type CGPoint, K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE } from "./coregraphics-types.js";
 import { koffi } from "./koffi.js";
 
 const coreGraphics = koffi.load("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics");
@@ -13,6 +13,18 @@ const CGEventSourceSecondsSinceLastEventType = coreGraphics.func("CGEventSourceS
 	"uint32_t",
 	"uint32_t",
 ]) as KoffiFunc<(stateId: number, eventType: number) => number>;
+
+const CGEventSourceButtonState = coreGraphics.func("CGEventSourceButtonState", "bool", [
+	"uint32_t",
+	"uint32_t",
+]) as KoffiFunc<(stateId: number, button: number) => boolean>;
+
+const CGEventSourceKeyState = coreGraphics.func("CGEventSourceKeyState", "bool", ["uint32_t", "uint16_t"]) as KoffiFunc<
+	(stateId: number, keyCode: number) => boolean
+>;
+
+/** Every button a CGMouseButton can name: left, right, centre and the 29 a device may add. */
+const MOUSE_BUTTON_COUNT = 32;
 
 /** CGEventType values for the physical input kinds {@link readSecondsSinceHidEvent} is asked about. */
 export const K_CG_EVENT_LEFT_MOUSE_DOWN = 1;
@@ -35,6 +47,57 @@ export const PERSON_INPUT_EVENT_TYPES: readonly number[] = [
 /** Modifier flags of the physical keyboard (HID system state), as a CGEventFlags bitmask. */
 export function readHidModifierFlags(): number {
 	return Number(CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE));
+}
+
+/**
+ * Whether any button of a physical mouse or trackpad is down right now (HID system state). Unlike the idle clocks
+ * below, which move in steps of about half a second, this is the state at the moment of the call.
+ */
+export function readHidMouseButtonDown(): boolean {
+	for (let button = 0; button < MOUSE_BUTTON_COUNT; button += 1) {
+		if (CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, button) === true) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/** Whether the physical key with virtual key code `keyCode` is down right now (HID system state). */
+export function readHidKeyDown(keyCode: number): boolean {
+	return CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, keyCode) === true;
+}
+
+let pointerLocation: (() => CGPoint) | undefined;
+
+/**
+ * Where the pointer is, in global points. Bound on first use and from this file's own handles, so the threads and
+ * tests that load this module for the key and button state bind nothing more.
+ */
+export function readPointerLocation(): CGPoint {
+	if (pointerLocation === undefined) {
+		const point = koffi.struct("CGPointOfPointerLocation", { x: "double", y: "double" });
+		const createEvent = coreGraphics.func("CGEventCreate", "void *", ["void *"]) as KoffiFunc<
+			(source: null) => object | null
+		>;
+		const locationOf = coreGraphics.func("CGEventGetLocation", point, ["void *"]) as KoffiFunc<
+			(event: object) => CGPoint
+		>;
+		const release = koffi
+			.load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+			.func("CFRelease", "void", ["void *"]) as KoffiFunc<(reference: object) => void>;
+		pointerLocation = () => {
+			const event = createEvent(null);
+			if (event === null) {
+				throw new Error("CGEventCreate returned no event to read the pointer from");
+			}
+			try {
+				return locationOf(event);
+			} finally {
+				release(event);
+			}
+		};
+	}
+	return pointerLocation();
 }
 
 /**

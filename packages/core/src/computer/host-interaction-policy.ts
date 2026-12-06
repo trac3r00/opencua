@@ -33,7 +33,24 @@ export function setAttendedHostDelivery(enabled: boolean): void {
 	attendedHostDelivery = enabled;
 }
 
-/** Refuses `operation` unless this process opted into attended delivery. */
+let awayAllowances = 0;
+
+/**
+ * Runs `action` with the global HID tap and the real pointer open to it although delivery is background. Its caller has
+ * read, right before, that the person is away from the Mac (see user-presence.ts), and what it does is something only
+ * the real screen can: a pointer click on system UI, or the raise that takes a display to a window's Space.
+ * Synchronous on purpose, so that nothing awaited in between runs inside it.
+ */
+export function whileUserAway<T>(action: () => T): T {
+	awayAllowances += 1;
+	try {
+		return action();
+	} finally {
+		awayAllowances -= 1;
+	}
+}
+
+/** Refuses `operation` unless this process opted into attended delivery, or runs it inside whileUserAway. */
 export function requireAttendedHostDelivery(operation: HostInteraction): void {
-	if (!attendedHostDelivery) denyHostInteraction(operation);
+	if (!attendedHostDelivery && awayAllowances === 0) denyHostInteraction(operation);
 }

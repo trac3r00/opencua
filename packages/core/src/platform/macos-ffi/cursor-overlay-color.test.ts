@@ -9,7 +9,7 @@ import { vi } from "@opencua/test-support";
 
 vi.mock("node:fs", () => ({ ...require("node:fs"), existsSync: () => true }));
 
-const { defaultSocketTransport } = await import("./cursor-overlay.js");
+const { cursorColorIdentity, defaultSocketTransport } = await import("./cursor-overlay.js");
 const { cursorColor } = await import("../cursor-colors.js");
 
 const stateDirs: string[] = [];
@@ -139,6 +139,28 @@ describe("#given cursor identities in one process #when picking their colors #th
 		const blocked = join(stateDir(), "file");
 		Bun.write(blocked, "not a directory");
 		expect(cursorColor("offline", join(blocked, "state"))).toMatch(/^[0-9a-f]{6}$/);
+	});
+});
+
+describe("#given the cursors one session draws #when picking whose color each is drawn in #then a window shows one color per holder", () => {
+	const worker = { agentName: "painter", sessionId: "coordinator" };
+
+	it("draws every cursor of the session's own (the per-app cursors of a parallel batch) in the session's color", () => {
+		const directory = stateDir();
+		const session = cursorColor(undefined, directory);
+
+		expect(cursorColor(cursorColorIdentity("parallel-cursor-of-app-1", undefined), directory)).toBe(session);
+		expect(cursorColor(cursorColorIdentity("parallel-cursor-of-app-2", undefined), directory)).toBe(session);
+		expect(cursorColor(cursorColorIdentity(undefined, undefined), directory)).toBe(session);
+	});
+
+	it("draws a worker's cursor in the worker's own color, the same wherever its cursor id is used", () => {
+		const directory = stateDir();
+		const session = cursorColor(undefined, directory);
+		const own = cursorColor(cursorColorIdentity("worker-cursor", worker), directory);
+
+		expect(own).not.toBe(session);
+		expect(own).toBe(cursorColor("worker-cursor", directory));
 	});
 });
 

@@ -8,7 +8,7 @@ import {
 	releaseAXElement,
 } from "./macos-ffi/accessibility.js";
 import { cfRelease, fromCFBoolean, isCFBoolean } from "./macos-ffi/corefoundation.js";
-import { findRunningApplication } from "./macos-ffi/workspace.js";
+import { systemProcess } from "./macos-ffi/workspace.js";
 
 const DOCK_BUNDLE_ID = "com.apple.dock";
 const DOCK_ACTIONS = new Set(["AXPress", "AXShowMenu", "AXCancel"]);
@@ -40,10 +40,8 @@ interface NativeDockAccess {
 }
 
 const nativeDockAccess: NativeDockAccess = {
-	findDock: () => {
-		const dock = findRunningApplication(DOCK_BUNDLE_ID);
-		return dock?.bundleId === DOCK_BUNDLE_ID ? dock.pid : undefined;
-	},
+	// The Dock is not an app the app lookup lists, so that lookup answered "not running" for it.
+	findDock: () => systemProcess(DOCK_BUNDLE_ID)?.pid,
 	extract: (pid, signatureOnly) => extractAccessibilityTree(pid, { signatureOnly }),
 	observationKey: currentObservationKey,
 	enabled: (pid, id) => {

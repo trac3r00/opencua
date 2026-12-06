@@ -38,10 +38,18 @@ export interface PointerOverlay {
 	/** Glide from `from` to `point` and resolve when the drawn cursor has arrived (bounded), so input follows the cursor. */
 	glide?(point: Point, from: Point, pid?: number): Promise<void>;
 	highlight(rect: Rect, pid?: number): void;
-	/** Keep the window an app's agent works in marked (border and badge) until that app's cursor is hidden. */
-	frame?(rect: Rect, pid: number): void;
+	/**
+	 * Keep the window an app's agent works in marked (border and badge) until that app's cursor is hidden. With
+	 * `windowId` the overlay follows that window itself: its border moves, resizes and is raised with it.
+	 */
+	frame?(rect: Rect, pid: number, windowId?: number): void;
 	setMode(mode: PointerMode, pid?: number): void;
 	setScrollMode?(direction: ScrollDirection, pid?: number): void;
+	/**
+	 * Keyboard mode that also says what the keys do ("Typing", "⌘S"): shown in the cursor's label, ahead of its
+	 * purpose, until the cursor takes another mode or is hidden.
+	 */
+	setKeyboardMode?(intent: string, pid?: number): void;
 	keyPress?(pid?: number): void;
 	hide(pid?: number): void;
 	close(): void;
@@ -124,16 +132,27 @@ export function createCursorOverlay(
 	const pidsByIdentity = new Map<string | undefined, Set<number>>();
 	// The purpose label each cursor shows now, by identity and then marker pid (undefined: the session's own cursor).
 	const labelsByIdentity = new Map<string | undefined, Map<number | undefined, string>>();
+	// What the keys of each cursor in keyboard mode do, keyed the same way; it leads that cursor's label.
+	const keyboardIntentsByIdentity = new Map<string | undefined, Map<number | undefined, string>>();
+	function keyboardIntents(): Map<number | undefined, string> {
+		const identity = currentCursorIdentity();
+		let intents = keyboardIntentsByIdentity.get(identity);
+		if (intents === undefined) {
+			intents = new Map<number | undefined, string>();
+			keyboardIntentsByIdentity.set(identity, intents);
+		}
+		return intents;
+	}
 	const factory: OverlayTransportFactory =
 		transportFactory ??
-		((scopedIdentity, _owner, configured) =>
+		((scopedIdentity, owner, configured) =>
 			defaultSocketTransport(
 				Date.now,
 				spawn,
 				configured,
 				cursorOverlaySocketPath(scopedIdentity),
 				connect,
-				cursorColor(scopedIdentity),
+				cursorColor(cursorColorIdentity(scopedIdentity, owner)),
 			));
 
 	function send(command: string, pid?: number, direct = false): void {
@@ -159,8 +178,9 @@ export function createCursorOverlay(
 			if (command === "hide\n") {
 				// Hiding the cursor drops its label in the overlay too.
 				labels.delete(pid);
+				keyboardIntents().delete(pid);
 			} else {
-				const label = overlayLabel(currentCursorPurpose());
+				const label = overlayLabel(keyboardIntents().get(pid), currentCursorPurpose());
 				if (label !== labels.get(pid)) {
 					if (label === undefined) labels.delete(pid);
 					else labels.set(pid, label);
@@ -207,17 +227,21 @@ export function createCursorOverlay(
 				pid,
 			);
 		},
-		frame(rect: Rect, pid: number): void {
-			send(
-				`frame ${Math.round(rect.x)} ${Math.round(rect.y)} ${Math.round(rect.width)} ${Math.round(rect.height)}\n`,
-				pid,
-			);
+		frame(rect: Rect, pid: number, windowId?: number): void {
+			const bounds = `${Math.round(rect.x)} ${Math.round(rect.y)} ${Math.round(rect.width)} ${Math.round(rect.height)}`;
+			send(windowId === undefined ? `frame ${bounds}\n` : `frame ${bounds} ${windowId}\n`, pid);
 		},
 		setMode(mode: PointerMode, pid?: number): void {
+			if (mode !== "keyboard") keyboardIntents().delete(pid);
 			send(`mode ${mode}\n`, pid);
 		},
 		setScrollMode(direction: ScrollDirection, pid?: number): void {
+			keyboardIntents().delete(pid);
 			send(`mode scroll ${direction}\n`, pid);
+		},
+		setKeyboardMode(intent: string, pid?: number): void {
+			keyboardIntents().set(pid, intent);
+			send("mode keyboard\n", pid);
 		},
 		keyPress(pid?: number): void {
 			send("mode keypress\n", pid);
@@ -236,6 +260,7 @@ export function createCursorOverlay(
 				}
 			}
 			labelsByIdentity.clear();
+			keyboardIntentsByIdentity.clear();
 			// Intentionally does NOT stop the daemon — it is shared across commands and
 			// self-terminates on its idle timeout. Closing here would kill the cursor
 			// the moment a single verb's process exits (the original "never showed" bug).
@@ -250,10 +275,25 @@ export function createCursorOverlay(
 	};
 }
 
-/** A purpose as one command line: control and format characters (a newline would end the command) become spaces. */
-function overlayLabel(purpose: string | undefined): string | undefined {
-	const label = purpose?.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim();
-	return label === undefined || label === "" ? undefined : label;
+/**
+ * Whose color a cursor and the border of its window are drawn in. A window is held by one session or one worker at a
+ * time (see WindowClaims), and each holder draws in one color: a worker's cursor, which has an owner, in the worker's
+ * own, and every other cursor of this process (the per-app cursors of a parallel batch) in the session's.
+ */
+export function cursorColorIdentity(identity: string | undefined, owner: CursorOwner | undefined): string | undefined {
+	return owner === undefined ? undefined : identity;
+}
+
+/**
+ * A cursor's label as one command line: what its keys do, then its purpose. Control and format characters (a newline
+ * would end the command) become spaces.
+ */
+function overlayLabel(keyboardIntent: string | undefined, purpose: string | undefined): string | undefined {
+	const label = [keyboardIntent, purpose]
+		.map((part) => part?.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim())
+		.filter((part) => part !== undefined && part !== "")
+		.join(" · ");
+	return label === "" ? undefined : label;
 }
 
 function safeTransport(

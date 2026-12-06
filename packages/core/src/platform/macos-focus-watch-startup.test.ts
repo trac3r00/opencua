@@ -34,9 +34,13 @@ vi.mock("./macos-ffi/skylight.js", () => ({
 	processSerialNumbersMatch: mocks.processSerialNumbersMatch,
 	restoreFrontProcessNoWindows: mocks.restoreFrontProcessNoWindows,
 }));
-vi.mock("./macos-physical-intent.js", () => ({
-	createDeliberateSwitchDetector: () => ({ deliberate: () => mocks.intent.deliberate, sample: vi.fn() }),
-	hidPhysicalInputProbe: { commandHeld: () => false, secondsSinceMouseDown: () => Number.POSITIVE_INFINITY },
+vi.mock("./macos-physical-intent.js", () => ({ hidPhysicalInputProbe: {} }));
+vi.mock("./person-switch.js", () => ({
+	SWITCH_SLACK_MILLISECONDS: 300,
+	createDeliberateSwitchDetector: () => ({
+		signal: () => (mocks.intent.deliberate ? "mouse_button" : undefined),
+		sample: vi.fn(),
+	}),
 }));
 
 describe("#given a focus watch whose worker has not reported ready", () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { defined } from "@opencua/test-support";
 
-import { diffAxTreeChanges, diffAxTrees, diffAxTreesByKey } from "./diff.js";
+import { diffAxTreeChanges, diffAxTreeChangesById, diffAxTrees, diffAxTreesByKey } from "./diff.js";
 import type { AXTreeElement } from "./types.js";
 
 function el(partial: Partial<AXTreeElement> & { id: number; role: string }): AXTreeElement {
@@ -24,6 +24,34 @@ describe("#given two AX snapshots #when diffed by id #then added, removed, and c
 		];
 
 		expect(diffAxTrees(previous, current)).toEqual({ added: 1, removed: 1, changed: 1 });
+	});
+});
+
+describe("#given two snapshots under stable ids #when diffed by id #then only what came, went or changed its state is listed", () => {
+	it("lists an element that moved as nothing, where the content key reads it as removed and added", () => {
+		const row = el({ id: 7, role: "AXButton", label: "Open", frame: { x: 0, y: 40, width: 10, height: 10 } });
+		const moved = { ...row, frame: { x: 0, y: 84, width: 10, height: 10 } };
+		const added = el({ id: 9, role: "AXButton", label: "New", frame: { x: 0, y: 40, width: 10, height: 10 } });
+
+		expect(diffAxTreeChangesById([row], [added, moved])).toEqual({ added: [added], removed: [], changed: [] });
+		expect(diffAxTreesByKey([row], [added, moved])).toEqual({ added: 2, removed: 1, changed: 0 });
+	});
+
+	it("lists a new value or selection as changed, and an id that is gone as removed", () => {
+		const field = el({ id: 3, role: "AXTextField", label: "Name", value: "old" });
+		const typed = { ...field, value: "new" };
+		const line = el({ id: 4, role: "AXRow" });
+		const picked: AXTreeElement = { ...line, selected: true };
+		const gone = el({ id: 5, role: "AXButton", label: "Old" });
+
+		expect(diffAxTreeChangesById([field, line, gone], [typed, picked])).toEqual({
+			added: [],
+			removed: [gone],
+			changed: [
+				{ before: field, after: typed },
+				{ before: line, after: picked },
+			],
+		});
 	});
 });
 
