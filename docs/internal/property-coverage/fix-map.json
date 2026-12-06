@@ -1,8 +1,8 @@
 {
 	"counts": {
-		"code-removed": 31,
+		"code-removed": 33,
 		"no-property": 34,
-		"property-test": 43
+		"property-test": 41
 	},
 	"fixes": [
 		{
@@ -30,14 +30,8 @@
 			"sha": "96306f4",
 			"date": "2026-11-23",
 			"subject": "fix(permissions): clear a grant left by an earlier helper build instead of asking for a switch that is already on",
-			"status": "property-test",
-			"mode": "holds-sampled",
-			"file": "packages/cli/src/permission-guide.property.test.ts",
-			"title": "#given random reports some unreadable #when the guide asks each grant #then a fresh off report resets that service right before its request and an unreadable one never resets (fix 96306f4)",
-			"break": {
-				"find": "if (current !== undefined) {",
-				"replace": "if (grant.tccService === \"ScreenCapture\") {"
-			}
+			"status": "code-removed",
+			"reason": "the fixed code was rewritten for v0.4.0 (18e7e0d, issues #69 and #70) and the recorded mutation no longer applies; the (issue #70) properties in packages/cli/src/permission-guide.property.test.ts cover what replaced it"
 		},
 		{
 			"sha": "3032184",
@@ -311,14 +305,8 @@
 			"sha": "85d1fcf",
 			"date": "2026-11-03",
 			"subject": "fix(cli): permissions grant clears a stale Screen Recording decision before asking",
-			"status": "property-test",
-			"mode": "holds-sampled",
-			"file": "packages/cli/src/permission-guide.property.test.ts",
-			"title": "#given any start state and options #when the guide runs #then reset ScreenCapture comes right before request screen-recording if off and never if on (fix 85d1fcf)",
-			"break": {
-				"find": "deps.resetDecision?.(grant.tccService);",
-				"replace": "void 0;"
-			}
+			"status": "code-removed",
+			"reason": "the fixed code was rewritten for v0.4.0 (18e7e0d, issues #69 and #70) and the recorded mutation no longer applies; the (issue #70) properties in packages/cli/src/permission-guide.property.test.ts cover what replaced it"
 		},
 		{
 			"sha": "aab309f",

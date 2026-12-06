@@ -31,5 +31,9 @@ export function needsHelperPermissions(commandPath: string): boolean {
 	if (command === "daemon") {
 		return subcommand === "run";
 	}
+	if (command === "space") {
+		// The space's picture-in-picture captures the agent display; start only launches `space run` detached.
+		return subcommand === "run";
+	}
 	return command !== undefined && DESKTOP_COMMANDS.has(command);
 }

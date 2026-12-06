@@ -657,7 +657,10 @@ describe("MacOSHostComputer preflightInput", () => {
 			{ id: 100, ownerPid: TARGET_PID, layer: 0, bounds: WINDOW_BOUNDS },
 		]);
 		setOnscreenWindowIdsSourceForTesting(() => [100]);
-		setWindowPlacementSourcesForTesting({ minimized: () => undefined, placement: () => ({ onShownSpace: true }) });
+		setWindowPlacementSourcesForTesting({
+			minimized: () => undefined,
+			placement: () => ({ spaceIds: [1], onShownSpace: true }),
+		});
 
 		try {
 			expect(await computer.preflightInput(expected, { requireSameBounds: false })).toEqual({

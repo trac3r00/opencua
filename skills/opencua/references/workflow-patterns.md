@@ -96,8 +96,11 @@ Use element IDs or semantic `target` queries first. When coordinates are necessa
 use the coordinate space documented by that observation; never convert screenshot
 pixels to global logical points by guesswork. Current background pointer actions are
 window-targeted. `displays` reports each screen's ID, global origin, logical size
-and scale. `windowDisplayId` identifies the greatest-overlap screen;
+and scale. `display` and `windowDisplayId` identify the greatest-overlap screen
+(`windowDisplayAmbiguous` when two screens hold it about equally);
 `windowDisplayIds` includes every screen intersected by a spanning window.
+With more than one screen online, `list_windows` names each window's `display_id` and
+`scale_factor`; filtered by `app`, it marks the window that app has focused (`focused`).
 Observe the target in place rather than moving it to the main screen.
 
 ## Cheapest confirming observation

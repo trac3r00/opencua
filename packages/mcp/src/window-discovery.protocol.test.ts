@@ -301,6 +301,48 @@ describe("window discovery #given a machine with on-screen windows #when the age
 		]);
 	});
 
+	it("says, for the app asked about, each window's display and scale and which window the app has focused", async () => {
+		const asked: (TopLevelWindowOptions | undefined)[] = [];
+		const harness = await createHarness(undefined, async (options?: TopLevelWindowOptions) => {
+			asked.push(options);
+			return [
+				{ id: 5, ownerPid: 5678, ownerName: "Other", title: "front", bounds: WINDOW_BOUNDS, displayId: 2 },
+				{
+					id: 1,
+					ownerPid: 1234,
+					ownerName: "Finder",
+					title: "focused",
+					bounds: WINDOW_BOUNDS,
+					displayId: 2,
+					scaleFactor: 1,
+					focused: true,
+				},
+				{ id: 2, ownerPid: 1234, ownerName: "Finder", title: "behind", bounds: WINDOW_BOUNDS },
+			];
+		});
+		closeHarness = harness.close;
+
+		const payload = jsonPayload(
+			await harness.client.callTool({ name: "list_windows", arguments: { app: "Finder" } }),
+		);
+
+		expect(asked).toEqual([expect.objectContaining({ withDisplays: true, focusFor: [1234] })]);
+		expect(payload["windows"]).toEqual([
+			{
+				window_id: 1,
+				window_ref: WINDOW_REF,
+				pid: 1234,
+				app: "Finder",
+				title: "focused",
+				bounds: WINDOW_BOUNDS,
+				focused: true,
+				display_id: 2,
+				scale_factor: 1,
+			},
+			{ window_id: 2, window_ref: WINDOW_REF, pid: 1234, app: "Finder", title: "behind", bounds: WINDOW_BOUNDS },
+		]);
+	});
+
 	it("a failed listing is a read-only failure: nothing was sent and retrying is safe", async () => {
 		const harness = await createHarness(undefined, async () => {
 			throw new Error("window list unreadable");
@@ -321,6 +363,54 @@ describe("window discovery #given a machine with on-screen windows #when the age
 
 		expect(result.isError).toBeFalsy();
 		expect(jsonPayload(result)["windows"]).toEqual([]);
+	});
+});
+
+class FrontmostComputer extends FakeGuardedComputer {
+	override async listApps() {
+		return [
+			{ name: "Finder", bundleId: "com.apple.finder", pid: 1234, isRunning: true },
+			{ name: "Other", bundleId: "com.example.other", pid: 5678, isRunning: true, isFrontmost: true },
+		];
+	}
+
+	override async getCursorPosition() {
+		return { x: 2000, y: 300 };
+	}
+}
+
+describe("list_displays #given a main display and a secondary display on another Space #when the agent asks #then it learns every display, where the cursor is and which app is in front", () => {
+	it("lists each display's geometry, scale and shown Space, and the frontmost app", async () => {
+		const harness = await createHarness(new FrontmostComputer(), undefined, undefined, {
+			serverOptions: {
+				displayProbe: () => [
+					{ id: 1, isMain: true, x: 0, y: 0, width: 1728, height: 1117, scaleFactor: 2, activeSpaceId: 6 },
+					{ id: 2, x: 1728, y: -200, width: 2560, height: 1440, scaleFactor: 1 },
+				],
+			},
+		});
+		closeHarness = harness.close;
+
+		const result = await harness.client.callTool({ name: "list_displays", arguments: {} });
+
+		expect(result.isError).toBeFalsy();
+		expect(jsonPayload(result)).toMatchObject({
+			displays: [
+				{
+					id: 1,
+					main: true,
+					x: 0,
+					y: 0,
+					width: 1728,
+					height: 1117,
+					scale_factor: 2,
+					active_space_id: 6,
+					has_cursor: false,
+				},
+				{ id: 2, main: false, x: 1728, y: -200, width: 2560, height: 1440, scale_factor: 1, has_cursor: true },
+			],
+			frontmost_app: { name: "Other", pid: 5678, bundle_id: "com.example.other" },
+		});
 	});
 });
 

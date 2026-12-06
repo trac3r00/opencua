@@ -12,7 +12,7 @@ import {
 } from "../accessibility/diff.js";
 import { menuBarPathOf } from "../accessibility/menu-path.js";
 import { normalizeAxTree } from "../accessibility/normalize.js";
-import type { AXTreeElement, AppInfo, AppState, DisplayInfo, DisplayInventoryEntry } from "../accessibility/types.js";
+import type { AXTreeElement, AppInfo, AppState, DisplayInfo } from "../accessibility/types.js";
 import type { OcrTextEntry, WindowInventoryEntry } from "../accessibility/types.js";
 import { resolveAppInstructions } from "../app-instructions/index.js";
 import { resolveDisplayMetadata } from "../computer/display-metadata.js";
@@ -43,9 +43,9 @@ import { CaptureMaskedError } from "./capture-mask.js";
 import { ClipboardOwnership, clipboardUseOfChord, clipboardUseOfMenuPath } from "./clipboard-ownership.js";
 import { hasCursorLanes } from "./cursor-lanes.js";
 import { CursorKeyedObservations } from "./cursor-observations.js";
+import { displayOverlaps, overlapIsAmbiguous } from "./display-placement.js";
 import { execFileStdout, execFileStdoutBuffer } from "./exec-util.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
-import { HostComputer, type HostComputerOptions } from "./host.js";
 import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
 import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
@@ -162,7 +162,9 @@ import {
 	waitForKeyEquivalentEnabled,
 	windowCommandShows,
 } from "./macos-menu.js";
+import { type OpenUrlReport, openUrlInApp, openableUrl } from "./macos-open-url.js";
 import { observedWindowForPid, openWindowsForTargeting } from "./macos-open-windows.js";
+import { waitForTypingPause } from "./macos-physical-intent.js";
 import { readScreenStack } from "./macos-top-level-windows.js";
 import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
@@ -183,7 +185,12 @@ import {
 	editCommandForMenuPath,
 	runWindowEditCommand,
 } from "./window-edit.js";
-import { offscreenWindowState, windowMinimizedState, windowOnHiddenSpace } from "./window-minimized.js";
+import {
+	offscreenWindowState,
+	windowMinimizedState,
+	windowOnHiddenSpace,
+	windowSpacePlacement,
+} from "./window-minimized.js";
 import type { ScreenStack } from "./window-stacking.js";
 
 /** How long a background web click waits for the page to take keyboard focus, and how often it looks. */
@@ -264,7 +271,8 @@ const SCROLL_SETTLE_MAX_POLLS = 12;
 /** Element budget for settle polls: enough to see the visible tree change, far cheaper to walk. */
 const SETTLE_SIGNATURE_MAX_ELEMENTS = 250;
 
-export interface MacOSHostComputerOptions extends HostComputerOptions {
+export interface MacOSHostComputerOptions {
+	display?: number;
 	defaultTargetPid?: number;
 	overlay?: PointerOverlay;
 	/** Omit to use OPENCUA_CURSOR_MOTION; null keeps the original native glide. */
@@ -295,7 +303,7 @@ export interface MacOSHostComputerOptions extends HostComputerOptions {
 	stableElementIds?: boolean;
 }
 
-export class MacOSHostComputer extends HostComputer {
+export class MacOSHostComputer implements ComputerInterface {
 	readonly capabilities: ComputerInterface["capabilities"] = Object.freeze({
 		supportsScreenshot: true,
 		supportsInput: true,
@@ -336,7 +344,6 @@ export class MacOSHostComputer extends HostComputer {
 	private readonly heldWindows: Pick<WindowClaims, "holderOf"> | undefined;
 
 	constructor(options: MacOSHostComputerOptions = {}) {
-		super();
 		if (options.delivery === "attended") setAttendedHostDelivery(true);
 		this.appApproval = options.appApproval;
 		this.heldWindows = options.windowClaims;
@@ -588,6 +595,23 @@ export class MacOSHostComputer extends HostComputer {
 			return;
 		}
 		await this.input.pressKey(key, options);
+	}
+
+	/** Open `url` in the running app `targetPid` belongs to, in the background; see {@link openUrlInApp}. */
+	async openUrl(targetPid: number, url: string): Promise<OpenUrlReport> {
+		const app = await findRunningApp(targetPid);
+		if (app === undefined) {
+			throw appNotRunning(`No running app matched pid ${targetPid}`);
+		}
+		return await openUrlInApp(app, url, {
+			blocklist: this.urlBlocklist,
+			...(this.delivery === "background" ? { typingPause: () => waitForTypingPause() } : {}),
+		});
+	}
+
+	/** Throws when `url` is not an absolute URL or this host's blocklist covers it; opens nothing. */
+	assertUrlAllowed(url: string): void {
+		openableUrl(url, this.urlBlocklist);
 	}
 
 	/**
@@ -1556,12 +1580,12 @@ export class MacOSHostComputer extends HostComputer {
 				if (window.id === targetWindow?.id && targetWindowTitle !== undefined) {
 					title = targetWindowTitle;
 				}
-				const windowDisplays = displaysForWindow(window.bounds, displayInventory);
+				const overlaps = displayOverlaps(window.bounds, displayInventory);
 				return {
 					...window,
 					title,
-					...(windowDisplays[0] === undefined ? {} : { displayId: windowDisplays[0].id }),
-					...(windowDisplays.length === 0 ? {} : { displayIds: windowDisplays.map(({ id }) => id) }),
+					...(overlaps[0] === undefined ? {} : { displayId: overlaps[0].display.id }),
+					...(overlaps.length === 0 ? {} : { displayIds: overlaps.map(({ display }) => display.id) }),
 				};
 			});
 		}
@@ -1570,10 +1594,6 @@ export class MacOSHostComputer extends HostComputer {
 				? await this.readWindowText(screenshot, size, targetWindow)
 				: undefined;
 		const displays = displayInventory;
-		const mainDisplayId = getMainDisplayId();
-		const inventoryMainDisplay = displays?.find((candidate) => candidate.isMain === true);
-		const displayMetadata = resolveDisplayInfo(mainDisplayId);
-		const display = { ...displayMetadata, ...inventoryMainDisplay };
 		const appInstructions = resolveAppInstructions(app.name, app.bundleId);
 		const systemPrompts = currentSystemPrompts();
 
@@ -1669,8 +1689,13 @@ export class MacOSHostComputer extends HostComputer {
 						...dialog,
 						...(focus.sheetOwnerWindowId === undefined ? {} : { ownerWindowId: focus.sheetOwnerWindowId }),
 					};
-		const windowDisplays = windowBounds === undefined ? [] : displaysForWindow(windowBounds, displays);
-		const windowDisplayId = windowDisplays[0]?.id;
+		const windowOverlaps = windowBounds === undefined ? [] : displayOverlaps(windowBounds, displays);
+		const windowDisplayId = windowOverlaps[0]?.display.id;
+		const display = windowOverlaps[0]?.display ?? {
+			...resolveDisplayInfo(getMainDisplayId()),
+			...displays?.find((candidate) => candidate.isMain === true),
+		};
+		const spacePlacement = targetWindow === undefined ? undefined : windowSpacePlacement(targetWindow.id);
 
 		const audio = isOwnedSurfacePid(app.pid) ? surfaceAudioState(app.pid) : undefined;
 		const state: AppState = {
@@ -1700,7 +1725,15 @@ export class MacOSHostComputer extends HostComputer {
 			...(appInstructions !== undefined ? { appInstructions } : {}),
 			...(windowBounds !== undefined ? { windowBounds } : {}),
 			...(windowDisplayId === undefined ? {} : { windowDisplayId }),
-			...(windowDisplays.length === 0 ? {} : { windowDisplayIds: windowDisplays.map(({ id }) => id) }),
+			...(windowOverlaps.length === 0
+				? {}
+				: { windowDisplayIds: windowOverlaps.map(({ display: overlapped }) => overlapped.id) }),
+			...(overlapIsAmbiguous(windowOverlaps) ? { windowDisplayAmbiguous: true } : {}),
+			...(targetWindow === undefined
+				? {}
+				: spacePlacement === undefined
+					? { spaceUnknown: true }
+					: { space: { ids: spacePlacement.spaceIds, current: spacePlacement.onShownSpace } }),
 			...(targetWindow !== undefined ? { windowId: targetWindow.id } : {}),
 			...(targetWindowTitle !== undefined ? { windowTitle: targetWindowTitle } : {}),
 			...(focusedDialog === undefined ? {} : { focusedDialog }),
@@ -1988,6 +2021,7 @@ export class MacOSHostComputer extends HostComputer {
 			pid: app.pid,
 			isRunning: true,
 			isFrontmost: app.isActive,
+			...(app.path.length > 0 ? { path: app.path } : {}),
 		}));
 	}
 
@@ -1995,7 +2029,14 @@ export class MacOSHostComputer extends HostComputer {
 		const app = await findRunningApp(pid);
 		return app === undefined
 			? undefined
-			: { bundleId: app.bundleId, name: app.name, pid: app.pid, isRunning: true, isFrontmost: app.isActive };
+			: {
+					bundleId: app.bundleId,
+					name: app.name,
+					pid: app.pid,
+					isRunning: true,
+					isFrontmost: app.isActive,
+					...(app.path.length > 0 ? { path: app.path } : {}),
+				};
 	}
 
 	async listAppIdentitiesForOpen(): Promise<AppInfo[]> {
@@ -2013,6 +2054,7 @@ export class MacOSHostComputer extends HostComputer {
 				pid: app.pid,
 				isRunning: true,
 				isFrontmost: app.isActive,
+				...(app.path.length > 0 ? { path: app.path } : {}),
 				...(appUsage.lastUsedDate !== undefined ? { lastUsedDate: appUsage.lastUsedDate } : {}),
 				...(appUsage.useCount !== undefined ? { useCount: appUsage.useCount } : {}),
 			};
@@ -2926,25 +2968,6 @@ async function settledWindowBounds(read: () => Promise<Rect | undefined>): Promi
 		previous = next;
 	}
 	return previous;
-}
-
-function displaysForWindow(
-	window: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
-	displays: ReturnType<typeof onlineDisplayInfo>,
-): readonly DisplayInventoryEntry[] {
-	if (displays === undefined) {
-		return [];
-	}
-	return displays
-		.map((display) => {
-			const width = Math.min(window.x + window.width, display.x + display.width) - Math.max(window.x, display.x);
-			const height = Math.min(window.y + window.height, display.y + display.height) - Math.max(window.y, display.y);
-			const intersectionArea = Math.max(0, width) * Math.max(0, height);
-			return { display, intersectionArea };
-		})
-		.filter(({ intersectionArea }) => intersectionArea > 0)
-		.sort((left, right) => right.intersectionArea - left.intersectionArea)
-		.map(({ display }) => display);
 }
 
 interface ObservationCaptureRequest {

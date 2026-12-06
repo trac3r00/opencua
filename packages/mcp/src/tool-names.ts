@@ -43,10 +43,12 @@ export const FULL_ONLY_TOOL_NAMES = [
 	"manage_workers",
 	"run_worker",
 	"set_window_frame",
+	"list_displays",
 	"clipboard_read",
 	"clipboard_write",
 	"clipboard_clear",
 	"surface",
+	"virtual_space",
 	"record_window",
 	"run_applescript",
 ] as const;

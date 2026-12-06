@@ -110,4 +110,11 @@ describe("#given a pid an app name resolved to earlier #when stillNamesApp asks 
 		expect(await stillNamesApp(hostWith(undefined), "Notes", 41)).toBe(false);
 		expect(await stillNamesApp(fakeComputer(), "Notes", 41)).toBe(false);
 	});
+
+	it("confirms the bundle file name as given, and leaves a request with .app to a fresh resolve", async () => {
+		const zoom: AppInfo = { ...notes, name: "Zoom", bundleId: "us.zoom.xos", path: "/Applications/zoom.us.app" };
+
+		expect(await stillNamesApp(hostWith(zoom), "zoom.us", 41)).toBe(true);
+		expect(await stillNamesApp(hostWith(zoom), "zoom.us.app", 41)).toBe(false);
+	});
 });

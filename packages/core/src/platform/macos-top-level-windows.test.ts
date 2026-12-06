@@ -5,10 +5,12 @@ import {
 	type TopLevelWindow,
 	fillWindowTitles,
 	isPrivateBrowserTitle,
+	markFocusedWindows,
 	markHiddenAppWindows,
 	markMaskedWindows,
 	markPrivateWindows,
 	markStacking,
+	placeOnDisplays,
 	placeOnSpaces,
 } from "./macos-top-level-windows.js";
 
@@ -84,6 +86,56 @@ describe("markPrivateWindows #given a browser with a private and a regular windo
 		["Page - Brave", false],
 	])("#when the title is %s #then private is %s", (title, expected) => {
 		expect(isPrivateBrowserTitle(title)).toBe(expected);
+	});
+});
+
+describe("placeOnDisplays #given a main display and a secondary display", () => {
+	const displays = [
+		{ id: 1, isMain: true, x: 0, y: 0, width: 1728, height: 1117, scaleFactor: 2 },
+		{ id: 2, x: 1728, y: 0, width: 2560, height: 1440, scaleFactor: 1 },
+	];
+
+	it("#when windows sit on each #then each carries the display holding most of it and that display's scale", () => {
+		const offscreen = { ...window(3, 10, "nowhere"), bounds: { x: -5000, y: 0, width: 400, height: 300 } };
+		const side = { ...window(2, 10, "side"), bounds: { x: 1600, y: 0, width: 900, height: 300 } };
+
+		const placed = placeOnDisplays([window(1, 10, "main"), side, offscreen], displays);
+
+		expect(placed.map(({ displayId, scaleFactor }) => ({ displayId, scaleFactor }))).toEqual([
+			{ displayId: 1, scaleFactor: 2 },
+			{ displayId: 2, scaleFactor: 1 },
+			{ displayId: undefined, scaleFactor: undefined },
+		]);
+	});
+
+	it("#when only one display is online, or none can be read #then no window carries a display", () => {
+		const listed = [window(1, 10, "main")];
+
+		expect(placeOnDisplays(listed, displays.slice(0, 1))).toEqual(listed);
+		expect(placeOnDisplays(listed, undefined)).toEqual(listed);
+	});
+});
+
+describe("markFocusedWindows #given two apps with two windows each", () => {
+	it("#when one app is asked for its focused window #then only that window is marked, and the other app is not asked", () => {
+		const focusedWindowOf = vi.fn((pid: number) => (pid === 10 ? 2 : 3));
+
+		const marked = markFocusedWindows(
+			[window(1, 10, "a"), window(2, 10, "b"), window(3, 20, "c"), window(4, 20, "d")],
+			[10],
+			focusedWindowOf,
+		);
+
+		expect(marked.map((entry) => entry.focused)).toEqual([undefined, true, undefined, undefined]);
+		expect(focusedWindowOf.mock.calls).toEqual([[10]]);
+	});
+
+	it("#when the app cannot answer #then nothing is marked", () => {
+		const marked = markFocusedWindows([window(1, 10, "a")], [10], () => {
+			throw new Error("accessibility did not answer");
+		});
+
+		expect(marked.map((entry) => entry.focused)).toEqual([undefined]);
 	});
 });
 

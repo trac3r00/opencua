@@ -47,17 +47,15 @@ function leanTool(tool: unknown): unknown {
 	};
 }
 
-type RegisterToolLike = (name: string, ...rest: unknown[]) => unknown;
-
 /**
  * Register only the tools in `names`: the profile's list decides what a server offers, whichever module registers a
  * tool. A tool outside it is never registered, so it is neither listed nor callable.
  */
 export function installToolsetFilter(server: McpServer, names: readonly string[]): void {
 	const offered = new Set(names);
-	const register = server.registerTool.bind(server) as unknown as RegisterToolLike;
-	server.registerTool = ((name: string, ...rest: unknown[]) =>
-		offered.has(name) ? register(name, ...rest) : undefined) as unknown as McpServer["registerTool"];
+	const register = server.registerTool.bind(server);
+	server.registerTool = ((name, config, callback) =>
+		offered.has(name) ? register(name, config, callback) : undefined) as McpServer["registerTool"];
 }
 
 /** Answer tools/list with each tool trimmed (see leanTool); every other request passes through untouched. */

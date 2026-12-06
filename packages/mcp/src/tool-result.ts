@@ -1390,6 +1390,8 @@ function stateToolResult(
 		// The walk's own key: it names nothing a caller can use, and a model sent it back as the token.
 		observationKey: undefined,
 		windowCandidates: undefined,
+		// A window on a Space a display shows is the usual case; only the other one changes what can be done with it.
+		...(state.space?.current === true ? { space: undefined } : {}),
 		// Which display, at what scale, is about pixels: an answer with no image leaves it to list_windows.
 		...(imageAvailable
 			? {}
@@ -1399,6 +1401,7 @@ function stateToolResult(
 					displays: undefined,
 					windowDisplayId: undefined,
 					windowDisplayIds: undefined,
+					windowDisplayAmbiguous: undefined,
 				}),
 		// A window an action opened or closed is in its own fields (new_windows, followed_window, closed_windows).
 		...(options.boundDiff === true ? {} : otherWindowFields(state)),
@@ -1809,8 +1812,11 @@ function observationContext(state: AppState, pictured: boolean): Record<string, 
 					...(state.displays === undefined ? {} : { displays: state.displays }),
 					...(state.windowDisplayId === undefined ? {} : { windowDisplayId: state.windowDisplayId }),
 					...(state.windowDisplayIds === undefined ? {} : { windowDisplayIds: state.windowDisplayIds }),
+					...(state.windowDisplayAmbiguous === true ? { windowDisplayAmbiguous: true } : {}),
 				}
 			: {}),
+		...(state.space === undefined || state.space.current ? {} : { space: state.space }),
+		...(state.spaceUnknown === true ? { spaceUnknown: true } : {}),
 		...(state.contentKind === undefined ? {} : { contentKind: state.contentKind }),
 		...overlayFields(state, true),
 	};

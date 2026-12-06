@@ -7,7 +7,7 @@ import { compactStepSchema, compactStepsSchema, parseRunSteps, runStepSchema } f
 /** Budgets for the serialized tools/list answer, so tool-list bloat cannot creep back. */
 const LEAN_BUDGET_BYTES = 8_850;
 /** The default list: what one agent drives apps with. A recorded benchmark run called no tool outside it. */
-const STANDARD_BUDGET_BYTES = 22_750;
+const STANDARD_BUDGET_BYTES = 22_850;
 // Measured revisions of the 32,000 cap: run_hands + get_tool_usage (34,556 bytes on 2026-10-25), then the named
 // cursor-owner fields on manage_workers (36,097 bytes on 2026-10-31), then the single `surface` tool for opencua-owned
 // windows (36,978 bytes on 2026-11-04), then the click `context` flag for windows several cursors share (37,078 bytes on
@@ -24,8 +24,10 @@ const STANDARD_BUDGET_BYTES = 22_750;
 // click's hover_first (38,895 bytes on 2026-12-05). Lowered again on 2026-12-05 for what a model carried on every turn
 // of a benchmark run without using it: a step publishes what only a step has and takes a short [type, ...args] form,
 // and no schema says a string is non-empty or an object closed (the server checks both): 36,179 bytes (lean: 8,811).
-// The default is now the standard list, 22,708 bytes.
-const FULL_BUDGET_BYTES = 36_200;
+// The default is now the standard list, 22,708 bytes. Then the open_url step and its `url` field (36,296 bytes on
+// 2026-12-06; standard 22,825), then list_displays, in the full list only (36,552 bytes on 2026-12-06), then the
+// `virtual_space` tool, also full only (37,066 bytes on 2026-12-06).
+const FULL_BUDGET_BYTES = 37_100;
 
 let closeHarness: (() => Promise<void>) | undefined;
 

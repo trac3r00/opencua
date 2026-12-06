@@ -499,6 +499,10 @@ export const runStepSchema = z.discriminatedUnion("type", [
 		image_path: z.string().optional(),
 		file_path: z.string().optional(),
 	}),
+	/** Hand a URL to the target app in the background (a meeting link, a deep link); pair with wait_for window_title. */
+	z
+		.object({ type: z.literal("open_url"), url: z.string().min(1) })
+		.strict(),
 ]);
 
 const paceSchema = z
@@ -545,6 +549,7 @@ const STEP_TYPES = [
 	"invoke_menu",
 	"set_window_frame",
 	"clipboard_write",
+	"open_url",
 ] as const;
 
 /**
@@ -570,6 +575,7 @@ export const compactStepSchema = z
 		text: z.string().optional(),
 		keys: z.union([z.string(), z.array(z.unknown())]).optional(),
 		path: z.array(z.string()).optional().describe('Menu path, e.g. ["File","New Tab"].'),
+		url: z.string().optional().describe("open_url: absolute URL, opened in the app in the background."),
 		gone: z.boolean().optional().describe("wait_for: until the target is gone."),
 		window_title: z.string().optional().describe("wait_for: any part, any case."),
 		timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),

@@ -43,7 +43,6 @@ function fixture() {
 			UnansweredAccessibility,
 			pasteboardChangeCount: () => 0,
 			CursorKeyedObservations,
-			HostComputer: Object,
 			InputLock: class {
 				run = <T>(burst: () => Promise<T>): Promise<T> => {
 					locked++;

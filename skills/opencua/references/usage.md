@@ -21,6 +21,8 @@ an MCP server: stdout carries its protocol.
 Read-only tools:
 
 - `list_apps`: inventory of running apps; no authorization implied.
+- `list_displays` (full toolset): every display (id, main, bounds, scale, shown Space, whether
+  it holds the person's pointer) and the frontmost app; posts no input.
 - `get_app_state`: screenshot, AX elements and current context for the named app.
   Optional `diff_only` returns only what changed since the previous observation of that app
   (the `axChanges` list) instead of the whole tree; the first observation of an app is
@@ -54,12 +56,16 @@ Read-only tools:
   window's own accessibility tree. A minimized window has no image (`screenshotUnavailable:
   "window-minimized"`) and refuses input until the person restores it. When macOS keeps an
   other-Space window out of accessibility, `windowSpaceNote` says so and `ocrText` reads its pixels.
+  `space` (`ids`, `current: false`) says the observed window is on a Space no display shows, and
+  `spaceUnknown` that the WindowServer could not place it; a window on a shown Space says neither.
 - `find_elements`: resolves a description of a control — `role`, `label`, `label_contains`,
   `value_contains`, `text`, all of which must hold — against the app's live accessibility tree
   and answers the ranked matches with their `element_index`, geometry and `matched_by`
   evidence, plus the one-use `observation_token` for those ids. A miss answers `found: false`
-  with `nearMisses` (candidates sharing words with the query, or, when a role was given, that
-  role's own controls in reading order) instead of failing blind. `max_results` bounds the
+  with `nearMisses` (candidates sharing words with the query or named by a common synonym of it,
+  such as Done for OK or Send for 보내기, or, when a role was given, that role's own controls in
+  reading order) instead of failing blind. A synonym is only ever a near miss, never a match: pick
+  it by its id if it is the control you meant. `max_results` bounds the
   list, `max_elements` widens the walk, `window_id` picks a window, and no screenshot is
   captured unless `include_screenshot: true` — the cheap way to answer "what is this thing I
   am describing?" without spreading the whole tree.
@@ -116,7 +122,7 @@ mapping; window-scoped AX frames must not be scaled a second time.
   mistaken for a confirmed outcome. It stops at the first field it cannot verify.
 - `run_steps`: up to 20 actions (`MAX_RUN_STEPS`) in order in one call — `click`, `perform_secondary_action`,
   `set_value`, `select_text`, `drag`, `scroll`, `reveal`, `wait_for`, `type_text`, `press_keys`, `invoke_menu`,
-  `set_window_frame` or `clipboard_write` steps — for sequences like fill-then-submit that
+  `set_window_frame`, `clipboard_write` or `open_url` steps — for sequences like fill-then-submit that
   would otherwise need one round trip per action. Every step is validated against the token
   observation up front, element steps are re-checked against a fresh observation right before
   they dispatch, and the batch stops at the first step that fails or whose element no longer
@@ -128,6 +134,10 @@ mapping; window-scoped AX frames must not be scaled a second time.
   `invoke_menu` step takes `target_index` (the `invoke_menu` tool: `index`) to pick one of several
   same-titled last items, and a last item that only opens a submenu is refused with its items listed. Element ids still refer to the token observation; anything else that must
   react to new UI needs a query target or the returned continuation token.
+  An `open_url` step (`url`, absolute) hands a link to the target app in the background (a meeting
+  link, a deep link); a URL the host blocks is refused as `url-blocked` before any step of the batch
+  runs. Its step reports route and delivery `unknown`, because the app may bring itself forward to
+  show the link; follow it with a `wait_for` on the window it opens.
   A `reveal` step (`target` query required, `target_index`, `find`) scrolls the target into view
   with the bounded find (default 10 pages, max 50) and never clicks or edits it, so it is the way to
   navigate to off-screen content without acting; follow it with `get_app_state`/`find_elements`

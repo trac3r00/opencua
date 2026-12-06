@@ -9,6 +9,8 @@ import {
 	currentSystemPrompts,
 	getRunningApplications,
 	listWindows,
+	onlineDisplaysWithSpaces,
+	personPointerPosition,
 	probeHostCapabilities,
 	readHidModifierFlags,
 	readUserPresence,
@@ -35,6 +37,7 @@ import { AppleScriptGuardSession } from "./applescript-session.js";
 import { registerCapabilityTools, registerSkillResources } from "./capability-tools.js";
 import { cleanupLedger, nativeCleanupDeps } from "./cleanup-ledger.js";
 import { elementQueryFromInput, registerDesktopMutationTools } from "./desktop-mutation-tools.js";
+import { listDisplaysResult } from "./display-list-result.js";
 import { DockGuardSession } from "./dock-session.js";
 import { ExtrasGuardSession } from "./extras-session.js";
 import { installFreshObservation } from "./fresh-observation.js";
@@ -82,6 +85,7 @@ import {
 	resolveServerOptions,
 	serverInstructionsFor,
 } from "./toolset.js";
+import { nativeVirtualSpaceSource, registerVirtualSpaceTools } from "./virtual-space-tools.js";
 import { registerVisualTools } from "./visual-tools.js";
 import { nativeVmAccess, vmCapability } from "./vm-report.js";
 import { WorkerCoordinator } from "./worker-coordinator.js";
@@ -382,6 +386,26 @@ export function createMcpServer(
 		async ({ app }) => await session.listWindows(app === undefined ? {} : { app }),
 	);
 
+	const displayProbe =
+		options?.displayProbe ??
+		(computer === undefined && process.platform === "darwin" ? onlineDisplaysWithSpaces : undefined);
+	server.registerTool(
+		"list_displays",
+		{
+			description:
+				"Displays: id, main, bounds, scale_factor, active_space_id, has_cursor; plus frontmost_app. Posts no input.",
+			inputSchema: emptySchema,
+			annotations: READ_ONLY_ANNOTATIONS,
+		},
+		async () =>
+			await listDisplaysResult({
+				displays: displayProbe,
+				computer: resolvedComputer,
+				// Which display the person is on comes from their own pointer, read without moving it.
+				...(computer === undefined ? { personPointer: personPointerPosition } : {}),
+			}),
+	);
+
 	server.registerTool(
 		"get_app_state",
 		{
@@ -481,6 +505,11 @@ export function createMcpServer(
 		registerWorkerTools(server, workers, () => spawnGuidance(host().name, resolvedComputer.delivery ?? "attended"));
 		registerSurfaceTools(server, resolvedComputer);
 		registerRecordingTools(server, session, resolvedComputer);
+		registerVirtualSpaceTools(
+			server,
+			options?.virtualSpaceSource ??
+				(computer === undefined ? nativeVirtualSpaceSource(resolveStateDir()) : undefined),
+		);
 	}
 	registerHumanTools(server, session);
 	registerVisualTools(server, session);

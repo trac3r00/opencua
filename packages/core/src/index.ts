@@ -117,6 +117,7 @@ export {
 	raisedOverPerson,
 } from "./platform/window-stacking.js";
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
+export { onlineDisplaysWithSpaces } from "./platform/macos-ffi/display-list.js";
 export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
 export {
 	applicationIsHidden,
@@ -215,8 +216,6 @@ export {
 export { isBrowserBundle } from "./permission/url-blocklist.js";
 export type { PermissionInterface, PermissionKind, PermissionStatus } from "./permission/interface.js";
 export { MacOSPermissions } from "./permission/macos.js";
-export { CloudComputer, type CloudComputerOptions } from "./platform/cloud.js";
-export { HostComputer, type HostComputerOptions } from "./platform/host.js";
 export { MacOSHostComputer, type MacOSHostComputerOptions, agentCursorEnabled } from "./platform/macos.js";
 export type { InputDelivery } from "./platform/macos-input.js";
 export { invokeMenu, type InvokeMenuOptions, type InvokeMenuResult } from "./platform/macos-menu.js";
@@ -231,6 +230,7 @@ export {
 } from "./platform/macos-open-app.js";
 export { waitForTypingPause } from "./platform/macos-physical-intent.js";
 export { DEFAULT_TASK_HOLD_MILLISECONDS, taskHoldMilliseconds } from "./computer/task-hold.js";
+export { UrlBlockedError } from "./platform/macos-open-url.js";
 export { setWindowFrame } from "./platform/macos-window-frame.js";
 export { type ScreenFrames, visibleScreenFrames } from "./platform/macos-ffi/screen-frames.js";
 export {
@@ -286,6 +286,28 @@ export {
 	describeUserStop,
 	resolveStateDir,
 } from "./platform/stop-switch.js";
+export {
+	type PipState,
+	type SpaceBounds,
+	type SpaceCommand,
+	type SpaceHelperEvent,
+	type SpaceRecord,
+	listSpaces,
+	parseSpaceCommand,
+	parseSpaceHelperLine,
+	parseSpaceRecord,
+	sendSpaceCommand,
+	spaceControlPath,
+	spaceRecordPath,
+	virtualSpaceBinary,
+} from "./platform/virtual-space.js";
+export {
+	type SpaceHelperProcess,
+	type SpaceStopSwitch,
+	type VirtualSpaceOptions,
+	TAKEOVER_REASON,
+	VirtualSpace,
+} from "./platform/virtual-space-controller.js";
 export {
 	type StopChordDetectorOptions,
 	type StopChordTimer,
@@ -422,3 +444,4 @@ export {
 	defaultActivityFeed,
 	hudStarter,
 } from "./platform/activity-feed.js";
+export { getCurrentCursorPosition as personPointerPosition } from "./platform/macos-ffi/coregraphics.js";

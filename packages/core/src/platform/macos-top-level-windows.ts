@@ -1,6 +1,8 @@
+import type { DisplayInventoryEntry } from "../accessibility/types.js";
 import { maskedCaptureWindows } from "./capture-mask.js";
-import { windowTitlesForPid } from "./macos-ffi/accessibility.js";
-import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
+import { displayOverlaps } from "./display-placement.js";
+import { focusedWindowIdForPid, windowTitlesForPid } from "./macos-ffi/accessibility.js";
+import { onlineDisplayBounds, onlineDisplayInfo } from "./macos-ffi/display-list.js";
 import { filePanelServiceClient } from "./macos-ffi/file-panel-service.js";
 import { screenCaptureAllowed } from "./macos-ffi/screenshot.js";
 import { type ManagedDisplaySpaces, managedDisplaySpaces, spacesForWindows } from "./macos-ffi/sls-spaces.js";
@@ -53,6 +55,11 @@ export interface TopLevelWindow {
 	readonly hidden?: true;
 	/** Its place among the app windows drawn now; absent for a window not drawn (another Space, minimized, hidden). */
 	readonly stacking?: WindowStacking;
+	/** The display holding most of the window, and its backing scale; set only where more than one display is online. */
+	readonly displayId?: number;
+	readonly scaleFactor?: number;
+	/** The window its app reports as focused over accessibility; set only for apps listed in focusFor. */
+	readonly focused?: true;
 }
 
 /** Mark the windows whose captures are masked, so a listing says they are there. */
@@ -146,9 +153,13 @@ export interface TopLevelWindowOptions {
 	 * a request per window or per app), while stacking still counts every window of the listing.
 	 */
 	readonly ownerPid?: number;
+	/** Say which display each window is mostly on, and its scale factor, where more than one display is online. */
+	readonly withDisplays?: boolean;
+	/** Apps (by pid) whose focused window is marked; one accessibility request per app. */
+	readonly focusFor?: readonly number[];
 }
 
-/** A source of on-screen top-level windows, as the MCP session consumes it. */
+/** A source of on-screen top-level windows, front to back as the WindowServer stacks them, as the MCP session consumes it. */
 export type WindowProbe = (options?: TopLevelWindowOptions) => Promise<readonly TopLevelWindow[]>;
 
 /** On-screen top-level windows, for detecting side effects an action caused outside the observed window. */
@@ -193,9 +204,14 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 					applicationIsHidden,
 				)
 			: titled;
+	const displayed = options.withDisplays === true ? placeOnDisplays(placed, onlineDisplayInfo()) : placed;
+	const marked =
+		options.focusFor === undefined
+			? displayed
+			: markFocusedWindows(displayed, options.focusFor, focusedWindowIdForPid);
 	return options.withStacking === true
 		? markStacking(
-				placed,
+				marked,
 				drawnFrontToBack,
 				frontmostPid(),
 				onlineDisplayBounds() ?? [],
@@ -222,6 +238,40 @@ export function markStacking(
 		const place = stacking.get(window.id);
 		return place === undefined ? window : { ...window, stacking: place };
 	});
+}
+
+/**
+ * Give each window the display holding most of it. With one display the answer is the same for every window, so
+ * nothing is added; a window on no known display is left as it was.
+ */
+export function placeOnDisplays(
+	windows: readonly TopLevelWindow[],
+	displays: readonly DisplayInventoryEntry[] | undefined,
+): readonly TopLevelWindow[] {
+	if (displays === undefined || displays.length < 2) {
+		return windows;
+	}
+	return windows.map((window) => {
+		const display = displayOverlaps(window.bounds, displays)[0]?.display;
+		return display === undefined ? window : { ...window, displayId: display.id, scaleFactor: display.scaleFactor };
+	});
+}
+
+/** Mark the window each of the apps asked has focused, asking each once; an app that cannot answer marks nothing. */
+export function markFocusedWindows(
+	windows: readonly TopLevelWindow[],
+	focusFor: readonly number[],
+	focusedWindowOf: (pid: number) => number | undefined,
+): readonly TopLevelWindow[] {
+	const focused = new Map<number, number | undefined>();
+	for (const pid of new Set(focusFor)) {
+		try {
+			focused.set(pid, focusedWindowOf(pid));
+		} catch {
+			focused.set(pid, undefined);
+		}
+	}
+	return windows.map((window) => (focused.get(window.ownerPid) === window.id ? { ...window, focused: true } : window));
 }
 
 /** Give each window its Spaces, their display, and whether one of them is the Space its display shows now. */

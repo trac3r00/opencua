@@ -10,7 +10,7 @@ import type {
 import { exhaustive, forAllAsync, gen } from "@opencua/test-support";
 import type { Effect, FakeGuardedComputer as FakeType } from "./protocol-test-harness.js";
 
-mock.module("@opencua/core", () => ({ currentInputScope: () => undefined }));
+mock.module("@opencua/core", () => ({ currentInputScope: () => undefined, UrlBlockedError: class extends Error {} }));
 const { FakeGuardedComputer, Deferred } = await import("./protocol-test-harness.js");
 
 function element(id: number, children: number[]): AXTreeElement {

@@ -89,7 +89,12 @@ mock.module("./helper-route.js", () => ({
 	IN_HELPER_ENV: "OPENCUA_PROPERTY_TEST_IN_HELPER",
 	needsHelperPermissions: () => false,
 }));
-mock.module("./host-computer.js", () => ({ deliveryFromEnv: () => undefined }));
+mock.module("./host-computer.js", () => ({
+	deliveryFromEnv: () => undefined,
+	approvalFromEnv: () => ({}),
+	createHostComputer: async () => new FakeHostComputer(),
+	resolveTargetPid: async () => undefined,
+}));
 mock.module("./hud-commands.js", () => ({ registerHudCommands: noop }));
 mock.module("./knowledge-commands.js", () => ({ registerKnowledgeCommands: noop }));
 mock.module("./layout.js", () => ({
@@ -109,6 +114,7 @@ mock.module("./read-commands.js", () => ({
 	registerWindowsListCommand: noop,
 }));
 mock.module("./skills-command.js", () => ({ registerSkillsCommands: noop }));
+mock.module("./space-commands.js", () => ({ registerSpaceCommands: noop }));
 mock.module("./stop-gate.js", () => ({
 	commandPathOf: () => "",
 	isInputCommand: () => false,

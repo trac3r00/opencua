@@ -265,4 +265,39 @@ describe("observation metadata #given display association in AppState #when seri
 		}
 		expect(mutation["actionDispatched"]).toBe(true);
 	});
+
+	it("says a near tie between displays with the image, and the window's Space only when no display shows it", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		const nativeState = harness.computer.getAppState;
+		let space: { readonly ids: readonly number[]; readonly current: boolean } | undefined = {
+			ids: [4],
+			current: false,
+		};
+		harness.computer.getAppState = async (...args) => ({
+			...(await nativeState.apply(harness.computer, args)),
+			windowDisplayAmbiguous: true,
+			...(space === undefined ? { spaceUnknown: true } : { space }),
+		});
+		const observed = async (image: boolean) =>
+			jsonPayload(
+				await harness.client.callTool({
+					name: "get_app_state",
+					arguments: { app: "Finder", ...(image ? { include_screenshot: true } : {}) },
+				}),
+			);
+
+		const onAnotherSpace = await observed(false);
+		expect(onAnotherSpace).toMatchObject({ space: { ids: [4], current: false } });
+		expect(onAnotherSpace).not.toHaveProperty("windowDisplayAmbiguous");
+		expect(await observed(true)).toMatchObject({ windowDisplayAmbiguous: true });
+
+		space = { ids: [3], current: true };
+		const onShownSpace = await observed(false);
+		expect(onShownSpace).not.toHaveProperty("space");
+		expect(onShownSpace).not.toHaveProperty("spaceUnknown");
+
+		space = undefined;
+		expect(await observed(false)).toMatchObject({ spaceUnknown: true });
+	});
 });

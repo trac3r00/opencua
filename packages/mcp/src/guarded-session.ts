@@ -8,6 +8,7 @@ import {
 	HotFrameSource,
 	InputInterrupted,
 	ToolFailure,
+	UrlBlockedError,
 	appWindowsSettled,
 	axErrorAfterActing,
 	clipboardUseOfMenuPath,
@@ -855,7 +856,8 @@ export class GuardedSession {
 								includeOffscreen: true,
 								withSpaces: true,
 								withStacking: true,
-								...(pid === undefined ? {} : { ownerPid: pid, privacyFor: [pid] }),
+								withDisplays: true,
+								...(pid === undefined ? {} : { ownerPid: pid, privacyFor: [pid], focusFor: [pid] }),
 							})
 						).filter((window) => pid === undefined || window.ownerPid === pid);
 			const prompts = this.systemPromptProbe === undefined ? [] : this.systemPromptProbe();
@@ -876,6 +878,9 @@ export class GuardedSession {
 						...(window.masked === true ? { masked: true } : {}),
 						...(window.hidden === true ? { hidden: true } : {}),
 						bounds: window.bounds,
+						...(window.focused === true ? { focused: true } : {}),
+						...(window.displayId === undefined ? {} : { display_id: window.displayId }),
+						...(window.scaleFactor === undefined ? {} : { scale_factor: window.scaleFactor }),
 						...(window.space === undefined
 							? {}
 							: {
@@ -3736,7 +3741,11 @@ export class GuardedSession {
 			if (error instanceof InputRefusal) {
 				throw error;
 			}
-			throw new InputRefusal("element-not-observed", error instanceof Error ? error.message : undefined);
+			// A blocked URL is host policy a person must lift, not a stale observation to re-read.
+			throw new InputRefusal(
+				error instanceof UrlBlockedError ? "url-blocked" : "element-not-observed",
+				error instanceof Error ? error.message : undefined,
+			);
 		}
 		if (aim !== undefined) {
 			// Hand and eyes together, as click_target does: the cursor travels while the window checks run, instead of the

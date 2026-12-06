@@ -6,14 +6,16 @@ This package is the engine the other surfaces wrap. It provides:
 
 - `ComputerInterface` — screenshot, click, type, key, scroll, drag, cursor, app state, app list,
   and the accessibility operations (set value, secondary actions, selected text).
-- `MacOSHostComputer` — the native macOS implementation for the shared host: Accessibility
-  observation only. Capture, input, clipboard, focus, window geometry and overlays refuse with
-  `HostInteractionDenied`. `QemuComputer` and `CloudComputer` are interface stubs.
+- `MacOSHostComputer` — the native macOS implementation of `ComputerInterface` for the shared host.
+  Background delivery observes, captures, and posts input to one process. It refuses the physical
+  pointer, the global HID tap, and taking focus or raising a window (`HostInteractionDenied`) unless
+  this process was started with attended delivery (`OPENCUA_DELIVERY=attended`).
+- `VMWindowComputer` — a virtual machine shown in a host window: pixels of that window plus input to it.
 - The guarded layer — `GuardedComputerInterface`, observation tokens, preflight, and the
   per-app input lanes that stop an action naming an observation it no longer holds.
 - Targeting — `matchElements` / `suggestNearMisses` (describe a control by role, label or text)
-  and `openApplication` (launch or reopen an app, then wait until it is observable; the default
-  launcher refuses with `HostInteractionDenied`, because the shared host takes no desktop actions).
+  and `openApplication` (launch or reopen an app, then wait until it is observable). The launcher
+  uses `open -g -j`, so the app stays in the background.
 
 Default keyboard targeting never raises a window or selects it through the Window menu. If another
 document owns the app's keyboard focus, input is refused rather than bringing the target over the user's work.

@@ -48,21 +48,18 @@ export function withLeftInFront(result: CallToolResult, left: LeftInFront): Call
 	return { ...result, content: [{ type: "text", text: JSON.stringify({ left_in_front: left }) }, ...result.content] };
 }
 
-type ToolHandler = (...args: unknown[]) => unknown;
-type RegisterToolLike = (name: string, config: unknown, callback: ToolHandler) => unknown;
-
 /**
  * Say in the next answer of any tool that an app was left in front (`takeLeft` answers it once). A call that throws
  * takes nothing, so the answer after it still says it.
  */
 export function installFrontAppReport(server: McpServer, takeLeft: () => LeftInFront | undefined): void {
-	const original = server.registerTool.bind(server) as unknown as RegisterToolLike;
-	server.registerTool = ((name: string, config: unknown, callback: ToolHandler) => {
-		const wrapped: ToolHandler = async (...invocation: unknown[]) => {
+	const original = server.registerTool.bind(server);
+	server.registerTool = ((name, config, callback) => {
+		const wrapped = (async (...invocation: unknown[]): Promise<CallToolResult> => {
 			const result = (await Reflect.apply(callback, undefined, invocation)) as CallToolResult;
 			const left = takeLeft();
 			return left === undefined ? result : withLeftInFront(result, left);
-		};
+		}) as typeof callback;
 		return original(name, config, wrapped);
-	}) as unknown as McpServer["registerTool"];
+	}) as McpServer["registerTool"];
 }

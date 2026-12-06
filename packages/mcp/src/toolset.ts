@@ -13,7 +13,13 @@ export type ToolsetProfile = "full" | "standard" | "lean";
  */
 export type ReplyStyle = "compact" | "verbose";
 
-import type { AppKnowledgeOptions, DockSource, HostCapabilities, HotFrameSource } from "@opencua/core";
+import type {
+	AppKnowledgeOptions,
+	DisplaySpaceEntry,
+	DockSource,
+	HostCapabilities,
+	HotFrameSource,
+} from "@opencua/core";
 import type { OsascriptRunner } from "./applescript-session.js";
 import type { ExtrasSource } from "./extras-session.js";
 import type { WindowLeaseOptions } from "./lease-gate.js";
@@ -21,6 +27,7 @@ import type { RulesProfile } from "./rules-profile.js";
 import type { SpacesAccess } from "./spaces-access.js";
 import type { SystemUiSeams } from "./system-ui-session.js";
 import type { TerminalCommandSource, TerminalTextReader } from "./terminal-session.js";
+import type { VirtualSpaceSource } from "./virtual-space-tools.js";
 import type { VmAccess } from "./vm-report.js";
 
 export interface McpServerOptions {
@@ -41,6 +48,8 @@ export interface McpServerOptions {
 	readonly extrasTtlMs?: number;
 	/** Speculative frame refresher to share; tests inject a controllable source. */
 	readonly hotFramesSource?: HotFrameSource;
+	/** Online displays with their shown Space; defaults to the WindowServer's on the native macOS host. */
+	readonly displayProbe?: () => readonly DisplaySpaceEntry[] | undefined;
 	/** Per-app rules; defaults to the rules profile file for the native host and to none otherwise. */
 	readonly rulesProfile?: () => RulesProfile;
 	/**
@@ -59,6 +68,8 @@ export interface McpServerOptions {
 	 * and to none for an injected computer; a test gives a state directory of its own.
 	 */
 	readonly knowledge?: AppKnowledgeOptions;
+	/** Where virtual spaces are started and listed; defaults to this Mac's for the native host. */
+	readonly virtualSpaceSource?: VirtualSpaceSource;
 }
 
 export interface ResolvedServerOptions {

@@ -41,3 +41,11 @@ export {
 	defaultActivityFeed,
 	hudStarter,
 } from "./platform/activity-feed.js";
+export {
+	type SpaceCommand,
+	type SpaceRecord,
+	listSpaces,
+	parseSpaceRecord,
+	sendSpaceCommand,
+} from "./platform/virtual-space.js";
+export { VirtualSpace } from "./platform/virtual-space-controller.js";

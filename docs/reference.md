@@ -214,7 +214,9 @@ for each item. For a permission that is off it says where the entry stands, also
 (macOS has no entry, so **opencua-mcp** is not in the list; the fix prints the path to add with **+**),
 `earlier-build` (the entry was made for an earlier build of the helper), `off` (listed, switched off) or `unverified`.
 Its one write is OpenCUA's own note of the helper build each grant was read under. It also catches an Intel build of
-Node running under Rosetta on Apple Silicon and points to the native one.
+Node running under Rosetta on Apple Silicon and points to the native one. It also reports whether
+[rtk](https://github.com/rtk-ai/rtk) is on PATH; without it the doctor only suggests installing it, since agents then
+read full shell output.
 
 ```text
 opencua doctor
@@ -232,6 +234,7 @@ opencua doctor
   ok    ScreenCaptureKit capture loads in the helper
   ok    omo: registered in ~/.omo/agent/mcp.json
   ok    stop switch: not stopped (Control+Option+Command or `opencua stop` stops every agent)
+  ok    rtk 1.2.1 on PATH (rtk init --show lists the agents it is hooked into)
 
 Installed. One manual step remains, granting permissions to "opencua-mcp":
   1. Add "opencua-mcp" to System Settings > Privacy & Security > Screen & System Audio Recording: run opencua permissions grant, which has the helper ask macOS to list it, opens the list and waits until it is on. If it is still not in the list, click + under the list, press Command-Shift-G, paste ~/.opencua/app/packages/mcp/dist/opencua-mcp.app, choose Open, then switch it on. ...
@@ -426,8 +429,8 @@ default lists only what one agent drives apps with:
 
 | Profile | Tools | tools/list |
 |---|---|---|
-| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `type_text`, `press_keys`, `invoke_menu`) and `run_steps` | 22.7 KB |
-| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, the clipboard tools, `surface`, `record_window` and `run_applescript` | 36.2 KB |
+| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `type_text`, `press_keys`, `invoke_menu`) and `run_steps` | 22.8 KB |
+| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window` and `run_applescript` | 37.1 KB |
 | `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8.8 KB |
 
 An installation saved before `standard` existed keeps `full` until `opencua config --toolset standard`.
@@ -658,7 +661,7 @@ tools take a description and do the resolving server-side:
 
 | Tool | What it does |
 |---|---|
-| `find_elements` | Resolves a query — `role`, `label`, `label_contains`, `value_contains`, `text`, all fields AND-ed, role matching case- and `AX`-prefix-insensitive — against the live tree and answers ranked matches with their `element_index`, geometry, `matched_by` evidence and the one-use `observation_token` for those ids. `found: false` names `nearMisses` (candidates sharing words with the query, or a role's own controls in reading order) instead of failing blind. No screenshot unless `include_screenshot: true`. |
+| `find_elements` | Resolves a query — `role`, `label`, `label_contains`, `value_contains`, `text`, all fields AND-ed, role matching case- and `AX`-prefix-insensitive — against the live tree and answers ranked matches with their `element_index`, geometry, `matched_by` evidence and the one-use `observation_token` for those ids. `found: false` names `nearMisses` (candidates sharing words with the query or named by a common synonym of it, such as Done for OK; or a role's own controls in reading order) instead of failing blind. A synonym is never returned as a match. No screenshot unless `include_screenshot: true`. |
 | `click_target` | One call does observe → resolve → wait up to `timeout_ms` for the element to appear → optional `hover_first` → dispatch → verify: it presses through the element's own `AXPress` action when the control advertises one, and clicks the element centre otherwise (`press: "pointer"`, a non-left `mouse_button`, or a `click_count` that needs the pointer). The answer names the target it resolved, the `alternatives` it did not click, the `route`/`delivery` that carried the input, and the `expect` verification. `found: false` dispatches nothing. |
 | `open_app` | Brings a running app forward or launches it and waits until it is observable, answering `launched`/`activated` with the pid and bundle id. With `file` (an absolute path to an existing file, or a folder when the app is Finder) it opens that document in the app through the same launch (background delivery never activates it) and answers the new `window` (`window_id`, `title`), or `null` when none appeared in time. `quit: true` quits, gracefully and without activating it, an app this session launched; any other app is refused. Opening an app authorizes no observation and no input. |
 
@@ -941,6 +944,14 @@ panels, other apps' always-on-top windows, the lock screen) and windows of apps 
 why each names its app. Fully transparent windows, the pointer, the Dock's display-spanning host window (the listing
 does not say where its bar is), and OpenCUA's own cursor overlay and buddy HUD cover nothing. A window on another Space,
 minimized or hidden has none of these. They come from the same WindowServer listing, so the call stays one call.
+With more than one display online, each window also names the `display_id` and `scale_factor` of the display
+holding most of it, and a listing filtered by `app` marks the window that app has focused with `focused: true` (one
+accessibility request for that app). `list_displays` (full toolset) answers every display's id, `main`, bounds,
+`scale_factor`, `active_space_id` and `has_cursor` (the display under the person's own pointer), plus
+`frontmost_app`. In `get_app_state`, `display` is the display the observed window is on (the main display only when
+there is no window) and `windowDisplayAmbiguous` marks a window split within 10% between two displays; `space`
+(`ids`, `current: false`) says the window is on a Space no display shows, and `spaceUnknown` that the WindowServer
+could not place it.
 When any window is on another Space the answer adds `space_note`, which says what reaches such a window. Drilling in with `subtree_of` costs what the branch costs:
 on a Finder window whose full tree is 718 elements, re-observing a row returned 10 elements in
 165 ms instead of roughly 810 ms for the window.
@@ -1036,10 +1047,9 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 |  Agent / CLI / MCP client                                |
 |  +----------------------------------------------------+  |
 |  |  @opencua/core                                   |  |
-|  |   ComputerInterface (abstract)                     |  |
-|  |   +-- HostComputer  (macOS implemented)            |  |
-|  |   +-- VMWindowComputer (a VM shown in a window)   |  |
-|  |   +-- CloudComputer (stub: cloud provider)         |  |
+|  |   ComputerInterface                                |  |
+|  |   +-- MacOSHostComputer (the macOS host)           |  |
+|  |   +-- VMWindowComputer (a VM shown in a window)    |  |
 |  +----------------------------------------------------+  |
 |                    |                                     |
 |  +-----------------+                                     |
@@ -1058,7 +1068,7 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 
 | Package | Path | Role |
 |---|---|---|
-| `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` + platform abstractions (`HostComputer`, `VMWindowComputer`, `CloudComputer`) + `MacOSHostComputer` implementation |
+| `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` and its implementations: `MacOSHostComputer` (the macOS host) and `VMWindowComputer` (a virtual machine shown in a host window) |
 | `@opencua/cli` | [`packages/cli`](../packages/cli) | `commander.js` binary (`opencua`) |
 | `@opencua/mcp` | [`packages/mcp`](../packages/mcp) | MCP stdio server (`opencua-mcp`) exposing Codex Computer Use tools |
 | `skills/opencua` | [`skills/opencua`](../skills/opencua) | OpenCode-style skill definition + installation reference |
@@ -1068,7 +1078,7 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 | Path | What lives there |
 |---|---|
 | [`packages/core`](../packages/core) | Platform-abstracted interfaces, the native macOS computer, the guarded token layer, and targeting (`matchElements`, `openApplication`) |
-| [`packages/mcp`](../packages/mcp) | The stdio MCP server (33 tools) and `assets/appicon.png` for the signed helper bundle |
+| [`packages/mcp`](../packages/mcp) | The stdio MCP server (37 tools) and `assets/appicon.png` for the signed helper bundle |
 | [`packages/cli`](../packages/cli) | The `opencua` command line |
 | [`skills/opencua`](../skills/opencua) | The portable agent skill: workflow, usage, permissions, harness setup |
 | [`docs`](../docs) | Design notes: what OpenCUA took from Codex computer use, Cua Driver and OmO ([unified-cua.md](./internal/unified-cua.md)) |
@@ -1080,10 +1090,6 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 |---|---|---|
 | macOS host-native screenshot | Implemented | Native ScreenCaptureKit window and main-display capture, resized to the requested size |
 | macOS host-native input | Implemented | Native CoreGraphics CGEvent via koffi for global input; SkyLight/AppKit FFI for targeted app windows |
-| QEMU runtime | Interface stub | [`packages/core/src/platform/vm.ts`](../packages/core/src/platform/vm.ts) |
-| Lume runtime | Interface stub | Apple Virtualization.Framework VM |
-| VirtualBox / Parallels runtime | Interface stub | Planned |
-| Cloud provider runtime | Interface stub | [`packages/core/src/platform/cloud.ts`](../packages/core/src/platform/cloud.ts) |
 | ScreenCaptureKit capture | Implemented | Window and main-display capture through `libsckit.dylib`, with CoreGraphics and `screencapture -l` fallbacks |
 | SkyLight authenticated targeted input | Implemented | TypeScript FFI uses `SLEventPostToPid`, focus-without-raise, AppKit-backed mouse events, and keyboard auth messages |
 | Accessibility API queries | Implemented | `AXUIElement` tree extraction, `set_value`, and secondary actions |

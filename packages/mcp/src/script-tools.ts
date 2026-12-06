@@ -335,6 +335,7 @@ function needsObservedIds(step: RunStep): boolean {
 		case "invoke_menu":
 		case "set_window_frame":
 		case "clipboard_write":
+		case "open_url":
 			return false;
 		default: {
 			// A described target and a named control are both matched against the read their step runs on.

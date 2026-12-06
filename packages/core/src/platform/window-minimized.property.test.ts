@@ -26,7 +26,11 @@ type Min = boolean | undefined;
 type Place = WindowPlacement | undefined;
 
 const MINS: readonly Min[] = [true, false, undefined];
-const PLACES: readonly Place[] = [undefined, { onShownSpace: true }, { onShownSpace: false }];
+const PLACES: readonly Place[] = [
+	undefined,
+	{ spaceIds: [1], onShownSpace: true },
+	{ spaceIds: [2], onShownSpace: false },
+];
 
 function install(min: Min, place: Place): { min: number; place: number } {
 	const counts = { min: 0, place: 0 };
