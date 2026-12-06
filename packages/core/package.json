@@ -1,6 +1,6 @@
 {
 	"name": "@opencua/core",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"type": "module",
 	"description": "Platform-abstracted computer-use interfaces",
 	"keywords": ["computer-use", "macos", "accessibility", "screencapturekit", "coregraphics", "koffi"],
