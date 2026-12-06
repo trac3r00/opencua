@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { watch } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,10 +14,14 @@ const UNKNOWN_OUTCOME =
 const FAKE_SERVER = `
 const fs = require("node:fs");
 const log = process.env.FAKE_LOG;
-if (process.argv.includes("--doctor")) {
+if (process.argv.includes("--doctor") && process.env.FAKE_DOCTOR_HANG) {
+	// A permission read that never returns, as AEDeterminePermissionToAutomateTarget can.
+	fs.appendFileSync(log, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }) + "\\n");
+	setInterval(() => {}, 60_000);
+} else if (process.argv.includes("--doctor")) {
 	process.stdout.write(JSON.stringify({ permissions: {} }) + "\\n");
 	process.exit(0);
-}
+} else {
 fs.appendFileSync(log, JSON.stringify({ pid: process.pid, argv: process.argv.slice(2) }) + "\\n");
 const reply = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 let buffer = "";
@@ -40,6 +45,7 @@ process.stdin.on("data", (chunk) => {
 		}
 	}
 });
+}
 `;
 
 let scratch: string;
@@ -256,6 +262,36 @@ describe("#given the helper launcher serving server.js #when a client talks to i
 
 		session.child.stdin.end();
 		expect(await session.child.exited).toBe(0);
+	});
+
+	it("#given a permission probe that never answers #when the session ends #then the probe does not outlive it", async () => {
+		const session = startLauncher("probe-hang", { FAKE_DOCTOR_HANG: "1" });
+		await session.call(1, "initialize", initialize);
+		session.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+		await session.call(2, "tools/list");
+		const probe = await new Promise<number>((resolve, reject) => {
+			const found = async () => {
+				const entry = (await session.entries().catch(() => [])).find((line) => line.argv?.includes("--doctor"));
+				if (entry === undefined) return;
+				watcher.close();
+				clearTimeout(timer);
+				resolve(entry.pid);
+			};
+			// The log may not exist yet: watch the folder it is written to.
+			const watcher = watch(scratch, (_event, name) => {
+				if (name === "probe-hang.ndjson") void found();
+			});
+			const timer = setTimeout(() => {
+				watcher.close();
+				reject(new Error("the permission probe never started"));
+			}, 10_000);
+			void found();
+		});
+		expect(() => process.kill(probe, 0)).not.toThrow();
+
+		session.child.stdin.end();
+		expect(await session.child.exited).toBe(0);
+		expect(() => process.kill(probe, 0)).toThrow();
 	});
 
 	it("serves directly with OPENCUA_SUPERVISOR=off, as server.ts does", async () => {

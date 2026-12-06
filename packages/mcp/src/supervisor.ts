@@ -469,6 +469,9 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 	return { done, requestRestart };
 }
 
+/** How long a permission probe (server.js --doctor) may take before it is killed. */
+const PERMISSION_PROBE_MS = 20_000;
+
 /** Production resources live only for the changes subscription and are disposed on supervisor shutdown. */
 export function nodeSupervisorOptions(
 	scriptPath: string,
@@ -521,6 +524,7 @@ export function nodeSupervisorOptions(
 				let interval: ReturnType<typeof setTimeout> | undefined;
 				let previous: Record<string, unknown> | undefined;
 				let probing: ReturnType<typeof spawn> | undefined;
+				let probeDeadline: ReturnType<typeof setTimeout> | undefined;
 				const probe = () => {
 					if (disposed || probing) return;
 					if (interval) clearTimeout(interval);
@@ -529,6 +533,11 @@ export function nodeSupervisorOptions(
 						stdio: ["ignore", "pipe", "ignore"],
 					});
 					probing = processProbe;
+					// Its Automation read can block for good: a probe that has not answered by then is killed.
+					const deadline = (probeDeadline = setTimeout(() => {
+						process.stderr.write("opencua permission probe timed out\n");
+						processProbe.kill("SIGTERM");
+					}, PERMISSION_PROBE_MS));
 					let text = "";
 					processProbe.stdout.on("data", (chunk: Buffer) => {
 						text += chunk.toString("utf8");
@@ -537,6 +546,7 @@ export function nodeSupervisorOptions(
 						process.stderr.write(`opencua permission probe: ${cause.message}\n`);
 					});
 					processProbe.once("close", (code) => {
+						clearTimeout(deadline);
 						probing = undefined;
 						if (disposed) return;
 						if (code === 0) {
@@ -577,6 +587,8 @@ export function nodeSupervisorOptions(
 					if (debounce) clearTimeout(debounce);
 					if (interval) clearTimeout(interval);
 					for (const watcher of watchers) watcher.close();
+					// A probe still running must not outlive the session.
+					if (probeDeadline) clearTimeout(probeDeadline);
 					probing?.kill("SIGTERM");
 				};
 			},

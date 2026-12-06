@@ -97,6 +97,9 @@ static NSString *const kPermissionRequestFlag = @"--request-permissions";
 static const NSUInteger kMaxLineBytes = 32 * 1024 * 1024;
 static const int64_t kDefaultDrainMs = 15000;
 static const int64_t kToolsProbeMs = 5000;
+// A permission probe that has not answered by then is killed: its Automation
+// read (AEDeterminePermissionToAutomateTarget) can block for good.
+static const int64_t kPermissionProbeMs = 20000;
 static const NSUInteger kMaxCrashes = 5;
 static const NSTimeInterval kCrashWindow = 60;
 static const NSTimeInterval kNotifyDedupe = 10;
@@ -551,6 +554,8 @@ static void Notify(NSString *title, NSString *body) {
   NSMutableArray<NSString *> *_inFlightOrder;
   NSMutableArray<NSArray *> *_queued;
   NSMutableArray<NSDate *> *_crashes;
+  NSTask *_permissionTask;
+  dispatch_source_t _permissionDeadline;
   dispatch_source_t _drainTimer;
   dispatch_source_t _toolsProbeTimer;
 
@@ -1185,6 +1190,15 @@ static void WatchCallback(ConstFSEventStreamRef stream, void *info,
   }
   Cancel(&_debounce);
   Cancel(&_permissionInterval);
+  // A probe still running would outlive the session as an orphan.
+  Cancel(&_permissionDeadline);
+  if (_permissionTask.running) {
+    pid_t probe = _permissionTask.processIdentifier;
+    kill(probe, SIGKILL);
+    while (waitpid(probe, NULL, 0) == -1 && errno == EINTR) {
+    }
+  }
+  _permissionTask = nil;
 }
 
 // Runs `server.js --doctor` and restarts the child when a permission that was
@@ -1212,11 +1226,26 @@ static void WatchCallback(ConstFSEventStreamRef stream, void *info,
   };
   if (![task launchAndReturnError:NULL]) {
     _permissionProbing = NO;
+    return;
   }
+  _permissionTask = task;
+  pid_t probe = task.processIdentifier;
+  _permissionDeadline = After(kPermissionProbeMs, ^{
+    Supervisor *strongSelf = weakSelf;
+    if (strongSelf != nil) {
+      strongSelf->_permissionDeadline = nil;
+    }
+    if (task.running) {
+      Log(@"opencua permission probe timed out");
+      kill(probe, SIGKILL);
+    }
+  });
 }
 
 - (void)permissionReport:(NSData *)data code:(int)code {
   _permissionProbing = NO;
+  _permissionTask = nil;
+  Cancel(&_permissionDeadline);
   if (_stopped) {
     return;
   }
