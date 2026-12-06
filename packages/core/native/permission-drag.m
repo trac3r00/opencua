@@ -747,6 +747,10 @@ static const CGFloat kPointerSize = 16.0;
 @interface ItemView : NSView <NSDraggingSource>
 @property(nonatomic) PlacementKind kind;
 - (instancetype)initWithApp:(NSString *)appPath title:(NSString *)title;
+// Draws `icon` instead of asking LaunchServices for the app's icon.
+- (instancetype)initWithApp:(NSString *)appPath
+                      title:(NSString *)title
+                       icon:(NSImage *)icon;
 @end
 
 @implementation ItemView {
@@ -762,12 +766,20 @@ static const CGFloat kPointerSize = 16.0;
 }
 
 - (instancetype)initWithApp:(NSString *)appPath title:(NSString *)title {
+  return [self initWithApp:appPath
+                     title:title
+                      icon:[NSWorkspace.sharedWorkspace iconForFile:appPath]];
+}
+
+- (instancetype)initWithApp:(NSString *)appPath
+                      title:(NSString *)title
+                       icon:(NSImage *)icon {
   self = [super initWithFrame:NSZeroRect];
   if (self == nil) {
     return nil;
   }
   _appURL = [NSURL fileURLWithPath:appPath isDirectory:YES];
-  _icon = [NSWorkspace.sharedWorkspace iconForFile:appPath];
+  _icon = icon;
   _name = [NSTextField
       labelWithString:appPath.lastPathComponent.stringByDeletingPathExtension];
   _hint = [NSTextField labelWithString:title];
@@ -1233,6 +1245,30 @@ static const CGFloat kFooterHeight = 28.0;
 }
 @end
 
+// The icon a bundle names in its Info.plist, read from its own Resources, else a
+// generic app symbol. The snapshot reads no LaunchServices: it hung on a fresh
+// CI runner for a bundle LaunchServices had never seen.
+static NSImage *bundle_icon(NSString *appPath) {
+  NSString *contents = [appPath stringByAppendingPathComponent:@"Contents"];
+  NSDictionary *info = [NSDictionary
+      dictionaryWithContentsOfFile:[contents stringByAppendingPathComponent:@"Info.plist"]];
+  NSString *name = [info[@"CFBundleIconFile"] isKindOfClass:NSString.class]
+                       ? info[@"CFBundleIconFile"]
+                       : nil;
+  if (name.length > 0) {
+    if (name.pathExtension.length == 0) {
+      name = [name stringByAppendingPathExtension:@"icns"];
+    }
+    NSImage *icon = [[NSImage alloc]
+        initWithContentsOfFile:[[contents stringByAppendingPathComponent:@"Resources"]
+                                   stringByAppendingPathComponent:name]];
+    if (icon != nil) {
+      return icon;
+    }
+  }
+  return [NSImage imageWithSystemSymbolName:@"app.fill" accessibilityDescription:nil];
+}
+
 static int write_snapshot(NSString *path, NSString *appPath, NSString *title,
                           Scene scene, BOOL dark) {
   ListFrames frames = {scene.list, scene.rows > 0, CGRectZero, scene.list,
@@ -1259,7 +1295,9 @@ static int write_snapshot(NSString *path, NSString *appPath, NSString *title,
   view.appearance = [NSAppearance
       appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
   window.contentView = view;
-  ItemView *item = [[ItemView alloc] initWithApp:appPath title:title];
+  ItemView *item = [[ItemView alloc] initWithApp:appPath
+                                            title:title
+                                             icon:bundle_icon(appPath)];
   item.frame = NSMakeRect(placement.frame.origin.x - canvas.origin.x,
                           placement.frame.origin.y - canvas.origin.y,
                           placement.frame.size.width,
