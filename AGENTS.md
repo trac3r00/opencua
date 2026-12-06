@@ -32,5 +32,5 @@
 
 ## Platform Abstraction
 - Abstract `ComputerInterface` with methods: screenshot, click, doubleClick, type, key, scroll, drag, getCursorPosition
-- Implementations: `MacOSHostComputer` (native), `QemuComputer` (interface only), `CloudComputer` (interface only)
+- Implementations: `MacOSHostComputer` (native), `VMWindowComputer` (a virtual machine shown in a host window: pixels of that window plus input to it), `CloudComputer` (interface only)
 - All unimplemented platforms should have interface stubs with `throw new Error("Not implemented")`

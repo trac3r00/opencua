@@ -29,12 +29,26 @@ Read-only tools:
   element action. `max_elements` caps a very large tree; when the walk stops at the budget
   the answer sets `elementsTruncated` and a `note`, and a walk at a different budget is
   treated as a fresh baseline rather than diffed against a differently truncated tree.
-  `subtree_of: <element id>` observes only that element's branch, with element ids restarting
-  at 0 and the branch root as id 0, which is the cheap way into a capped or very large tree.
-  `include_menu_bar: true` adds application menus when the task needs them. The answer names
-  the window it scoped to (`windowId`, `windowTitle`) and lists `windowCandidates` when the
-  app has several windows; `window_id` observes one specific candidate instead of the app's
-  focused window. In background delivery a window no display shows is read where it is, without
+  `subtree_of: <element id>` observes only that element's branch, under the ids its elements
+  already have, which is the cheap way into a capped or very large tree.
+  `include_menu_bar: true` adds application menus when the task needs them, as `menu_bar`:
+  each menu's item titles under its title (a submenu is `{title: [items]}`), which are the
+  paths `invoke_menu` takes. A table leaves out elements scrolled out of the window's view
+  past the first 60 and counts them (`elements_out_of_view_omitted`): `find_elements` still
+  searches them, and `max_elements` lists every one. It also leaves out what only repeats: an
+  unlabelled wrapper around one element, and text that says what the control beside it says.
+  Of many elements that say the same (the kind cell of every file, the checkbox of every
+  reminder) it lists three and names the rest by id in one row (`1054,1058,1062-1064`), each
+  still named among its own parent's `children`. A frame is `x,y,w,h` for an element that
+  holds others and `x,y`, its centre, for one that holds none. An element keeps its id across
+  reads for as long as it is there; a gone or relabelled element's id is refused, never reused. The answer leads with its
+  `observation_token`, names the window it scoped to (`windowId`, `windowTitle`) and lists
+  the app's other named windows by id and title (`windowCandidates`); `window_id` observes
+  one specific candidate instead of the app's focused window. Which display the window is on
+  and at what scale (`display`, `displays`) rides with an image only. A popover or a menu is
+  a window to the WindowServer and none to accessibility: an action that opens one names it in
+  `new_windows` with `owner_window_id`, and a read of its id answers through that owner
+  (`read_through_owner`), where its controls are. In background delivery a window no display shows is read where it is, without
   raising, restoring or moving it or switching Spaces: the answer sets `windowOffscreen`
   (`other-space`, `minimized` or `hidden`) with a `windowOffscreenNote`, and its elements come from the
   window's own accessibility tree. A minimized window has no image (`screenshotUnavailable:
@@ -122,6 +136,20 @@ mapping; window-scoped AX frames must not be scaled a second time.
   `app.reveal(query, { scrollWithin, maxPages, vision, direction })`, which `read_only` rejects. The optional `expect` block verifies the outcome in the same call with
   the same checks as `verify_state` (`element_index` or `target` with `exists`/`value`/`label`,
   `window_title`, `timeout_ms`).
+- `known`: an app's first `get_app_state` in a session may carry a `known` section, right after the
+  token: what earlier runs learned about that app. `routes` are step lists that ended in a verified
+  outcome (`ok` = how often), `controls` are controls of windows not open now and what using one did
+  (`does`), `menus` are menu paths with their `keys`. Use it to act in one batch instead of
+  exploring: pass a route's `steps` to `run_steps` (or `app.batch`), putting your own text where a
+  step says `<text>` and your own key where it says `<key>`, and add an `expect`. A step may name a
+  known control with `control` (its label, or `label|role` when two share a label) instead of
+  `element_index` or `target`: it is matched against the live window right before the step, and when
+  the control is in a sheet or popover that a step before it opens, the step waits for it. A control
+  the live window does not have sends nothing and stops the batch, as a `target` miss does; the live
+  tree always wins over `known`. `click_target` and `find_elements` with the exact `label` of a
+  known control answer from the read your fresh token came from (`reused_observation: true`).
+  Nothing a person typed, opened or named is stored: values, titles, file names and anything in a
+  secure field stay out. `OPENCUA_LEARNING=off` turns learning and `known` off.
 - `run_hands`: one guarded call for a person-like two-handed action. `keyboard` accepts
   `type_text`/`press_keys`; `pointer` accepts `click`/`drag`/`scroll` with an explicit
   `element_index` or `x`/`y`; `vision` optionally captures the window while the lanes run.
@@ -136,7 +164,7 @@ mapping; window-scoped AX frames must not be scaled a second time.
   in one call: lanes inside a chunk overlap and chunks run in order. A chunk's `expect` (the same
   checks as the top-level `expect`) is checked on a fresh read once that chunk's input ends; when
   it misses, no later chunk is sent, the chunk report is `failed` with its `verification`, and
-  `hands.stoppedEarly` is true. That read renumbers element ids, so later chunks aim by `x`/`y`.
+  `hands.stoppedEarly` is true. That read is a new observation, so later chunks aim by `x`/`y`.
   The top-level `expect` still checks the final state. `app.hands(spec)` in `run_script` takes
   the same spec.
 - `get_tool_usage`: read-only session counts, errors, bytes, p50/p95/max latency, and per-tool
@@ -155,17 +183,32 @@ visible text tail. Terminal.app must be running and allowlisted with
 delivery and Apple Events authorization. `read_only` forbids terminal commands.
 
 `run_script` also provides `apple.spaces()`: `active()` returns the active Space id and its
-type when available; `displays()` returns the managed display/Space inventory. These calls are
-read-only. `apple.menubar()` reads Control Center menu extras with `observe()` and presses an
-observed id with `press(id)`. Presses require a fresh observation token, Control Center
-allowlisting, attended console delivery, and accessibility permission.
+type when available; `displays()` returns the managed display/Space inventory; `layout()`
+returns every display's Spaces as Mission Control shows them (`index`, `name` such as
+"Desktop 3" or the full-screen app, `kind`, `current`, `windows`), the same listing
+`list_windows` answers under `spaces`. These calls are read-only. `show(windowId)` moves the
+person's display to the Space that window is on by bringing the window forward; it runs in
+attended delivery, or in background delivery while the person is away, and is refused
+otherwise (`USER_PRESENT_WOULD_RAISE`). A Space that holds no window cannot be shown.
+`apple.menubar()` reads the menu extras of every process that hosts one with `observe()` and
+presses an observed id with `press(id)`. A press opens the extra's menu or panel on screen,
+so it follows the same presence rule; it also needs a fresh observation, accessibility
+permission, and `com.apple.controlcenter` approved on a host that restricts apps.
+
+`list_windows` marks a window that shows a virtual machine with `vm` and lists the running
+guests under `vms` (`tool`, `name`, `drive`). A guest has no accessibility on the host:
+observe its window with `get_app_state` `profile: "visual"`, click by `x`,`y` on that
+screenshot and send keys to that `window_id`. A guest with `drive: "cli"` has no window;
+`get_capabilities` `vms.cli` says what each tool's CLI allows and whether it is installed.
 
 Every mutation answers with the fresh post-action observation: what changed, the affected
 controls and, when the input context is unchanged, a new one-use `observation_token`, so
 consecutive actions need no extra `get_app_state`. That answer omits the full accessibility
 tree (`treeOmitted: true`, with a `note` explaining it) and bounds long change lists with
 `axChangesOmitted` counts; pass `full_state: true` on any mutation when the complete tree
-is genuinely needed. When the answer carries no `observation_token` (`paused: true` or
+is genuinely needed (it comes as the same `element_rows` table an observation uses). A call
+refused with nothing sent (`disposition.delivery: "not_sent"`) leaves its token usable: fix
+the call and send it again with the same token. When the answer carries no `observation_token` (`paused: true` or
 `observationStatus: "context-changed"`), observe again before the next action.
 
 The same answer closes the loop on the action itself:
@@ -190,7 +233,10 @@ nothing, `unverifiable` when input went out with no evidence either way, and
 next honest step (`target` `pixel`, `foreground`, `page` or `session`, with a `reason`) instead
 of retrying blindly. `windowEvents` names windows that appeared while the action ran, so a
 modal sheet or newly opened window is not missed; `new_windows` (`window_id`, `title`, `app`,
-also on `run_applescript`) names the ones this call opened, never another agent's. A
+also on `run_applescript`) names the ones this call opened, never another agent's. When the
+call was not working in a window of its own (the observation named no `window_id`, or was
+app-level) and it opened one, the reply goes on in that window instead: `followed_window`
+names it with reason `window_opened`, and the reply's token and elements are that window's. A
 `suspected_noop` or `no_change` is not permission to
 replay a non-idempotent action: check the specific outcome with `verify_state`, or stop and
 explain what is uncertain.

@@ -70,7 +70,8 @@ curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | 
 # Connect specific agent clients during install
 curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash -s -- --register claude,codex
 
-# Unattended (CI, provisioning): ask nothing; the closing doctor run lists what is left
+# Unattended (provisioning, an agent): ask nothing and wait for no switch; the helper still asks macOS to list
+# opencua-mcp, and the closing doctor run lists what is left (on CI nothing is asked)
 curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash -s -- --yes
 
 # Pin a branch, tag or commit, or install somewhere else
@@ -121,7 +122,8 @@ opencua config --register claude # or omo, codex, gemini, cursor, ...
 
 **3 · Grant permissions**
 
-Setup then shows each macOS dialog, opens System Settings and waits for the switch. Run it again any time:
+Setup then has the helper ask macOS to list **opencua-mcp**, opens System Settings and waits for each switch. Run it
+again any time:
 
 ```bash
 opencua permissions grant
@@ -130,6 +132,13 @@ opencua permissions grant
 Grant **Accessibility** (read windows, send input) and **Screen Recording** (screenshots) to **opencua-mcp**.
 **Automation** (Apple Events to System Events, Finder and approved browsers) is optional: without it OpenCUA uses
 slower ways. If macOS offers to Quit & Reopen opencua-mcp after Screen Recording, choose Later.
+
+One step in System Settings cannot be avoided: macOS takes the Screen Recording grant only from its own switch, not
+from a command or a management profile. On a headless or remote Mac, do it once over Screen Sharing. An install with
+`--yes` still has the helper ask macOS, so **opencua-mcp** is in the list and only the switch is left; if it is ever
+missing there, `opencua doctor` says so and prints the path to add with **+**. The walk-through never quits System
+Settings unasked, and after an update that rebuilt the helper it tells you when a switch that shows on belongs to the
+earlier build ([details](docs/reference.md#permissions)).
 
 **4 · Verify**
 
@@ -156,7 +165,7 @@ Day-to-day lifecycle:
 |---|---|
 | `opencua config` | Choose allowed apps and connected clients (interactive, or by flags) |
 | `opencua permissions grant` | Walk through Accessibility, Screen Recording and Automation (optional) |
-| `opencua doctor [--fix]` | Check everything without triggering a permission prompt |
+| `opencua doctor [--fix]` | Check everything without triggering a permission prompt; `--fix` repairs and runs the walk-through |
 | `opencua update` | Fast-forward, rebuild, re-apply registrations, run the doctor |
 | `opencua stop` / `resume` | Stop every agent on this Mac at once / lift the stop |
 | `opencua daemon start` / `stop` / `status` | Keep one warm process so `screenshot`, `cursor`, `screen`, `windows list` and `apps list`/`state` skip start-up (input always runs in-process; `OPENCUA_CLI_DAEMON=off` bypasses it) |

@@ -28,7 +28,8 @@ signed helper app "opencua-mcp" only when it is missing, broken or built from an
 installs the `opencua` command, re-applies your MCP client registrations, and ends with
 `opencua doctor`. In a terminal (without `--yes`) it also offers to put the command on PATH, asks on
 a first run which apps to approve and which MCP clients to register with, and walks through the
-helper's permission dialogs (`opencua permissions grant`). Flags: `--add-to-path`, `--rebuild-native`, `--rebuild-helper`, `--yes`,
+helper's permissions (`opencua permissions grant`). With `--yes` it waits for no switch, but the
+helper still asks macOS to list "opencua-mcp" under Accessibility and Screen Recording. Flags: `--add-to-path`, `--rebuild-native`, `--rebuild-helper`, `--yes`,
 `--no-doctor`, and `--register`, `--allow`, `--delivery`, `--toolset` as shortcuts for
 `opencua config`.
 
@@ -97,11 +98,29 @@ The process macOS identifies needs:
 
 Through the helper that process is **opencua-mcp**, the name macOS shows in its dialogs and in
 **System Settings → Privacy & Security**. `opencua permissions grant` (run by setup and by
-`opencua doctor --fix`) shows each dialog, opens the pane with the entry listed and moves on by
-itself as soon as the switch is on. In a terminal, typing `s` skips one. Without a terminal, as when
-an agent such as OmO or OpenClaw runs setup, it does the same and gives up on a switch after five
-minutes (re-running it keeps what is already on); on CI, on a locked screen or with `--no-wait` it
-only lists what is missing. Automation of System Events, Finder and approved running browsers is asked up
+`opencua doctor --fix`) first has the helper ask macOS for Accessibility and Screen Recording, which
+is what lists "opencua-mcp" there, then opens each pane and moves on by itself as soon as the switch
+is on. In a terminal, typing `s` skips one. Without a terminal, as when an agent such as OmO or
+OpenClaw runs setup, it does the same and gives up on a switch after five minutes (re-running it
+keeps what is already on, and asks macOS nothing twice). An agent whose command timeout is shorter
+than that should run `opencua permissions grant --no-wait`, which only has the helper listed and
+prints what is left, and then ask the person to switch it on. On CI and on a locked screen nothing
+is asked and it only lists what is missing.
+
+A person has to make the Screen Recording grant in System Settings once: macOS takes it from no
+command and no management profile. On a headless or remote Mac that means Screen Sharing for this
+one step. If "opencua-mcp" is missing from a list, `opencua doctor` reports `not-listed` and prints
+the path to add with **+** (`~/.opencua/app/packages/mcp/dist/opencua-mcp.app` for an installer
+checkout).
+
+The walk-through never quits System Settings unasked and never clears an entry while System
+Settings is open, because an open pane keeps showing the old switch. After an update that rebuilt
+an ad-hoc signed helper, macOS refuses the entries of the earlier build while their switches still
+show on; `opencua doctor` reports `earlier-build`. Then ask the person to quit System Settings and
+run `opencua permissions grant` (it clears each old entry once and asks again), or, with System
+Settings open, to switch "opencua-mcp" off and on once. Never run `tccutil reset` yourself.
+
+Automation of System Events, Finder and approved running browsers is asked up
 front so no dialog interrupts a task. Restart the MCP client afterwards: a running server does not see a
 Screen Recording grant made after it started, and if macOS offers to Quit & Reopen opencua-mcp, choose Later.
 Older helpers appear as
@@ -134,12 +153,13 @@ opencua --json apps list
 - `opencua doctor --fix` rebuilds missing or outdated native binaries and re-registers clients
   whose entry, plugin or skill link went stale or was switched off. It asks before rebuilding a broken helper (`--rebuild-helper` consents up
   front) and before lifting a stop, walks through a missing permission as `permissions grant`
-  does, with or without a terminal (`--no-wait` only opens the pane, `--no-open` prints the
-  command instead), and reports what it fixed and what is left.
+  does, with or without a terminal (`--no-wait` has the helper listed and opens the pane without
+  waiting, `--no-open` prints the command instead), and reports what it fixed and what is left.
 - `opencua update` refuses a checkout with local changes or commits its upstream lacks, then
   fast-forwards it, reruns setup, re-applies the registrations, runs the doctor, and prints the old
-  and new version and commit. It warns first when the helper must be rebuilt, since the rebuilt
-  helper needs both permissions again.
+  and new version and commit. It warns first when the helper must be rebuilt, since a rebuilt
+  ad-hoc helper needs both permissions again (`opencua permissions grant`, with System Settings
+  quit first).
 - `opencua uninstall` lists what it will remove and asks first (`--yes` skips the question,
   `--dry-run` only lists): this installation's client registrations (plugins, marketplaces and their caches, extensions,
   packages and skill links through each client's command line; edited files backed up first),

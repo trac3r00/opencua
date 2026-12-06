@@ -88,16 +88,18 @@ stopped. It
 6. installs the `opencua` command and, in a terminal, offers to put it on `PATH`;
 7. on a first run in a terminal, asks which apps agents may use and which MCP clients to register with (Enter
    registers with the ones installed on this Mac); otherwise writes your saved settings into every registered client;
-8. walks you through macOS's permission dialogs for **opencua-mcp** (see below), and finishes with
-   `opencua doctor`. With `--yes`, or without a terminal, it asks nothing and the doctor lists what is left.
+8. walks you through macOS's permissions for **opencua-mcp** (see below), and finishes with `opencua doctor`.
+   Without a terminal it asks no question and watches the switches by itself. With `--yes` it waits for nothing: the
+   helper only asks macOS to list **opencua-mcp** under Accessibility and Screen Recording (macOS shows its dialog
+   once), and the doctor lists what is left.
 
 From then on one command covers the whole lifecycle:
 
 | Command | What it does |
 |---|---|
 | `opencua config` | Choose the apps agents may use and the MCP clients to register with; asks in a terminal, takes flags in scripts |
-| `opencua permissions grant` | Walk through Accessibility, Screen Recording and Automation (optional; exits 0 without it) for **opencua-mcp**: shows macOS's dialog, opens System Settings with a panel attached to drag **opencua-mcp** into the list when it is missing there, and waits until each switch is on. Restart the MCP client afterwards |
-| `opencua doctor [--fix]` | Check everything without raising a permission prompt; `--fix` repairs what is safe and asks before the rest |
+| `opencua permissions grant` | Walk through Accessibility, Screen Recording and Automation (optional; exits 0 without it) for **opencua-mcp**: has the helper ask macOS to list it, opens System Settings with a panel attached to drag **opencua-mcp** into the list when it is missing there, and waits until each switch is on. `--no-wait` only has the helper listed and prints what is left. Restart the MCP client afterwards |
+| `opencua doctor [--fix]` | Check everything without raising a permission prompt; `--fix` repairs what is safe, asks before the rest and runs the permission walk-through |
 | `opencua update` | Fast-forward the checkout, rerun setup, re-apply the registrations, run the doctor |
 | `opencua daemon start\|run\|stop\|status` | A warm read-only daemon on a same-user Unix socket (`~/.opencua/cli-daemon.sock`, 0600, per-start token). `screenshot`, `cursor`, `screen`, `windows list`, `apps list` and `apps state` go through it when it answers and run in-process otherwise; input commands never do. `OPENCUA_CLI_DAEMON=off` bypasses it |
 | `opencua uninstall` | Remove the registrations (backed up), the helper and its permissions, the command and its PATH line, `~/.opencua`, and the checkout the installer made |
@@ -123,7 +125,7 @@ opencua config --show                                # the settings, and where e
 | `--allow <apps>`, `--disallow <apps>` | Set or edit an optional app restriction (`OPENCUA_ALLOWED_BUNDLE_IDS`); `--disallow all` clears it. Without a restriction, any explicitly named app is available. |
 | `--register`, `--unregister <clients>` | `omo`, `claude`, `codex`, `gemini`, `cursor`, `hermes`, `openclaw`, or `json`; see [Agent clients](#agent-clients). |
 | `--detect` | List the installed agent clients and whether OpenCUA is set up in each; in a terminal, offer the missing ones (`--json` for a machine-readable answer). |
-| `--delivery background\|attended`, `--toolset full\|lean` | `OPENCUA_DELIVERY` and `OPENCUA_TOOLSET` in every registration. |
+| `--delivery background\|attended`, `--toolset standard\|full\|lean` | `OPENCUA_DELIVERY` and `OPENCUA_TOOLSET` in every registration. |
 | `--cursor-motion <style\|off\|json>`, `--cursor-motion-timing <native\|fitts\|fixed>`, `--cursor-motion-duration <ms>` | Cua Cursor Motion for the agent cursor, saved and written as `OPENCUA_CURSOR_MOTION` into every registration; `off` removes it. The timing and duration flags (0 to 5000) adjust an enabled motion and fail without one. See [Cursor motion](#cursor-motion). |
 | `--apply` | Write the saved settings into every registered client again; setup and `opencua update` do this. |
 
@@ -172,21 +174,47 @@ you through each one for the helper app, listed as **opencua-mcp**:
 
 | Permission | Why | What you do |
 |---|---|---|
-| Accessibility | read app windows, send clicks and keys | choose **Open System Settings** in macOS's dialog and switch on **opencua-mcp** |
+| Accessibility | read app windows, send clicks and keys | switch on **opencua-mcp** in the list the walk-through opens |
 | Screen & System Audio Recording | screenshots | the same, in the Screen & System Audio Recording list |
 | Automation of System Events and Finder (and of approved browsers that are running) | window lookup, desktop size, a page's address | choose **Allow** when macOS asks |
 
-The walk-through opens the right pane (reopening System Settings so the new entry is listed), waits until the switch
-is on, and lets you skip a step with Enter. Restart your MCP client afterwards. Setup and updates keep the helper
-unless its launcher changed, so the grants keep working. Helpers built before the opencua-mcp name was used appear
-as **node** in these lists; that entry is no longer used and can be removed with the minus button.
+The walk-through first has the helper ask macOS for Accessibility and Screen Recording in one go. That request is
+what puts **opencua-mcp** into both lists; macOS shows a dialog for each, which you can close or answer with Open
+System Settings. Then it opens each pane in turn, waits until the helper itself reads the permission as granted, and
+lets you skip a step by typing `s` and Enter. Restart your MCP client afterwards.
+
+It never quits System Settings unasked, and it never clears an entry while System Settings is open. The privacy lists
+keep what they read when System Settings opened, so an entry cleared under an open pane leaves a switch on screen
+that changes nothing. In a terminal the walk-through asks whether it may quit System Settings; a run without a
+terminal (an agent's) leaves it open and says what to do in it.
+
+**One step in System Settings cannot be avoided for Screen Recording.** macOS keeps its permission store under
+System Integrity Protection, no command grants this permission, and a management profile can deny screen capture but
+not grant it ([Apple's payload reference](https://github.com/apple/device-management/blob/release/mdm/profiles/com.apple.TCC.configuration-profile-policy.yaml):
+"A profile can't grant access to the contents; it can only deny it"). On a headless or remote Mac, do that step once
+over Screen Sharing. An unattended install (`--yes`) still has the helper ask macOS, so the entry is listed and only
+its switch is left; on CI and on a locked screen nothing is asked. When **opencua-mcp** is missing from a list, add it
+with **+**: press Command-Shift-G and paste `~/.opencua/app/packages/mcp/dist/opencua-mcp.app` (the doctor prints the
+path of your installation).
+
+Setup and updates keep the helper unless its launcher changed, so the grants keep working. When a rebuild does change
+the helper's code identity (an ad-hoc signed helper is a new identity with every build), macOS refuses the old entries
+while their switches still show on. OpenCUA notes the build each entry belongs to (CDHash and designated requirement)
+in `~/.opencua/permission-entries.json`. With that note the doctor names this case, and `opencua permissions grant`
+clears each old entry once, with System Settings closed, and has the helper ask again; with System Settings open it
+tells you to switch **opencua-mcp** off and on once instead. `scripts/create-signing-identity.sh` gives the helper one
+identity across rebuilds. Helpers built before the opencua-mcp name was used appear as **node** in these lists; that
+entry is no longer used and can be removed with the minus button.
 
 ### Check and repair
 
 The doctor never raises a permission prompt: it reads the helper's own permissions by running the server through it
 in a read-only self-check (`server.js --doctor`), and exits 0 when everything is in place, 1 otherwise, with the fix
-for each item. It also catches an Intel build of Node running under Rosetta on Apple Silicon and points to the native
-one.
+for each item. For a permission that is off it says where the entry stands, also as `entry` in `--json`: `not-listed`
+(macOS has no entry, so **opencua-mcp** is not in the list; the fix prints the path to add with **+**),
+`earlier-build` (the entry was made for an earlier build of the helper), `off` (listed, switched off) or `unverified`.
+Its one write is OpenCUA's own note of the helper build each grant was read under. It also catches an Intel build of
+Node running under Rosetta on Apple Silicon and points to the native one.
 
 ```text
 opencua doctor
@@ -198,7 +226,7 @@ opencua doctor
   ok    helper app /Users/you/.opencua/app/packages/mcp/dist/opencua-mcp.app (signature valid, bundled Node v22.23.2)
   ok    server.js answered through the helper (Node v22.23.2, arm64)
   ok    Accessibility granted to "opencua-mcp"
-  FAIL  Screen Recording not granted to "opencua-mcp" (needed for screenshots)
+  FAIL  Screen Recording not granted to "opencua-mcp" (needed for screenshots): macOS has no entry for it, so it is not in the Screen & System Audio Recording list
   ok    Automation: "opencua-mcp" may control System Events
   warn  Automation of Finder not answered yet, so macOS would ask in the middle of an agent's task
   ok    ScreenCaptureKit capture loads in the helper
@@ -206,7 +234,7 @@ opencua doctor
   ok    stop switch: not stopped (Control+Option+Command or `opencua stop` stops every agent)
 
 Installed. One manual step remains, granting permissions to "opencua-mcp":
-  1. Grant Screen Recording to "opencua-mcp": run opencua permissions grant, which shows macOS's dialog, opens System Settings > Privacy & Security > Screen & System Audio Recording and waits until it is on. ...
+  1. Add "opencua-mcp" to System Settings > Privacy & Security > Screen & System Audio Recording: run opencua permissions grant, which has the helper ask macOS to list it, opens the list and waits until it is on. If it is still not in the list, click + under the list, press Command-Shift-G, paste ~/.opencua/app/packages/mcp/dist/opencua-mcp.app, choose Open, then switch it on. ...
 ```
 
 `opencua doctor --fix` rebuilds missing or outdated native binaries and re-registers clients whose entry went stale.
@@ -214,14 +242,17 @@ It asks before rebuilding a broken helper, because a rebuild is a new code ident
 (`--rebuild-helper` consents up front; for an ad-hoc signed helper that holds grants it warns which ones a rebuild
 drops and rebuilds only with `--rebuild-helper`), and before lifting a stop. It runs the permission walk-through for anything
 missing, also without a terminal (an agent running it): each pane opens and the walk moves on by itself as soon as the
-switch is on. On CI, on a locked screen or with `--no-wait` it only opens the first pane and lists the rest
-(`--no-open` never opens System Settings). It ends with what it fixed and what is left.
+switch is on. With `--no-wait` it has the helper ask macOS to list it, opens the first pane and lists the rest; on CI
+or on a locked screen it asks macOS nothing (`--no-open` never opens System Settings). It ends with what it fixed and
+what is left.
 
 ### Update and uninstall
 
 `opencua update` refuses when the checkout has local changes or commits its upstream lacks, then fast-forwards to the
 upstream (the ref the installer cloned), reruns setup and prints the old and new version and commit. When an update
-changes the helper's launcher or Info.plist, it says so first, since the rebuilt helper needs both permissions again.
+changes the helper's launcher or Info.plist, it says so first, since a rebuilt ad-hoc helper needs both permissions
+again: macOS refuses the old entries while their switches still show on. Afterwards quit System Settings and run
+`opencua permissions grant`, which clears them and waits while you switch both on once.
 
 `opencua uninstall` lists what it will remove and asks (`--yes` skips the question, `--dry-run` only lists): this
 installation's registration in every client config (each file backed up first), running OpenCUA servers and the
@@ -390,12 +421,49 @@ scrolls a list while it looks for the target, by accessibility or on-screen text
 shows: "scroll, click test1, Cmd-click test2" in a 152-row background Finder list took 2 calls and 3.3 s
 instead of 7 calls and 7.4 s.
 
-Pick how much the agent loads with `OPENCUA_TOOLSET`. `full` (the default) registers every desktop tool;
-`lean` registers ten — `get_capabilities`, `list_apps`, `list_windows`, `open_app`, `get_app_state`,
-`find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen` — and does everything else
-through `run_script`.
-`run_steps` and `run_parallel` publish one flat step schema and still validate every step
+Pick how much the agent loads with `OPENCUA_TOOLSET`. A model carries the tool list on every turn, so the
+default lists only what one agent drives apps with:
+
+| Profile | Tools | tools/list |
+|---|---|---|
+| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `type_text`, `press_keys`, `invoke_menu`) and `run_steps` | 22.7 KB |
+| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, the clipboard tools, `surface`, `record_window` and `run_applescript` | 36.2 KB |
+| `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8.8 KB |
+
+An installation saved before `standard` existed keeps `full` until `opencua config --toolset standard`.
+
+`run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
+fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:
+`["click", "9"]`, `["set_value", {"label": "Name"}, "draft"]`, `["press_keys", "cmd+s"]`,
+`["invoke_menu", "File", "Save…"]`, `["wait_for", "Save", 2000]`. Every step, short or not, is validated
 against the strict per-type schema before anything is dispatched.
+
+**Compact replies.** `OPENCUA_REPLIES` is `compact` (the default) or `verbose`. A model carries every reply on
+every later turn, so a compact reply leaves out what the connection already holds:
+
+- a value another field of the same reply states (`paused` beside a missing token), per-call timing, and a
+  note or list the connection was already sent and that has not changed (a system prompt, the app's other
+  windows, where a window is, how its image maps to the screen). What changes is sent again, and a note is
+  repeated after 40 replies;
+- a tree already sent: unchanged, the reply says `tree_unchanged_since: <token>`; changed a little, it lists
+  `element_rows_changed` (and `element_ids_gone`) against `rows_changed_since: <token>`. A row that only
+  moved is not listed again: `frames_moved` says how far (`by: "dx,dy"`, or `"dx,dy,dw,dh"` for a whole
+  frame) once for all the ids that moved that far. `diff_only=false`, `max_elements`, `subtree_of` or
+  `element_format` sends every row;
+- an action's diff as `changes`, each changed control once with `value: [before, after]`. An element keeps
+  its id for as long as it is in its window, so every id the diff does not name still names its element: an
+  element that appears gets a new id, and the id of one that is gone, or that changed its role or label, is
+  never given to another and is refused (`STALE_REF`);
+- `open_app`, a refusal or failure that can be retried, and an action that ends with no token carry
+  `observation_token` and `observation`: the read the caller would have asked for next. A refusal that must
+  not be retried (the person stopped it, the Mac is locked, the app is not approved) carries neither;
+- `list_apps` as rows of name, bundle id and pid; `list_windows` for one app without the Spaces and
+  virtual-machine listings; `get_capabilities` as this Mac's state (`detail=true` for the whole report);
+- `session` (delivery mode, and whether the person is at the Mac) with the first observation and when it
+  changes.
+
+`verbose` sends every field on every reply and adds no observation: it is for a program that reads replies one
+at a time, and it is what the fields described below are.
 
 **Context-first contract (MCP migration):**
 
@@ -406,7 +474,14 @@ against the strict per-type schema before anything is dispatched.
 4. Read the resulting state before using any continuation token. A mutation answers with a
    compact post-action observation (what changed plus a fresh one-use `observation_token`)
    and omits the full accessibility tree unless the call passes `full_state: true`, so long
-   autonomous runs stop paying for a complete tree after every click.
+   autonomous runs stop paying for a complete tree after every click. A tree an action does
+   answer with (`full_state`, or a window the read followed to) is the same table an
+   observation uses (`element_columns`, `element_rows`), never one JSON object per element.
+   A token is spent by input that went out. A call the server refuses with nothing sent
+   (`disposition.delivery: "not_sent"`, such as `SAVE_NAME_IS_PATH` or `KEY_FOCUS_NOT_OWNED`)
+   and a read that fails before reading anything (a `window_id` the app does not have) leave
+   the token as it was, so the corrected call uses it; a failure whose delivery is unknown
+   still spends it.
 5. Unchanged, unavailable, failed or unexpected context pauses input; explicitly observe
    again rather than replaying. `set_fields` exists for multi-field edits: it applies up to
    10 verified value updates in one call, reading each back from the app, and reports
@@ -438,23 +513,41 @@ against the strict per-type schema before anything is dispatched.
    passes or the deadline passes. A false answer means the expectation does not hold yet, not
    that the action failed silently.
 8. Input is aimed at one exact window. An observation reports the window it scoped to
-   (`windowId`, `windowTitle`) and, when the app has several windows, every alternative
-   (`windowCandidates`), because the driver resolves the app's *focused* window rather than
+   (`windowId`, `windowTitle`) and, when the app has several windows, its other named
+   windows by `id` and `title` (`windowCandidates`, at most 8, with `windowCandidatesOmitted`
+   counting the rest; `list_windows` has every window with its bounds), because the driver
+   resolves the app's *focused* window rather than
    whatever window order happens to return. A mutation is then checked against that same
    window id; if it is gone the driver refuses instead of silently retargeting another window
    of the same app. Pass `window_id` on `get_app_state` to observe a specific candidate (a sheet's
    own id reads that sheet). Elements of the app's other windows (a field editor or popover at the
    app's top level that another window owns) are not part of a window's observation.
    A sheet or dialog that window owns is part of it: a sheet attached to it (a Save sheet) takes
-   its keys and appears in its read, and an app-modal dialog the agent's action opened (an Open
-   panel) is read and bound in its place; a normal document or browser window the action opened is
-   listed in `new_windows` instead (a window the app made main is never a dialog). When the window a
+   its keys and appears in its read, and so does a sheet on that sheet (Go to Folder on a Save
+   sheet): a call that observed the Save sheet by its own id sends its keys to Go to Folder too.
+   To save into a folder: `press_keys /` in the Save panel opens Go to Folder (a name already in
+   the name field is emptied for it, since a slash after a name joins the name instead),
+   `set_value` the folder into its path field, then `perform_secondary_action` `AXConfirm` on that
+   field or `press_keys Return` (both send Return to the sheet), then `set_value` the name field to
+   the file name. A popover or a menu is a window to the WindowServer and none to accessibility: an
+   action that opens one names it in `new_windows` with `owner_window_id`, and `get_app_state` or
+   `find_elements` on its id answers through that owner (`read_through_owner`). `click` takes
+   `hover_first` for a control an app shows only under the pointer. An app-modal dialog the
+   agent's action opened (an Open panel) is read and bound in its place; a normal document or browser window the action opened is
+   listed in `new_windows` instead (a window the app made main is never a dialog), while the reply stays on a window of
+   the session's own: one a call named by `window_id`, one a session opened, or any window of an app this server
+   launched. When the outcome was read from any other window (one a read that named no window found focused, which is
+   the person's own document as likely as not, saved or not) or at app level, the reply goes on in the newest window
+   the action opened instead: that window is bound, read whole and named in `followed_window` with reason
+   `window_opened`, its token acts there, and `new_windows` lists only what else the action opened. When the window a
    read was bound to closes (by a key, a click such as a close sheet's Delete, or a menu command),
-   reads go back to the window it belonged to (a sheet on a sheet returns to the sheet under it), or
+   reads go back to the window it belonged to (a sheet on a sheet returns to the sheet under it; a
+   pop-up list, a date picker or any other window the session's action opened returns to the window
+   the session was working in when it opened), or
    else to the front remaining window this session's own action opened. A window the session did not
    open (the person's, another agent's) is never followed or read. Either way the reply
    names the window in `followed_window` (`window_id`, `title`, `role`, `reason`:
-   `dialog_opened`, `dialog_closed` when the bound sheet or dialog closed, or `window_closed`), issues a fresh token, and counts the window change as the
+   `dialog_opened`, `dialog_closed` when the bound sheet or dialog closed, `window_closed`, or `window_opened`), issues a fresh token, and counts the window change as the
    action's effect; with none of the session's windows left it says `bound_window_closed`
    (`window_id`, `reason`) instead and answers with an app-level read. A sheet or panel the action
    opened is reported every time, also when AppKit shows it again under its old window id or it takes
@@ -469,7 +562,8 @@ against the strict per-type schema before anything is dispatched.
    `get_app_state` with `app_only` observes the app bound to none of its windows: its menu bar, no
    image, and a token for app commands only (File > New, Open…, Open Recent, the app's own menu), so
    no token is taken from the person's window; a command that acts on the key window is refused on it
-   with nothing sent, and its outcome stays app-level, listing the windows it opened in `new_windows`.
+   with nothing sent. A command that opens a window (File > New) answers from that window, named in `followed_window`
+   (`window_opened`), so the next action needs no observation of it; a command that opens none stays app-level.
    `invoke_menu` answers with one object carrying `invokeMenu` (the resolved path); the post-action
    state rides along only when the command changed something or `full_state` asks for it.
    An Option alternate (Finder's Move Item Here) is named by its base item prefixed with `⌥`:
@@ -488,6 +582,25 @@ against the strict per-type schema before anything is dispatched.
    click of the same batch targeted); `set_value` on a file row's name field is refused, since it only
    changes what Finder displays (select the row, File > Rename, set the inline editor, press Return);
    a drag of files answers `dragged_items` and reports `no_change` when Finder still lists them all.
+   `set_value` on a native one-line text field (a text field, combo box or search field) first makes
+   that field the one being edited, when it is not: an app takes a field's text when an edit of the
+   field ends, so the Return, `AXConfirm` or move to another field that follows enters what was
+   written (written into a field nobody was editing, a date in Reminders was shown and then dropped).
+   The reply then says `setValue.pending_edit: true` with a `commit_hint`: the text is read back and
+   still to be entered, and until it is, a list or the app's stored data can show the old value.
+   A field already being edited and a field of a web page are written as they are.
+   A date or time picker (`DateTimeArea`) holds a date, not text. It is read as `2027-01-15`, `09:00`
+   or `2027-01-15 09:00`, whichever of the two the picker shows (Gregorian calendar, 24-hour clock,
+   local time zone), and `set_value` takes a date, a time or both in any usual form (`2027-01-15`,
+   `15 January 2027`, `9:00 AM`, `2027-01-15 09:00`). Only what the picker shows is set: a date picker
+   keeps the time of day behind it, and a form that reads two ways (`3/4/2027`) or names a part the
+   picker does not show is refused with `INVALID_DATE_TIME` and nothing sent. The picker is written its
+   date over accessibility and its app takes it at once, so there is no edit to end;
+   `setValue.verified` compares the date read back, whatever form it was asked in. A picker made of one
+   field per component is written field by field, and one that takes neither is given the focus and
+   typed into, which the reply says with `route: "synthetic_events"`.
+   An element's actions are listed without the AX prefix (`ShowMenu`, `Press`, `Confirm`); either form
+   names the same action and is checked the same way, so `Raise` is refused in background delivery.
    A menu bar item pressed with `perform_secondary_action` AXPress runs the way `invoke_menu` does,
    and an action answered with AXError -25205 or -25206 counts as done, also inside `run_steps`,
    when the read after it shows the UI or its windows changed.
@@ -499,7 +612,21 @@ against the strict per-type schema before anything is dispatched.
    `AXFocused` on the window; never an activation or a raise), also when another agent's window or
    its sheet held the focus: that sheet stays attached and takes the keys again on its owner's next
    turn. A turn not obtained within 20 s is refused as `APP_TURN_BUSY`, nothing sent and safe to
-   retry, naming the session holding it, for how long, and the window holding the app's focus. The
+   retry, naming the session holding it, for how long, and the window holding the app's focus.
+   Turns share an app; a window is one session's at a time. The first session that takes a token
+   for a window, sends it input, or opens it (a document from `open_app`, a window in
+   `new_windows`, the Open or Save panel its own command opened) holds it, recorded in
+   `window-claims.json` in the state directory for every opencua process. Another session's input
+   and token-issuing observation of that window are refused as `WINDOW_LEASED`, nothing sent and
+   safe to retry, naming the holding session and process, how long it has held the window and how
+   it came to (`observed`, `acted`, `opened`); an observation that names no window reads the
+   session's own window of the app instead when the app's focused one is another session's.
+   `list_windows` marks such windows `leased_to`, and reads that issue no token
+   (`include_accessibility_tree=false`) stay open to everyone. A window is free again when its
+   session ends, calls `manage_workers` `release_session`, cleans up, or exits, when the window
+   closes, or after ten idle minutes (`OPENCUA_WINDOW_CLAIM_IDLE_MS`). A worker holds its window
+   as itself in every process that acts for it, and draws one cursor in one color there; owned
+   surfaces are shared and never claimed. `OPENCUA_WINDOW_CLAIMS=off` turns claims off. The
    person's own front app is never switched: there a bound window that is not key is refused at
    once, naming the window that is; so is one facing another window's app-modal dialog, which no
    window can take keys from. File > New, Open… and Open Recent and the app's own menu run whichever
@@ -622,8 +749,15 @@ it), or when the server exits: an app that believes it is active orders every sh
 front of yours, and when one of its windows closes it brings the next one forward over yours. So menu commands that
 open or close windows run with the app told active only for the press itself, a window's own Close presses its close
 button with the app not told anything, and keys for a sheet, dialog or Save/Open panel (Return, Escape, Go to
-Folder) never tell it. If a window of the driven app still ends up over your front window after an action, the
-reply names it in `raised_over_user`. That release is the deactivation AppKit gets
+Folder) never tell it. An app behind yours still orders a window it opens itself (a document from an Open panel or
+`open_app`, the next window after a close) just under your front window, which is over every other window of yours.
+So the reply reads the final window order once the windows the action opened or closed have settled (up to 0.6 s,
+and nothing when none of the app's windows moved) and names in `raised_over_user` each window of the driven app, or
+of an app it handed a document to, that now hides part of a window of yours you could see before: `window_id`,
+`title`, `app`, and `over` (the apps whose windows it covers). With it the reply says `user_away`: `true` when you
+were away from the Mac then, `false` when the window came up over your work while you were at it. `open_app` reports
+it the same way. A right click is
+refused while you are present, like any other menu. That release is the deactivation AppKit gets
 whenever you switch away from an app, and apps whose documents autosave in place (TextEdit, Preview, Pages) answer
 it the same way: every document of the app with unsaved changes is written to its file (TextEdit, measured: within
 about 120 ms of the release). AppKit does this on every deactivation, so documents you edited in the app yourself
@@ -636,15 +770,29 @@ sent.
 While you are using the Mac, nothing comes up over your work. OpenCUA reads how long ago you last used the keyboard,
 mouse or trackpad (the HID system's idle time for those kinds of input; activity no device made, such as keys an agent
 posts to a Save panel, does not count, and neither does global input any OpenCUA process posts); a locked screen or a
-running screen saver counts as away, and so does idle time past `OPENCUA_USER_IDLE_SECONDS` (60 by default; 0 counts
-you as away at once). While you are present, an action whose only way is to tell its app it is active while that app
+running screen saver counts as away, and so does idle time past `OPENCUA_USER_IDLE_SECONDS` (300 by default, five
+minutes: someone reading a page or a terminal gives no input for a minute or more, and idle time alone cannot tell
+them from someone who left; 0 counts you as away at once). Away counts only once it has held 15 s more: for those
+seconds you still count as present (`reason: settling`, with `settles_in_s`), so an action refused a moment before
+your idle time reached the threshold is refused again when it is retried right after. The same 15 s follow the end
+of what showed you watching. Past that idle time you still count as present while the Mac shows you watching: a microphone
+is in use or a meeting app holds the display awake (`meeting`); a player holds the display awake, or an app plays
+sound (`media`); or the front app fills a display (`fullscreen`). These come from the system's power assertions,
+the window list and the Spaces, read at most once a second (about 2 ms), with no app asked and no prompt raised.
+OpenCUA's own hold on the display does not count, nor a keep-awake tool's (`caffeinate`, Amphetamine and the like),
+nor an audio output a system daemon keeps open with nothing playing. A camera with no microphone in use is not
+read. While you are present, an action whose only way is to tell its app it is active while that app
 shows something (Finder's rename or new-folder name editor, Get Info, a window or panel a command opens in its press,
-a popup menu) is refused before anything is sent, with `USER_PRESENT_WOULD_RAISE`, and keys for a native window go
+a popup menu) is refused before anything is sent, with `USER_PRESENT_WOULD_RAISE`. A command whose menu item ends in an
+ellipsis (Save…, Save As…, Export…, Print…) asks for more in a sheet or panel: it is pressed without telling its app
+it is active, so the sheet opens behind your window, and is refused the same way when the app enables it only once
+told so (TextEdit's Save… for a new document). Keys for a native window go
 without telling the app it is active, so nothing they open lands over your window. While you are away those actions
 run as before and the reply says `user_away: true`; while an app is kept active for a name editor, that session keeps
 the app's input turn, so other agents' input to the app waits until the edit ends. If you come back meanwhile, the app
 is let go as soon as the current step ends and the editor closes, committing the name it held; the next keys are
-refused once, naming the item's name. `get_capabilities` shows the current state under `session.presence`.
+refused once, naming the item's name. `get_capabilities` shows the current state under `session.presence`, with `reason` (`input`, `media`, `fullscreen`
+or `meeting`) and, when you give no input, `watching` (what shows you are there).
 
 Some apps bring themselves forward when background input reaches them. A watcher on its own thread checks
 every 10 ms and hands the front back to your app, stopping if you switch apps yourself. Restoration does not
@@ -698,6 +846,39 @@ The upstream planner (MIT, version 0.1.0, pinned to commit `a7524cf`) is vendore
 uses it for paths and timing only: it keeps its own native pointer artwork and click, scroll and thinking cues
 and does not import the upstream canvas themes or effect rendering.
 
+#### What OpenCUA learns about apps
+
+Most of an agent's time goes to finding out where things are. OpenCUA keeps what a session finds out about an app
+and hands it to the next one: one JSON file per app in `~/.opencua/knowledge/<bundle id>.json` (mode 0600, at most
+64 KB), written under a file lock so sessions running at once keep each other's facts.
+
+- **What is kept:** the kinds of window an app shows (document, sheet, dialog, file panel, popover) and how long one
+  takes to open; its controls (role, label, the window kind they are in, the roles above them, where they sit in that
+  window, their actions); what using a control did (opened a sheet, closed a dialog, set its value); menu paths with
+  their key equivalents; and routes: step sequences that ended in a verified outcome, with success and failure counts.
+- **What is never kept:** field values, typed or pasted text, selected text, document and window titles, file names
+  and paths, URLs, and anything about a secure field. Rows, cells, lists, web pages, text bodies, document tabs and a
+  browser's content are not read for controls at all. A label is kept only when it reads as the app's own wording;
+  one that looks like a path, a file name, a host, an address, a date, a long number, a quotation or a sentence is
+  refused, and so is one that repeats a window title or anything the agent typed in that session. The same filter runs
+  again on every write, whatever asked for it. The rules lean toward refusing: a control with an unusual name is not
+  learned rather than a file name kept. What remains is a control outside any list whose label is a person's own
+  wording with nothing to tell it by, such as a toolbar button an app names after a document.
+- **How it comes back:** an app's first observation in a session carries `known` right after the token, at most
+  1.5 KB: proven routes, controls of windows not open now with what they did, menu paths with keys. A control the
+  observation already lists is repeated only when something specific is known about what it does.
+- **Acting on it:** a `run_steps` step may name a control with `control` (its label, or `label|role`) instead of
+  `element_index` or `target`. It is matched against the live window right before the step and waits for a sheet or
+  popover that an earlier step opens, for as long as that window is known to take. `click_target` and `find_elements`
+  with the exact label of a known control answer from the read the caller's fresh token came from, without a new one.
+- **The live tree wins:** a named control the live window does not have sends nothing; the control and every route
+  that names it lose weight and are dropped after three misses in a row. A route whose expect fails three times in a
+  row is dropped. When the app's version changes, routes, menu paths and timings are dropped, and its controls are
+  held back until a read of the new version shows them again.
+- **Control:** `OPENCUA_LEARNING=off` turns reading and writing off. `opencua knowledge list` names the apps,
+  `opencua knowledge show <app>` prints one app's file, `opencua knowledge forget <app>` and
+  `opencua knowledge forget --all` delete it.
+
 #### Rules profile
 
 Per-app rules for speed and verification live in `~/.opencua/rules.json` (or the file `OPENCUA_RULES` names). The MCP
@@ -744,8 +925,8 @@ and returns only element ids and geometry, which is the cheapest way to re-index
 element action; `include_accessibility_tree: false` is the mirror image — skip the accessibility
 walk and its settle wait and get the window image with no elements and no observation token, the
 cheapest way to look at pixels; `settle_ms` caps the pre-capture UI settle wait (0 skips it);
-`max_elements` caps a very large tree, `subtree_of` re-observes just one branch with element ids
-restarting at 0, and `include_menu_bar` adds application menus when they are part of the task.
+`max_elements` caps a very large tree, `subtree_of` re-observes just one branch under the ids its
+elements already have, and `include_menu_bar` adds application menus when they are part of the task.
 When a tree is capped the answer says so in `elementsTruncated`, and a walk at a different budget
 is treated as a fresh baseline rather than diffed against a differently truncated one, so a diff
 never reports elements that were merely outside the budget as removed. `list_windows` names
@@ -857,7 +1038,7 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 |  |  @opencua/core                                   |  |
 |  |   ComputerInterface (abstract)                     |  |
 |  |   +-- HostComputer  (macOS implemented)            |  |
-|  |   +-- VMComputer    (stub: QEMU/Lume/VirtualBox)     |  |
+|  |   +-- VMWindowComputer (a VM shown in a window)   |  |
 |  |   +-- CloudComputer (stub: cloud provider)         |  |
 |  +----------------------------------------------------+  |
 |                    |                                     |
@@ -877,7 +1058,7 @@ Full walkthrough: [`skills/opencua/references/installation.md`](../skills/opencu
 
 | Package | Path | Role |
 |---|---|---|
-| `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` + platform abstractions (`HostComputer`, `VMComputer`, `CloudComputer`) + `MacOSHostComputer` implementation |
+| `@opencua/core` | [`packages/core`](../packages/core) | `ComputerInterface` + platform abstractions (`HostComputer`, `VMWindowComputer`, `CloudComputer`) + `MacOSHostComputer` implementation |
 | `@opencua/cli` | [`packages/cli`](../packages/cli) | `commander.js` binary (`opencua`) |
 | `@opencua/mcp` | [`packages/mcp`](../packages/mcp) | MCP stdio server (`opencua-mcp`) exposing Codex Computer Use tools |
 | `skills/opencua` | [`skills/opencua`](../skills/opencua) | OpenCode-style skill definition + installation reference |
