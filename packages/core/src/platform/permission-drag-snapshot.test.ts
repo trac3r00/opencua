@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +12,8 @@ const directory = mkdtempSync(join(tmpdir(), "opencua-drag-snapshot-"));
 const app = join(directory, "opencua-mcp.app");
 mkdirSync(app);
 afterAll(() => rmSync(directory, { recursive: true, force: true }));
+// Each render starts the real helper cold; the Intel CI runners took over 5 s for one. The limit only catches a hang.
+setDefaultTimeout(30_000);
 
 type Frame = readonly [x: number, y: number, width: number, height: number];
 interface Snapshot {

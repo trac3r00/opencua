@@ -85,20 +85,16 @@ function box(pixels: Snapshot["pixels"]): { left: number; right: number; top: nu
 	return { left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
 }
 
-/** Where the leftmost run of at least 20 neighbouring pixels in `color` on one row starts, inside `area`. */
-function solidRunLeft(shot: Snapshot, color: Rgb, area: (x: number, y: number) => boolean): number {
-	const byRow = new Map<number, number[]>();
-	for (const [x, y, pixel] of shot.pixels) {
-		if (area(x, y) && near(pixel, color)) byRow.set(y, [...(byRow.get(y) ?? []), x]);
-	}
+/**
+ * Where a label starts: the leftmost pixel, inside `area`, that `labelled` draws and `bare` (the same cursor without
+ * the label) does not draw the same way. Independent of the display's backing scale and of the badge's own colours.
+ */
+function labelLeft(labelled: Snapshot, bare: Snapshot, area: (x: number, y: number) => boolean): number {
+	const drawn = new Map(bare.pixels.map(([x, y, pixel]) => [`${x},${y}`, pixel] as const));
 	let left = Number.POSITIVE_INFINITY;
-	for (const xs of byRow.values()) {
-		let start = 0;
-		for (let index = 1; index <= xs.length; index += 1) {
-			if (index < xs.length && xs[index] === (xs[index - 1] ?? 0) + 1) continue;
-			if (index - start >= 20) left = Math.min(left, xs[start] ?? left);
-			start = index;
-		}
+	for (const [x, y, pixel] of labelled.pixels) {
+		const before = drawn.get(`${x},${y}`);
+		if (area(x, y) && (before === undefined || !near(pixel, before))) left = Math.min(left, x);
 	}
 	return left;
 }
@@ -201,18 +197,17 @@ describe.concurrent.skipIf(process.platform !== "darwin" || binary === undefined
 
 		it("keeps the purpose label beside the keyboard badge, never over it", async () => {
 			const fill = rgb("ff8800");
-			const [plain, shot, arrowWithLabel] = await Promise.all([
+			const [plain, shot, arrow, arrowWithLabel] = await Promise.all([
 				snapshot("ff8800", undefined, "keyboard"),
 				snapshot("ff8800", "Save the draft", "keyboard"),
+				snapshot("ff8800"),
 				snapshot("ff8800", "Save the draft"),
 			]);
 			const badge = box(cursorPixels(plain, fill));
-			// The pill is found by a solid run of its colour; the badge's antialiased edges are never that long.
-			const pill = rgb("ff8800", 0.55);
 			const top = (x: number, y: number) => x < shot.width * 0.6 && y < shot.height * 0.5;
-			const pillLeft = solidRunLeft(shot, pill, top);
+			const pillLeft = labelLeft(shot, plain, top);
 			expect(pillLeft).toBeGreaterThan(badge.right);
-			expect(pillLeft).toBeGreaterThan(solidRunLeft(arrowWithLabel, pill, top));
+			expect(pillLeft).toBeGreaterThan(labelLeft(arrowWithLabel, arrow, top));
 			expect(pillLeft - badge.right).toBeLessThan(shot.width * 0.03);
 			expect(cursorPixels(shot, fill).length).toBe(cursorPixels(plain, fill).length);
 		});
