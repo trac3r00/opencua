@@ -14,12 +14,16 @@ import type {
 } from "@opencua/core";
 import {
 	AX_PRESS_ACTION,
+	InputInterrupted,
+	ToolFailure,
 	clickPoint,
+	currentInputScope,
 	describeQuery,
 	parseKeyChord,
 	pressElement,
 	pressKeySequence,
 	resolveScreenPoint,
+	runInInputScope,
 	setElementValue,
 	withCursorIdentity,
 	withTargetedApp,
@@ -39,6 +43,26 @@ import type {
 	TypeOptions,
 	WaitForOptions,
 } from "./types.js";
+
+function isStaleOrFatalClickError(error: unknown): boolean {
+	if (error instanceof ToolFailure || error instanceof SdkError || error instanceof InputInterrupted) {
+		return true;
+	}
+	if (error instanceof Error) {
+		const msg = error.message.toLowerCase();
+		if (
+			msg.includes("stale") ||
+			msg.includes("observation") ||
+			msg.includes("no longer") ||
+			msg.includes("not found") ||
+			msg.includes("identity") ||
+			msg.includes("stopped")
+		) {
+			return true;
+		}
+	}
+	return false;
+}
 
 function isPoint(target: ActionTarget): target is Point {
 	return (
@@ -129,7 +153,8 @@ export class AppSession {
 		const button = options?.button ?? "left";
 		const clickCount = options?.clickCount ?? 1;
 		const modifiers = options?.modifiers;
-		const preferAx = options?.preferAccessibility ?? (button === "left" && clickCount === 1 && !modifiers?.length);
+		const isPlainLeftClick = button === "left" && clickCount === 1 && !modifiers?.length;
+		const preferAx = options?.preferAccessibility ?? isPlainLeftClick;
 
 		await this.runScoped(async () => {
 			if (isPoint(target)) {
@@ -144,20 +169,25 @@ export class AppSession {
 				try {
 					await pressElement(this.computer, this.pid, element.id);
 					return;
-				} catch {
-					void 0;
+				} catch (error) {
+					if (isStaleOrFatalClickError(error)) {
+						throw error;
+					}
 				}
 			}
 
 			const center = observation.centerOf(element);
 			if (center === undefined) {
-				if (element.actions.includes(AX_PRESS_ACTION)) {
+				if (isPlainLeftClick && element.actions.includes(AX_PRESS_ACTION)) {
 					await pressElement(this.computer, this.pid, element.id);
 					return;
 				}
-				throw new SdkError(`Element ${element.id} has no clickable frame and does not support AXPress`, {
-					code: "INVALID_TARGET",
-				});
+				throw new SdkError(
+					`Element ${element.id} has no clickable frame for ${button} click (count=${clickCount})`,
+					{
+						code: "INVALID_TARGET",
+					},
+				);
 			}
 			const screenPoint = await resolveScreenPoint(this.computer, this.pid, center);
 			await clickPoint(this.computer, screenPoint, button, clickCount, modifiers);
@@ -249,13 +279,21 @@ export class AppSession {
 
 	async drag(from: ActionTarget, to: ActionTarget, options?: DragActionOptions): Promise<void> {
 		this.assertNotStopped();
-		const [fromPoint, toPoint] = await Promise.all([this.resolvePoint(from), this.resolvePoint(to)]);
+		const fromPoint = await this.resolvePoint(from);
+		const toPoint = await this.resolvePoint(to);
+		let waypoints: Point[] | undefined;
+		if (options?.waypoints !== undefined) {
+			waypoints = [];
+			for (const wp of options.waypoints) {
+				waypoints.push(await resolveScreenPoint(this.computer, this.pid, wp));
+			}
+		}
 		await this.runScoped(async () => {
 			await this.computer.drag({
 				from: fromPoint,
 				to: toPoint,
 				...(options?.duration === undefined ? {} : { duration: options.duration }),
-				...(options?.waypoints === undefined ? {} : { waypoints: options.waypoints }),
+				...(waypoints === undefined ? {} : { waypoints }),
 				...(options?.button === undefined ? {} : { button: options.button }),
 				...(options?.modifiers === undefined ? {} : { modifiers: options.modifiers }),
 			});
@@ -491,7 +529,19 @@ export class AppSession {
 	}
 
 	private async runScoped<TValue>(fn: () => Promise<TValue>): Promise<TValue> {
-		const scoped = () => withTargetedApp(this.computer, this.pid, fn);
+		const scoped = () => {
+			if (this.windowId !== undefined) {
+				const outer = currentInputScope();
+				return runInInputScope(
+					{
+						target: { pid: this.pid, windowId: this.windowId },
+						...(outer?.interruption === undefined ? {} : { interruption: outer.interruption }),
+					},
+					fn,
+				);
+			}
+			return withTargetedApp(this.computer, this.pid, fn);
+		};
 		if (this.cursorLabel === undefined) {
 			return await scoped();
 		}

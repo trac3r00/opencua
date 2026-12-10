@@ -264,4 +264,67 @@ describe("Observation invariant lock", () => {
 		expect(lines.length).toBe(3);
 		expect(lines[0]).toBe("id\trole\tlabel\tvalue\tactions\tframe");
 	});
+
+	it("matches core on typographic quotes/dashes, role 'AX', duplicate IDs in AXWebArea, and stays immutable", () => {
+		const tricky: AXTreeElement[] = [
+			{
+				id: 0,
+				role: "AXWindow",
+				label: "Main",
+				value: null,
+				frame: { x: 0, y: 0, width: 1000, height: 700 },
+				actions: [],
+				children: [1, 2],
+			},
+			{
+				id: 1,
+				role: "AXWebArea",
+				label: "Page",
+				value: null,
+				frame: { x: 0, y: 50, width: 1000, height: 650 },
+				actions: [],
+				children: [5],
+			},
+			{
+				id: 2,
+				role: "AX",
+				label: "Open\u2013File \u201CNow\u201D",
+				value: null,
+				frame: { x: 10, y: 10, width: 100, height: 24 },
+				actions: ["AXPress"],
+				children: [],
+			},
+			{
+				id: 5,
+				role: "AXButton",
+				label: "Duplicate",
+				value: null,
+				frame: { x: 10, y: 100, width: 80, height: 24 },
+				actions: ["AXPress"],
+				children: [],
+			},
+			{
+				id: 5,
+				role: "AXButton",
+				label: "Duplicate",
+				value: null,
+				frame: { x: 10, y: 140, width: 80, height: 24 },
+				actions: ["AXPress"],
+				children: [],
+			},
+		];
+		const state = makeState(tricky);
+		const trickyObs = new Observation(state);
+
+		expect(trickyObs.findAll({ labelContains: 'Open-File "Now"' })).toEqual(
+			matchElements(tricky, { labelContains: 'Open-File "Now"' }),
+		);
+		expect(trickyObs.findAll({ role: "AX" })).toEqual(matchElements(tricky, { role: "AX" }));
+		expect(trickyObs.findAll({ text: "Duplicate" })).toEqual(matchElements(tricky, { text: "Duplicate" }));
+
+		// Mutating the caller's original array after construction must not affect the snapshot or index.
+		state.elements.length = 0;
+		expect(trickyObs.elements).toHaveLength(5);
+		expect(trickyObs.byId(2)?.label).toBe("Open\u2013File \u201CNow\u201D");
+	});
 });

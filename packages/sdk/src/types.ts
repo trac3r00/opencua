@@ -113,9 +113,24 @@ export interface ObservationScreenshot {
 }
 
 export type StepExpectation =
-	| { readonly exists: ElementQuery }
-	| { readonly absent: ElementQuery }
-	| { readonly predicate: (observation: Observation) => boolean; readonly description?: string };
+	| {
+			readonly exists: ElementQuery;
+			readonly absent?: never;
+			readonly predicate?: never;
+			readonly description?: never;
+	  }
+	| {
+			readonly absent: ElementQuery;
+			readonly exists?: never;
+			readonly predicate?: never;
+			readonly description?: never;
+	  }
+	| {
+			readonly predicate: (observation: Observation) => boolean;
+			readonly description?: string;
+			readonly exists?: never;
+			readonly absent?: never;
+	  };
 
 export type Step =
 	| {

@@ -1,5 +1,5 @@
 import type { AXTreeElement } from "@opencua/core";
-import { AX_PRESS_ACTION, type ElementMatch, type ElementQuery } from "@opencua/core/light";
+import { AX_PRESS_ACTION, type ElementMatch, type ElementQuery, normalizeText } from "@opencua/core/light";
 
 const ROLE_PREFIX = "ax";
 const WEB_AREA_ROLE = "AXWebArea";
@@ -21,8 +21,6 @@ const FLAG_PRESSABLE = 1;
 const FLAG_HAS_ACTIONS = 2;
 const FLAG_VISIBLE = 4;
 const FLAG_WEB_PAGE = 8;
-
-const MULTI_WHITESPACE = /\s+/g;
 
 function fastNormalizeText(value: string | null | undefined): string {
 	if (value === null || value === undefined || value.length === 0) {
@@ -66,7 +64,7 @@ function fastNormalizeText(value: string | null | undefined): string {
 		}
 	}
 	if (needsRegex) {
-		return value.trim().replace(MULTI_WHITESPACE, " ").toLowerCase();
+		return normalizeText(value);
 	}
 	const sliced = start === 0 && end === len - 1 ? value : value.slice(start, end + 1);
 	return hasUpper ? sliced.toLowerCase() : sliced;
@@ -152,7 +150,7 @@ export class ObservationIndex {
 		const count = elements.length;
 		this.elements = elements;
 		const byId = new Map<number, AXTreeElement>();
-		const idToPos = new Map<number, number>();
+		const idToPos = new Map<number, number | number[]>();
 		const byRoleIndices = new Map<string, number[]>();
 		const byExactLabel = new Map<string, number[]>();
 		const normRoles = new Array<string>(count);
@@ -173,7 +171,14 @@ export class ObservationIndex {
 				continue;
 			}
 			byId.set(el.id, el);
-			idToPos.set(el.id, i);
+			const existingPos = idToPos.get(el.id);
+			if (existingPos === undefined) {
+				idToPos.set(el.id, i);
+			} else if (typeof existingPos === "number") {
+				idToPos.set(el.id, [existingPos, i]);
+			} else {
+				existingPos.push(i);
+			}
 			elemIds[i] = el.id;
 			frameY[i] = el.frame.y;
 			frameX[i] = el.frame.x;
@@ -233,19 +238,34 @@ export class ObservationIndex {
 					}
 				}
 			}
+			const visitedIds = new Set<number>();
 			while (stack.length > 0) {
 				const childId = stack.pop();
-				if (childId === undefined) {
+				if (childId === undefined || visitedIds.has(childId)) {
 					continue;
 				}
-				const pos = idToPos.get(childId);
-				if (pos === undefined) {
+				visitedIds.add(childId);
+				const posEntry = idToPos.get(childId);
+				if (posEntry === undefined) {
 					continue;
 				}
-				const current = flags[pos] ?? 0;
-				if ((current & FLAG_WEB_PAGE) === 0) {
-					flags[pos] = current | FLAG_WEB_PAGE;
-					const childEl = elements[pos];
+				if (typeof posEntry === "number") {
+					flags[posEntry] = (flags[posEntry] ?? 0) | FLAG_WEB_PAGE;
+					const childEl = elements[posEntry];
+					if (childEl !== undefined) {
+						for (const grandChildId of childEl.children) {
+							stack.push(grandChildId);
+						}
+					}
+				} else {
+					for (let k = 0; k < posEntry.length; k += 1) {
+						const pos = posEntry[k];
+						if (pos !== undefined) {
+							flags[pos] = (flags[pos] ?? 0) | FLAG_WEB_PAGE;
+						}
+					}
+					const lastPos = posEntry[posEntry.length - 1];
+					const childEl = lastPos === undefined ? undefined : elements[lastPos];
 					if (childEl !== undefined) {
 						for (const grandChildId of childEl.children) {
 							stack.push(grandChildId);
@@ -328,6 +348,7 @@ export class ObservationIndex {
 	}
 
 	match(query: ElementQuery): readonly ElementMatch[] {
+		const rawRoleNorm = query.role === undefined ? undefined : fastNormalizeText(query.role);
 		const roleNorm = query.role === undefined ? undefined : normalizeRoleName(query.role);
 		const labelNorm = query.label === undefined ? undefined : fastNormalizeText(query.label);
 		const labelContainsNorm = query.labelContains === undefined ? undefined : fastNormalizeText(query.labelContains);
@@ -335,7 +356,7 @@ export class ObservationIndex {
 		const textNorm = query.text === undefined ? undefined : fastNormalizeText(query.text);
 
 		if (
-			(roleNorm === undefined || roleNorm.length === 0) &&
+			(rawRoleNorm === undefined || rawRoleNorm.length === 0) &&
 			(labelNorm === undefined || labelNorm.length === 0) &&
 			(labelContainsNorm === undefined || labelContainsNorm.length === 0) &&
 			(valueContainsNorm === undefined || valueContainsNorm.length === 0) &&

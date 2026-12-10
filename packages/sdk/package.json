@@ -20,7 +20,7 @@
 	},
 	"scripts": {
 		"build": "tsgo -p tsconfig.build.json",
-		"test": "bun test --parallel"
+		"test": "../../scripts/bun-test.sh ."
 	},
 	"files": ["dist", "README.md", "LICENSE"],
 	"dependencies": {

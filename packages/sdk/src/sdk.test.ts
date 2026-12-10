@@ -21,6 +21,7 @@ interface RecordedCall {
 	readonly method: string;
 	readonly args: readonly unknown[];
 	readonly scopedPid: number | undefined;
+	readonly scopedWindowId: number | undefined;
 	readonly cursorIdentity: string | undefined;
 }
 
@@ -51,6 +52,7 @@ class FakeComputer implements ComputerInterface {
 			method,
 			args,
 			scopedPid: currentInputScope()?.target?.pid,
+			scopedWindowId: currentInputScope()?.target?.windowId,
 			cursorIdentity: currentCursorIdentity(),
 		});
 	}
@@ -538,5 +540,64 @@ describe("OpenCUA SDK", () => {
 		expect(res.lanes[1]?.value).toBe(202);
 		expect(seenCursors.get("notes-lane")).toBe("agent-alpha");
 		expect(seenCursors.get("safari-lane")).toBe("agent-beta");
+	});
+
+	it("preserves windowId in input scope, does not swallow stale click errors, rejects zero-frame rightClick, resolves drag sequentially with waypoints, and reports notStarted lanes on abort", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const zeroFrameBtn: AXTreeElement = {
+			id: 7,
+			role: "AXButton",
+			label: "Hidden",
+			value: null,
+			frame: { x: 0, y: 0, width: 0, height: 0 },
+			actions: ["AXPress"],
+			children: [],
+		};
+		fake.setStates(101, [makeAppState(101, [...BASE_ELEMENTS, zeroFrameBtn], "k1")]);
+		const client = createOpenCUA({ computer: fake });
+		const notes = await client.app("Notes", { windowId: 1010 });
+
+		// Drag on a fresh session with two queries observes only once (no race) and passes waypoints.
+		await notes.drag({ label: "Save" }, { label: "Cancel" }, { waypoints: [{ x: 180, y: 65 }] });
+		expect(fake.calls.filter((c) => c.method === "getAppState")).toHaveLength(1);
+		const dragCall = fake.calls.find((c) => c.method === "drag");
+		expect(dragCall?.scopedWindowId).toBe(1010);
+		expect(dragCall?.args[0]).toEqual({
+			from: { x: 140, y: 65 },
+			to: { x: 240, y: 65 },
+			waypoints: [{ x: 180, y: 65 }],
+		});
+
+		// Zero-frame element rejects rightClick/doubleClick instead of silently running AXPress.
+		await expect(notes.rightClick(7)).rejects.toMatchObject({ code: "INVALID_TARGET" });
+		await expect(notes.doubleClick(7)).rejects.toMatchObject({ code: "INVALID_TARGET" });
+
+		// Stale / ToolFailure from performAction is rethrown rather than falling back to coordinate click.
+		const origPerform = fake.performAction.bind(fake);
+		fake.performAction = async () => {
+			throw new ToolFailure("Stale element identity", {
+				code: "STALE_ELEMENT",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Re-observe before retrying",
+			});
+		};
+		await expect(notes.click(1)).rejects.toThrow(ToolFailure);
+		fake.performAction = origPerform;
+
+		// Pre-aborted parallel() still reports every notStarted lane ID.
+		const ac = new AbortController();
+		ac.abort("stop now");
+		const aborted = await client.parallel(
+			[
+				{ id: "lane-a", app: "Notes", run: async () => 1 },
+				{ id: "lane-b", app: "Safari", run: async () => 2 },
+			],
+			{ signal: ac.signal },
+		);
+		expect(aborted.ok).toBe(false);
+		expect(aborted.aborted).toBe(true);
+		expect(aborted.lanes.map((l) => l.id)).toEqual(["lane-a", "lane-b"]);
+		expect(aborted.lanes.every((l) => l.aborted && !l.ok)).toBe(true);
 	});
 });

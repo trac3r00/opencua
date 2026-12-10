@@ -35,6 +35,7 @@ const DEFAULT_LANE_RESOURCES: readonly HandResource[] = [];
 
 export class OpenCUA {
 	private computer: ComputerInterface | undefined;
+	private computerPromise: Promise<ComputerInterface> | undefined;
 	private ownsComputer = false;
 	private readonly options: OpenCUAOptions;
 	private readonly stopSwitch: StopStatusSource | undefined;
@@ -126,7 +127,8 @@ export class OpenCUA {
 			...(options?.signal === undefined ? {} : { signal: options.signal }),
 		});
 
-		const outcomes: ParallelLaneOutcome<TValue>[] = runResult.lanes.map((entry) => {
+		const outcomesByIndex = new Map<number, ParallelLaneOutcome<TValue>>();
+		for (const entry of runResult.lanes) {
 			const meta = bound[entry.index];
 			const err =
 				entry.ok || entry.error === undefined
@@ -134,7 +136,7 @@ export class OpenCUA {
 					: entry.error instanceof Error
 						? entry.error.message
 						: String(entry.error);
-			return {
+			outcomesByIndex.set(entry.index, {
 				id: meta?.lane.id ?? `lane-${entry.index}`,
 				hand: entry.hand,
 				startedMs: entry.startedMs,
@@ -144,11 +146,35 @@ export class OpenCUA {
 				aborted: entry.aborted,
 				...(entry.ok ? { value: entry.value } : {}),
 				...(err === undefined ? {} : { error: err }),
-			};
-		});
+			});
+		}
+		for (const index of runResult.notStarted) {
+			const meta = bound[index];
+			if (meta === undefined || outcomesByIndex.has(index)) {
+				continue;
+			}
+			outcomesByIndex.set(index, {
+				id: meta.lane.id,
+				hand: meta.hand,
+				startedMs: 0,
+				finishedMs: 0,
+				durationMs: 0,
+				ok: false,
+				aborted: true,
+				error: "Not started (aborted)",
+			});
+		}
+
+		const outcomes: ParallelLaneOutcome<TValue>[] = [];
+		for (let index = 0; index < bound.length; index += 1) {
+			const outcome = outcomesByIndex.get(index);
+			if (outcome !== undefined) {
+				outcomes.push(outcome);
+			}
+		}
 
 		return {
-			ok: !runResult.aborted && outcomes.every((lane) => lane.ok),
+			ok: !runResult.aborted && runResult.notStarted.length === 0 && outcomes.every((lane) => lane.ok),
 			aborted: runResult.aborted,
 			overlapMs: runResult.overlapMs,
 			lanes: outcomes,
@@ -196,6 +222,9 @@ export class OpenCUA {
 	};
 
 	async close(): Promise<void> {
+		if (this.computerPromise !== undefined) {
+			await this.computerPromise.catch(() => undefined);
+		}
 		if (this.ownsComputer && this.computer !== undefined) {
 			this.computer.endTask?.();
 			await this.computer.close();
@@ -237,13 +266,23 @@ export class OpenCUA {
 		if (this.computer !== undefined) {
 			return this.computer;
 		}
-		const core = await import("@opencua/core");
-		this.computer = new core.MacOSHostComputer({
-			delivery: this.options.delivery ?? "background",
-			...this.options.hostOptions,
-		});
-		this.ownsComputer = true;
-		return this.computer;
+		if (this.computerPromise === undefined) {
+			this.computerPromise = import("@opencua/core")
+				.then((core) => {
+					if (this.computer === undefined) {
+						this.computer = new core.MacOSHostComputer({
+							delivery: this.options.delivery ?? "background",
+							...this.options.hostOptions,
+						});
+						this.ownsComputer = true;
+					}
+					return this.computer;
+				})
+				.finally(() => {
+					this.computerPromise = undefined;
+				});
+		}
+		return await this.computerPromise;
 	}
 }
 

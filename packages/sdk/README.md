@@ -15,23 +15,27 @@ High-level TypeScript SDK for native macOS computer-use automation with OpenCUA.
 ```ts
 import { createOpenCUA, StopSwitch } from "@opencua/sdk";
 
-await using cua = createOpenCUA({
+const cua = createOpenCUA({
 	delivery: "background",
 	stopSwitch: new StopSwitch(),
 });
 
-const notes = await cua.app("Notes");
-const obs = await notes.observe();
+try {
+	const notes = await cua.app("Notes");
+	const obs = await notes.observe();
 
-const saveBtn = obs.find({ role: "button", label: "Save" });
-if (saveBtn) {
-	await notes.click(saveBtn.element.id);
+	const saveBtn = obs.find({ role: "button", label: "Save" });
+	if (saveBtn) {
+		await notes.click(saveBtn.element.id);
+	}
+
+	const batch = await notes.run([
+		{ kind: "type", text: "Hello from @opencua/sdk" },
+		{ kind: "press", chord: "cmd+s", expect: { absent: { label: "Unsaved" } } },
+	]);
+} finally {
+	await cua.close();
 }
-
-const batch = await notes.run([
-	{ kind: "type", text: "Hello from @opencua/sdk" },
-	{ kind: "press", chord: "cmd+s", expect: { absent: { label: "Unsaved" } } },
-]);
 ```
 
 ## Parallel multi-app lanes

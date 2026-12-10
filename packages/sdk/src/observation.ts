@@ -10,10 +10,12 @@ export interface ObservationDiff {
 
 export class Observation {
 	readonly state: AppState;
+	private readonly elementsSnapshot: readonly AXTreeElement[];
 	private index: ObservationIndex | undefined;
 
 	constructor(state: AppState) {
 		this.state = state;
+		this.elementsSnapshot = Object.freeze([...state.elements]);
 	}
 
 	get app(): string {
@@ -41,12 +43,12 @@ export class Observation {
 	}
 
 	get elements(): readonly AXTreeElement[] {
-		return this.state.elements;
+		return this.elementsSnapshot;
 	}
 
 	private ensureIndex(): ObservationIndex {
 		if (this.index === undefined) {
-			this.index = new ObservationIndex(this.state.elements);
+			this.index = new ObservationIndex(this.elementsSnapshot);
 		}
 		return this.index;
 	}
@@ -71,12 +73,12 @@ export class Observation {
 	}
 
 	nearMisses(query: ElementQuery, limit = 5): readonly AXTreeElement[] {
-		return suggestNearMisses(this.state.elements, query, limit);
+		return suggestNearMisses(this.elementsSnapshot, query, limit);
 	}
 
 	diff(previous: Observation | AppState): ObservationDiff {
-		const priorElements = previous instanceof Observation ? previous.state.elements : previous.elements;
-		const changes = diffAxTreeChanges(priorElements, this.state.elements);
+		const priorElements = previous instanceof Observation ? previous.elements : previous.elements;
+		const changes = diffAxTreeChanges(priorElements, this.elementsSnapshot);
 		return {
 			changes,
 			summary: {
@@ -115,7 +117,7 @@ export class Observation {
 		const includeActions = options?.includeActions ?? true;
 		const maxRows = options?.maxRows;
 		const elements =
-			maxRows !== undefined && maxRows >= 0 ? this.state.elements.slice(0, maxRows) : this.state.elements;
+			maxRows !== undefined && maxRows >= 0 ? this.elementsSnapshot.slice(0, maxRows) : this.elementsSnapshot;
 		const headerCols = ["id", "role", "label", "value"];
 		if (includeActions) {
 			headerCols.push("actions");
