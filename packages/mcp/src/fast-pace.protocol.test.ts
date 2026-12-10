@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { StopStatus, StopStatusSource } from "@opencua/core";
 import { createHarness, jsonPayload, observe } from "./protocol-client-harness.js";
 import { Deferred, FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -19,6 +19,7 @@ class MutableStop implements StopStatusSource {
 let closeHarness: (() => Promise<void>) | undefined;
 
 afterEach(async () => {
+	setSystemTime();
 	if (closeHarness !== undefined) {
 		await closeHarness();
 		closeHarness = undefined;
@@ -55,6 +56,9 @@ const CHAIN = [
 
 describe("run_steps pace #given a person-like chain #when pace is fast #then no tree is read between steps", () => {
 	it("dispatches every step after one up-front read, where verified pace reads before each element step", async () => {
+		// Read reuse is bounded by Date.now(); a frozen clock (timers stay real) keeps the read counts independent of how
+		// fast the runner is.
+		setSystemTime(new Date());
 		const fast = await start();
 		const fastToken = await observe(fast);
 		const fastPayload = jsonPayload(
