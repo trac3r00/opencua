@@ -44,7 +44,7 @@ type ServerProcess = ChildProcessByStdio<Writable, Readable, null>;
 const DEFAULT_TIMEOUT_MS = 120_000;
 const PROTOCOL_VERSION = "2025-06-18";
 const CLOSE_GRACE_MS = 2_000;
-const SDK_VERSION = "0.4.1";
+const SDK_VERSION = "0.5.0";
 
 /**
  * The installed OpenCUA server: its signed helper app holds the macOS Accessibility and Screen Recording grants, so a
