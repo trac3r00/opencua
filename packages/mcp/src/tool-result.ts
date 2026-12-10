@@ -1313,6 +1313,8 @@ const OFFSCREEN_WINDOW_NOTES: Readonly<Record<NonNullable<AppState["windowOffscr
 		"this window is minimized into the Dock. Its controls were read over accessibility without restoring it, so reading and verifying work, but there is no image and input to it is refused: a minimized window ignores input. To act on it, ask the person to restore it.",
 	hidden:
 		"this window is not on screen because its app is hidden. Its controls were read over accessibility where it is, without unhiding the app; if its image is missing, see screenshotNote.",
+	offscreen:
+		"this window is not currently drawn on any active display (it may be positioned off-display or ordered out while its app stays unhidden). Its controls were read over accessibility where it is, without moving or raising it; if its image is missing, see screenshotNote.",
 };
 
 const SCREEN_LOCKED_SCREENSHOT_NOTE =

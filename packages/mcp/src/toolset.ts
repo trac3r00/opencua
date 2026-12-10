@@ -19,6 +19,7 @@ import type {
 	DockSource,
 	HostCapabilities,
 	HotFrameSource,
+	PhoneClient,
 } from "@opencua/core";
 import type { OsascriptRunner } from "./applescript-session.js";
 import type { ExtrasSource } from "./extras-session.js";
@@ -58,6 +59,7 @@ export interface McpServerOptions {
 	 * to none for an injected computer, which carries its own gate (withWindowLeases).
 	 */
 	readonly windowLeases?: WindowLeaseOptions;
+	readonly phoneClient?: PhoneClient;
 	/** The system UI targets' source, presence and pointer; tests inject fakes so nothing on the real screen is touched. */
 	readonly systemUi?: SystemUiSeams;
 	/** Whole displays as targets (app "screen"); defaults to this Mac's for the native host and to none otherwise. */

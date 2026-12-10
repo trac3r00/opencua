@@ -55,6 +55,7 @@ import {
 } from "./native-policy.js";
 import { profileDefaults } from "./observation-profile.js";
 import { registerParallelTools } from "./parallel-tools.js";
+import { registerPhoneTools } from "./phone-tools.js";
 import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
 import { type SessionFacts, installReplyEconomy } from "./reply-economy.js";
@@ -131,7 +132,6 @@ class ComputerMcpServer extends McpServer {
 			});
 			this.dockSession.close();
 			this.terminalSession.close();
-			this.appleScriptSession.close();
 			this.appleScriptSession.close();
 			this.extrasSession.close();
 			this.systemUi.close();
@@ -533,6 +533,7 @@ export function createMcpServer(
 			options?.virtualSpaceSource ??
 				(computer === undefined ? nativeVirtualSpaceSource(resolveStateDir()) : undefined),
 		);
+		registerPhoneTools(server, options?.phoneClient);
 	}
 	registerHumanTools(server, session);
 	registerVisualTools(server, session);

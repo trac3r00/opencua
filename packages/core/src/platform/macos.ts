@@ -1448,7 +1448,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		// An app with no window at all (launched hidden, or its last window closed) is still an app: its menu bar is
 		// app-level, so it is observed without a window and without an image. Only a requested window that is gone fails.
-		const windowless = appOnly || (requireWindow && targetWindow === undefined && options?.windowId === undefined);
+		let windowless = appOnly || (requireWindow && targetWindow === undefined && options?.windowId === undefined);
 		if (requireWindow && targetWindow === undefined && !windowless) {
 			throw new Error(`No visible target window available for pid ${app.pid}`);
 		}
@@ -1466,14 +1466,16 @@ export class MacOSHostComputer implements ComputerInterface {
 		) {
 			offscreen = { ...offscreen, onHiddenSpace: false };
 		}
-		const windowOffscreen =
+		let windowOffscreen: AppState["windowOffscreen"] =
 			offscreen === undefined
 				? undefined
 				: offscreen.minimized
-					? ("minimized" as const)
+					? "minimized"
 					: offscreen.onHiddenSpace
-						? ("other-space" as const)
-						: ("hidden" as const);
+						? "other-space"
+						: appIsHidden(app.pid)
+							? "hidden"
+							: "offscreen";
 		// macOS can keep an inactive app's window on another Space out of accessibility. Nothing is read in its place:
 		// the app's root or another of its windows would come back labelled as this window.
 		const outOfReach = offscreen?.onHiddenSpace === true && !offscreen.accessible;
@@ -1535,7 +1537,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		// Scope the screenshot to the target window at its own aspect ratio (capped),
 		// so the model sees an undistorted window image and coordinates invert cleanly.
 		// Without a target window, fall back to the full display.
-		const size =
+		let size =
 			options?.screenshotSize ??
 			(targetWindow !== undefined ? resolveWindowScreenshotSize(targetWindow.bounds) : await this.getScreenSize());
 		// Without Screen Recording a capture would raise macOS's permission prompt mid-task, and a minimized window has
@@ -1551,7 +1553,7 @@ export class MacOSHostComputer implements ComputerInterface {
 							? undefined
 							: ("screen-recording-permission" as const);
 		const isIphoneMirroring = isIphoneMirroringBundle(app.bundleId);
-		const captured = await this.captureSettledObservation({
+		let captured = await this.captureSettledObservation({
 			pid: app.pid,
 			settleMs: isIphoneMirroring ? 0 : settleMs,
 			walkOptions: captureTree ? walkOptions : undefined,
@@ -1578,21 +1580,78 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 			throw error;
 		});
+		let { tree } = captured;
+		if (tree?.windowUnresolved === true && targetWindow !== undefined) {
+			const hiddenSpace =
+				windowOnHiddenSpace(targetWindow.id) === true && (await stillOnHiddenSpace(targetWindow.id));
+			if (hiddenSpace || options?.windowId !== undefined) {
+				throw windowNotAccessible(
+					{ app: app.name, windowId: targetWindow.id, title: inventoryTitle },
+					hiddenSpace ? "other-space" : "not-in-ax",
+				);
+			}
+			const unresolvedId = targetWindow.id;
+			const fallbackWindow = visibleWindowsForPid(windows, app.pid).find(
+				(candidate) =>
+					candidate.id !== unresolvedId &&
+					(candidate.layer ?? 0) === 0 &&
+					offscreenWindowState(app.pid, candidate.id).accessible,
+			);
+			if (fallbackWindow !== undefined) {
+				targetWindow = toTargetWindow(fallbackWindow);
+				size = options?.screenshotSize ?? resolveWindowScreenshotSize(targetWindow.bounds);
+				const fbOffscreen =
+					this.delivery === "background" && currentOnscreenWindowIds()?.includes(targetWindow.id) !== true
+						? offscreenWindowState(app.pid, targetWindow.id)
+						: undefined;
+				windowOffscreen =
+					fbOffscreen === undefined
+						? undefined
+						: fbOffscreen.minimized
+							? "minimized"
+							: fbOffscreen.onHiddenSpace
+								? "other-space"
+								: appIsHidden(app.pid)
+									? "hidden"
+									: "offscreen";
+				captured = await this.captureSettledObservation({
+					pid: app.pid,
+					settleMs: isIphoneMirroring ? 0 : settleMs,
+					walkOptions: captureTree ? { ...walkOptions, windowId: targetWindow.id } : undefined,
+					screenshot:
+						options?.includeScreenshot === false || screenshotUnavailable !== undefined
+							? undefined
+							: { size, windowId: targetWindow.id },
+				});
+				tree = captured.tree;
+			} else {
+				targetWindow = undefined;
+				windowless = true;
+				windowOffscreen = undefined;
+				captured = await this.captureSettledObservation({
+					pid: app.pid,
+					settleMs: 0,
+					walkOptions: captureTree
+						? {
+								...(options?.maxElements === undefined ? {} : { maxElements: options.maxElements }),
+								includeMenuBar: options?.includeMenuBar ?? true,
+								...(options?.subtreeOf === undefined
+									? {}
+									: { subtreeOf: this.walkElementId(app.pid, options.subtreeOf) }),
+								...(options?.visibleOnly === true ? { visibleOnly: true } : {}),
+							}
+						: undefined,
+					screenshot: undefined,
+				});
+				tree = captured.tree;
+			}
+		}
 		const screenshot = captured.screenshot ?? {
 			data: Buffer.alloc(0),
 			mimeType: "image/png" as const,
 			width: size.width,
 			height: size.height,
 		};
-		const { tree } = captured;
-		if (tree?.windowUnresolved === true && targetWindow !== undefined) {
-			throw windowNotAccessible(
-				{ app: app.name, windowId: targetWindow.id, title: inventoryTitle },
-				windowOnHiddenSpace(targetWindow.id) === true && (await stillOnHiddenSpace(targetWindow.id))
-					? "other-space"
-					: "not-in-ax",
-			);
-		}
 		// WindowServer can hide titles without Screen Recording while the matched AX window still
 		// exposes them. Use that observed title, not an unrelated window from an app-wide fallback.
 		const targetWindowTitle = tree?.windowTitle ?? inventoryTitle;

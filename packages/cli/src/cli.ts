@@ -25,6 +25,7 @@ import { registerKnowledgeCommands } from "./knowledge-commands.js";
 import { resolveLayout } from "./layout.js";
 import { registerLeaseCommands } from "./lease-commands.js";
 import { registerLifecycleCommands, resolveCursorMotion } from "./lifecycle-commands.js";
+import { registerPhoneCommands } from "./phone-commands.js";
 import {
 	type GlobalOptions,
 	type ReadCommandHost,
@@ -493,6 +494,7 @@ registerSpaceCommands(program, {
 	stateDir: resolveStateDir(),
 	entryScript: fileURLToPath(import.meta.url),
 });
+registerPhoneCommands(program);
 
 // Refuse input commands while the stop switch is on, before any command code can send input.
 program.hook("preAction", (_program, actionCommand) => {

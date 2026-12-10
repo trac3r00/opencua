@@ -578,3 +578,4 @@ export {
 	planHidKeystrokes,
 } from "./platform/iphone-mirroring.js";
 export { clearVisionOcrCache } from "./platform/macos-ffi/vision.js";
+export * from "./phone/index.js";

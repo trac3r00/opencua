@@ -42,4 +42,19 @@ describe("get_app_state #given a window no display shows, read over accessibilit
 		expect(typeof payload["windowOffscreenNote"]).toBe("string");
 		expect(payload["windowSpaceNote"]).toBeUndefined();
 	});
+
+	it("marks an off-display window of an unhidden app as offscreen without claiming the app is hidden", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.stateExtras = { windowOffscreen: "offscreen" };
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+
+		const payload = jsonPayload(
+			await harness.client.callTool({ name: "get_app_state", arguments: { profile: "full", app: "Finder" } }),
+		);
+
+		expect(payload["windowOffscreen"]).toBe("offscreen");
+		expect(String(payload["windowOffscreenNote"])).toContain("off-display");
+		expect(String(payload["windowOffscreenNote"])).not.toContain("because its app is hidden");
+	});
 });

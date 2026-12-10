@@ -492,4 +492,65 @@ describe("#given a window on the shown Space that its app does not expose over a
 			await computer.close();
 		}
 	});
+
+	it("#when observed without a window id and the only auto-selected window is not in AX #then it degrades cleanly to a windowless menu-bar read instead of throwing not-in-ax", async () => {
+		const computer = backgroundComputer();
+		const prevCurrent = [...fixture.currentWindows];
+		const prevAll = [...fixture.allSpaceWindows];
+		const prevWalk = fixture.extractAccessibilityTree.getMockImplementation();
+		try {
+			fixture.currentWindows = [
+				{
+					id: MINIMIZED_ID,
+					title: "Helper Surface",
+					owner: { processId: PID, name: "Finder" },
+					bounds: { x: 1111, y: 678, width: 64, height: 64 },
+				},
+			];
+			fixture.allSpaceWindows = [...fixture.currentWindows];
+			fixture.extractAccessibilityTree.mockImplementation(
+				(_pid: number, options?: { readonly windowId?: number }) => {
+					if (options?.windowId !== undefined) {
+						return {
+							axAvailable: false,
+							axUnavailable: "app-not-accessible" as const,
+							truncated: false,
+							walkKey: "unavailable",
+							elements: [],
+							windowUnresolved: true as const,
+						};
+					}
+					return fixture.walkedTree();
+				},
+			);
+
+			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true });
+
+			expect(state.windowless).toBe(true);
+			expect(state.windowId).toBeUndefined();
+		} finally {
+			fixture.currentWindows = prevCurrent;
+			fixture.allSpaceWindows = prevAll;
+			if (prevWalk !== undefined) fixture.extractAccessibilityTree.mockImplementation(prevWalk);
+			await computer.close();
+		}
+	});
+});
+
+describe("#given an off-display window whose app is NOT hidden (e.g. Reminders positioned off-screen)", () => {
+	it("#when it is observed in background #then windowOffscreen is reported as offscreen rather than hidden", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.minimizedById = new Map([[MINIMIZED_ID, false]]);
+			setWindowPlacementSourcesForTesting({ placement: () => ({ spaceIds: [1], onShownSpace: true }) });
+			setAppHiddenSourceForTesting(() => false);
+
+			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: MINIMIZED_ID });
+
+			expect(state.windowId).toBe(MINIMIZED_ID);
+			expect(state.windowOffscreen).toBe("offscreen");
+		} finally {
+			await computer.close();
+		}
+	});
 });

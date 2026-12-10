@@ -218,12 +218,13 @@ export interface AppState {
 	 */
 	windowContentUnavailable?: boolean;
 	/**
-	 * The observed window is not on screen: on a Space no display shows, minimized into the Dock, or hidden with its
-	 * app. Background delivery reads it where it is, through its own accessibility window, which the app must expose:
-	 * a window it keeps out of accessibility is refused (WINDOW_NOT_ACCESSIBLE), never read through the app's root.
-	 * Nothing raised, restored or moved it, and the person's Space did not change.
+	 * The observed window is not on screen: on a Space no display shows, minimized into the Dock, hidden with its
+	 * app, or positioned off-display / not drawn while its app remains unhidden. Background delivery reads it where it
+	 * is, through its own accessibility window, which the app must expose: a window it keeps out of accessibility is
+	 * refused (WINDOW_NOT_ACCESSIBLE), never read through the app's root. Nothing raised, restored or moved it, and
+	 * the person's Space did not change.
 	 */
-	windowOffscreen?: "other-space" | "minimized" | "hidden";
+	windowOffscreen?: "other-space" | "minimized" | "hidden" | "offscreen";
 	/**
 	 * The app has no window (launched hidden, or every window closed): the observation is the app's own elements, its
 	 * menu bar, with no image. Menu commands work on it; input that needs a window is refused.
