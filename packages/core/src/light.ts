@@ -49,3 +49,66 @@ export {
 	sendSpaceCommand,
 } from "./platform/virtual-space.js";
 export { VirtualSpace } from "./platform/virtual-space-controller.js";
+export {
+	type ElementMatch,
+	type ElementQuery,
+	describeQuery,
+	matchElements,
+	normalizeText,
+	suggestNearMisses,
+} from "./accessibility/element-query.js";
+export { diffAxTreeChanges, diffAxTreeChangesById, type AxTreeChanges } from "./accessibility/diff.js";
+export {
+	AX_PRESS_ACTION,
+	axScrollActionFor,
+	clickPoint,
+	findMatchingApp,
+	getAppStateForApp,
+	normalizeModifiers,
+	observeAction,
+	parseElementIndex,
+	parseKeyChord,
+	pressElement,
+	resolveAppPid,
+	resolvePointForElement,
+	scrollElement,
+	setElementValue,
+	stillNamesApp,
+	withTargetedApp,
+	type ComputerUseMouseButton,
+} from "./computer/actions.js";
+export { resolveScreenPoint } from "./computer/coordinate.js";
+export {
+	type CursorOwner,
+	currentCursorIdentity,
+	currentCursorOwner,
+	currentCursorPurpose,
+	withCursorIdentity,
+	withCursorPurpose,
+} from "./computer/cursor-scope.js";
+export {
+	HandsCoordinator,
+	measureOverlapMs,
+	type HandName,
+	type HandResource,
+	type HandTask,
+	type HandsPolicy,
+	type HandLaneResult,
+	type HandsRunOptions,
+	type HandsRunResult,
+} from "./computer/hands.js";
+export {
+	type InputScope,
+	type InputTarget,
+	InputInterrupted,
+	currentInputScope,
+	runInInputScope,
+} from "./computer/input-scope.js";
+export { pressKeySequence, type KeySequenceEntry, type KeySequenceOptions } from "./computer/key-sequence.js";
+export {
+	type FailureDelivery,
+	type FailureRetry,
+	type ToolFailureFields,
+	appNotRunning,
+	ToolFailure,
+} from "./computer/tool-failure.js";

@@ -635,7 +635,7 @@ ok "libsckit.dylib ($(lipo -archs "$native_dir/libsckit.dylib")), cursor-overlay
 
 step "TypeScript build"
 run_pnpm_logged setup-build-core --filter @opencua/core run build:ts
-run_pnpm_logged setup-build --filter @opencua/mcp --filter @opencua/cli run build
+run_pnpm_logged setup-build --filter @opencua/sdk --filter @opencua/mcp --filter @opencua/cli run build
 ok "built core, mcp and cli"
 
 # --- 8. Signed helper app ----------------------------------------------------------------------------------------

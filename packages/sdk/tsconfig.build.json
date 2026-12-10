@@ -1,0 +1,10 @@
+{
+	"extends": "./tsconfig.json",
+	"compilerOptions": {
+		"paths": {
+			"@opencua/core": ["../core/dist/index.d.ts"],
+			"@opencua/core/light": ["../core/dist/light.d.ts"],
+			"@opencua/core/stop": ["../core/dist/platform/stop-switch.d.ts"]
+		}
+	}
+}

@@ -334,6 +334,7 @@ gets fresh state back. If the window moved, changed or disappeared, the action i
 | Package | Role |
 |---|---|
 | [`@opencua/core`](packages/core) | `ComputerInterface`, the native macOS computer, the guarded token layer and targeting |
+| [`@opencua/sdk`](packages/sdk) | High-level TypeScript SDK: scoped app sessions, indexed observations, batches, and parallel lanes |
 | [`@opencua/mcp`](packages/mcp) | The stdio MCP server and signed helper app |
 | [`@opencua/cli`](packages/cli) | The `opencua` command: lifecycle, input, apps |
 | [`skills/opencua`](skills/opencua) | The portable agent skill: workflow, usage, permissions, harness setup |

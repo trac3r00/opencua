@@ -1,0 +1,542 @@
+import { describe, expect, it } from "bun:test";
+import type {
+	AXTreeElement,
+	AppInfo,
+	AppState,
+	AppStateOptions,
+	ComputerInterface,
+	DragOptions,
+	KeyOptions,
+	Point,
+	PointerOptions,
+	ScreenshotResult,
+	ScrollOptions,
+	SelectTextOptions,
+	StopStatus,
+} from "@opencua/core";
+import { ToolFailure, currentCursorIdentity, currentInputScope } from "@opencua/core/light";
+import { AppSession, OpenCUA, SdkError, createOpenCUA } from "./index.js";
+
+interface RecordedCall {
+	readonly method: string;
+	readonly args: readonly unknown[];
+	readonly scopedPid: number | undefined;
+	readonly cursorIdentity: string | undefined;
+}
+
+class FakeComputer implements ComputerInterface {
+	readonly capabilities = {
+		supportsScreenshot: true,
+		supportsInput: true,
+		supportsAccessibility: true,
+		supportsClipboard: true,
+	};
+	readonly delivery = "background" as const;
+	readonly calls: RecordedCall[] = [];
+	readonly appsList: AppInfo[];
+	statesByPid = new Map<number, AppState[]>();
+	currentKeyByPid = new Map<number, string>();
+	failPressIds = new Set<number>();
+	typeIntoFocusedReturns = true;
+	valueKeysByPid = new Map<number, string>();
+	closed = false;
+	endedTask = false;
+
+	constructor(appsList: AppInfo[]) {
+		this.appsList = appsList;
+	}
+
+	private record(method: string, ...args: unknown[]): void {
+		this.calls.push({
+			method,
+			args,
+			scopedPid: currentInputScope()?.target?.pid,
+			cursorIdentity: currentCursorIdentity(),
+		});
+	}
+
+	setStates(pid: number, states: AppState[]): void {
+		this.statesByPid.set(pid, [...states]);
+	}
+
+	async screenshot(): Promise<ScreenshotResult> {
+		this.record("screenshot");
+		return { data: Buffer.from("png"), mimeType: "image/png", width: 100, height: 100 };
+	}
+
+	setTarget(pid?: number): void {
+		this.record("setTarget", pid);
+	}
+
+	async move(position: Point): Promise<void> {
+		this.record("move", position);
+	}
+
+	async click(position: Point, options?: PointerOptions): Promise<void> {
+		this.record("click", position, options);
+	}
+
+	async rightClick(position: Point, options?: PointerOptions): Promise<void> {
+		this.record("rightClick", position, options);
+	}
+
+	async middleClick(position: Point, options?: PointerOptions): Promise<void> {
+		this.record("middleClick", position, options);
+	}
+
+	async doubleClick(position: Point, options?: PointerOptions): Promise<void> {
+		this.record("doubleClick", position, options);
+	}
+
+	async type(text: string): Promise<void> {
+		this.record("type", text);
+	}
+
+	async key(key: string, options?: KeyOptions): Promise<void> {
+		this.record("key", key, options);
+	}
+
+	async scroll(options: ScrollOptions): Promise<void> {
+		this.record("scroll", options);
+	}
+
+	async drag(options: DragOptions): Promise<void> {
+		this.record("drag", options);
+	}
+
+	async getCursorPosition(): Promise<Point> {
+		return { x: 0, y: 0 };
+	}
+
+	async getScreenSize(): Promise<{ width: number; height: number }> {
+		return { width: 1440, height: 900 };
+	}
+
+	async getAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState> {
+		this.record("getAppState", targetPid, options);
+		const pid = targetPid ?? 0;
+		const queue = this.statesByPid.get(pid);
+		const state = queue && queue.length > 1 ? queue.shift() : queue?.[0];
+		if (state === undefined) {
+			throw new Error(`No fake state configured for pid ${pid}`);
+		}
+		if (state.observationKey !== undefined) {
+			this.currentKeyByPid.set(pid, state.observationKey);
+		}
+		return state;
+	}
+
+	assertObservationCurrent(targetPid: number, observationKey: string): void {
+		const current = this.currentKeyByPid.get(targetPid);
+		if (current !== undefined && current !== observationKey) {
+			throw new Error(`Stale observationKey ${observationKey} (current: ${current})`);
+		}
+	}
+
+	async getScreenshotViewport(): Promise<undefined> {
+		return undefined;
+	}
+
+	async listApps(): Promise<AppInfo[]> {
+		this.record("listApps");
+		return this.appsList;
+	}
+
+	async listAppIdentities(): Promise<AppInfo[]> {
+		this.record("listAppIdentities");
+		return this.appsList;
+	}
+
+	async setValue(targetPid: number, elementIndex: number, value: string): Promise<void> {
+		this.record("setValue", targetPid, elementIndex, value);
+	}
+
+	takeValueKeys(pid: number): string | undefined {
+		const keys = this.valueKeysByPid.get(pid);
+		this.valueKeysByPid.delete(pid);
+		return keys;
+	}
+
+	async selectText(
+		targetPid: number,
+		elementIndex: number,
+		options: SelectTextOptions,
+	): Promise<{ readonly verified: boolean }> {
+		this.record("selectText", targetPid, elementIndex, options);
+		return { verified: true };
+	}
+
+	async performAction(targetPid: number, elementIndex: number, action: string): Promise<void> {
+		this.record("performAction", targetPid, elementIndex, action);
+		if (this.failPressIds.has(elementIndex)) {
+			throw new Error(`AXPress unsupported on ${elementIndex}`);
+		}
+	}
+
+	async pressAtPosition(targetPid: number, position: Point): Promise<boolean> {
+		this.record("pressAtPosition", targetPid, position);
+		return true;
+	}
+
+	async typeIntoFocused(targetPid: number, text: string): Promise<boolean> {
+		this.record("typeIntoFocused", targetPid, text);
+		return this.typeIntoFocusedReturns;
+	}
+
+	endTask(): void {
+		this.endedTask = true;
+	}
+
+	async close(): Promise<void> {
+		this.closed = true;
+	}
+}
+
+const SAMPLE_APPS: AppInfo[] = [
+	{ name: "Notes", bundleId: "com.apple.Notes", pid: 101, isRunning: true, path: "/System/Applications/Notes.app" },
+	{ name: "Safari", bundleId: "com.apple.Safari", pid: 202, isRunning: true, path: "/Applications/Safari.app" },
+];
+
+function makeAppState(pid: number, elements: AXTreeElement[], key = "obs-1"): AppState {
+	const app = SAMPLE_APPS.find((a) => a.pid === pid) ?? SAMPLE_APPS[0];
+	return {
+		app: app?.name ?? "Notes",
+		bundleId: app?.bundleId ?? "com.apple.Notes",
+		pid,
+		frontmost: false,
+		axAvailable: true,
+		elements,
+		screenshotBase64: "",
+		screenshotWidth: 1000,
+		screenshotHeight: 700,
+		display: { width: 1440, height: 900, scaleFactor: 2 },
+		observationKey: key,
+		windowId: pid * 10,
+		windowTitle: `${app?.name ?? "Notes"} Window`,
+	};
+}
+
+const BASE_ELEMENTS: AXTreeElement[] = [
+	{
+		id: 0,
+		role: "AXWindow",
+		label: "Notes Window",
+		value: null,
+		frame: { x: 0, y: 0, width: 1000, height: 700 },
+		actions: [],
+		children: [1, 2, 3],
+	},
+	{
+		id: 1,
+		role: "AXButton",
+		label: "Save",
+		value: null,
+		frame: { x: 100, y: 50, width: 80, height: 30 },
+		actions: ["AXPress"],
+		children: [],
+	},
+	{
+		id: 2,
+		role: "AXTextField",
+		label: "Title",
+		value: "Draft",
+		frame: { x: 100, y: 120, width: 300, height: 28 },
+		actions: [],
+		children: [],
+	},
+	{
+		id: 3,
+		role: "AXButton",
+		label: "Cancel",
+		value: null,
+		frame: { x: 200, y: 50, width: 80, height: 30 },
+		actions: ["AXPress"],
+		children: [],
+	},
+];
+
+describe("OpenCUA SDK", () => {
+	it("creates client with injected computer, discovers apps, and resolves targets", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const client = createOpenCUA({ computer: fake });
+		expect(client).toBeInstanceOf(OpenCUA);
+
+		const fastApps = await client.apps();
+		expect(fastApps).toHaveLength(2);
+		expect(fake.calls.at(-1)?.method).toBe("listAppIdentities");
+
+		await client.apps({ includeUsage: true });
+		expect(fake.calls.at(-1)?.method).toBe("listApps");
+
+		const byName = await client.app("Notes");
+		const byBundle = await client.app("com.apple.Safari");
+		const bySuffix = await client.app("Notes.app");
+		const byPid = await client.app(101);
+		expect(byName).toBeInstanceOf(AppSession);
+		expect(byName.pid).toBe(101);
+		expect(byBundle.pid).toBe(202);
+		expect(bySuffix.pid).toBe(101);
+		expect(byPid.pid).toBe(101);
+
+		await expect(client.app("")).rejects.toThrow(SdkError);
+		await expect(client.app("   ")).rejects.toThrow(SdkError);
+		await expect(client.app(0)).rejects.toThrow(/Invalid app target: 0/);
+		await expect(client.app(-4)).rejects.toThrow(/Invalid app target: -4/);
+		await expect(client.app("DefinitelyNotRunning")).rejects.toThrow(ToolFailure);
+
+		await client.close();
+		expect(fake.closed).toBe(false);
+	});
+
+	it("dispatches actions in input scope with AXPress fallback and staleness enforcement", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "k1")]);
+		const client = createOpenCUA({ computer: fake });
+		const notes = await client.app("Notes", { cursorLabel: "writer" });
+
+		await expect(notes.click(1)).rejects.toThrow(SdkError);
+
+		const obs = await notes.observe();
+		expect(obs.pid).toBe(101);
+		expect(notes.state).toBe(obs);
+
+		await notes.click({ role: "button", label: "Save" });
+		const pressCall = fake.calls.find((c) => c.method === "performAction");
+		expect(pressCall?.args).toEqual([101, 1, "AXPress"]);
+		expect(pressCall?.scopedPid).toBe(101);
+		expect(pressCall?.cursorIdentity).toBe("writer");
+
+		fake.failPressIds.add(1);
+		await notes.click(1);
+		const fallbackClick = fake.calls.find((c) => c.method === "click");
+		expect(fallbackClick?.args[0]).toEqual({ x: 140, y: 65 });
+		expect(fallbackClick?.scopedPid).toBe(101);
+
+		await notes.doubleClick({ x: 10, y: 20 });
+		expect(fake.calls.at(-1)?.method).toBe("doubleClick");
+
+		await notes.rightClick({ role: "textfield", label: "Title" });
+		expect(fake.calls.at(-1)?.method).toBe("rightClick");
+
+		fake.currentKeyByPid.set(101, "k2-newer");
+		await expect(notes.click(1)).rejects.toThrow(/Stale observationKey k1/);
+	});
+
+	it("handles type, setValue with date-picker fallback, press, pressSequence, scroll, drag, selectText, menu", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "k1")]);
+		const menuCalls: Array<{ pid: number; path: readonly string[] }> = [];
+		const client = createOpenCUA({
+			computer: fake,
+			host: {
+				invokeMenu: async (pid, path) => {
+					menuCalls.push({ pid, path });
+					return { resolvedPath: [...path], action: "AXPress" };
+				},
+			},
+		});
+		const notes = await client.app("Notes");
+		await notes.observe();
+
+		await notes.type("Hello");
+		expect(fake.calls.at(-1)?.method).toBe("typeIntoFocused");
+
+		fake.typeIntoFocusedReturns = false;
+		await notes.type("Fallback");
+		expect(fake.calls.at(-1)?.method).toBe("type");
+
+		const sv1 = await notes.setValue({ role: "textfield", label: "Title" }, "New Title");
+		expect(sv1.typed).toBe(false);
+
+		fake.valueKeysByPid.set(101, "2026-12-10");
+		const sv2 = await notes.setValue(2, "2026-12-10");
+		expect(sv2.typed).toBe(true);
+		expect(fake.calls.at(-1)?.method).toBe("type");
+		expect(fake.calls.at(-1)?.args[0]).toBe("2026-12-10");
+
+		await notes.press("cmd+s");
+		expect(fake.calls.at(-1)?.method).toBe("key");
+		expect(fake.calls.at(-1)?.args).toEqual(["s", { modifiers: ["command"] }]);
+
+		await notes.pressSequence([{ key: "a" }, { key: "b" }]);
+		expect(fake.calls.filter((c) => c.method === "key").length).toBe(3);
+
+		await notes.scroll({ direction: "down", amount: 3, position: { x: 50, y: 50 } });
+		expect(fake.calls.at(-1)?.method).toBe("scroll");
+
+		await notes.drag({ label: "Save" }, { label: "Cancel" });
+		expect(fake.calls.at(-1)?.method).toBe("drag");
+		expect(fake.calls.at(-1)?.args[0]).toEqual({ from: { x: 140, y: 65 }, to: { x: 240, y: 65 } });
+
+		const sel = await notes.selectText(2, { selection: "text", text: "Draft" });
+		expect(sel?.verified).toBe(true);
+
+		const menuRes = await notes.menu(["File", "New Note"]);
+		expect(menuRes.resolvedPath).toEqual(["File", "New Note"]);
+		expect(menuCalls).toEqual([{ pid: 101, path: ["File", "New Note"] }]);
+
+		await expect(notes.menu([])).rejects.toThrow(SdkError);
+	});
+
+	it("enforces StopSwitch on mutating actions while allowing reads", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "k1")]);
+		let stopped = true;
+		const client = createOpenCUA({
+			computer: fake,
+			stopSwitch: {
+				status: (): StopStatus =>
+					stopped
+						? {
+								stopped: true,
+								stoppedAt: "2026-12-10T00:00:00.000Z",
+								reason: "user pressed stop chord",
+								source: "cli",
+							}
+						: { stopped: false },
+			},
+			host: {
+				readClipboard: async () => ({ text: "clip", types: ["public.utf8-plain-text"], fileUrls: [], paths: [] }),
+				writeClipboard: async () => ({
+					overwritten: true,
+					writtenType: "text",
+					types: ["public.utf8-plain-text"],
+				}),
+			},
+		});
+
+		expect(client.isStopped()).toBe(true);
+		expect(await client.apps()).toHaveLength(2);
+		expect((await client.clipboard.read()).text).toBe("clip");
+
+		const notes = await client.app("Notes");
+		const obs = await notes.observe();
+		expect(obs.find({ label: "Save" })?.element.id).toBe(1);
+
+		const assertStopped = async (fn: () => Promise<unknown>) => {
+			try {
+				await fn();
+				throw new Error("Expected USER_STOPPED");
+			} catch (err) {
+				expect(err).toBeInstanceOf(SdkError);
+				expect((err as SdkError).code).toBe("USER_STOPPED");
+			}
+		};
+
+		await assertStopped(() => notes.click(1));
+		await assertStopped(() => notes.type("x"));
+		await assertStopped(() => notes.setValue(2, "x"));
+		await assertStopped(() => notes.press("return"));
+		await assertStopped(() => notes.scroll({ direction: "down", amount: 1 }));
+		await assertStopped(() => notes.drag({ x: 1, y: 1 }, { x: 2, y: 2 }));
+		await assertStopped(() => notes.selectText(2, { selection: "text", text: "Draft" }));
+		await assertStopped(() => notes.menu(["File", "New"]));
+		await assertStopped(() => client.openApp("Notes"));
+		await assertStopped(() => client.clipboard.write({ type: "text", text: "x" }));
+
+		stopped = false;
+		expect(client.isStopped()).toBe(false);
+		await notes.click(1);
+		expect(fake.calls.at(-1)?.method).toBe("performAction");
+	});
+
+	it("supports waitFor (immediate, reactive, timeout, abort) and run() batches with expectations", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const toastEl: AXTreeElement = {
+			id: 9,
+			role: "AXStaticText",
+			label: "Saved!",
+			value: null,
+			frame: { x: 10, y: 10, width: 80, height: 20 },
+			actions: [],
+			children: [],
+		};
+		fake.setStates(101, [
+			makeAppState(101, BASE_ELEMENTS, "k1"),
+			makeAppState(101, [...BASE_ELEMENTS, toastEl], "k2"),
+		]);
+		const client = createOpenCUA({ computer: fake });
+		const notes = await client.app("Notes");
+
+		const waited = await notes.waitFor({ label: "Saved!" }, { timeoutMs: 500, intervalMs: 5 });
+		expect(waited.element.id).toBe(9);
+
+		await expect(notes.waitFor({ label: "NeverAppears" }, { timeoutMs: 15, intervalMs: 5 })).rejects.toMatchObject({
+			code: "WAIT_TIMEOUT",
+		});
+
+		const ac = new AbortController();
+		ac.abort("cancelled");
+		await expect(notes.waitFor({ label: "Saved!" }, { signal: ac.signal })).rejects.toMatchObject({
+			code: "ABORTED",
+		});
+
+		const batch = await notes.run([
+			{ kind: "observe", expect: { exists: { label: "Save" } } },
+			{ kind: "click", target: { label: "Save" }, expect: { absent: { label: "ErrorBanner" } } },
+			{
+				kind: "press",
+				chord: "cmd+s",
+				expect: { predicate: (o) => o.byId(9)?.label === "Saved!", description: "toast visible" },
+			},
+		]);
+		expect(batch.ok).toBe(true);
+		expect(batch.steps).toHaveLength(3);
+		expect(batch.steps.every((s) => s.ok)).toBe(true);
+
+		const failBatch = await notes.run(
+			[
+				{ kind: "click", target: { label: "NoSuchButton" } },
+				{ kind: "press", chord: "return" },
+			],
+			{ stopOnError: true },
+		);
+		expect(failBatch.ok).toBe(false);
+		expect(failBatch.steps).toHaveLength(1);
+		expect(failBatch.steps[0]?.ok).toBe(false);
+	});
+
+	it("runs concurrent multi-app lanes via parallel() with isolated cursor identities and overlap", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "n1")]);
+		fake.setStates(202, [makeAppState(202, BASE_ELEMENTS, "s1")]);
+		const client = createOpenCUA({ computer: fake });
+
+		const seenCursors = new Map<string, string | undefined>();
+		const res = await client.parallel([
+			{
+				id: "notes-lane",
+				app: "Notes",
+				hand: "left",
+				cursorLabel: "agent-alpha",
+				run: async (session) => {
+					await session.observe();
+					await new Promise((r) => setTimeout(r, 25));
+					seenCursors.set("notes-lane", currentCursorIdentity());
+					return session.pid;
+				},
+			},
+			{
+				id: "safari-lane",
+				app: "Safari",
+				hand: "right",
+				cursorLabel: "agent-beta",
+				run: async (session) => {
+					await session.observe();
+					await new Promise((r) => setTimeout(r, 25));
+					seenCursors.set("safari-lane", currentCursorIdentity());
+					return session.pid;
+				},
+			},
+		]);
+
+		expect(res.ok).toBe(true);
+		expect(res.aborted).toBe(false);
+		expect(res.overlapMs).toBeGreaterThan(0);
+		expect(res.lanes).toHaveLength(2);
+		expect(res.lanes[0]?.value).toBe(101);
+		expect(res.lanes[1]?.value).toBe(202);
+		expect(seenCursors.get("notes-lane")).toBe("agent-alpha");
+		expect(seenCursors.get("safari-lane")).toBe("agent-beta");
+	});
+});
