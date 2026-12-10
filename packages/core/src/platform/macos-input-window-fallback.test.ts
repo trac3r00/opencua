@@ -27,7 +27,7 @@ const windowMock = vi.hoisted(() => ({
 }));
 
 const fallbackMock = vi.hoisted(() => ({
-	selectSystemEventsTargetWindow: vi.fn(),
+	selectAccessibilityTargetWindow: vi.fn(),
 }));
 
 vi.mock("get-windows", () => ({ openWindows: windowMock.openWindows }));
@@ -44,7 +44,7 @@ vi.mock("./macos-ffi/coregraphics.js", () => ({
 	postUnicodeText: coreGraphicsMock.postUnicodeText,
 }));
 vi.mock("./macos-window-target-fallback.js", () => ({
-	selectSystemEventsTargetWindow: fallbackMock.selectSystemEventsTargetWindow,
+	selectAccessibilityTargetWindow: fallbackMock.selectAccessibilityTargetWindow,
 }));
 
 const { setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
@@ -59,20 +59,20 @@ describe("#given target windows without owner metadata", () => {
 		// Window routing is under test here; making the routed window key has its own tests.
 		setKeyboardWindowFocuserForTesting(async () => undefined);
 		windowMock.openWindows.mockResolvedValue([]);
-		fallbackMock.selectSystemEventsTargetWindow.mockResolvedValue(undefined);
+		fallbackMock.selectAccessibilityTargetWindow.mockResolvedValue(undefined);
 	});
 
-	it("#when typing to a target pid #then uses the System Events matched window for keyboard routing", async () => {
+	it("#when typing to a target pid #then uses the window matched over accessibility for keyboard routing", async () => {
 		const ownerlessWindow = { id: 55, owner: null, bounds: { x: 150, y: 70, width: 580, height: 480 } };
 		const targetWindow = { id: 55, bounds: ownerlessWindow.bounds };
 		windowMock.openWindows.mockResolvedValue([ownerlessWindow]);
-		fallbackMock.selectSystemEventsTargetWindow.mockResolvedValue(targetWindow);
+		fallbackMock.selectAccessibilityTargetWindow.mockResolvedValue(targetWindow);
 		const { MacOSInputController } = await import("./macos-input.js");
 		const controller = new MacOSInputController(17264);
 
 		await controller.typeText("Q");
 
-		expect(fallbackMock.selectSystemEventsTargetWindow).toHaveBeenCalledWith([ownerlessWindow], 17264, undefined);
+		expect(fallbackMock.selectAccessibilityTargetWindow).toHaveBeenCalledWith([ownerlessWindow], 17264, undefined);
 		expect(coreGraphicsMock.postUnicodeText).toHaveBeenCalledWith("Q", 17264, targetWindow);
 		controller.close();
 	});
@@ -94,17 +94,17 @@ describe("#given target windows without owner metadata", () => {
 		controller.close();
 	});
 
-	it("#when scrolling to an ownerless target pid #then uses the System Events matched window for wheel routing", async () => {
+	it("#when scrolling to an ownerless target pid #then uses the window matched over accessibility for wheel routing", async () => {
 		const ownerlessWindow = { id: 88, owner: null, bounds: { x: 120, y: 80, width: 620, height: 500 } };
 		const targetWindow = { id: 88, bounds: ownerlessWindow.bounds };
 		windowMock.openWindows.mockResolvedValue([ownerlessWindow]);
-		fallbackMock.selectSystemEventsTargetWindow.mockResolvedValue(targetWindow);
+		fallbackMock.selectAccessibilityTargetWindow.mockResolvedValue(targetWindow);
 		const { MacOSInputController } = await import("./macos-input.js");
 		const controller = new MacOSInputController(17264);
 
 		await controller.scroll({ direction: "down", amount: 3 });
 
-		expect(fallbackMock.selectSystemEventsTargetWindow).toHaveBeenCalledWith([ownerlessWindow], 17264, undefined);
+		expect(fallbackMock.selectAccessibilityTargetWindow).toHaveBeenCalledWith([ownerlessWindow], 17264, undefined);
 		expect(coreGraphicsMock.postScrollEvent).toHaveBeenCalledWith({
 			deltaX: 0,
 			deltaY: -3,

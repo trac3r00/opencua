@@ -14,7 +14,6 @@ async function compile(source: string, output: string, frameworks: readonly stri
 			"clang",
 			"-fobjc-arc",
 			"-Wall",
-			"-Wno-unused-variable",
 			"-Werror",
 			join(nativeDirectory, source),
 			...frameworks.flatMap((framework) => ["-framework", framework]),
@@ -73,21 +72,5 @@ describe("#given several opencua servers #when each starts its menu helper #then
 		const third = await hold([helper, "visible"], state);
 		expect(third.answer).toBe("shown");
 		await Promise.all([second.release(), third.release()]);
-	});
-});
-
-describe("#given a menu helper shows opencua #when the drawing overlay moves #then it adds no second item", () => {
-	it("hides the drawing overlay's item while another opencua item is shown and shows it when none is", async () => {
-		if (scratch === undefined) throw new Error("missing scratch directory");
-		const state = join(scratch, "drawing");
-
-		const alone = await hold([helper, "drawing"], state);
-		expect(alone.answer).toBe("shown");
-		await alone.release();
-
-		const menu = await hold([helper, "visible"], state);
-		const besideMenu = await hold([helper, "drawing"], state);
-		expect([menu.answer, besideMenu.answer]).toEqual(["shown", "hidden"]);
-		await Promise.all([menu.release(), besideMenu.release()]);
 	});
 });

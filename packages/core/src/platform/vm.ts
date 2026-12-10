@@ -56,6 +56,31 @@ export interface DetectedVm {
 }
 
 const VIRTUALIZATION_XPC = "com.apple.Virtualization.VirtualMachine";
+/** The executables whose command line names or tells apart a guest; every other process is matched by path alone. */
+const READS_ARGUMENTS: ReadonlySet<string> = new Set([
+	"QEMULauncher",
+	"prl_vm_app",
+	"vmware-vmx",
+	"VirtualBoxVM",
+	"VBoxHeadless",
+	"tart",
+	"limactl",
+	"OrbStack Helper",
+]);
+
+/**
+ * Whether detectVirtualMachines reads the command line of a process running `executable`. A process reader fills in
+ * `args` only for these, so a listing of every process asks the kernel for a handful of command lines, not all of them.
+ */
+export function vmReadsArguments(executable: string): boolean {
+	const name = baseName(executable);
+	return /^qemu-system-/.test(name) || READS_ARGUMENTS.has(name);
+}
+
+/** Whether detectVirtualMachines reads the parent and responsible process of a process running `executable`. */
+export function vmReadsOwner(executable: string): boolean {
+	return baseName(executable) === VIRTUALIZATION_XPC;
+}
 /** The windows a VM app shows that are no guest's display. */
 const MANAGER_TITLES: ReadonlySet<string> = new Set(["", "UTM", "Control Center", "Virtual Machine Library"]);
 

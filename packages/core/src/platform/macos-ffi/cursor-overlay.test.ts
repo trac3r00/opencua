@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
-import { withCursorIdentity, withCursorPurpose } from "../../computer/cursor-scope.js";
+import { setCursorHarness, withCursorIdentity, withCursorPurpose } from "../../computer/cursor-scope.js";
 import {
 	AGENT_GLIDE_MILLISECONDS,
 	type OverlayTransport,
@@ -132,6 +132,39 @@ describe("#given a keyboard action #when its mode names what the keys do #then t
 
 		expect(transports.get("worker-a")?.sends).toEqual(["pid 7 label ⌘S\n", "pid 7 mode keyboard\n"]);
 		expect(transports.get("worker-b")?.sends).toEqual(["pid 7 set 1 2\n"]);
+	});
+});
+
+describe("#given a server that knows its harness #when its cursors move #then each label says whose hands they are first", () => {
+	it("labels the session's cursor with the harness, and a worker's with the harness and its name before the intent and purpose", () => {
+		const transports = new Map<string | undefined, ReturnType<typeof fakeTransport>>();
+		const overlay = createCursorOverlay((identity) => {
+			const transport = fakeTransport();
+			transports.set(identity, transport);
+			return transport;
+		});
+		setCursorHarness("OmO");
+		try {
+			overlay.set({ x: 1, y: 2 }, 7);
+			withCursorIdentity(
+				"worker-a",
+				() => {
+					overlay.set({ x: 3, y: 4 }, 7);
+					overlay.setKeyboardMode?.("⌘S", 7);
+				},
+				{ agentName: "painter", sessionId: "s", purpose: "draw row 7" },
+			);
+		} finally {
+			setCursorHarness(undefined);
+		}
+
+		expect(transports.get(undefined)?.sends).toEqual(["pid 7 label OmO\n", "pid 7 set 1 2\n"]);
+		expect(transports.get("worker-a")?.sends).toEqual([
+			"pid 7 label OmO · painter · draw row 7\n",
+			"pid 7 set 3 4\n",
+			"pid 7 label OmO · painter · ⌘S · draw row 7\n",
+			"pid 7 mode keyboard\n",
+		]);
 	});
 });
 

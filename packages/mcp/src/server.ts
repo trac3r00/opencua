@@ -4,6 +4,7 @@
 import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 import { PERMISSION_REQUEST_FLAG, SELF_CHECK_FLAG } from "./entry-flags.js";
 import { armProcessDeadline } from "./process-deadline.js";
 import { SUPERVISED_CHILD_FLAG, nodeSupervisorOptions, startSupervisor } from "./supervisor.js";
@@ -87,8 +88,30 @@ async function run(): Promise<void> {
 	} else if (!process.argv.includes(SUPERVISED_CHILD_FLAG) && process.env["OPENCUA_SUPERVISOR"] !== "off") {
 		superviseServer();
 	} else {
+		warmWindowServerConnection();
 		const { main }: typeof import("./mcp-server.js") = await import(serverModuleUrl().href);
 		await main();
+	}
+}
+
+/**
+ * A process's first WindowServer window listing opens its connection to the WindowServer: about 180 ms, measured,
+ * that every later listing is spared. A worker pays it while this thread loads the server's modules, and since the
+ * connection is the process's, the first listing a call makes here then takes a millisecond instead of holding that
+ * call. Where the worker cannot start, the first listing pays it as before.
+ */
+function warmWindowServerConnection(): void {
+	if (process.platform !== "darwin") return;
+	try {
+		const windowList = new URL("./platform/macos-ffi/window-list.js", import.meta.resolve("@opencua/core")).href;
+		const worker = new Worker(
+			`import(${JSON.stringify(windowList)}).then((list) => list.listWindows({ onScreenOnly: true })).catch(() => {});`,
+			{ eval: true },
+		);
+		worker.on("error", () => undefined);
+		worker.unref();
+	} catch {
+		/* the first listing pays it */
 	}
 }
 

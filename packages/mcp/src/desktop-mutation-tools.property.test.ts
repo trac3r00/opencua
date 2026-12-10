@@ -4,6 +4,7 @@ import type { GuardedComputerInterface } from "@opencua/core";
 import { exhaustive } from "@opencua/test-support";
 import { MUTATION_CONTRACT } from "./desktop-mutation-tools.js";
 import type { GuardedSession } from "./guarded-session.js";
+import type { ScreenSession } from "./screen-session.js";
 import type { SystemUiSession } from "./system-ui-session.js";
 
 const clickActions: unknown[] = [];
@@ -12,6 +13,10 @@ mock.module("@opencua/core", () => ({
 	parseElementIndex: (value: unknown) => Number(value),
 	parseKeyChord: () => ({ key: "", modifiers: [] }),
 	systemUiTargetOf: () => undefined,
+}));
+mock.module("./screen-session.js", () => ({
+	screenTargetOf: () => undefined,
+	handOffToWindow: () => Promise.reject(new Error("no screen in this test")),
 }));
 mock.module("./guarded-session.js", () => ({
 	assertEditableElement: () => undefined,
@@ -117,6 +122,7 @@ function setup(elements: unknown, invokeActions: boolean) {
 		session as unknown as GuardedSession,
 		computer as unknown as GuardedComputerInterface,
 		{} as unknown as SystemUiSession,
+		{} as unknown as ScreenSession,
 	);
 	const tool = (name: string): Handler => {
 		const found = tools.find((entry) => entry.name === name);

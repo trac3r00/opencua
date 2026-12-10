@@ -7,6 +7,9 @@
 			"@opencua/core": ["./packages/core/src/index.ts"],
 			"@opencua/core/light": ["./packages/core/src/light.ts"],
 			"@opencua/core/stop": ["./packages/core/src/platform/stop-switch.ts"],
+			"@opencua/core/hud": ["./packages/core/src/platform/hud-settings.ts"],
+			"@opencua/core/buddy": ["./packages/core/src/buddy/assistant.ts"],
+			"@opencua/sdk": ["./packages/sdk/src/index.ts"],
 			"@opencua/test-support": ["./scripts/test-support/bun.ts"]
 		},
 		"lib": ["ES2022"],

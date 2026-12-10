@@ -33,6 +33,7 @@ import {
 	createAxActivation,
 	looksFlat,
 } from "./ax-activation.js";
+import type { RegionAxElement } from "./ax-region.js";
 import { AX_ERROR_CANNOT_COMPLETE, isAxMessagingTimeout, resolveAxMessagingTimeoutSeconds } from "./ax-timeout.js";
 import {
 	type CFArrayRef,
@@ -1148,6 +1149,42 @@ export function windowTitlesForPid(pid: number): ReadonlyMap<number, string> {
 		return titles;
 	} catch {
 		return titles;
+	} finally {
+		cfRelease(windows);
+		if (root !== null) {
+			releaseAXElement(root);
+		}
+	}
+}
+
+/**
+ * The frame of each window the app exposes over accessibility, front to back as AXWindows lists them; undefined for a
+ * window whose position or size it does not answer. Empty when it exposes none (a hidden app) or is not running.
+ */
+export function windowFramesForPid(
+	pid: number,
+): readonly ({ x: number; y: number; width: number; height: number } | undefined)[] {
+	if (!isRunning(pid)) {
+		return [];
+	}
+	let root: AXUIElementRef | null = null;
+	let windows: CFTypeRef | null = null;
+	try {
+		root = createApplicationElement(pid);
+		windows = copyOptionalAttributeValue(root, "AXWindows");
+		if (windows === null || !isCFArray(windows)) {
+			return [];
+		}
+		const frames: ({ x: number; y: number; width: number; height: number } | undefined)[] = [];
+		for (let index = 0; index < cfArrayLength(windows); index++) {
+			const window = cfArrayValueAt(windows, index);
+			const position = window === null ? null : copyPointAttribute(window, K_AX_POSITION_ATTRIBUTE);
+			const size = window === null ? null : copySizeAttribute(window, K_AX_SIZE_ATTRIBUTE);
+			frames.push(position === null || size === null ? undefined : { ...position, ...size });
+		}
+		return frames;
+	} catch {
+		return [];
 	} finally {
 		cfRelease(windows);
 		if (root !== null) {
@@ -3079,6 +3116,91 @@ export function pressElementAtScreenPoint(targetPid: number, x: number, y: numbe
 			}
 			performAction(element, K_AX_PRESS_ACTION);
 			return true;
+		} finally {
+			releaseAXElement(element);
+		}
+	} finally {
+		releaseAXElement(systemwide);
+	}
+}
+
+/**
+ * Who draws what is frontmost at a screen point, whichever app it is: the system's own hit test, which a transparent
+ * window (the Dock's, an overlay's) does not stop, unlike a test of window bounds. The pid of the element there and the
+ * windows holding it, innermost first (none for the menu bar or a menu extra). undefined when accessibility is not
+ * trusted or nothing answers at the point.
+ */
+export function ownerAtScreenPoint(
+	x: number,
+	y: number,
+): { readonly pid: number; readonly windowIds: readonly number[] } | undefined {
+	if (!AXIsProcessTrusted()) {
+		return undefined;
+	}
+	const systemwide = AXUIElementCreateSystemWide();
+	if (systemwide === null) {
+		return undefined;
+	}
+	applyMessagingTimeout(systemwide);
+	try {
+		const out: Array<AXUIElementRef | null> = [null];
+		if (AXUIElementCopyElementAtPosition(systemwide, x, y, out) !== AX_SUCCESS) {
+			return undefined;
+		}
+		const element = out[0];
+		if (element === null || element === undefined) {
+			return undefined;
+		}
+		try {
+			const pidBuffer = new Int32Array(1);
+			const pid = AXUIElementGetPid(element, pidBuffer) === AX_SUCCESS ? pidBuffer[0] : undefined;
+			if (pid === undefined || pid <= 0) {
+				return undefined;
+			}
+			return { pid, windowIds: AXUIElementGetWindowSpi === null ? [] : containingWindowIds(element) };
+		} finally {
+			releaseAXElement(element);
+		}
+	} catch {
+		return undefined;
+	} finally {
+		releaseAXElement(systemwide);
+	}
+}
+
+/**
+ * What the frontmost element at a screen point is, whichever app draws it: its role, its title (or description when
+ * it has no title) and its value. undefined when accessibility is not trusted or nothing answers at the point. An app
+ * that does not answer within the messaging timeout throws, as attribute reads do.
+ */
+export function readElementSummaryAtScreenPoint(x: number, y: number): RegionAxElement | undefined {
+	if (!AXIsProcessTrusted()) {
+		return undefined;
+	}
+	const systemwide = AXUIElementCreateSystemWide();
+	if (systemwide === null) {
+		return undefined;
+	}
+	applyMessagingTimeout(systemwide);
+	try {
+		const out: Array<AXUIElementRef | null> = [null];
+		if (AXUIElementCopyElementAtPosition(systemwide, x, y, out) !== AX_SUCCESS) {
+			return undefined;
+		}
+		const element = out[0];
+		if (element === null || element === undefined) {
+			return undefined;
+		}
+		try {
+			const title =
+				nonEmpty(copyStringAttribute(element, K_AX_TITLE_ATTRIBUTE)) ??
+				copyStringAttribute(element, K_AX_DESCRIPTION_ATTRIBUTE);
+			const value = copyValueText(element);
+			return {
+				role: copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "",
+				...(title === null ? {} : { title }),
+				...(value === null ? {} : { value }),
+			};
 		} finally {
 			releaseAXElement(element);
 		}

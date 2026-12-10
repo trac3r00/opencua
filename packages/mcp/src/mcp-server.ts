@@ -16,6 +16,7 @@ import {
 	readUserPresence,
 	restoreAxActivation,
 	runningApplicationVersion,
+	setCursorHarness,
 	setSessionCursorName,
 	spawnOpenLauncher,
 	startNativeForegroundKeeper,
@@ -58,13 +59,14 @@ import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
 import { type SessionFacts, installReplyEconomy } from "./reply-economy.js";
 import { rulesForApp, rulesProfileLoader, rulesProfilePath } from "./rules-profile.js";
+import { NO_SCREEN, ScreenSession, nativeScreenSources, screenTargetOf } from "./screen-session.js";
 import { registerScriptTools } from "./script-tools.js";
 import { SERVER_INFO } from "./server-info.js";
 import { nativeSpacesAccess, spacesCapability } from "./spaces-access.js";
 import { registerSurfaceTools } from "./surface-tools.js";
 import { SystemUiSession } from "./system-ui-session.js";
 import { TerminalGuardSession } from "./terminal-session.js";
-import { activityReporter, agentLabel, installToolActivity } from "./tool-activity.js";
+import { activityReporter, agentLabel, cursorHarnessName, installToolActivity } from "./tool-activity.js";
 import { installToolErrorEnvelope } from "./tool-errors.js";
 import { installLeanToolList, installToolsetFilter } from "./tool-list.js";
 import { toolNamesFor } from "./tool-names.js";
@@ -282,6 +284,9 @@ export function createMcpServer(
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
 		...options?.systemUi,
 	});
+	const screen = new ScreenSession(
+		options?.screen ?? (computer === undefined && process.platform === "darwin" ? nativeScreenSources() : NO_SCREEN),
+	);
 	const workers = new WorkerCoordinator(
 		session,
 		resolvedComputer,
@@ -325,10 +330,12 @@ export function createMcpServer(
 		process.once("exit", reporter.clear);
 	}
 	installToolsetFilter(server, toolNamesFor(toolset));
-	// Each server process is one agent or subagent connection; its own cursor carries the client's name.
+	// Each server process is one agent or subagent connection: every cursor it draws is labeled with its harness.
 	server.server.oninitialized = () => {
 		const client = server.server.getClientVersion()?.name ?? "agent";
-		setSessionCursorName(`${client} ${process.pid}`);
+		const harness = cursorHarnessName(host(), process.env);
+		setCursorHarness(harness);
+		setSessionCursorName(`${harness} ${process.pid}`);
 		// What another session's WINDOW_LEASED refusal calls this one, unless the environment already named it.
 		resolvedComputer.windowClaims?.nameSession(client);
 	};
@@ -356,7 +363,8 @@ export function createMcpServer(
 			inputSchema: emptySchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
-		async () => await session.listApps(),
+		// Compact replies list name, bundle id and pid only, so they skip the usage Spotlight would be asked for.
+		async () => await session.listApps({ usage: replies === "verbose" }),
 	);
 
 	server.registerTool(
@@ -436,6 +444,13 @@ export function createMcpServer(
 					max_elements === undefined ? {} : { maxElements: max_elements },
 				);
 			}
+			const screenTarget = screenTargetOf(app);
+			if (screenTarget !== undefined) {
+				return await screen.observe(screenTarget, {
+					includeScreenshot: include_screenshot ?? profile === "visual",
+					...(max_elements === undefined ? {} : { maxElements: max_elements }),
+				});
+			}
 			const defaults = profileDefaults(profile);
 			return await session.observe({
 				app,
@@ -472,6 +487,13 @@ export function createMcpServer(
 					...(input.max_elements === undefined ? {} : { maxElements: input.max_elements }),
 				});
 			}
+			const screenTarget = screenTargetOf(input.app);
+			if (screenTarget !== undefined) {
+				return await screen.find(screenTarget, elementQueryFromInput(input.query), {
+					...(input.max_results === undefined ? {} : { maxResults: input.max_results }),
+					...(input.max_elements === undefined ? {} : { maxElements: input.max_elements }),
+				});
+			}
 			return await session.findElements({
 				app: input.app,
 				query: elementQueryFromInput(input.query),
@@ -485,7 +507,7 @@ export function createMcpServer(
 
 	// Standard and full register the same modules: the profile's name list (installToolsetFilter) keeps what each offers.
 	if (toolset !== "lean") {
-		registerDesktopMutationTools(server, session, resolvedComputer, systemUi);
+		registerDesktopMutationTools(server, session, resolvedComputer, systemUi, screen);
 		server.registerTool(
 			"run_applescript",
 			{
@@ -588,16 +610,16 @@ export async function main(): Promise<void> {
 }
 
 /**
- * The first app list and window list of a process each pay a one-time cost (framework binding, about 120 ms apiece
- * when measured); paying it right after connecting, while the client is still deciding its first call, takes it off
- * that call. A failure here is left for the real call to report.
+ * The first app list of a process pays a one-time cost (framework binding, about 50 ms when measured); paying it right
+ * after connecting, while the client is still deciding its first call, takes it off that call. The window list's
+ * one-time cost, the WindowServer connection, is paid by a worker while the modules load (see server.ts): listing
+ * windows here would only wait for that worker on this thread. A failure here is left for the real call to report.
  */
 function warmNativeLookups(): void {
 	if (process.platform !== "darwin") return;
 	setImmediate(() => {
 		try {
 			getRunningApplications();
-			listWindows({ onScreenOnly: false });
 		} catch {
 			/* the first real call reports it */
 		}

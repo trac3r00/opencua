@@ -1,5 +1,4 @@
-import { describe, expect, it, mock } from "bun:test";
-import { promisify } from "node:util";
+import { describe, expect, it } from "bun:test";
 import { forAllAsync, gen } from "@opencua/test-support";
 import type { Gen } from "@opencua/test-support";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
@@ -11,41 +10,24 @@ interface Bounds {
 	readonly height: number;
 }
 
-const state = { calls: 0, stdout: "", fail: false };
+const state = { calls: 0, frames: [] as readonly (Bounds | undefined)[], fail: false };
 
-function fakeExecFile(): void {
-	throw new Error("fakeExecFile called without promisify");
-}
-Object.defineProperty(fakeExecFile, promisify.custom, {
-	value: (): Promise<{ stdout: string; stderr: string }> => {
-		state.calls += 1;
-		if (state.fail) return Promise.reject(new Error("lookup failed"));
-		return Promise.resolve({ stdout: state.stdout, stderr: "" });
-	},
-});
+/** The frames the app reports over accessibility; a failed read answers none, as the real reader does. */
+const framesOf = (_pid: number): readonly (Bounds | undefined)[] => {
+	state.calls += 1;
+	return state.fail ? [] : state.frames;
+};
 
-mock.module("node:child_process", () => ({ execFile: fakeExecFile }));
-mock.module("./exec-util.js", () => ({
-	execFileStdout: (result: unknown): string =>
-		typeof result === "object" && result !== null && "stdout" in result && typeof result.stdout === "string"
-			? result.stdout
-			: "",
-}));
+const { selectAccessibilityTargetWindow } = await import("./macos-window-target-fallback.js");
 
-const { selectSystemEventsTargetWindow } = await import("./macos-window-target-fallback.js");
-
-function reset(stdout: string, fail: boolean): void {
+function reset(frames: readonly (Bounds | undefined)[], fail: boolean): void {
 	state.calls = 0;
-	state.stdout = stdout;
+	state.frames = frames;
 	state.fail = fail;
 }
 
 function toWindow(id: number, bounds: Bounds): MacOSWindowInfo {
 	return { id, pid: 1, bounds: { ...bounds } } as unknown as MacOSWindowInfo;
-}
-
-function row(bounds: Bounds): string {
-	return `${bounds.x}\t${bounds.y}\t${bounds.width}\t${bounds.height}`;
 }
 
 function contains(bounds: Bounds, point: { readonly x: number; readonly y: number }): boolean {
@@ -64,23 +46,23 @@ const boundsGen: Gen<Bounds> = gen.record<{ x: number; y: number; width: number;
 	height: gen.int(3, 3000),
 });
 
-describe("selectSystemEventsTargetWindow", () => {
-	it("#given no candidate windows #when selecting for any pid and position #then it resolves undefined without a System Events lookup (fix 46b16f1)", async () => {
+describe("selectAccessibilityTargetWindow", () => {
+	it("#given no candidate windows #when selecting for any pid and position #then it resolves undefined without an accessibility lookup (fix 46b16f1)", async () => {
 		const pidGen = gen.oneOf(gen.int(1, 99999), gen.pick([0, 1, -1, 2147483647, Number.MAX_SAFE_INTEGER]));
 		const positionGen = gen.oneOf<{ x: number; y: number } | undefined>(
 			gen.constant(undefined),
 			gen.record<{ x: number; y: number }>({ x: gen.float(-1e6, 1e6), y: gen.float(-1e6, 1e6) }),
 		);
 		const run = await forAllAsync(gen.tuple(pidGen, positionGen, gen.bool()), async ([pid, position, fail]) => {
-			reset("0\t0\t100\t100", fail);
-			const result = await selectSystemEventsTargetWindow([], pid, position);
+			reset([{ x: 0, y: 0, width: 100, height: 100 }], fail);
+			const result = await selectAccessibilityTargetWindow([], pid, position, framesOf);
 			expect(result).toBeUndefined();
 			expect(state.calls).toBe(0);
 		});
 		expect(run.cases).toBe(200);
 	});
 
-	it("#given a position outside every System Events window #when selecting #then the first row window is still returned and does not contain the position (invariant inv-952)", async () => {
+	it("#given a position outside every window the app reports #when selecting #then the first row window is still returned and does not contain the position (invariant inv-952)", async () => {
 		const run = await forAllAsync(
 			gen.tuple(gen.array(boundsGen, { min: 1, max: 5 }), gen.int(1, 1000), gen.int(-500, 500)),
 			async ([rows, offset, dy]) => {
@@ -88,8 +70,8 @@ describe("selectSystemEventsTargetWindow", () => {
 				if (first === undefined) throw new Error("empty rows");
 				const right = Math.max(...rows.map((b) => b.x + b.width));
 				const point = { x: right + offset, y: first.y + dy };
-				reset(rows.map(row).join("\n"), false);
-				const result = await selectSystemEventsTargetWindow([toWindow(7, first)], 42, point);
+				reset(rows, false);
+				const result = await selectAccessibilityTargetWindow([toWindow(7, first)], 42, point, framesOf);
 				expect(result?.id).toBe(7);
 				expect(result?.bounds).toEqual(first);
 				expect(result !== undefined && contains(result.bounds, point)).toBe(false);
@@ -116,30 +98,21 @@ describe("selectSystemEventsTargetWindow", () => {
 					height: target.height + db[3],
 				});
 				const windows = swap ? [b, a] : [a, b];
-				reset(row(target), false);
-				const result = await selectSystemEventsTargetWindow(windows, 42);
+				reset([target], false);
+				const result = await selectAccessibilityTargetWindow(windows, 42, undefined, framesOf);
 				expect(result?.id).toBe(swap ? 2 : 1);
 			},
 		);
 		expect(run.cases).toBe(200);
 	});
 
-	it("#given a malformed four field first row followed by valid rows #when selecting without a position #then it resolves undefined instead of falling through (invariant inv-955)", async () => {
-		const malformed = gen.pick([
-			"a\tb\tc\td",
-			"missing value\tmissing value\tmissing value\tmissing value",
-			"x\t1\t2\t3\t4",
-			"é\t한\t😀\tz",
-		]);
-		const run = await forAllAsync(
-			gen.tuple(malformed, gen.array(boundsGen, { min: 1, max: 4 })),
-			async ([bad, rows]) => {
-				reset([bad, ...rows.map(row)].join("\n"), false);
-				const windows = rows.map((b, index) => toWindow(index + 10, b));
-				const result = await selectSystemEventsTargetWindow(windows, 42);
-				expect(result).toBeUndefined();
-			},
-		);
+	it("#given a first window whose frame the app does not answer, followed by readable ones #when selecting without a position #then it resolves undefined instead of falling through (invariant inv-955)", async () => {
+		const run = await forAllAsync(gen.array(boundsGen, { min: 1, max: 4 }), async (rows) => {
+			reset([undefined, ...rows], false);
+			const windows = rows.map((b, index) => toWindow(index + 10, b));
+			const result = await selectAccessibilityTargetWindow(windows, 42, undefined, framesOf);
+			expect(result).toBeUndefined();
+		});
 		expect(run.cases).toBe(200);
 	});
 });

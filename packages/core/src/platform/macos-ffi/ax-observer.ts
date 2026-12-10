@@ -49,6 +49,111 @@ export interface AxEventWaiter {
 	release(): void;
 }
 
+/** A waiter on an observer shared by every read of one app, which also knows when that app last changed. */
+export interface AxEventWatch extends AxEventWaiter {
+	/**
+	 * When the app's last accessibility event was delivered, or when it began to be watched, on the watches' clock. A
+	 * drain delivers what is pending first, so after one this is current.
+	 */
+	lastEventAt(): number;
+}
+
+/** One app's observer: `drain` drives the run loop that delivers its events, `close` stops it. */
+export interface AxObserverHandle {
+	drain(milliseconds: number): void;
+	close(): void;
+}
+
+export type AxObserverOpener = (pid: number, onEvent: () => void) => AxObserverHandle | null;
+
+/** How long an app nobody reads keeps its observer, and how many apps keep one at most. */
+const WATCH_IDLE_MILLISECONDS = 60_000;
+const MAX_WATCHED_APPS = 16;
+
+interface Watch {
+	readonly observer: AxObserverHandle;
+	events: number;
+	lastEventAt: number;
+	usedAt: number;
+	users: number;
+}
+
+/**
+ * Observers kept per app across reads, so a read can tell how long the app has been quiet. A per-read observer knows
+ * nothing of the time before it started, so every read of an idle app waited out the whole quiet window (about 55 ms
+ * of each 88 ms read of a browser page); with a kept observer the window can lie before the read. Each waiter counts
+ * the events from its own start, so two reads of one app at once never take each other's events.
+ */
+export class AxEventWatches {
+	private readonly watches = new Map<number, Watch>();
+
+	constructor(
+		private readonly open: AxObserverOpener,
+		private readonly now: () => number = Date.now,
+	) {}
+
+	watch(pid: number): AxEventWatch | null {
+		if (!Number.isSafeInteger(pid) || pid <= 0) {
+			return null;
+		}
+		this.prune();
+		let watch = this.watches.get(pid);
+		if (watch === undefined) {
+			const started = this.now();
+			const counts = { events: 0, lastEventAt: started };
+			const observer = this.open(pid, () => {
+				counts.events += 1;
+				counts.lastEventAt = this.now();
+			});
+			if (observer === null) {
+				return null;
+			}
+			const created: Watch = Object.assign(counts, { observer, usedAt: started, users: 0 });
+			watch = created;
+			this.watches.set(pid, created);
+		}
+		const held = watch;
+		held.users += 1;
+		held.usedAt = this.now();
+		let reported = held.events;
+		let released = false;
+		return {
+			drain: (milliseconds: number): number => {
+				if (released || milliseconds < 0) {
+					return 0;
+				}
+				held.observer.drain(milliseconds);
+				const seen = held.events - reported;
+				reported = held.events;
+				return seen;
+			},
+			lastEventAt: () => held.lastEventAt,
+			release: (): void => {
+				if (released) {
+					return;
+				}
+				released = true;
+				held.users -= 1;
+				held.usedAt = this.now();
+			},
+		};
+	}
+
+	/** Close the observers of apps nobody read for a while, oldest first, and any past the cap that nobody holds. */
+	private prune(): void {
+		const now = this.now();
+		for (const [pid, watch] of this.watches) {
+			if (watch.users > 0) {
+				continue;
+			}
+			if (now - watch.usedAt > WATCH_IDLE_MILLISECONDS || this.watches.size >= MAX_WATCHED_APPS) {
+				watch.observer.close();
+				this.watches.delete(pid);
+			}
+		}
+	}
+}
+
 export interface AxQuietOutcome {
 	readonly quiet: boolean;
 	readonly events: number;
@@ -172,6 +277,47 @@ export function createAxEventWaiter(pid: number): AxEventWaiter | null {
 	if (!Number.isSafeInteger(pid) || pid <= 0) {
 		return null;
 	}
+	let events = 0;
+	const observer = openAxObserver(pid, () => {
+		events += 1;
+	});
+	if (observer === null) {
+		return null;
+	}
+	let released = false;
+	let reported = 0;
+	return {
+		drain(milliseconds: number): number {
+			if (released || milliseconds < 0) {
+				return 0;
+			}
+			observer.drain(milliseconds);
+			const seen = events - reported;
+			reported = events;
+			return seen;
+		},
+		release(): void {
+			if (released) {
+				return;
+			}
+			released = true;
+			observer.close();
+		},
+	};
+}
+
+const sharedWatches = new AxEventWatches((pid, onEvent) => openAxObserver(pid, onEvent));
+
+/**
+ * A waiter on the app's kept observer (see AxEventWatches); null where notifications are unavailable, so callers keep
+ * their polling path. Release it when the read is done; the observer stays for the next read.
+ */
+export function watchAxEvents(pid: number): AxEventWatch | null {
+	return sharedWatches.watch(pid);
+}
+
+/** Registers the settle notifications for `pid` on this thread's run loop; `onEvent` runs while a drain drives it. */
+function openAxObserver(pid: number, onEvent: () => void): AxObserverHandle | null {
 	const bindings = getBindings();
 	const type = getCallbackType();
 	const mode = getDefaultMode();
@@ -179,12 +325,9 @@ export function createAxEventWaiter(pid: number): AxEventWaiter | null {
 		return null;
 	}
 
-	let events = 0;
 	let callback: KoffiRegistered;
 	try {
-		callback = koffi.register(() => {
-			events += 1;
-		}, koffi.pointer(type));
+		callback = koffi.register(onEvent, koffi.pointer(type));
 	} catch {
 		return null;
 	}
@@ -236,23 +379,11 @@ export function createAxEventWaiter(pid: number): AxEventWaiter | null {
 	}
 	bindings.addSource(runLoop, source, mode);
 
-	let released = false;
-	let reported = 0;
 	return {
-		drain(milliseconds: number): number {
-			if (released || milliseconds < 0) {
-				return 0;
-			}
+		drain(milliseconds: number): void {
 			bindings.runLoopInMode(mode, milliseconds / 1000, false);
-			const seen = events - reported;
-			reported = events;
-			return seen;
 		},
-		release(): void {
-			if (released) {
-				return;
-			}
-			released = true;
+		close(): void {
 			bindings.removeSource(runLoop, source, mode);
 			cfRelease(observer);
 			koffi.unregister(callback);

@@ -81,7 +81,7 @@ import {
 import { TYPING_INTENT, keyPressIntent, modifierFlags, virtualKeyCodeFor } from "./macos-keycodes.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
 import { gestureFocusSettleMilliseconds } from "./macos-targeted-gesture.js";
-import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.js";
+import { selectAccessibilityTargetWindow } from "./macos-window-target-fallback.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import { isOwnedSurfacePid } from "./owned-surfaces.js";
@@ -151,6 +151,11 @@ let appHiddenSource: (pid: number) => boolean = applicationIsHidden;
 /** Test seam for whether the person hid an app; production asks AppKit. */
 export function setAppHiddenSourceForTesting(source: (pid: number) => boolean): void {
 	appHiddenSource = source;
+}
+
+/** Whether the person hid the app (Cmd-H), through the same source input refusals read. */
+export function appIsHidden(pid: number): boolean {
+	return appHiddenSource(pid);
 }
 
 /**
@@ -2626,7 +2631,7 @@ export class MacOSInputController {
 		if (resolution.kind === "resolved") {
 			return resolution.window;
 		}
-		return await selectSystemEventsTargetWindow(list, pid, position);
+		return await selectAccessibilityTargetWindow(list, pid, position);
 	}
 
 	private async windowByIdForPid(

@@ -48,10 +48,29 @@ export function appNotRunning(message: string): ToolFailure {
 
 /**
  * Why a window asked for by id cannot be read as itself: it is on a Space no display shows and macOS keeps it out of
- * accessibility there (`other-space`), or its app answers for other windows but not for this one (`not-in-ax`: it is
- * closing, still opening, or not a window the app exposes).
+ * accessibility there (`other-space`), its app is hidden and shows no window to accessibility (`app-hidden`), or its
+ * app answers for other windows but not for this one (`not-in-ax`: it is closing, still opening, or not a window the
+ * app exposes).
  */
-export type WindowNotAccessibleReason = "other-space" | "not-in-ax";
+export type WindowNotAccessibleReason = "other-space" | "app-hidden" | "not-in-ax";
+
+const WINDOW_NOT_ACCESSIBLE_TEXT: Record<
+	WindowNotAccessibleReason,
+	(named: string, app: string) => { readonly message: string; readonly hint: string }
+> = {
+	"other-space": (named, app) => ({
+		message: `${named} is on another Space, and macOS keeps it out of accessibility there while ${app} is not active on that Space: none of its controls can be read or acted on from here.`,
+		hint: "Nothing was sent. The window is on a Space the person is not looking at: ask them to bring it to their Space (or call ask_user), then observe it again. list_windows shows which windows are on the current Space.",
+	}),
+	"app-hidden": (named, app) => ({
+		message: `${app} is hidden (the person hid it, Cmd-H), and a hidden app shows none of its windows to accessibility, so ${named} cannot be read.`,
+		hint: `Nothing was sent. Background delivery never unhides an app, since that would put its windows over the person's screen: ask them to show ${app} (click its Dock icon, or call ask_user), then observe it again.`,
+	}),
+	"not-in-ax": (named, app) => ({
+		message: `${named} is not among the windows ${app} exposes over accessibility (it may be closing or still opening).`,
+		hint: "Nothing was sent. Observe the window again in a moment; if this persists, call list_windows to check that it is still open.",
+	}),
+};
 
 /**
  * A window-bound read refused because the window cannot be resolved to its own accessibility window. Nothing stands in
@@ -64,19 +83,13 @@ export function windowNotAccessible(
 	reason: WindowNotAccessibleReason,
 ): ToolFailure {
 	const named = `window ${window.windowId}${window.title ? ` ("${window.title}")` : ""} of ${window.app}`;
-	return new ToolFailure(
-		reason === "other-space"
-			? `${named} is on another Space, and macOS keeps it out of accessibility there while ${window.app} is not active on that Space: none of its controls can be read or acted on from here. Nothing was read, and no other window was read in its place.`
-			: `${named} is not among the windows ${window.app} exposes over accessibility (it may be closing or still opening). Nothing was read, and no other window was read in its place.`,
-		{
-			code: "WINDOW_NOT_ACCESSIBLE",
-			delivery: "not_sent",
-			retry: reason === "other-space" ? "never" : "safe",
-			hint:
-				reason === "other-space"
-					? "Nothing was sent. The window is on a Space the person is not looking at: ask them to bring it to their Space (or call ask_user), then observe it again. list_windows shows which windows are on the current Space."
-					: "Nothing was sent. Observe the window again in a moment; if this persists, call list_windows to check that it is still open.",
-			evidence: { window_id: window.windowId, reason },
-		},
-	);
+	const { message, hint } = WINDOW_NOT_ACCESSIBLE_TEXT[reason](named, window.app);
+	return new ToolFailure(`${message} Nothing was read, and no other window was read in its place.`, {
+		code: "WINDOW_NOT_ACCESSIBLE",
+		delivery: "not_sent",
+		// Only a window that may still be opening or closing can be read by trying again unaided.
+		retry: reason === "not-in-ax" ? "safe" : "never",
+		hint,
+		evidence: { window_id: window.windowId, reason },
+	});
 }

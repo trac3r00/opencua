@@ -243,6 +243,11 @@ A small pill at the bottom of the display under the pointer shows what agents dr
 clicking in Safari", second line "2 agents working"). It never takes focus, lets clicks through, and is left out of
 screenshots. `OPENCUA_HUD=off` turns it off.
 
+Every cursor an agent draws is labeled with its harness first ("Claude", "OmO", "Codex", "Hermes", "Bop", or the
+client's own name), and a worker's cursor adds the worker's name ("OmO · painter · draw row 7"). A harness built on
+another one, such as Bop or Hermes on OmO, names itself with `OPENCUA_HARNESS` in the `env` of its OpenCUA server
+entry, for example `"OPENCUA_HARNESS": "Bop"`.
+
 Agents that work outside OpenCUA can put themselves on the pill with `opencua hud set <state> [text] --agent <name>`
 and take themselves off with `opencua hud clear --agent <name>` (`opencua hud show` prints what it shows). For Claude
 Code, add hooks to `~/.claude/settings.json`:
@@ -334,6 +339,7 @@ gets fresh state back. If the window moved, changed or disappeared, the action i
 | Package | Role |
 |---|---|
 | [`@opencua/core`](packages/core) | `ComputerInterface`, the native macOS computer, the guarded token layer and targeting |
+| [`@opencua/sdk`](packages/sdk) | High-level TypeScript SDK: scoped app sessions, indexed observations, batches, and parallel lanes |
 | [`@opencua/mcp`](packages/mcp) | The stdio MCP server and signed helper app |
 | [`@opencua/cli`](packages/cli) | The `opencua` command: lifecycle, input, apps |
 | [`skills/opencua`](skills/opencua) | The portable agent skill: workflow, usage, permissions, harness setup |

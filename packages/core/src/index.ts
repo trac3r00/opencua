@@ -54,10 +54,12 @@ export {
 export { resolveScreenPoint } from "./computer/coordinate.js";
 export {
 	type CursorOwner,
+	currentCursorHarness,
 	currentCursorIdentity,
 	currentCursorOwner,
 	currentCursorPurpose,
 	inContextClick,
+	setCursorHarness,
 	withContextClick,
 	withCursorIdentity,
 	withCursorPurpose,
@@ -118,6 +120,8 @@ export {
 } from "./platform/window-stacking.js";
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
 export { onlineDisplaysWithSpaces } from "./platform/macos-ffi/display-list.js";
+export { ownerAtScreenPoint } from "./platform/macos-ffi/accessibility.js";
+export { captureDisplayImage, screenCaptureAllowed } from "./platform/macos-ffi/screenshot.js";
 export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
 export {
 	applicationIsHidden,
@@ -367,6 +371,12 @@ export {
 	resolveAxMessagingTimeoutSeconds,
 	restoreAxActivation,
 } from "./platform/macos-ffi/accessibility.js";
+export {
+	type RegionAxElement,
+	readAxSummaryAtRegion,
+	sampleRegionPoints,
+	summarizeRegionAxElements,
+} from "./platform/macos-ffi/ax-region.js";
 export type {
 	ComputerCapabilities,
 	DragOptions,
@@ -444,4 +454,89 @@ export {
 	defaultActivityFeed,
 	hudStarter,
 } from "./platform/activity-feed.js";
+export {
+	type ControlMode,
+	type ControlState,
+	type Harness,
+	type HarnessId,
+	type HudSettings,
+	detectHarnessName,
+	readControlState,
+	readHudSettings,
+	resolveControlMode,
+	writeControlState,
+	writeHudSettings,
+} from "./platform/hud-settings.js";
+export {
+	type BuddyContextBundle,
+	type BuddyDeps,
+	LassoCancelledError,
+	type LassoSelection,
+	buddyDir,
+	buildBuddyRequest,
+	lassoTriggerPath,
+	lastLassoPath,
+	parseLassoOutput,
+} from "./buddy/assistant.js";
 export { getCurrentCursorPosition as personPointerPosition } from "./platform/macos-ffi/coregraphics.js";
+export {
+	type FoveatedWarp,
+	type FoveatedWarpOptions,
+	type GridCell,
+	type GridCellDiagnostic,
+	type ZoomRegion,
+	computeZoomRegion,
+	createFoveatedWarp,
+	intersectGridCell,
+	screenPointToZoom,
+	warpRgbaBuffer,
+	zoomPointToScreen,
+} from "./computer/visual-grounding.js";
+export {
+	type DiffRegion,
+	type RgbaPixels,
+	type VisualDiff,
+	type VisualDiffOptions,
+	assertFrameSize,
+	assertRgbaFrame,
+	computeLocalPatchSsim,
+	computeVisualDiff,
+	menuBarClockMask,
+} from "./computer/visual-diff.js";
+export {
+	type AxTextNode,
+	type ConsistencyOptions,
+	type ConsistencyReason,
+	type ConsistencyStatus,
+	type ConsistencyVerdict,
+	type OcrObservation,
+	evaluateAxPixelConsistency,
+} from "./accessibility/consistency-gate.js";
+export {
+	type AxAssertion,
+	type Breakpoint,
+	type CompiledMacro,
+	type ElementRef,
+	MacroExecutor,
+	type MacroMatch,
+	type MacroStep,
+	type MacroValue,
+	type PaybackDecision,
+	type PaybackReason,
+	type ProcedureStats,
+	type RecordedStep,
+	type SlotRef,
+	type SlotSpec,
+	type SlotType,
+	type SoftAction,
+	type SoftElementRef,
+	type SoftProcedure,
+	type SoftProcedureOptions,
+	type SoftStep,
+	type SpeculationStop,
+	type SpeculativeStep,
+	type StepEffect,
+	type ToolCall,
+	shouldCompileProcedure,
+	synthesizeSoftProcedure,
+} from "./knowledge/macro-executor.js";

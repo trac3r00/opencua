@@ -46,7 +46,7 @@ vi.mock("./macos-open-windows.js", () => ({
 	openWindowsForTargeting: fixture.openWindowsForTargeting,
 }));
 vi.mock("./macos-window-target-fallback.js", () => ({
-	selectSystemEventsTargetWindow: vi.fn(async () => undefined),
+	selectAccessibilityTargetWindow: vi.fn(async () => undefined),
 }));
 vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedCaretFrame: () => undefined,

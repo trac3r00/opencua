@@ -1,4 +1,11 @@
-import { type ActivityFeed, type ActivityState, defaultActivityFeed, resolveStateDir } from "@opencua/core/light";
+import { type ControlMode, writeControlState, writeHudSettings } from "@opencua/core/hud";
+import {
+	type ActivityFeed,
+	type ActivityState,
+	StopSwitch,
+	defaultActivityFeed,
+	resolveStateDir,
+} from "@opencua/core/light";
 import type { Command } from "commander";
 
 const STATES: readonly ActivityState[] = [
@@ -12,8 +19,15 @@ const STATES: readonly ActivityState[] = [
 	"error",
 ];
 
+const CONTROL_SHOWN: Readonly<Record<ControlMode, string>> = {
+	agent: "agents have control",
+	paused: "agents are paused",
+	"user-takeover": "you have control; agents are stopped",
+};
+
 export interface HudCommandDeps {
 	readonly isJsonOutput: () => boolean;
+	readonly stateDir?: () => string;
 	readonly feed?: () => ActivityFeed;
 }
 
@@ -38,9 +52,30 @@ function parseTtl(value: string): number {
  * through its hooks (thinking on UserPromptSubmit, cleared on Stop).
  */
 export function registerHudCommands(program: Command, deps: HudCommandDeps): void {
-	const feed = deps.feed ?? (() => defaultActivityFeed(resolveStateDir()));
+	const stateDir = deps.stateDir ?? (() => resolveStateDir());
+	const feed = deps.feed ?? (() => defaultActivityFeed(stateDir()));
 	const emit = (value: unknown, text: string): void => {
 		process.stdout.write(deps.isJsonOutput() ? `${JSON.stringify(value)}\n` : `${text}\n`);
+	};
+	// The stop switch is what agents obey; control.json records which kind of stop it is for the menu bar and pill.
+	const setControl = (mode: ControlMode, reason: string): void => {
+		const dir = stateDir();
+		const stop = new StopSwitch(dir);
+		if (mode === "agent") stop.resume();
+		else stop.stop(reason, "cli");
+		const pill = feed();
+		const activeHarness = pill.read().harness;
+		writeControlState(dir, {
+			mode,
+			updatedAt: new Date().toISOString(),
+			reason,
+			...(activeHarness === undefined ? {} : { activeHarness }),
+		});
+		emit({ controlMode: mode, shown: pill.publish() }, CONTROL_SHOWN[mode]);
+	};
+	const setHudHidden = (hudHidden: boolean): void => {
+		writeHudSettings(stateDir(), { hudHidden });
+		emit({ hudHidden, shown: feed().publish() }, hudHidden ? "bottom HUD hidden" : "bottom HUD shown");
 	};
 	const hud = program
 		.command("hud")
@@ -81,6 +116,30 @@ export function registerHudCommands(program: Command, deps: HudCommandDeps): voi
 			const shown = feed().clear(source);
 			emit({ source, shown }, `${shown.state}${shown.text === undefined ? "" : `: ${shown.text}`}`);
 		});
+
+	hud.command("hide")
+		.description("Hide the bottom pill until `opencua hud show-hud`")
+		.action(() => setHudHidden(true));
+
+	hud.command("show-hud")
+		.description("Show the bottom pill again")
+		.action(() => setHudHidden(false));
+
+	hud.command("pause")
+		.description("Pause every agent (the stop switch) until `opencua hud resume`")
+		.action(() => setControl("paused", "paused from opencua hud"));
+
+	hud.command("resume")
+		.description("Let agents act again")
+		.action(() => setControl("agent", "resumed from opencua hud"));
+
+	hud.command("takeover")
+		.description("Take control yourself: agents stop until `opencua hud give-back`")
+		.action(() => setControl("user-takeover", "the person took control"));
+
+	hud.command("give-back")
+		.description("Give control back to the agents")
+		.action(() => setControl("agent", "the person gave control back"));
 
 	hud.command("show")
 		.description("Print what the pill shows now")

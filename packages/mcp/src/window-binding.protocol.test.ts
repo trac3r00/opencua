@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { AppState, AppStateOptions, InvokeMenuResult, TopLevelWindow, TopLevelWindowOptions } from "@opencua/core";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { type Effect, FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -6,6 +6,7 @@ import { type Effect, FakeGuardedComputer } from "./protocol-test-harness.js";
 let closeHarness: (() => Promise<void>) | undefined;
 
 afterEach(async () => {
+	setSystemTime();
 	if (closeHarness !== undefined) {
 		await closeHarness();
 		closeHarness = undefined;
@@ -70,6 +71,9 @@ function inputEffects(effects: readonly Effect[]): Effect[] {
 
 describe("run_script #given an app with two documents #when a handle is bound to one by its title", () => {
 	it("#then its observation, every read around its actions, and its menu command stay on that window", async () => {
+		// Read reuse is bounded by Date.now(); a frozen clock (timers stay real) keeps the read count below independent of
+		// how fast the runner is.
+		setSystemTime(new Date());
 		const { harness, computer } = await start();
 
 		const payload = await runScript(

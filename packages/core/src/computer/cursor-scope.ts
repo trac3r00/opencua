@@ -10,19 +10,39 @@ export interface CursorOwner {
 
 /** Longest purpose shown on a cursor label; longer ones end with an ellipsis. */
 const PURPOSE_LABEL_CHARACTERS = 48;
+/** Longest harness name shown on a cursor label, as long as a custom harness name can be. */
+const HARNESS_LABEL_CHARACTERS = 24;
 
-function purposeLabel(purpose: string): string {
-	// Only the start can be shown, so a long task is cut before any work; control and format characters (bidi
+function singleLineLabel(text: string, limit: number): string {
+	// Only the start can be shown, so a long text is cut before any work; control and format characters (bidi
 	// overrides, zero-width marks) become spaces so a label cannot disguise which worker it names.
-	const clean = purpose
-		.slice(0, PURPOSE_LABEL_CHARACTERS * 8)
+	const clean = text
+		.slice(0, limit * 8)
 		.replace(/[\p{Cc}\p{Cf}]/gu, " ")
 		.replace(/\s+/g, " ")
 		.trim();
 	const characters = Array.from(clean);
-	return characters.length <= PURPOSE_LABEL_CHARACTERS
-		? clean
-		: `${characters.slice(0, PURPOSE_LABEL_CHARACTERS - 1).join("")}…`;
+	return characters.length <= limit ? clean : `${characters.slice(0, limit - 1).join("")}…`;
+}
+
+function purposeLabel(purpose: string): string {
+	return singleLineLabel(purpose, PURPOSE_LABEL_CHARACTERS);
+}
+
+let cursorHarness: string | undefined;
+
+/**
+ * Names the agent harness this process serves ("Claude", "OmO", "Bop", "Hermes"). Every cursor it draws, its own and
+ * each worker's, is labeled with it first, so a person watching several agents can tell whose hands are whose. Each
+ * server process is one agent connection, so the name is the process's; a blank name removes it.
+ */
+export function setCursorHarness(name: string | undefined): void {
+	const label = name === undefined ? "" : singleLineLabel(name, HARNESS_LABEL_CHARACTERS);
+	cursorHarness = label === "" ? undefined : label;
+}
+
+export function currentCursorHarness(): string | undefined {
+	return cursorHarness;
 }
 
 interface CursorContext {

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readControlState, resolveControlMode } from "./hud-settings.js";
 import { type StopMenuProcess, startStopMenu } from "./stop-menu.js";
 import { StopSwitch } from "./stop-switch.js";
 
@@ -33,7 +34,7 @@ beforeAll(async () => {
 	const probe = join(scratch, "probe.m");
 	await Bun.write(
 		probe,
-		`#import <Cocoa/Cocoa.h>\n#define main CursorOverlayMain\n#include "${join(nativeDirectory, "cursor-overlay.m")}"\n#undef main\nint main(void){@autoreleasepool{[[StopMenuTarget new] stopAll:nil];}return 0;}\n`,
+		`#import <Cocoa/Cocoa.h>\n#define main CursorOverlayMain\n#include "${join(nativeDirectory, "cursor-overlay.m")}"\n#undef main\nint main(int argc, char **argv){@autoreleasepool{ControlMenuTarget *menu = [ControlMenuTarget new];if (argc > 1 && strcmp(argv[1], "takeover") == 0) [menu takeControl:nil]; else [menu pauseAgents:nil];}return 0;}\n`,
 	);
 	probeBinary = join(scratch, "probe");
 	const [compiled, probeBuild] = await Promise.all([
@@ -41,8 +42,6 @@ beforeAll(async () => {
 			"clang",
 			"-fobjc-arc",
 			"-Wall",
-			// cursor-overlay.m keeps one pre-existing unused local in apply_set.
-			"-Wno-unused-variable",
 			"-Werror",
 			join(nativeDirectory, "test/cursor-overlay-stop.m"),
 			"-framework",
@@ -50,7 +49,7 @@ beforeAll(async () => {
 			"-o",
 			binary,
 		]),
-		run(["clang", "-fobjc-arc", "-Wno-unused-variable", probe, "-framework", "Cocoa", "-o", probeBinary]),
+		run(["clang", "-fobjc-arc", probe, "-framework", "Cocoa", "-o", probeBinary]),
 	]);
 	probeCompiled = probeBuild;
 	expect(compiled).toEqual({ exitCode: 0, stdout: "", stderr: "" });
@@ -60,56 +59,84 @@ afterAll(async () => {
 	if (scratch !== undefined) await rm(scratch, { recursive: true, force: true });
 });
 
-describe("#given the menu bar control #when the user picks Stop then Resume #then every agent's StopSwitch follows", () => {
-	it("shows Stop enabled, then after clicking it shows the stopped state with only Resume enabled, then recovers", async () => {
+/** Each step of the harness: the files' state after it, the top-level actions offered, and the Hide Bottom HUD check. */
+function menuSteps(stdout: string): { step: string; actions: string[]; hudHiddenChecked: boolean }[] {
+	return stdout
+		.split("== ")
+		.filter((section) => section.length > 0)
+		.map((section) => {
+			const [step = "", ...lines] = section.trimEnd().split("\n");
+			return {
+				step,
+				actions: lines
+					.filter((line) => line.endsWith("|on") && !line.startsWith(" ") && line !== "Settings|on")
+					.map((line) => line.slice(0, -"|on".length)),
+				hudHiddenChecked: lines.includes("  Hide Bottom HUD|on|checked"),
+			};
+		});
+}
+
+describe("#given the menu bar control #when the person pauses, takes control and hides the HUD #then every agent's StopSwitch and the control files follow", () => {
+	it("offers the action that fits who has control after each click, and the files agree", async () => {
 		if (scratch === undefined) throw new Error("missing scratch directory");
 		const stateDir = join(scratch, "state");
 
 		const result = await run([binary, "menu"], { OPENCUA_STATE_DIR: stateDir });
 
-		expect(result).toEqual({
-			exitCode: 0,
-			stderr: "",
-			stdout: [
-				"== initial",
-				"opencua agent controls|off",
-				"State: agents may act|off",
-				"Keyboard stop: Control+Option+Command|off",
-				"---",
-				"Stop all agents|on",
-				"Resume agents|off",
-				"== after stop (engaged)",
-				"opencua agent controls|off",
-				"State: all agents stopped|off",
-				"Keyboard stop: Control+Option+Command|off",
-				"---",
-				"Stop all agents|off",
-				"Resume agents|on",
-				"== after resume (clear)",
-				"opencua agent controls|off",
-				"State: agents may act|off",
-				"Keyboard stop: Control+Option+Command|off",
-				"---",
-				"Stop all agents|on",
-				"Resume agents|off",
-				"",
-			].join("\n"),
-		});
+		expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({ exitCode: 0, stderr: "" });
+		const lasso = "Buddy Quick Assistant (Lasso)…";
+		expect(menuSteps(result.stdout)).toEqual([
+			{ step: "initial", actions: ["Pause Agents", "Take Control", lasso], hudHiddenChecked: false },
+			{
+				step: "after Pause Agents (stop engaged, control paused, hudHidden no)",
+				actions: ["Resume Agents", "Take Control", lasso],
+				hudHiddenChecked: false,
+			},
+			{
+				step: "after Resume Agents (stop clear, control agent, hudHidden no)",
+				actions: ["Pause Agents", "Take Control", lasso],
+				hudHiddenChecked: false,
+			},
+			{
+				step: "after Take Control (stop engaged, control user-takeover, hudHidden no)",
+				actions: ["Resume Agents", "Give Control Back", lasso],
+				hudHiddenChecked: false,
+			},
+			{
+				step: "after Give Control Back (stop clear, control agent, hudHidden no)",
+				actions: ["Pause Agents", "Take Control", lasso],
+				hudHiddenChecked: false,
+			},
+			{
+				step: "after Hide Bottom HUD (stop clear, control agent, hudHidden yes)",
+				actions: ["Pause Agents", "Take Control", lasso],
+				hudHiddenChecked: true,
+			},
+			{
+				step: "after Hide Bottom HUD (stop clear, control agent, hudHidden no)",
+				actions: ["Pause Agents", "Take Control", lasso],
+				hudHiddenChecked: false,
+			},
+		]);
 		expect(new StopSwitch(stateDir).status()).toEqual({ stopped: false });
 	});
 
-	it("writes a stop every agent's switch reads as a menu stop", async () => {
+	it("writes a pause and a takeover that the TypeScript side reads back as a menu stop of that kind", async () => {
 		if (scratch === undefined) throw new Error("missing scratch directory");
-		const stateDir = join(scratch, "state-stop");
 		expect(probeCompiled.exitCode).toBe(0);
+		const rows = [
+			["pause", "paused", "paused from the menu bar"],
+			["takeover", "user-takeover", "the person took control from the menu bar"],
+		] as const;
+		for (const [action, mode, reason] of rows) {
+			const stateDir = join(scratch, `state-${action}`);
 
-		expect((await run([probeBinary], { OPENCUA_STATE_DIR: stateDir })).exitCode).toBe(0);
+			expect((await run([probeBinary, action], { OPENCUA_STATE_DIR: stateDir })).exitCode).toBe(0);
 
-		expect(new StopSwitch(stateDir).status()).toMatchObject({
-			stopped: true,
-			source: "menu",
-			reason: "stopped from the menu bar",
-		});
+			const status = new StopSwitch(stateDir).status();
+			expect(status).toMatchObject({ stopped: true, source: "menu", reason });
+			expect([action, resolveControlMode(readControlState(stateDir), status.stopped)]).toEqual([action, mode]);
+		}
 	}, 60_000);
 });
 

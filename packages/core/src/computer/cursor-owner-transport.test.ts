@@ -2,7 +2,13 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import * as ts from "typescript";
-import { currentCursorIdentity, currentCursorOwner, currentCursorPurpose, withCursorIdentity } from "./cursor-scope.js";
+import {
+	currentCursorHarness,
+	currentCursorIdentity,
+	currentCursorOwner,
+	currentCursorPurpose,
+	withCursorIdentity,
+} from "./cursor-scope.js";
 import { denyHostInteraction } from "./host-interaction-policy.js";
 
 // Load only the renderer dispatcher and its factory wrapper. Native socket,
@@ -55,6 +61,7 @@ describe("#given named agents #when cursor transports are created #then ownershi
 				CURSOR_MOTION_ENV: "OPENCUA_CURSOR_MOTION",
 				AGENT_GLIDE_MILLISECONDS: 160,
 				denyHostInteraction,
+				currentCursorHarness,
 				currentCursorIdentity,
 				currentCursorOwner,
 				currentCursorPurpose,
@@ -76,12 +83,12 @@ describe("#given named agents #when cursor transports are created #then ownershi
 			{
 				identity: "opaque-parent",
 				owner: { agentName: "Coordinator", sessionId: "session-one" },
-				commands: ["set 1 2\n", "hide\n", "closed"],
+				commands: ["label Coordinator\n", "set 1 2\n", "hide\n", "closed"],
 			},
 			{
 				identity: "opaque-child",
 				owner: { agentName: "Reader", parentAgentName: "Coordinator", sessionId: "session-one" },
-				commands: ["set 3 4\n", "hide\n", "closed"],
+				commands: ["label Reader\n", "set 3 4\n", "hide\n", "closed"],
 			},
 		]);
 		expect(currentCursorOwner()).toBeUndefined();

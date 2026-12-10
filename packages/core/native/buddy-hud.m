@@ -1,130 +1,50 @@
-// buddy-hud: the status pill at the bottom of the screen that shows what the agents driving OpenCUA are doing.
+// buddy-hud: the status pill at the bottom of the screen that shows what the agents driving OpenCUA are doing, with
+// the person's controls on it, and Buddy's lasso.
 //
 //   buddy-hud --status --feed <dir>   draw <dir>/current.json whenever it changes (see run_status).
-//   buddy-hud --status --state <state> [--text <text>] [--detail <detail>] --snapshot <png>
+//   buddy-hud --status --state <state> [--text <text>] [--detail <detail>] [--taken-over] --snapshot <png>
 //                                     render one state offscreen into a PNG, for checks that must leave the
 //                                     screen alone.
+//   buddy-hud --lasso [--snapshot <png>]
+//                                     let the person drag a rectangle and print it (see buddy-lasso.h); with
+//                                     --snapshot, render the overlay with a sample selection offscreen instead.
 //
-// The pill never activates, so the person's front app keeps focus.
+// The pill never activates or takes keyboard focus, so the person's front app keeps it.
 #import <Cocoa/Cocoa.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <unistd.h>
 
+#import "buddy-lasso.h"
+#import "buddy-pill-view.h"
+#import "opencua-control.h"
+
 // --status: a small pill at the bottom of the display the person is working on
 // (the one under the pointer) that says what buddy and its agents are doing.
 // It draws <feed>/current.json (written by the activity feed in
 // packages/core/src/platform/activity-feed.ts) whenever it changes:
 //   {"state":"listening|hearing|thinking|working|speaking|done|error|idle",
-//    "text":"...", "detail":"...", "ttl":2.5}
-// "idle" hides the pill; ttl hides it after that many seconds unless another
-// update arrives. The pill never takes focus, lets clicks through, and is left
-// out of screen captures, so it never lands in the screenshot buddy asks about.
-static const CGFloat kStatusHeight = 40;
-static const CGFloat kStatusDetailHeight = 56;
-static const CGFloat kStatusMaxWidth = 620;
+//    "text":"...", "detail":"...", "ttl":2.5, "hudHidden":false}
+// "idle" hides the pill unless the agents are paused or the person has taken
+// control; ttl hides it after that many seconds unless another update arrives;
+// hudHidden (here or in config.json) keeps it hidden. Its three buttons pause or
+// resume the agents, take or give back control, and start Buddy's lasso. The
+// pill takes clicks on those buttons only, never activates, and is left out of
+// screen captures, so it never lands in the screenshot buddy asks about.
 static const CGFloat kStatusBottomGap = 22;
 
-@interface StatusView : NSView
-@property(nonatomic, copy) NSString *state;
-@property(nonatomic, copy) NSString *text;
-@property(nonatomic, copy) NSString *detail;
-@property(nonatomic) CGFloat phase;
+// The pill never becomes the key or main window, so a click on its buttons
+// leaves keyboard focus with the person's app.
+@interface HudPanel : NSPanel
 @end
 
-static NSColor *status_color(NSString *state) {
-  if ([state isEqualToString:@"listening"] ||
-      [state isEqualToString:@"hearing"])
-    return [NSColor colorWithRed:1.0 green:0.3 blue:0.25 alpha:1];
-  if ([state isEqualToString:@"thinking"])
-    return [NSColor colorWithRed:0.35 green:0.62 blue:1.0 alpha:1];
-  if ([state isEqualToString:@"working"])
-    return [NSColor colorWithRed:1.0 green:0.72 blue:0.2 alpha:1];
-  if ([state isEqualToString:@"speaking"])
-    return [NSColor colorWithRed:0.72 green:0.5 blue:1.0 alpha:1];
-  if ([state isEqualToString:@"done"])
-    return [NSColor colorWithRed:0.3 green:0.85 blue:0.45 alpha:1];
-  if ([state isEqualToString:@"error"])
-    return [NSColor colorWithRed:1.0 green:0.55 blue:0.2 alpha:1];
-  return [NSColor colorWithWhite:0.7 alpha:1];
+@implementation HudPanel
+- (BOOL)canBecomeKeyWindow {
+  return NO;
 }
-
-static BOOL status_pulses(NSString *state) {
-  return [state isEqualToString:@"listening"] ||
-         [state isEqualToString:@"hearing"] ||
-         [state isEqualToString:@"thinking"] ||
-         [state isEqualToString:@"working"] ||
-         [state isEqualToString:@"speaking"];
-}
-
-static NSDictionary *status_title_attributes(void) {
-  NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-  style.lineBreakMode = NSLineBreakByTruncatingTail;
-  return @{
-    NSFontAttributeName : [NSFont systemFontOfSize:14
-                                            weight:NSFontWeightSemibold],
-    NSForegroundColorAttributeName : NSColor.whiteColor,
-    NSParagraphStyleAttributeName : style
-  };
-}
-
-static NSDictionary *status_detail_attributes(void) {
-  NSMutableParagraphStyle *style = [NSMutableParagraphStyle new];
-  style.lineBreakMode = NSLineBreakByTruncatingTail;
-  return @{
-    NSFontAttributeName : [NSFont systemFontOfSize:12
-                                            weight:NSFontWeightRegular],
-    NSForegroundColorAttributeName : [NSColor colorWithWhite:0.78 alpha:1],
-    NSParagraphStyleAttributeName : style
-  };
-}
-
-/** The pill's size for its text: as wide as the longer line, within bounds. */
-static NSSize status_size(NSString *text, NSString *detail) {
-  CGFloat width = [text sizeWithAttributes:status_title_attributes()].width;
-  if (detail.length > 0)
-    width = MAX(width,
-                [detail sizeWithAttributes:status_detail_attributes()].width);
-  return NSMakeSize(MIN(MAX(width + 58, 180), kStatusMaxWidth),
-                    detail.length > 0 ? kStatusDetailHeight : kStatusHeight);
-}
-
-@implementation StatusView
-- (BOOL)isFlipped {
-  return YES;
-}
-- (void)drawRect:(NSRect)dirty {
-  (void)dirty;
-  NSRect bounds = self.bounds;
-  NSBezierPath *background =
-      [NSBezierPath bezierPathWithRoundedRect:bounds
-                                      xRadius:MIN(20, bounds.size.height / 2)
-                                      yRadius:MIN(20, bounds.size.height / 2)];
-  [[NSColor colorWithWhite:0.08 alpha:0.88] setFill];
-  [background fill];
-  [[NSColor colorWithWhite:1 alpha:0.12] setStroke];
-  background.lineWidth = 1;
-  [background stroke];
-  NSColor *color = status_color(self.state);
-  CGFloat pulse =
-      status_pulses(self.state) ? 0.55 + 0.45 * fabs(sin(self.phase)) : 1;
-  CGFloat dot = 10;
-  NSPoint center = NSMakePoint(20, 20);
-  [[color colorWithAlphaComponent:0.28 * pulse] setFill];
-  [[NSBezierPath
-      bezierPathWithOvalInRect:NSMakeRect(center.x - dot, center.y - dot,
-                                          dot * 2, dot * 2)] fill];
-  [[color colorWithAlphaComponent:pulse] setFill];
-  [[NSBezierPath
-      bezierPathWithOvalInRect:NSMakeRect(center.x - dot / 2,
-                                          center.y - dot / 2, dot, dot)] fill];
-  CGFloat textWidth = bounds.size.width - 52;
-  [self.text drawInRect:NSMakeRect(38, 11, textWidth, 20)
-         withAttributes:status_title_attributes()];
-  if (self.detail.length > 0)
-    [self.detail drawInRect:NSMakeRect(38, 31, textWidth, 18)
-             withAttributes:status_detail_attributes()];
+- (BOOL)canBecomeMainWindow {
+  return NO;
 }
 @end
 
@@ -145,8 +65,28 @@ static NSScreen *status_screen(void) {
   return NSScreen.mainScreen;
 }
 
+static NSString *update_string(NSDictionary *update, NSString *key) {
+  return [update[key] isKindOfClass:NSString.class] ? update[key] : @"";
+}
+
 @implementation StatusController
+// Clicks reach the pill only while the pointer is over one of its buttons;
+// everywhere else they pass through to whatever is below.
+- (void)trackPointer {
+  HudButton hovered = HudButtonNone;
+  if (self.shown) {
+    NSPoint inWindow = [self.panel convertPointFromScreen:NSEvent.mouseLocation];
+    hovered = [self.view buttonAt:[self.view convertPoint:inWindow
+                                                 fromView:nil]];
+  }
+  self.panel.ignoresMouseEvents = hovered == HudButtonNone;
+  if (hovered != self.view.hovered) {
+    self.view.hovered = hovered;
+    [self.view setNeedsDisplay:YES];
+  }
+}
 - (void)tick {
+  [self trackPointer];
   if (!self.shown || !status_pulses(self.view.state))
     return;
   self.view.phase += 0.12;
@@ -156,6 +96,7 @@ static NSScreen *status_screen(void) {
   if (!self.shown)
     return;
   self.shown = NO;
+  self.panel.ignoresMouseEvents = YES;
   [NSAnimationContext
       runAnimationGroup:^(NSAnimationContext *context) {
         context.duration = 0.25;
@@ -166,23 +107,35 @@ static NSScreen *status_screen(void) {
           [self.panel orderOut:nil];
       }];
 }
-- (void)apply:(NSDictionary *)update {
+- (void)apply:(NSDictionary *)update
+      control:(OpencuaControl)control
+       hidden:(BOOL)hidden {
   NSString *state = [update[@"state"] isKindOfClass:NSString.class]
                         ? update[@"state"]
                         : @"idle";
   self.generation += 1;
-  if ([state isEqualToString:@"idle"]) {
+  BOOL idle = [state isEqualToString:@"idle"];
+  if (hidden || (idle && control == OpencuaControlAgent)) {
     [self hide];
     return;
   }
-  NSString *text =
-      [update[@"text"] isKindOfClass:NSString.class] ? update[@"text"] : @"";
-  NSString *detail = [update[@"detail"] isKindOfClass:NSString.class]
-                         ? update[@"detail"]
-                         : @"";
+  NSString *text = update_string(update, @"text");
+  NSString *detail = update_string(update, @"detail");
+  if (control != OpencuaControlAgent) {
+    // While the agents wait, the pill says why; what was going on moves to the
+    // second line.
+    BOOL paused = control == OpencuaControlPaused;
+    NSString *doing = idle ? @"" : text;
+    detail = doing.length > 0 ? doing
+             : paused         ? @"Resume here or from the menu bar"
+                              : @"Agents wait until you give control back";
+    text = paused ? @"Agents paused" : @"You have control";
+    state = @"paused";
+  }
   self.view.state = state;
   self.view.text = text;
   self.view.detail = detail;
+  self.view.control = control;
   NSSize size = status_size(text, detail);
   // A pill that is already up stays on its display; a new one appears where
   // the person is.
@@ -206,7 +159,7 @@ static NSScreen *status_screen(void) {
   double ttl = [update[@"ttl"] isKindOfClass:NSNumber.class]
                    ? [update[@"ttl"] doubleValue]
                    : 0;
-  if (ttl > 0) {
+  if (ttl > 0 && control == OpencuaControlAgent) {
     NSUInteger generation = self.generation;
     dispatch_after(
         dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ttl * NSEC_PER_SEC)),
@@ -218,35 +171,50 @@ static NSScreen *status_screen(void) {
 }
 @end
 
-static int run_status(NSString *feed, NSString *snapshot, NSString *state,
-                      NSString *text, NSString *detail) {
+static void press(HudButton button) {
+  OpencuaControl control = opencua_control_mode();
+  switch (button) {
+  case HudButtonPause:
+    if (control == OpencuaControlAgent)
+      opencua_set_control(OpencuaControlPaused, @"paused from the status pill");
+    else
+      opencua_set_control(OpencuaControlAgent, @"resumed from the status pill");
+    break;
+  case HudButtonTakeover:
+    if (control == OpencuaControlTakeover)
+      opencua_set_control(OpencuaControlAgent,
+                          @"the person gave control back from the status pill");
+    else
+      opencua_set_control(OpencuaControlTakeover,
+                          @"the person took control from the status pill");
+    break;
+  case HudButtonLasso:
+    opencua_start_lasso(@"pill");
+    break;
+  case HudButtonNone:
+    break;
+  }
+}
+
+static int write_view_png(NSView *view, NSString *path) {
+  NSBitmapImageRep *image =
+      [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+  [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
+  BOOL written = [[image representationUsingType:NSBitmapImageFileTypePNG
+                                      properties:@{}] writeToFile:path
+                                                       atomically:YES];
+  printf("{\"snapshot\":%s,\"width\":%.0f,\"height\":%.0f}\n",
+         written ? "true" : "false", view.bounds.size.width,
+         view.bounds.size.height);
+  return written ? 0 : 1;
+}
+
+static int run_status(NSString *feed) {
   NSApplication *app = NSApplication.sharedApplication;
   app.activationPolicy = NSApplicationActivationPolicyAccessory;
-  StatusView *view =
-      [[StatusView alloc] initWithFrame:NSMakeRect(0, 0, 200, kStatusHeight)];
-  if (snapshot != nil) {
-    view.state = state ?: @"thinking";
-    view.text = text ?: @"";
-    view.detail = detail ?: @"";
-    view.phase = M_PI / 2;
-    NSSize size = status_size(view.text, view.detail);
-    view.frame = NSMakeRect(0, 0, size.width, size.height);
-    NSBitmapImageRep *image =
-        [view bitmapImageRepForCachingDisplayInRect:view.bounds];
-    [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];
-    BOOL written = [[image representationUsingType:NSBitmapImageFileTypePNG
-                                        properties:@{}] writeToFile:snapshot
-                                                         atomically:YES];
-    printf("{\"snapshot\":%s,\"width\":%.0f,\"height\":%.0f}\n",
-           written ? "true" : "false", view.bounds.size.width,
-           view.bounds.size.height);
-    return written ? 0 : 1;
-  }
-  if (feed == nil) {
-    fprintf(stderr, "usage: buddy-hud --status --feed <dir> | --status "
-                    "--snapshot <png> --state <s> --text <t>\n");
-    return 64;
-  }
+  // The feed folder is <state>/hud (activityFeedDir), so the controls the pill
+  // reads and writes live in its parent.
+  opencua_use_state_dir(feed.stringByDeletingLastPathComponent);
   // One HUD per feed folder: a second one started in a race exits at once.
   NSString *lockPath = [feed stringByAppendingPathComponent:@".hud.lock"];
   int lock = open(lockPath.fileSystemRepresentation, O_CREAT | O_RDWR, 0600);
@@ -258,22 +226,26 @@ static int run_status(NSString *feed, NSString *snapshot, NSString *state,
        atomically:YES
          encoding:NSUTF8StringEncoding
             error:nil];
-  NSPanel *panel =
-      [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 200, kStatusHeight)
-                                 styleMask:NSWindowStyleMaskBorderless |
-                                           NSWindowStyleMaskNonactivatingPanel
-                                   backing:NSBackingStoreBuffered
-                                     defer:NO];
+  HudPanel *panel =
+      [[HudPanel alloc] initWithContentRect:NSMakeRect(0, 0, 280, kStatusHeight)
+                                  styleMask:NSWindowStyleMaskBorderless |
+                                            NSWindowStyleMaskNonactivatingPanel
+                                    backing:NSBackingStoreBuffered
+                                      defer:NO];
   panel.level = NSStatusWindowLevel;
   panel.opaque = NO;
   panel.backgroundColor = NSColor.clearColor;
   panel.hasShadow = YES;
   panel.ignoresMouseEvents = YES;
+  panel.becomesKeyOnlyIfNeeded = YES;
   panel.sharingType = NSWindowSharingNone;
   panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
                              NSWindowCollectionBehaviorFullScreenAuxiliary |
                              NSWindowCollectionBehaviorStationary |
                              NSWindowCollectionBehaviorIgnoresCycle;
+  StatusView *view =
+      [[StatusView alloc] initWithFrame:NSMakeRect(0, 0, 280, kStatusHeight)];
+  view.hovered = HudButtonNone;
   view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
   panel.contentView = view;
   StatusController *controller = [StatusController new];
@@ -286,18 +258,36 @@ static int run_status(NSString *feed, NSString *snapshot, NSString *state,
                                       [controller tick];
                                     }];
   NSString *current = [feed stringByAppendingPathComponent:@"current.json"];
-  __block NSData *lastSeen = nil;
-  __block NSDate *hiddenSince = [NSDate date];
+  __block NSData *lastData = nil;
+  __block NSInteger lastControl = -1;
+  __block NSInteger lastHidden = -1;
+  // The pill follows current.json, the stop switch and control.json (who has
+  // control), and config.json (hudHidden); it redraws only when one changed.
   void (^reload)(void) = ^{
-    NSData *data = [NSData dataWithContentsOfFile:current];
-    if (data == nil || [data isEqualToData:lastSeen])
+    NSData *data = [NSData dataWithContentsOfFile:current] ?: [NSData data];
+    NSDictionary *update = @{@"state" : @"idle"};
+    if (data.length > 0) {
+      id parsed = [NSJSONSerialization JSONObjectWithData:data
+                                                  options:0
+                                                    error:nil];
+      if (![parsed isKindOfClass:NSDictionary.class])
+        return;
+      update = parsed;
+    }
+    OpencuaControl control = opencua_control_mode();
+    NSInteger hidden =
+        opencua_true(update, @"hudHidden") || opencua_hud_hidden();
+    if ([data isEqualToData:lastData] && control == lastControl &&
+        hidden == lastHidden)
       return;
-    lastSeen = data;
-    id update = [NSJSONSerialization JSONObjectWithData:data
-                                                options:0
-                                                  error:nil];
-    if ([update isKindOfClass:NSDictionary.class])
-      [controller apply:update];
+    lastData = data;
+    lastControl = control;
+    lastHidden = hidden;
+    [controller apply:update control:control hidden:hidden];
+  };
+  view.pressed = ^(HudButton button) {
+    press(button);
+    reload();
   };
   int folder = open(feed.fileSystemRepresentation, O_EVTONLY);
   if (folder >= 0) {
@@ -308,8 +298,10 @@ static int run_status(NSString *feed, NSString *snapshot, NSString *state,
     dispatch_resume(changes);
   }
   reload();
-  // A missed change is picked up within a second, and a HUD left idle for ten
+  // A missed change (the stop switch and config.json live outside the feed
+  // folder) is picked up within a second, and a HUD left hidden for ten
   // minutes quits; the next writer starts a new one.
+  __block NSDate *hiddenSince = [NSDate date];
   [NSTimer scheduledTimerWithTimeInterval:1.0
                                   repeats:YES
                                     block:^(NSTimer *timer) {
@@ -335,9 +327,19 @@ static int run_status(NSString *feed, NSString *snapshot, NSString *state,
   return 0;
 }
 
+static void print_usage(void) {
+  fprintf(stderr,
+          "usage: buddy-hud --status --feed <dir>\n"
+          "       buddy-hud --status --state <state> [--text <text>] "
+          "[--detail <detail>] [--taken-over] --snapshot <png>\n"
+          "       buddy-hud --lasso [--snapshot <png>]\n");
+}
+
 int main(int argc, char **argv) {
   @autoreleasepool {
     BOOL status = NO;
+    BOOL lasso = NO;
+    BOOL takenOver = NO;
     NSString *statusState = nil;
     NSString *statusText = nil;
     NSString *statusDetail = nil;
@@ -348,6 +350,10 @@ int main(int argc, char **argv) {
       NSString *argument = @(argv[index]);
       if ([argument isEqualToString:@"--status"])
         status = YES;
+      else if ([argument isEqualToString:@"--lasso"])
+        lasso = YES;
+      else if ([argument isEqualToString:@"--taken-over"])
+        takenOver = YES;
       else if ([argument isEqualToString:@"--snapshot"] && index + 1 < argc)
         snapshot = @(argv[++index]);
       else if ([argument isEqualToString:@"--state"] && index + 1 < argc)
@@ -361,11 +367,31 @@ int main(int argc, char **argv) {
       else
         usage = YES;
     }
-    if (usage || !status) {
-      fprintf(stderr, "usage: buddy-hud --status --feed <dir> | --status "
-                      "--state <state> [--text <text>] --snapshot <png>\n");
+    if (usage || status == lasso || (status && snapshot == nil && feed == nil)) {
+      print_usage();
       return 64;
     }
-    return run_status(feed, snapshot, statusState, statusText, statusDetail);
+    if (snapshot != nil) {
+      [NSApplication sharedApplication];
+      if (lasso) {
+        LassoView *view =
+            [[LassoView alloc] initWithFrame:NSMakeRect(0, 0, 640, 400)];
+        view.selection = NSMakeRect(120, 90, 300, 160);
+        return write_view_png(view, snapshot);
+      }
+      StatusView *view = [StatusView new];
+      view.state = statusState ?: @"thinking";
+      view.text = statusText ?: @"";
+      view.detail = statusDetail ?: @"";
+      view.control = takenOver ? OpencuaControlTakeover : OpencuaControlAgent;
+      view.hovered = HudButtonNone;
+      view.phase = M_PI / 2;
+      NSSize size = status_size(view.text, view.detail);
+      view.frame = NSMakeRect(0, 0, size.width, size.height);
+      return write_view_png(view, snapshot);
+    }
+    if (lasso)
+      return run_lasso(status_screen());
+    return run_status(feed);
   }
 }

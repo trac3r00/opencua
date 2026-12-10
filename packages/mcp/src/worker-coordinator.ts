@@ -7,18 +7,25 @@ import {
 	withCursorIdentity,
 } from "@opencua/core";
 import type { ClaimHolderScope, CursorOwner, GuardedComputerInterface } from "@opencua/core";
-import type {
-	GuardedSession,
-	MutationOptions,
-	ObservationOptions,
-	RunControl,
-	RunStepDriver,
-	VerifyRequest,
-} from "./guarded-session.js";
+import type { GuardedSession, MutationOptions, RunControl, RunStepDriver, VerifyRequest } from "./guarded-session.js";
 import { notificationsEnabled, postNotification } from "./notify.js";
 import { createRunStepDriver } from "./step-actions.js";
 import type { ToolResult } from "./tool-result.js";
 import type { RunStep } from "./tool-schemas.js";
+import {
+	type WorkerAssignment,
+	type WorkerAssignmentInput,
+	type WorkerControl,
+	WorkerControlRefusal,
+	type WorkerCoordinatorOptions,
+	type WorkerObservation,
+	type WorkerObservationOptions,
+	type WorkerRole,
+	type WorkerRunResult,
+	type WorkerRunSummary,
+	type WorkerStatus,
+	workerReadOnly,
+} from "./worker-coordinator-types.js";
 import {
 	type SharedWorkerRun,
 	WorkerLeaseRefusal,
@@ -31,47 +38,7 @@ import {
 	workerNotAssigned,
 } from "./worker-registry.js";
 
-export type WorkerAssignmentInput = {
-	readonly worker_id: string;
-	readonly task: string;
-	readonly app: string;
-	readonly agent_name?: string | undefined;
-	readonly parent_agent_name?: string | undefined;
-	/** The WindowServer window (list_windows window_id) this worker alone observes and drives; absent means the whole app. */
-	readonly window_id?: number | undefined;
-};
-
-export type WorkerAssignment = WorkerAssignmentInput & {
-	readonly session_id: string;
-	readonly cursor_id: string;
-	readonly cursor_owner: CursorOwner;
-	readonly observation_token?: string;
-	readonly observation?: ToolResult;
-};
-
-/** `paused` is a human Take Over: runs are refused until resume. `stopped` is terminal until release. */
-export type WorkerControl = "running" | "paused" | "stopped";
-
-export type WorkerStatus = Omit<WorkerAssignment, "observation"> & {
-	readonly busy: boolean;
-	readonly control: WorkerControl;
-	readonly lastRun?: WorkerRunSummary;
-};
-
-export type WorkerRunSummary = {
-	readonly startedAt: string;
-	readonly endedAt: string;
-	readonly ok: boolean;
-	readonly stepCount: number;
-	readonly errorSummary?: string;
-	readonly appId?: string | number;
-	readonly bundleId?: string;
-	readonly text?: string;
-};
-
-export type WorkerObservationOptions = Omit<ObservationOptions, "includeAccessibilityTree" | "diffOnly"> & {
-	readonly diffOnly?: boolean;
-};
+export * from "./worker-coordinator-types.js";
 
 /** Coordinators sharing one server name their workers per session; omitted means this one. */
 export const DEFAULT_WORKER_SESSION = "default";
@@ -97,28 +64,6 @@ function workerKey(sessionId: string, workerId: string): string {
 	return sessionId === DEFAULT_WORKER_SESSION ? workerId : `${sessionId}\u0000${workerId}`;
 }
 
-export type WorkerObservation = {
-	readonly session_id: string;
-	readonly worker_id: string;
-	readonly task: string;
-	readonly app: string;
-	readonly cursor_id: string;
-	readonly cursor_owner: CursorOwner;
-	readonly observation_token?: string;
-	readonly result: ToolResult;
-};
-
-export type WorkerRunResult = {
-	readonly session_id: string;
-	readonly worker_id: string;
-	readonly task: string;
-	readonly app: string;
-	readonly cursor_id: string;
-	readonly cursor_owner: CursorOwner;
-	readonly observation_token?: string;
-	readonly result: ToolResult;
-};
-
 type WorkerState = {
 	assignment: WorkerAssignmentInput & {
 		readonly cursor_id: string;
@@ -136,6 +81,8 @@ type WorkerState = {
 	control: WorkerControl;
 	activeRun: AbortController | undefined;
 	lastRun: WorkerRunSummary | undefined;
+	/** When the worker last finished an assignment, observation or run: the start of its idle lease time. */
+	lastActiveAt: number;
 };
 
 /**
@@ -183,21 +130,6 @@ export class WorkerLeaseLost extends Error {
 	}
 }
 
-/** A user Take Over or Stop refused the call before any input was sent. */
-export class WorkerControlRefusal extends Error {
-	readonly reason: "worker-paused" | "worker-stopped";
-
-	constructor(workerId: string, control: Exclude<WorkerControl, "running">) {
-		super(
-			control === "paused"
-				? `the user took over worker "${workerId}"; wait for resume, then observe again before acting`
-				: `the user stopped worker "${workerId}"; do not retry, report back`,
-		);
-		this.name = "WorkerControlRefusal";
-		this.reason = control === "paused" ? "worker-paused" : "worker-stopped";
-	}
-}
-
 export class WorkerCoordinator {
 	private readonly sessionId = randomUUID();
 	private readonly workers = new Map<string, WorkerState>();
@@ -208,11 +140,15 @@ export class WorkerCoordinator {
 	private closed = false;
 	private closePromise: Promise<void> | undefined;
 
+	private readonly now: () => number;
+
 	constructor(
 		private readonly session: GuardedSession,
 		private readonly computer: GuardedComputerInterface,
 		private readonly registry?: WorkerRegistry,
+		private readonly options: WorkerCoordinatorOptions = {},
 	) {
+		this.now = options.now ?? Date.now;
 		// The shared session owns token validation and per-app mutation queues; this coordinator tells it which apps
 		// its workers hold, so an unassigned call cannot drive a worker's app or retire the worker's token.
 		session.setAppOwnership((pid) => this.ownershipRefusal(pid));
@@ -224,10 +160,12 @@ export class WorkerCoordinator {
 	 * process assigned owns the app here too.
 	 */
 	private ownershipRefusal(pid: number): string | undefined {
+		this.expireIdleLeases();
 		const local = this.localHolders(pid);
 		const cursor = currentCursorIdentity();
 		if (local.some((worker) => worker.assignment.cursor_id === cursor)) return undefined;
-		const [holder] = local;
+		// A branch only reads, so it owns nothing: only a mutating worker refuses another caller.
+		const holder = local.find((worker) => !this.isBranch(worker));
 		if (holder !== undefined) {
 			return `app "${holder.assignment.app}" is owned by worker "${holder.assignment.worker_id}"; act through run_worker or manage_workers observe for that worker, or release it first`;
 		}
@@ -265,16 +203,31 @@ export class WorkerCoordinator {
 			})),
 		);
 		this.assertOpen();
-		// One worker per window: a worker without a window holds the whole app, so it shares the app with nobody.
-		const held: (WorkerSurface & { readonly worker_id: string })[] = [...this.workers.values()].map(
-			({ assignment, pid }) => ({ worker_id: assignment.worker_id, appPid: pid, windowId: assignment.window_id }),
-		);
+		this.expireIdleLeases();
+		// One mutating worker per window: a worker without a window holds the whole app, so it shares the app with no
+		// other spine. Branches only read, so they share any surface.
+		const held: (WorkerSurface & { readonly worker_id: string; readonly role: WorkerRole | undefined })[] = [
+			...this.workers.values(),
+		].map(({ assignment, pid }) => ({
+			worker_id: assignment.worker_id,
+			appPid: pid,
+			windowId: assignment.window_id,
+			role: assignment.role,
+		}));
 		for (const { assignment, pid } of resolved) {
 			if (workerIds.has(assignment.worker_id) || this.workers.has(workerKey(sessionId, assignment.worker_id))) {
 				throw workerConflict(`worker "${assignment.worker_id}" is already assigned in session "${sessionId}"`);
 			}
-			const claim = { worker_id: assignment.worker_id, appPid: pid, windowId: assignment.window_id };
-			const holder = held.find((other) => sameSurface(other, claim));
+			const claim = {
+				worker_id: assignment.worker_id,
+				appPid: pid,
+				windowId: assignment.window_id,
+				role: assignment.role,
+			};
+			const holder =
+				claim.role === "branch"
+					? undefined
+					: held.find((other) => other.role !== "branch" && sameSurface(other, claim));
 			if (holder !== undefined) {
 				throw surfaceTaken(assignment.app, assignment.window_id, holder);
 			}
@@ -286,21 +239,24 @@ export class WorkerCoordinator {
 		// One cursor per worker in every process that acts for it: a process that adopts the worker draws its cursor
 		// and its window's border in the color the assigning process drew them in.
 		const cursors = new Map(resolved.map(({ assignment }) => [assignment.worker_id, randomUUID()] as const));
+		// A branch holds nothing another process waits on, so only mutating workers are claimed across processes.
 		const leased =
 			registry?.claim(
-				resolved.map(({ assignment, pid }) => ({
-					worker_id: workerKey(sessionId, assignment.worker_id),
-					cursor_id: cursors.get(assignment.worker_id) ?? randomUUID(),
-					task: assignment.task,
-					app: assignment.app,
-					...(assignment.agent_name === undefined ? {} : { agent_name: assignment.agent_name }),
-					...(assignment.parent_agent_name === undefined
-						? {}
-						: { parent_agent_name: assignment.parent_agent_name }),
-					appPid: pid,
-					...(assignment.window_id === undefined ? {} : { windowId: assignment.window_id }),
-					ownerPid: registry.ownerPid,
-				})),
+				resolved
+					.filter(({ assignment }) => assignment.role !== "branch")
+					.map(({ assignment, pid }) => ({
+						worker_id: workerKey(sessionId, assignment.worker_id),
+						cursor_id: cursors.get(assignment.worker_id) ?? randomUUID(),
+						task: assignment.task,
+						app: assignment.app,
+						...(assignment.agent_name === undefined ? {} : { agent_name: assignment.agent_name }),
+						...(assignment.parent_agent_name === undefined
+							? {}
+							: { parent_agent_name: assignment.parent_agent_name }),
+						appPid: pid,
+						...(assignment.window_id === undefined ? {} : { windowId: assignment.window_id }),
+						ownerPid: registry.ownerPid,
+					})),
 			) ?? [];
 		const provisional = resolved.map(({ assignment, pid }) => {
 			// The session hands the worker the windows it observed while planning the assignment.
@@ -331,6 +287,7 @@ export class WorkerCoordinator {
 				control: "running",
 				activeRun: undefined,
 				lastRun: undefined,
+				lastActiveAt: this.now(),
 			};
 			this.workers.set(workerKey(sessionId, assignment.worker_id), worker);
 			return worker;
@@ -368,7 +325,8 @@ export class WorkerCoordinator {
 					observation: observed.result,
 				};
 				worker.busy = false;
-				const { worker_id, task, app, cursor_id, cursor_owner, window_id } = worker.assignment;
+				worker.lastActiveAt = this.now();
+				const { worker_id, task, app, cursor_id, cursor_owner, window_id, role } = worker.assignment;
 				return {
 					session_id: sessionId,
 					worker_id,
@@ -377,15 +335,15 @@ export class WorkerCoordinator {
 					cursor_id,
 					cursor_owner,
 					...(window_id === undefined ? {} : { window_id }),
+					...(role === undefined ? {} : { role }),
 					...(observed.observation_token === undefined ? {} : { observation_token: observed.observation_token }),
 					observation: observed.result,
 				};
 			});
 		} catch (error: unknown) {
-			const claims = this.computer.windowClaims;
 			for (const worker of provisional) {
 				this.workers.delete(workerKey(sessionId, worker.assignment.worker_id));
-				if (claims !== undefined) withClaimHolder(claimHolder(worker), () => claims.releaseHolder());
+				this.releaseWindowClaims(worker);
 				worker.unsplit?.();
 				this.registry?.release(workerKey(sessionId, worker.assignment.worker_id));
 			}
@@ -424,6 +382,7 @@ export class WorkerCoordinator {
 			return result;
 		} finally {
 			worker.busy = false;
+			worker.lastActiveAt = this.now();
 		}
 	}
 
@@ -441,6 +400,7 @@ export class WorkerCoordinator {
 					cursor_id: assignment.cursor_id,
 					cursor_owner: assignment.cursor_owner,
 					...(assignment.window_id === undefined ? {} : { window_id: assignment.window_id }),
+					...(assignment.role === undefined ? {} : { role: assignment.role }),
 					...(assignment.observation_token === undefined
 						? {}
 						: { observation_token: assignment.observation_token }),
@@ -488,8 +448,7 @@ export class WorkerCoordinator {
 		if (worker.assignment.observation_token !== undefined) {
 			this.session.revokeToken(worker.assignment.observation_token);
 		}
-		const claims = this.computer.windowClaims;
-		if (claims !== undefined) withClaimHolder(claimHolder(worker), () => claims.releaseHolder());
+		this.releaseWindowClaims(worker);
 		worker.unsplit?.();
 		this.workers.delete(key);
 		this.adopted.delete(key);
@@ -546,10 +505,15 @@ export class WorkerCoordinator {
 		if (worker.control !== "running") {
 			throw new WorkerControlRefusal(workerId, worker.control);
 		}
+		const inputStep = this.isBranch(worker) ? steps.find((step) => !INPUTLESS_STEP_TYPES.has(step.type)) : undefined;
+		if (inputStep !== undefined) {
+			throw workerReadOnly(workerId, inputStep.type);
+		}
 		// Every opencua process sees the run through the shared busy marker: a release or a second run elsewhere waits
-		// for it, and one already in flight elsewhere refuses this one before anything changes here.
+		// for it, and one already in flight elsewhere refuses this one before anything changes here. A branch is not in
+		// the shared registry: it holds nothing another process could wait on.
 		const key = workerKey(worker.session, worker.assignment.worker_id);
-		const sharedRun = this.registry?.beginRun(key);
+		const sharedRun = this.isBranch(worker) ? undefined : this.registry?.beginRun(key);
 		worker.busy = true;
 		worker.assignment = { ...worker.assignment, observation_token: undefined };
 		const startedAt = new Date().toISOString();
@@ -569,7 +533,7 @@ export class WorkerCoordinator {
 				withCursorIdentity(
 					worker.assignment.cursor_id,
 					() =>
-						withClaimHolder(claimHolder(worker), () =>
+						withClaimHolder(this.claimScope(worker), () =>
 							this.session.runSteps(token, String(worker.pid), steps, expect, driver, resultOptions, {
 								...executionOptions,
 								signal,
@@ -616,7 +580,7 @@ export class WorkerCoordinator {
 				app,
 				cursor_id,
 				cursor_owner,
-				...(typeof nextToken === "string" ? { observation_token: nextToken } : {}),
+				...(typeof nextToken === "string" && !this.isBranch(worker) ? { observation_token: nextToken } : {}),
 				result,
 			};
 		} catch (error: unknown) {
@@ -635,7 +599,10 @@ export class WorkerCoordinator {
 		} finally {
 			worker.busy = false;
 			worker.activeRun = undefined;
+			worker.lastActiveAt = this.now();
 			if (sharedRun !== undefined) this.registry?.endRun(key, sharedRun);
+			// A branch is done when its run is: it is discarded, and nothing it saw is merged into the spine.
+			if (this.isBranch(worker)) this.forget(worker);
 		}
 	}
 
@@ -754,6 +721,7 @@ export class WorkerCoordinator {
 			control: "running",
 			activeRun: undefined,
 			lastRun: undefined,
+			lastActiveAt: this.now(),
 		};
 		this.workers.set(key, worker);
 		this.adopted.add(key);
@@ -767,6 +735,55 @@ export class WorkerCoordinator {
 			throw workerNotAssigned(workerId);
 		}
 		return worker;
+	}
+
+	private isBranch(worker: WorkerState): boolean {
+		return worker.assignment.role === "branch";
+	}
+
+	/** The mutating worker a branch shares its surface with; undefined for a spine, or a branch reading alone. */
+	private spineOf(worker: WorkerState): WorkerState | undefined {
+		if (!this.isBranch(worker)) return undefined;
+		const surface = { appPid: worker.pid, windowId: worker.assignment.window_id };
+		return [...this.workers.values()].find(
+			(other) =>
+				!this.isBranch(other) && sameSurface({ appPid: other.pid, windowId: other.assignment.window_id }, surface),
+		);
+	}
+
+	/**
+	 * Who holds the windows a worker works in (see claimHolder). A branch reads under the claim of the spine sharing
+	 * its surface, so its reads are not refused as another holder's; alone, it holds its own.
+	 */
+	private claimScope(worker: WorkerState): ClaimHolderScope {
+		return claimHolder(this.spineOf(worker) ?? worker);
+	}
+
+	/** Give back the windows a worker holds; a branch reading under its spine's claim holds none, and keeps the spine's. */
+	private releaseWindowClaims(worker: WorkerState): void {
+		const claims = this.computer.windowClaims;
+		if (claims !== undefined && this.spineOf(worker) === undefined) {
+			withClaimHolder(claimHolder(worker), () => claims.releaseHolder());
+		}
+	}
+
+	/**
+	 * CLASHarness lease expiry, run at every conflict check: a worker of this process idle past the lease TTL is
+	 * released. A busy worker, one a person took over, and one another process assigned keep theirs.
+	 */
+	private expireIdleLeases(): void {
+		const ttl = this.options.leaseTtlMs;
+		if (ttl === undefined) return;
+		const now = this.now();
+		for (const [key, worker] of this.workers) {
+			const idle = !worker.busy && worker.control !== "paused" && !this.adopted.has(key);
+			if (!idle || now - worker.lastActiveAt < ttl) continue;
+			try {
+				this.forget(worker);
+			} catch (error: unknown) {
+				if (!(error instanceof WorkerLeaseRefusal)) throw error;
+			}
+		}
 	}
 
 	private assertOpen(): void {
@@ -791,7 +808,7 @@ export class WorkerCoordinator {
 		const result = await withCursorIdentity(
 			worker.assignment.cursor_id,
 			() =>
-				withClaimHolder(claimHolder(worker), () =>
+				withClaimHolder(this.claimScope(worker), () =>
 					this.session.observe({
 						...options,
 						app: String(worker.pid),

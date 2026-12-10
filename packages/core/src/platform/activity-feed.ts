@@ -1,7 +1,19 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+	type ControlMode,
+	activityFeedDir,
+	detectHarnessName,
+	readControlState,
+	readHudSettings,
+	resolveControlMode,
+	writeFileAtomic,
+} from "./hud-settings.js";
+import { StopSwitch } from "./stop-switch.js";
+
+export { activityFeedDir } from "./hud-settings.js";
 
 // One status pill for everything working on the person's Mac: any agent driving OpenCUA (Claude Code, Codex,
 // OmO...). Each writer keeps one entry file in the feed folder and then rewrites
@@ -25,25 +37,48 @@ export interface ActivityEntry {
 	readonly pid?: number;
 }
 
+export interface ActiveAgent {
+	readonly agent: string;
+	/** The harness's display name, such as "Claude" or "OmO". */
+	readonly harness: string;
+	readonly state: ActivityState;
+	readonly text?: string;
+}
+
 export interface ComposedActivity {
 	readonly state: ActivityState;
 	readonly text?: string;
 	readonly detail?: string;
 	/** Seconds until the pill hides itself unless the feed changes first. */
 	readonly ttl?: number;
+	/** The harness of the agent the pill leads with. */
+	readonly harness?: string;
+	readonly controlMode?: ControlMode;
+	readonly hudHidden?: boolean;
+	/** Every live agent, newest first. */
+	readonly activeAgents?: readonly ActiveAgent[];
+}
+
+/** Who has control and whether the person hid the pill, which the composed state carries for the HUD and menu bar. */
+export interface ActivityControl {
+	readonly controlMode: ControlMode;
+	readonly hudHidden: boolean;
 }
 
 const CURRENT_FILE = "current.json";
 const PID_FILE = ".hud.pid";
 const MAX_TEXT = 160;
 
-export function activityFeedDir(stateDir: string): string {
-	return join(stateDir, "hud");
+/** OPENCUA_HUD=off, or the person hiding the pill (config.json hudHidden), keeps the status pill off the screen. */
+export function activityHudDisabled(env: NodeJS.ProcessEnv = process.env, stateDir?: string): boolean {
+	return env["OPENCUA_HUD"] === "off" || (stateDir !== undefined && readHudSettings(stateDir).hudHidden);
 }
 
-/** OPENCUA_HUD=off keeps the status pill off the screen. */
-export function activityHudDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
-	return env["OPENCUA_HUD"] === "off";
+export function readActivityControl(stateDir: string): ActivityControl {
+	return {
+		controlMode: resolveControlMode(readControlState(stateDir), new StopSwitch(stateDir).status().stopped),
+		hudHidden: readHudSettings(stateDir).hudHidden,
+	};
 }
 
 function clip(text: string | undefined): string | undefined {
@@ -73,13 +108,41 @@ function othersLine(others: readonly ActivityEntry[]): string | undefined {
 	return `${others.length} agents working`;
 }
 
-/** What the pill shows: the most recent agent; whatever else is working goes on the second line. */
+function activeAgent(entry: ActivityEntry): ActiveAgent {
+	const text = clip(entry.text);
+	return {
+		agent: entry.agent,
+		harness: detectHarnessName(entry.agent).displayName,
+		state: entry.state,
+		...(text === undefined ? {} : { text }),
+	};
+}
+
+/**
+ * What the pill shows: the most recent agent; whatever else is working goes on the second line. With `control`, the
+ * result also says who has control, whether the pill is hidden, and which harnesses are working.
+ */
 export function composeActivity(
 	entries: readonly ActivityEntry[],
 	now: number,
 	isAlive: (pid: number) => boolean,
+	control?: ActivityControl,
 ): ComposedActivity {
 	const live = entries.filter((entry) => counts(entry, now, isAlive)).sort((a, b) => b.updatedAt - a.updatedAt);
+	const shown = composeLive(live, now);
+	if (control === undefined) return shown;
+	const lead = live[0];
+	return {
+		...shown,
+		...(lead === undefined
+			? {}
+			: { harness: detectHarnessName(lead.agent).displayName, activeAgents: live.map(activeAgent) }),
+		controlMode: control.controlMode,
+		hudHidden: control.hudHidden,
+	};
+}
+
+function composeLive(live: readonly ActivityEntry[], now: number): ComposedActivity {
 	const lead = live[0];
 	if (lead === undefined) return { state: "idle" };
 	const others = live.filter((entry) => entry !== lead);
@@ -96,12 +159,6 @@ export function composeActivity(
 		...(detail === undefined ? {} : { detail }),
 		...(ttl === undefined ? {} : { ttl }),
 	};
-}
-
-function writeAtomic(path: string, text: string): void {
-	const temporary = `${path}.${process.pid}.tmp`;
-	writeFileSync(temporary, text, { mode: 0o600 });
-	renameSync(temporary, path);
 }
 
 function readEntries(dir: string): ActivityEntry[] {
@@ -153,6 +210,8 @@ export interface ActivityFeedOptions {
 	readonly isAlive?: (pid: number) => boolean;
 	/** Starts the HUD process; absent means the feed is only written (tests, or no HUD binary). */
 	readonly startHud?: (dir: string) => void;
+	/** The state folder whose control state and HUD settings the composed state carries; absent means neither. */
+	readonly stateDir?: string;
 }
 
 export class ActivityFeed {
@@ -160,18 +219,20 @@ export class ActivityFeed {
 	private readonly now: () => number;
 	private readonly isAlive: (pid: number) => boolean;
 	private readonly startHud: ((dir: string) => void) | undefined;
+	private readonly stateDir: string | undefined;
 
 	constructor(dir: string, options: ActivityFeedOptions = {}) {
 		this.dir = dir;
 		this.now = options.now ?? Date.now;
 		this.isAlive = options.isAlive ?? processAlive;
 		this.startHud = options.startHud;
+		this.stateDir = options.stateDir;
 	}
 
 	write(entry: Omit<ActivityEntry, "updatedAt"> & { readonly updatedAt?: number }): ComposedActivity {
 		mkdirSync(this.dir, { recursive: true, mode: 0o700 });
 		const full: ActivityEntry = { ...entry, updatedAt: entry.updatedAt ?? this.now() };
-		writeAtomic(entryFile(this.dir, entry.source), `${JSON.stringify(full)}\n`);
+		writeFileAtomic(entryFile(this.dir, entry.source), `${JSON.stringify(full)}\n`);
 		return this.publish();
 	}
 
@@ -181,14 +242,20 @@ export class ActivityFeed {
 	}
 
 	read(): ComposedActivity {
-		return composeActivity(readEntries(this.dir), this.now(), this.isAlive);
+		const control = this.stateDir === undefined ? undefined : readActivityControl(this.stateDir);
+		return composeActivity(readEntries(this.dir), this.now(), this.isAlive, control);
 	}
 
-	private publish(): ComposedActivity {
+	/**
+	 * Rewrites current.json from the entries and control state on disk, after a change the HUD must show at once
+	 * (a pause, a takeover, the person hiding the pill), and starts the HUD while there is something to show.
+	 */
+	publish(): ComposedActivity {
 		const composed = this.read();
 		if (!existsSync(this.dir)) return composed;
-		writeAtomic(join(this.dir, CURRENT_FILE), `${JSON.stringify(composed)}\n`);
-		if (composed.state !== "idle") this.startHud?.(this.dir);
+		writeFileAtomic(join(this.dir, CURRENT_FILE), `${JSON.stringify(composed)}\n`);
+		const controlled = composed.controlMode !== undefined && composed.controlMode !== "agent";
+		if (composed.state !== "idle" || controlled) this.startHud?.(this.dir);
 		return composed;
 	}
 }
@@ -209,7 +276,8 @@ const detachedSpawn: HudSpawn = (binary, args) => spawn(binary, [...args], { det
 
 /**
  * Starts `buddy-hud --status --feed <dir>` unless the one recorded in the pid file still runs. Two writers racing
- * both spawn; the HUD takes a lock on the folder, so the second one exits at once.
+ * both spawn; the HUD takes a lock on the folder, so the second one exits at once. With `stateDir`, nothing starts
+ * while the person keeps the pill hidden.
  */
 export function hudStarter(
 	binary: string | undefined,
@@ -217,12 +285,14 @@ export function hudStarter(
 		readonly spawn?: HudSpawn;
 		readonly isAlive?: (pid: number) => boolean;
 		readonly env?: NodeJS.ProcessEnv;
+		readonly stateDir?: string;
 	} = {},
 ): ((dir: string) => void) | undefined {
 	if (binary === undefined || activityHudDisabled(options.env)) return undefined;
 	const start = options.spawn ?? detachedSpawn;
 	const isAlive = options.isAlive ?? processAlive;
 	return (dir) => {
+		if (activityHudDisabled(options.env, options.stateDir)) return;
 		const pidFile = join(dir, PID_FILE);
 		try {
 			const recorded = Number.parseInt(readFileSync(pidFile, "utf8"), 10);
@@ -230,11 +300,11 @@ export function hudStarter(
 		} catch {}
 		const child = start(binary, ["--status", "--feed", dir]);
 		child.unref();
-		if (child.pid !== undefined) writeAtomic(pidFile, String(child.pid));
+		if (child.pid !== undefined) writeFileAtomic(pidFile, String(child.pid));
 	};
 }
 
 export function defaultActivityFeed(stateDir: string, env: NodeJS.ProcessEnv = process.env): ActivityFeed {
-	const startHud = hudStarter(buddyHudBinary(), { env });
-	return new ActivityFeed(activityFeedDir(stateDir), startHud === undefined ? {} : { startHud });
+	const startHud = hudStarter(buddyHudBinary(), { env, stateDir });
+	return new ActivityFeed(activityFeedDir(stateDir), { stateDir, ...(startHud === undefined ? {} : { startHud }) });
 }

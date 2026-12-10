@@ -3,6 +3,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ActivityEntry, ActivityFeed, composeActivity, hudStarter } from "./activity-feed.js";
+import { writeControlState, writeHudSettings } from "./hud-settings.js";
+import { StopSwitch } from "./stop-switch.js";
 
 const NOW = 1_000_000;
 const alive = () => true;
@@ -74,6 +76,31 @@ describe("composeActivity #given entries from agents", () => {
 		expect(composed.text).toBe("Codex · x");
 		expect(composed.detail).toBe("OmO · desks");
 	});
+
+	it("#when control is given #then it names the lead's harness, lists every live agent and carries the control", () => {
+		const composed = composeActivity(
+			[
+				entry({ source: "mcp-1", agent: "Claude Code", state: "working", text: "Notes", updatedAt: NOW }),
+				entry({ source: "mcp-2", agent: "oh-my-opencode", state: "thinking", updatedAt: NOW - 10 }),
+				entry({ source: "mcp-3", agent: "Codex", state: "idle", updatedAt: NOW + 10 }),
+			],
+			NOW,
+			alive,
+			{ controlMode: "user-takeover", hudHidden: true },
+		);
+		expect(composed).toEqual({
+			state: "working",
+			text: "Claude Code · Notes",
+			detail: "oh-my-opencode working",
+			harness: "Claude",
+			activeAgents: [
+				{ agent: "Claude Code", harness: "Claude", state: "working", text: "Notes" },
+				{ agent: "oh-my-opencode", harness: "OmO", state: "thinking" },
+			],
+			controlMode: "user-takeover",
+			hudHidden: true,
+		});
+	});
 });
 
 describe("ActivityFeed #given a feed folder", () => {
@@ -98,6 +125,28 @@ describe("ActivityFeed #given a feed folder", () => {
 		feed.clear("mcp-1");
 		expect(JSON.parse(readFileSync(join(dir, "current.json"), "utf8"))).toEqual({ state: "idle" });
 		expect(started).toEqual([dir]);
+	});
+
+	it("#when the person pauses while no agent works #then current.json says paused and the HUD starts to show it", () => {
+		const stateDir = mkdtempSync(join(tmpdir(), "activity-feed-"));
+		dir = stateDir;
+		const started: string[] = [];
+		const feed = new ActivityFeed(join(stateDir, "hud"), {
+			now: () => NOW,
+			isAlive: alive,
+			stateDir,
+			startHud: (folder) => started.push(folder),
+		});
+		new StopSwitch(stateDir).stop("paused", "cli");
+		writeControlState(stateDir, { mode: "paused", updatedAt: "2026-12-10T00:00:00.000Z" });
+		writeHudSettings(stateDir, { hudHidden: true });
+		feed.publish();
+		expect(JSON.parse(readFileSync(join(stateDir, "hud", "current.json"), "utf8"))).toEqual({
+			state: "idle",
+			controlMode: "paused",
+			hudHidden: true,
+		});
+		expect(started).toEqual([join(stateDir, "hud")]);
 	});
 
 	it("#when a stray file sits in the folder #then it is ignored", () => {
@@ -134,6 +183,28 @@ describe("hudStarter #given a HUD binary", () => {
 		running = false;
 		start?.(dir);
 		expect(spawned).toEqual([["--status", "--feed", dir]]);
+	});
+
+	it("#when the person hid the pill #then no HUD starts until they show it again", () => {
+		dir = mkdtempSync(join(tmpdir(), "hud-starter-"));
+		const feedDir = join(dir, "hud");
+		const spawned: (readonly string[])[] = [];
+		const start = hudStarter("/bin/buddy-hud", {
+			env: {},
+			stateDir: dir,
+			isAlive: () => false,
+			spawn: (_binary, args) => {
+				spawned.push(args);
+				return { pid: 9, unref: () => undefined };
+			},
+		});
+		writeHudSettings(dir, { hudHidden: true });
+		start?.(feedDir);
+		expect(spawned).toEqual([]);
+		writeHudSettings(dir, { hudHidden: false });
+		writeControlState(dir, { mode: "agent", updatedAt: "2026-12-10T00:00:00.000Z" });
+		start?.(feedDir);
+		expect(spawned).toEqual([["--status", "--feed", feedDir]]);
 	});
 
 	it("#when OPENCUA_HUD=off or there is no binary #then there is no starter", () => {

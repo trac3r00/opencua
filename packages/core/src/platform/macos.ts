@@ -83,7 +83,7 @@ import {
 } from "./macos-ffi/accessibility.js";
 import type { AccessibilityTreeOptions } from "./macos-ffi/accessibility.js";
 import { elementHitAtPoint } from "./macos-ffi/ax-hit-test.js";
-import { createAxEventWaiter, waitForAxQuiet } from "./macos-ffi/ax-observer.js";
+import { createAxEventWaiter, waitForAxQuiet, watchAxEvents } from "./macos-ffi/ax-observer.js";
 import { isAxMessagingTimeout } from "./macos-ffi/ax-timeout.js";
 import { cursorBackgroundCuesEnabled } from "./macos-ffi/cursor-background-cues.js";
 import {
@@ -134,6 +134,7 @@ import { frontmostPid } from "./macos-frontmost.js";
 import { MacOSInputController } from "./macos-input.js";
 import type { InputDelivery, WindowCommandShows } from "./macos-input.js";
 import {
+	appIsHidden,
 	currentOnscreenWindowIds,
 	describePanelInTheWay,
 	filePanelFocused,
@@ -166,7 +167,7 @@ import { type OpenUrlReport, openUrlInApp, openableUrl } from "./macos-open-url.
 import { observedWindowForPid, openWindowsForTargeting } from "./macos-open-windows.js";
 import { waitForTypingPause } from "./macos-physical-intent.js";
 import { readScreenStack } from "./macos-top-level-windows.js";
-import { selectSystemEventsTargetWindow } from "./macos-window-target-fallback.js";
+import { selectAccessibilityTargetWindow } from "./macos-window-target-fallback.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { ObservedElementIds } from "./observed-element-ids.js";
@@ -1339,10 +1340,19 @@ export class MacOSHostComputer implements ComputerInterface {
 			(window) => (window.layer ?? 0) === 0 && !onscreen.has(window.id),
 		);
 		const preferredId = requestedWindowId ?? focusedWindowIdsForObservationPid(pid).focusedWindowId;
+		// Without a requested id, a window accessibility can reach comes before one it cannot (a helper panel, a window
+		// still closing), so the read lands on a window it can walk.
+		const reachable =
+			requestedWindowId === undefined && !appIsHidden(pid)
+				? candidates.filter((window) => offscreenWindowState(pid, window.id).accessible)
+				: [];
 		const chosen =
 			candidates.find((window) => window.id === preferredId) ??
 			(requestedWindowId === undefined
-				? (candidates.find((window) => windowOnHiddenSpace(window.id) === true) ?? candidates[0])
+				? (reachable.find((window) => windowOnHiddenSpace(window.id) === true) ??
+					reachable[0] ??
+					candidates.find((window) => windowOnHiddenSpace(window.id) === true) ??
+					candidates[0])
 				: undefined);
 		if (chosen === undefined) {
 			return undefined;
@@ -1461,6 +1471,13 @@ export class MacOSHostComputer implements ComputerInterface {
 		// macOS can keep an inactive app's window on another Space out of accessibility. Nothing is read in its place:
 		// the app's root or another of its windows would come back labelled as this window.
 		const outOfReach = offscreen?.onHiddenSpace === true && !offscreen.accessible;
+		// A hidden app shows no window to accessibility at all: say so at once, before any capture or settle wait, instead
+		// of walking a window that cannot resolve and calling it one that may be closing.
+		const hiddenOutOfReach =
+			offscreen !== undefined && !offscreen.accessible && !offscreen.onHiddenSpace && appIsHidden(app.pid);
+		if (hiddenOutOfReach && targetWindow !== undefined && options?.includeAccessibilityTree !== false) {
+			throw windowNotAccessible({ app: app.name, windowId: targetWindow.id }, "app-hidden");
+		}
 		const recorded = this.lastViewportByPid.get(app.pid)?.windowBounds;
 		if (
 			this.delivery === "attended" &&
@@ -1854,14 +1871,15 @@ export class MacOSHostComputer implements ComputerInterface {
 	/**
 	 * Capture the screenshot and the accessibility tree once the target app's UI has stopped changing, instead of
 	 * sleeping a fixed duration. Accessibility notifications say when the app changes, so the quiet window runs while
-	 * the capture does rather than before it: when no change arrives from the observer's start through the end of the
-	 * capture, and that span covers the quiet window, the capture already shows a settled UI. When something changed,
-	 * the observation waits for quiet (within `settleMs`, as before) and captures again. Without the observer, polling
-	 * the tree before the capture stays as the fallback.
+	 * the capture does rather than before it: when no change arrives from the app's last event through the end of the
+	 * capture, and that span covers the quiet window, the capture already shows a settled UI. The app's observer is
+	 * kept between reads, so an app that has been quiet since an earlier read is captured without waiting. When something
+	 * changed, the observation waits for quiet (within `settleMs`, as before) and captures again. Without the observer,
+	 * polling the tree before the capture stays as the fallback.
 	 */
 	private async captureSettledObservation(request: ObservationCaptureRequest): Promise<CapturedObservation> {
 		const { pid, settleMs, walkOptions } = request;
-		const waiter = settleMs > 0 && walkOptions !== undefined ? createAxEventWaiter(pid) : null;
+		const waiter = settleMs > 0 && walkOptions !== undefined ? watchAxEvents(pid) : null;
 		if (waiter === null) {
 			if (settleMs > 0 && walkOptions !== undefined) {
 				await this.pollForUiSettle(pid, settleMs, walkOptions);
@@ -1870,8 +1888,10 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		try {
 			const started = Date.now();
+			// Deliver what the app sent since the last read, so the time of its last event is current before the capture.
+			waiter.drain(0);
 			const captured = await this.captureObservation(request);
-			const quietRemainder = Math.max(0, AX_SETTLE_QUIET_MILLISECONDS - (Date.now() - started));
+			const quietRemainder = Math.max(0, AX_SETTLE_QUIET_MILLISECONDS - (Date.now() - waiter.lastEventAt()));
 			if (waiter.drain(quietRemainder) === 0) {
 				return captured;
 			}
@@ -2552,7 +2572,7 @@ async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOff
 		return requested.window;
 	}
 	const resolution = resolveTargetWindow(windows, pid, onscreen);
-	return resolution.kind === "resolved" ? resolution.window : await selectSystemEventsTargetWindow(windows, pid);
+	return resolution.kind === "resolved" ? resolution.window : await selectAccessibilityTargetWindow(windows, pid);
 }
 
 const UNSHOWN_WINDOW_DETAIL =

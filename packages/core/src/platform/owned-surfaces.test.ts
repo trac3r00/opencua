@@ -16,7 +16,7 @@ import { type Socket, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { withCursorIdentity } from "../computer/cursor-scope.js";
+import { setCursorHarness, withCursorIdentity } from "../computer/cursor-scope.js";
 import { cursorColor } from "./cursor-colors.js";
 import { processExecutablePath } from "./macos-ffi/process-info.js";
 import {
@@ -254,6 +254,19 @@ describe("#given input with or without a worker's cursor #when its surface curso
 		expect(surfaceCursorFor("worker-7", { agentName: "painter 7", purpose: "draw row 7" }).name).toBe(
 			"painter 7: draw row 7",
 		);
+	});
+
+	it("names a worker under its harness, as its desktop cursor is, while the session's own name already leads with it", () => {
+		setSessionCursorName("OmO 4242");
+		setCursorHarness("OmO");
+		try {
+			expect(surfaceCursorFor("worker-7", { agentName: "painter 7", purpose: "draw row 7" }).name).toBe(
+				"OmO · painter 7: draw row 7",
+			);
+			expect(surfaceCursorFor(undefined, undefined).name).toBe("OmO 4242");
+		} finally {
+			setCursorHarness(undefined);
+		}
 	});
 
 	it("labels the session's own cursor with the purpose its input runs under", () => {

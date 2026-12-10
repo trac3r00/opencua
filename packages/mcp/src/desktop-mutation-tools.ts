@@ -1,8 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
-import { parseElementIndex, systemUiTargetOf } from "@opencua/core";
+import { ToolFailure, parseElementIndex, systemUiTargetOf } from "@opencua/core";
 import type { ElementQuery, GuardedComputerInterface } from "@opencua/core";
+import type { z } from "zod/v4";
 import { cancelsDialog, hasCommandChord, selectionCommandOfKeys } from "./finder-items.js";
 import type { GuardedSession, RunControl } from "./guarded-session.js";
 import { assertEditableElement, validateElement, validateKeyboardTarget } from "./guarded-session.js";
@@ -19,8 +20,16 @@ import {
 	validateClick,
 	validateDrag,
 } from "./mutation-actions.js";
+import {
+	type ScreenHandoff,
+	type ScreenSession,
+	type ScreenTarget,
+	handOffToWindow,
+	screenTargetOf,
+} from "./screen-session.js";
 import { createRunStepDriver, expectFromInput } from "./step-actions.js";
 import type { SystemUiSession } from "./system-ui-session.js";
+import type { ToolResult } from "./tool-result.js";
 import {
 	clickSchema,
 	clickTargetSchema,
@@ -104,7 +113,59 @@ export function registerDesktopMutationTools(
 	session: GuardedSession,
 	resolvedComputer: GuardedComputerInterface,
 	systemUi: SystemUiSession,
+	screen: ScreenSession,
 ): void {
+	/**
+	 * A point action on a screen target: the app window frontmost under the point, observed as that app, with the point
+	 * in that observation's pixels. A refused observation comes back as the answer.
+	 */
+	const screenHandoff = async (
+		target: ScreenTarget,
+		token: string,
+		x: number | undefined,
+		y: number | undefined,
+	): Promise<ScreenHandoff | ToolResult> => {
+		if (x === undefined || y === undefined) {
+			throw new ToolFailure("A screen target takes x and y in global screen points, not element_index.", {
+				code: "INVALID_ARGUMENT",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Nothing was sent. Give x and y inside an app window listed by get_app_state with app screen.",
+			});
+		}
+		const point = { x, y };
+		return await handOffToWindow(session, resolvedComputer, screen.hit(target, token, point), point);
+	};
+
+	const appClick = async (input: z.infer<typeof clickSchema>): Promise<ToolResult> =>
+		await session.mutate(
+			input.observation_token,
+			input.app,
+			(observation) => validateClick(input, observation),
+			async (targetPid, observation, elements) =>
+				await click(
+					resolvedComputer,
+					targetPid,
+					observation,
+					input,
+					input.element_index === undefined
+						? undefined
+						: elements?.get(parseElementIndex(input.element_index))?.actions,
+				),
+			{
+				...outcomeOptions(input),
+				screenPoints: input.element_index === undefined,
+				...targetElementOf(input.element_index),
+				learn: {
+					type: "click",
+					element_index: input.element_index,
+					mouse_button: input.mouse_button,
+					click_count: input.click_count,
+					modifiers: input.modifiers,
+				},
+			},
+		);
+
 	server.registerTool(
 		"click",
 		{
@@ -123,33 +184,22 @@ export function registerDesktopMutationTools(
 					...(input.mouse_button === undefined ? {} : { button: input.mouse_button }),
 				});
 			}
-			return await session.mutate(
+			const screenTarget = screenTargetOf(input.app);
+			if (screenTarget === undefined) return await appClick(input);
+			const handoff = await screenHandoff(
+				screenTarget,
 				input.observation_token,
-				input.app,
-				(observation) => validateClick(input, observation),
-				async (targetPid, observation, elements) =>
-					await click(
-						resolvedComputer,
-						targetPid,
-						observation,
-						input,
-						input.element_index === undefined
-							? undefined
-							: elements?.get(parseElementIndex(input.element_index))?.actions,
-					),
-				{
-					...outcomeOptions(input),
-					screenPoints: input.element_index === undefined,
-					...targetElementOf(input.element_index),
-					learn: {
-						type: "click",
-						element_index: input.element_index,
-						mouse_button: input.mouse_button,
-						click_count: input.click_count,
-						modifiers: input.modifiers,
-					},
-				},
+				input.element_index === undefined ? input.x : undefined,
+				input.element_index === undefined ? input.y : undefined,
 			);
+			if (!("token" in handoff)) return handoff;
+			return await appClick({
+				...input,
+				app: handoff.app,
+				observation_token: handoff.token,
+				x: handoff.point.x,
+				y: handoff.point.y,
+			});
 		},
 	);
 
@@ -322,16 +372,32 @@ export function registerDesktopMutationTools(
 		"scroll",
 		{
 			description: mutationDescription(
-				"Scroll an observed scrollable element by whole pages through its page-scroll accessibility action. Modifiers are refused before anything is sent. To scroll until something shows, give a run_steps step a target and find.",
+				"Page-scroll an observed scrollable element over accessibility; on app screen, the one at x,y. Modifiers are refused, nothing sent. To scroll until something shows, use run_steps target and find.",
 			),
 			inputSchema: scrollSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
 		async (input) => {
-			const index = () => parseElementIndex(input.element_index);
+			const screenTarget = screenTargetOf(input.app);
+			const handoff =
+				screenTarget === undefined
+					? undefined
+					: await screenHandoff(screenTarget, input.observation_token, input.x, input.y);
+			if (handoff !== undefined && !("token" in handoff)) return handoff;
+			const elementIndex =
+				handoff === undefined ? input.element_index : scrollableAt(handoff.elements, handoff.point);
+			if (elementIndex === undefined) {
+				throw new ToolFailure(
+					handoff === undefined
+						? "scroll needs element_index: the id of an observed scrollable element."
+						: `Nothing scrollable is under (${input.x}, ${input.y}) in ${handoff.app}'s window.`,
+					{ code: "INVALID_ARGUMENT", delivery: "not_sent", retry: "safe", hint: "Nothing was sent." },
+				);
+			}
+			const index = () => parseElementIndex(elementIndex);
 			return await session.mutate(
-				input.observation_token,
-				input.app,
+				handoff?.token ?? input.observation_token,
+				handoff?.app ?? input.app,
 				(observation) => validateElement(observation, index()),
 				async (targetPid) => await scroll(resolvedComputer, targetPid, index(), input),
 				outcomeOptions(input),
@@ -380,4 +446,32 @@ export function registerDesktopMutationTools(
 			);
 		},
 	);
+}
+
+/** Roles that scroll their content by pages over accessibility. */
+const SCROLLABLE_ROLES: ReadonlySet<string> = new Set([
+	"AXScrollArea",
+	"AXWebArea",
+	"AXTable",
+	"AXOutline",
+	"AXList",
+	"AXTextArea",
+	"AXCollection",
+]);
+
+/** The innermost (smallest) scrollable element holding `point`, as an element_index; undefined when none does. */
+export function scrollableAt(elements: ScreenHandoff["elements"], point: { x: number; y: number }): string | undefined {
+	let best: { readonly id: number; readonly area: number } | undefined;
+	for (const element of elements) {
+		const frame = element.frame;
+		if (frame === undefined || !SCROLLABLE_ROLES.has(element.role)) continue;
+		const inside =
+			point.x >= frame.x &&
+			point.x < frame.x + frame.width &&
+			point.y >= frame.y &&
+			point.y < frame.y + frame.height;
+		const area = frame.width * frame.height;
+		if (inside && (best === undefined || area < best.area)) best = { id: element.id, area };
+	}
+	return best === undefined ? undefined : String(best.id);
 }

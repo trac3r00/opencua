@@ -85,7 +85,7 @@ vi.mock("./macos-open-windows.js", () => ({
 	openWindowsForTargeting: fixture.openWindowsForTargeting,
 }));
 vi.mock("./macos-window-target-fallback.js", () => ({
-	selectSystemEventsTargetWindow: vi.fn(async () => undefined),
+	selectAccessibilityTargetWindow: vi.fn(async () => undefined),
 }));
 vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedCaretFrame: () => undefined,
@@ -155,7 +155,7 @@ vi.mock("./macos-ffi/cursor-overlay.js", () => ({
 const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
-const { setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
+const { setAppHiddenSourceForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 const { setWindowPlacementSourcesForTesting } = await import("./window-minimized.js");
@@ -215,6 +215,7 @@ beforeEach(() => {
 	});
 	setSystemPromptWindowSourceForTesting(() => []);
 	setOnscreenWindowIdsSourceForTesting(() => []);
+	setAppHiddenSourceForTesting(() => false);
 });
 
 afterEach(() => {
@@ -427,6 +428,46 @@ describe("#given a window that reads as on no shown Space only for a moment (jus
 			expect(refusal).toBeInstanceOf(Error);
 			expect((refusal as Error).message).toContain("-25204");
 			expect(refusal).not.toMatchObject({ code: "WINDOW_NOT_ACCESSIBLE" });
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given an app the person hid, whose windows accessibility cannot reach", () => {
+	it("#when it is observed #then the read is refused at once as app-hidden, with nothing walked or captured", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.minimizedById = new Map();
+			setWindowPlacementSourcesForTesting({ placement: () => ({ spaceIds: [1], onShownSpace: true }) });
+			setAppHiddenSourceForTesting(() => true);
+
+			await expect(computer.getAppState(PID, { settleMs: 300, requireWindow: true })).rejects.toMatchObject({
+				code: "WINDOW_NOT_ACCESSIBLE",
+				delivery: "not_sent",
+				retry: "never",
+				evidence: { reason: "app-hidden" },
+			});
+			expect(walkedWindowIds()).toEqual([]);
+			expect(fixture.captureWindowImage).not.toHaveBeenCalled();
+			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given an app with two windows no display shows, only the second reachable over accessibility", () => {
+	it("#when it is observed without a window id #then the reachable window is read, not the first listed", async () => {
+		const computer = backgroundComputer();
+		try {
+			fixture.minimizedById = new Map([[MINIMIZED_ID, false]]);
+			setWindowPlacementSourcesForTesting({ placement: () => ({ spaceIds: [1], onShownSpace: true }) });
+
+			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true });
+
+			expect(state.windowId).toBe(MINIMIZED_ID);
+			expect(walkedWindowIds()).toEqual([MINIMIZED_ID]);
 		} finally {
 			await computer.close();
 		}
