@@ -371,8 +371,15 @@ permissionsCommand
 		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
 	)
 	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
-		const permissions = await macOSPermissions();
-		await permissions.request(kind, bundleId);
+		const [permissions, { requestPermissionIfNeeded }] = await Promise.all([
+			macOSPermissions(),
+			import("./permission-guide.js"),
+		]);
+		const { alreadyGranted } = await requestPermissionIfNeeded(permissions, kind, bundleId);
+		if (alreadyGranted) {
+			writeOutput({ ok: true, kind, alreadyGranted: true }, `${kind} permission is already granted`);
+			return;
+		}
 		writeOutput({ ok: true, kind }, `Requested ${kind} permission`);
 	});
 

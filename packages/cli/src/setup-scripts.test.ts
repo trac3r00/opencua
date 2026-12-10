@@ -152,6 +152,18 @@ describe("#given setup's permission steps #when they run #then no entry is clear
 		const attended = runSetupFunctions(["grant_permissions"], "assume_yes=0; grant_permissions", false);
 		expect(attended.result.status).toBe(0);
 		expect(attended.calls).toEqual(["node cli.js permissions grant"]);
+		expect(attended.result.stdout).not.toContain("switch each permission on in System Settings as it opens");
+	});
+
+	it("omits permissions grant from Next commands when doctor_verdict is ready and includes it when permissions remain (G7)", () => {
+		const ready = runSetupFunctions(["print_next_commands"], "doctor_verdict=ready; print_next_commands", false);
+		expect(ready.result.status).toBe(0);
+		expect(ready.result.stdout).not.toContain("permissions grant");
+		expect(ready.result.stdout).toContain("opencua config");
+
+		const manual = runSetupFunctions(["print_next_commands"], "doctor_verdict=manual; print_next_commands", false);
+		expect(manual.result.status).toBe(0);
+		expect(manual.result.stdout).toContain("opencua permissions grant");
 	});
 });
 

@@ -96,6 +96,7 @@ export interface GrantOutcome {
 }
 
 const NAME = `"${HELPER_DISPLAY_NAME}"`;
+const SYSTEM_EVENTS_BUNDLE_ID = "com.apple.systemevents";
 
 /** The one line on the drag panel, which is the row under the list's last row (a card under the window otherwise). */
 export const DRAG_PANEL_TITLE = "Drag this into the list above";
@@ -181,8 +182,18 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			: "  Watching for the switch; this moves on by itself as soon as it is on...";
 	const notInTime =
 		options.mode === "terminal" ? "  skipped" : "  not switched on in time (the guide gives up after five minutes)";
+	let openedPaneUrl: string | undefined;
 	const open = async (url: string, pane: string) => {
-		if (options.openPanes && (await deps.openUrl(url))) {
+		if (!options.openPanes) {
+			deps.print(`  Open System Settings > Privacy & Security > ${pane} with: open "${url}"`);
+			return;
+		}
+		if (openedPaneUrl === url) {
+			deps.print(`  System Settings > Privacy & Security > ${pane} is already open.`);
+			return;
+		}
+		if (await deps.openUrl(url)) {
+			openedPaneUrl = url;
 			deps.print(`  Opened System Settings > Privacy & Security > ${pane}.`);
 		} else {
 			deps.print(`  Open System Settings > Privacy & Security > ${pane} with: open "${url}"`);
@@ -242,6 +253,16 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 	// System Settings is open.
 	const leftAlone = new Set<TccService>();
 	const off = REQUIRED_GRANTS.filter((grant) => !grant.has(state));
+	const allAutomationGranted = targets.every((bundleId) => state.automation[bundleId] === "granted");
+	if (off.length === 0 && allAutomationGranted) {
+		for (const grant of REQUIRED_GRANTS) {
+			deps.print(`ok  ${grant.label} is granted to ${NAME}.`);
+		}
+		for (const bundleId of targets) {
+			deps.print(`ok  ${NAME} may control ${automationAppName(bundleId)}.`);
+		}
+		return { granted, missing, optionalMissing, notAsked };
+	}
 	if (options.mode !== "report" && off.length > 0) {
 		const plan = (settingsOpen: boolean) =>
 			off.map((grant) => ({
@@ -278,12 +299,14 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		}
 		const asked = steps.filter((step) => step.request);
 		if (asked.length > 0) {
+			const dialogAdvice =
+				walks && options.openPanes
+					? 'dismiss or close each popup (do not click "Open System Settings" on it) - this guide opens each pane for you in order.'
+					: walks
+						? "dismiss or close each popup, then open each pane listed below in order."
+						: "it only adds the entry, and the switch stays yours to turn on.";
 			deps.print(
-				`Asking macOS to list ${NAME} under ${asked.map((step) => step.grant.pane).join(" and ")}. macOS shows a dialog for each: ${
-					walks
-						? "close it or choose Open System Settings; this guide opens each list in turn."
-						: "it only adds the entry, and the switch stays yours to turn on."
-				}`,
+				`Asking macOS to list ${NAME} under ${asked.map((step) => step.grant.pane).join(" and ")}. macOS may show a popup for each: ${dialogAdvice}`,
 			);
 			deps.request(asked.map((step) => step.grant.kind));
 			for (const step of asked) {
@@ -297,6 +320,8 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		}
 	}
 
+	let stepNumber = 0;
+	const totalSteps = off.length;
 	for (const grant of REQUIRED_GRANTS) {
 		// Permissions can change while the guide is open. Never use the initial report to decide whether a later
 		// permission still needs a pane; --doctor starts a fresh helper process and reads TCC again.
@@ -321,8 +346,10 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			missing.push(grant.label);
 			continue;
 		}
+		stepNumber += 1;
+		const stepPrefix = totalSteps > 1 ? `Step ${stepNumber}/${totalSteps}: ` : "";
 		const mayBeStale = leftAlone.has(grant.tccService);
-		deps.print(`\n${grant.label} lets ${NAME} ${grant.why}.`);
+		deps.print(`\n${stepPrefix}${grant.label} lets ${NAME} ${grant.why}.`);
 		await open(grant.url, grant.pane);
 		deps.print(
 			mayBeStale
@@ -372,13 +399,19 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		const label = `Automation of ${app}`;
 		const statusOf = (ask: boolean) =>
 			deps.request([`${ask ? "automation" : "automation-status"}:${bundleId}`])?.automation?.[bundleId] ?? "unknown";
-		if (deps.read()?.automation[bundleId] === "granted") {
+		const latestAutomation = deps.read()?.automation[bundleId];
+		if (latestAutomation === "granted") {
 			deps.print(`ok  ${NAME} may control ${app}.`);
 			continue;
 		}
 		if (!walks) {
 			deps.print(`optional  ${label} for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
 			optionalMissing.push(label);
+			continue;
+		}
+		if (latestAutomation === "not-running" && bundleId !== SYSTEM_EVENTS_BUNDLE_ID) {
+			deps.print(`  not asked: ${app} is not running; macOS asks the first time an agent uses it.`);
+			notAsked.push(label);
 			continue;
 		}
 		deps.print(`\n${NAME} sends Apple Events to ${app}; macOS asks once whether it may.`);
@@ -411,4 +444,23 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		deps.print("\nRestart your MCP clients so running opencua servers pick up the new permissions.");
 	}
 	return { granted, missing, optionalMissing, notAsked };
+}
+
+/**
+ * Checks a single permission before requesting it, so `opencua permissions request` never shows a macOS prompt for a
+ * permission that is already authorized.
+ */
+export async function requestPermissionIfNeeded<Kind extends string>(
+	permissions: {
+		readonly check: (kind: Kind, bundleId?: string) => Promise<string>;
+		readonly request: (kind: Kind, bundleId?: string) => Promise<void>;
+	},
+	kind: Kind,
+	bundleId?: string,
+): Promise<{ readonly alreadyGranted: boolean }> {
+	if ((await permissions.check(kind, bundleId)) === "authorized") {
+		return { alreadyGranted: true };
+	}
+	await permissions.request(kind, bundleId);
+	return { alreadyGranted: false };
 }

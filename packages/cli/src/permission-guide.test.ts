@@ -8,6 +8,7 @@ import {
 	type GrantDependencies,
 	type HelperPermissions,
 	grantPermissions,
+	requestPermissionIfNeeded,
 } from "./permission-guide.js";
 
 interface FakeMac {
@@ -598,5 +599,135 @@ describe("#given a helper missing from the privacy lists #when the guide opens e
 
 			expect(calls.filter((call) => call.includes("panel") || call.startsWith("reveal "))).toEqual([]);
 		}
+	});
+});
+
+describe("#given all permissions are already granted #when the guide runs #then it short-circuits after one read without prompting or opening System Settings (G1)", () => {
+	it("returns immediately with zero requests, pane opens, waits, or extra reads", async () => {
+		const mac: FakeMac = {
+			state: {
+				accessibility: true,
+				screenRecording: true,
+				automation: { "com.apple.systemevents": "granted", "com.apple.finder": "granted" },
+			},
+			onRequest: {},
+			switchesOn: [],
+		};
+		const { deps, calls, printed } = fake(mac);
+		let readCount = 0;
+		const countedDeps: GrantDependencies = {
+			...deps,
+			read: () => {
+				readCount += 1;
+				return deps.read();
+			},
+			dragPanel: fakeDragPanel(calls, true),
+		};
+
+		const outcome = await grantPermissions(
+			{
+				mode: "terminal",
+				openPanes: true,
+				extraAutomationTargets: [],
+				helperApp: "/Applications/opencua-mcp.app",
+			},
+			countedDeps,
+		);
+
+		expect(readCount).toBe(1);
+		expect(calls).toEqual([]);
+		expect(outcome).toEqual({ granted: [], missing: [], optionalMissing: [], notAsked: [] });
+		expect(printed()).toContain('ok  Accessibility is granted to "opencua-mcp".');
+		expect(printed()).toContain('ok  Screen Recording is granted to "opencua-mcp".');
+		expect(printed()).toContain('ok  "opencua-mcp" may control System Events.');
+		expect(printed()).toContain('ok  "opencua-mcp" may control Finder.');
+	});
+});
+
+describe("#given missing required permissions in interactive walk #when macOS popups and panes are guided #then it warns against clicking Open System Settings on popups, deduplicates pane opens, and numbers steps (G2, G3)", () => {
+	it("tells the user to dismiss popups instead of choosing Open System Settings and prints Step 1/2 and Step 2/2", async () => {
+		const mac: FakeMac = {
+			state: { accessibility: false, screenRecording: false, automation: {} },
+			onRequest: { "switch-on": () => switchOnOpenedPane(mac) },
+			switchesOn: [true, true],
+		};
+		const { deps, printed } = fake(mac);
+
+		await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
+
+		const text = printed();
+		expect(text).toContain('do not click "Open System Settings" on it');
+		expect(text).not.toContain("choose Open System Settings");
+		expect(text).toContain("Step 1/2: Accessibility lets");
+		expect(text).toContain("Step 2/2: Screen Recording lets");
+	});
+
+	it("opens the Automation pane only once when two consecutive Automation targets are denied", async () => {
+		const mac: FakeMac = {
+			state: {
+				accessibility: true,
+				screenRecording: true,
+				automation: { "com.apple.systemevents": "denied", "com.apple.finder": "denied" },
+			},
+			onRequest: {},
+			switchesOn: [false, false],
+		};
+		const { deps, calls, printed } = fake(mac);
+
+		await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
+
+		const automationOpens = calls.filter((call) => call === `open ${PRIVACY_PANES.automation}`);
+		expect(automationOpens).toHaveLength(1);
+		expect(printed()).toContain("System Settings > Privacy & Security > Automation is already open.");
+	});
+});
+
+describe("#given a non-SystemEvents Automation target is already not-running #when the guide runs #then it skips asking without printing choose Allow (G4)", () => {
+	it("records Finder as notAsked without calling request or printing choose Allow, while still asking for System Events", async () => {
+		const mac: FakeMac = {
+			state: {
+				accessibility: true,
+				screenRecording: true,
+				automation: { "com.apple.systemevents": "not-running", "com.apple.finder": "not-running" },
+			},
+			onRequest: {},
+			switchesOn: [],
+		};
+		const { deps, calls, printed } = fake(mac);
+
+		const outcome = await grantPermissions({ mode: "terminal", openPanes: true, extraAutomationTargets: [] }, deps);
+
+		expect(calls).toEqual(["request automation:com.apple.systemevents"]);
+		expect(outcome.notAsked).toEqual(["Automation of System Events", "Automation of Finder"]);
+		expect(printed()).not.toContain('control "Finder", choose Allow');
+	});
+});
+
+describe("#given opencua permissions request #when the permission is already authorized #then it does not trigger a macOS prompt (G6)", () => {
+	it("skips request() when check() returns authorized and calls request() otherwise", async () => {
+		const requested: string[] = [];
+		const authorized = await requestPermissionIfNeeded(
+			{
+				check: async () => "authorized",
+				request: async (kind) => {
+					requested.push(kind);
+				},
+			},
+			"accessibility",
+		);
+		expect(authorized).toEqual({ alreadyGranted: true });
+		expect(requested).toEqual([]);
+
+		const denied = await requestPermissionIfNeeded(
+			{
+				check: async () => "denied",
+				request: async (kind) => {
+					requested.push(kind);
+				},
+			},
+			"accessibility",
+		);
+		expect(denied).toEqual({ alreadyGranted: false });
+		expect(requested).toEqual(["accessibility"]);
 	});
 });

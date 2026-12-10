@@ -41,7 +41,7 @@ export function planRepairs(report: DoctorReport): Repair[] {
 	if (notOk(report, (id) => id === "stop-switch").length > 0) {
 		repairs.push({ id: "stop", kind: "confirm", title: "lift the stop switch" });
 	}
-	if (notOk(report, (id) => id.startsWith("permission:")).length > 0) {
+	if (report.checks.some((item) => item.status === "fail" && item.id.startsWith("permission:"))) {
 		repairs.push({
 			id: "permissions",
 			kind: "guide",
@@ -201,10 +201,12 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 					}
 					break;
 				}
-				const panes = notOk(before, (id) => id.startsWith("permission:")).flatMap((item) => {
-					const pane = paneFor(item.id);
-					return pane === undefined ? [] : [pane];
-				});
+				const panes = before.checks
+					.filter((item) => item.status === "fail" && item.id.startsWith("permission:"))
+					.flatMap((item) => {
+						const pane = paneFor(item.id);
+						return pane === undefined ? [] : [pane];
+					});
 				const missing = panes.filter((pane, index) => panes.findIndex((other) => other.url === pane.url) === index);
 				await deps.registerPermissions();
 				// One pane at a time: opening a second one only replaces the first in System Settings.

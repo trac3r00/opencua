@@ -832,7 +832,6 @@ grant_permissions() {
 	# Has the helper ask macOS to list it, opens System Settings and moves on as soon as each switch is on. In a
 	# terminal, typing s skips one; without one (an agent running setup) it watches each switch for up to five minutes,
 	# and on CI or a locked screen it only lists what is missing.
-	can_ask || info "no terminal: switch each permission on in System Settings as it opens; setup moves on by itself"
 	if node "$cli_js" permissions grant; then
 		ok "every permission is granted"
 	else
@@ -864,12 +863,18 @@ if ! node "$cli_js" doctor; then
 	fi
 fi
 
-printf '\nNext:\n'
-printf '  %-28s %s\n' "$cua config" "optionally restrict apps and choose the MCP clients to register with" \
-	"$cua permissions grant" "walk through the macOS permissions of \"opencua-mcp\"" \
-	"$cua doctor --fix" "check the installation and repair what is safe to repair" \
-	"$cua update" "update this checkout and everything setup built" \
-	"$cua uninstall" "remove opencua again"
+print_next_commands() {
+	printf '\nNext:\n'
+	printf '  %-28s %s\n' "$cua config" "optionally restrict apps and choose the MCP clients to register with"
+	if [[ "$doctor_verdict" != ready ]]; then
+		printf '  %-28s %s\n' "$cua permissions grant" "walk through the macOS permissions of \"opencua-mcp\""
+	fi
+	printf '  %-28s %s\n' "$cua doctor --fix" "check the installation and repair what is safe to repair" \
+		"$cua update" "update this checkout and everything setup built" \
+		"$cua uninstall" "remove opencua again"
+}
+
+print_next_commands
 
 case "$doctor_verdict" in
 	ready) printf '\nopencua is set up and ready.\n' ;;

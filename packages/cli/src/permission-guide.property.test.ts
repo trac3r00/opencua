@@ -307,4 +307,61 @@ describe("permission guide properties", () => {
 		);
 		expect(run.cases).toBe(200);
 	});
+
+	it("#given all required and automation permissions already granted #when the guide runs in any mode #then it reads once and triggers zero prompts or pane opens (G1)", async () => {
+		const targetPool = [
+			"com.apple.systemevents",
+			"com.apple.finder",
+			"com.apple.safari",
+			"com.google.chrome",
+		] as const;
+		const run = await forAllAsync(
+			gen.record({
+				mode: gen.pick<GrantMode>(["terminal", "watch", "register", "report"]),
+				openPanes: gen.bool(),
+				targets: gen.array(gen.pick<string>([...targetPool]), { min: 0, max: 4 }),
+			}),
+			async (v) => {
+				const uniqueTargets = [...new Set(v.targets)];
+				const automation = Object.fromEntries(uniqueTargets.map((id) => [id, "granted" as const]));
+				const state: MutableState = { accessibility: true, screenRecording: true, automation };
+				const calls: string[] = [];
+				let reads = 0;
+				const base = baseDeps(state, [], calls);
+				const deps: GrantDependencies = {
+					...base,
+					read: () => {
+						reads += 1;
+						return base.read();
+					},
+					openUrl: async (url) => {
+						calls.push(`open ${url}`);
+						return true;
+					},
+					confirm: async () => {
+						calls.push("confirm");
+						return true;
+					},
+					quitSettings: async () => {
+						calls.push("quit");
+						return true;
+					},
+					resetDecision: (service) => {
+						calls.push(`reset ${service}`);
+					},
+				};
+
+				const outcome = await grantPermissions(
+					{ mode: v.mode, openPanes: v.openPanes, extraAutomationTargets: uniqueTargets },
+					deps,
+				);
+
+				expect(reads).toBe(1);
+				expect(calls).toEqual([]);
+				expect(outcome).toEqual({ granted: [], missing: [], optionalMissing: [], notAsked: [] });
+			},
+			{ cases: 200 },
+		);
+		expect(run.cases).toBe(200);
+	});
 });
