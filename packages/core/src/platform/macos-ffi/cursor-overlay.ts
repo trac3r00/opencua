@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { planMove } from "../../../vendor/cua-cursor-motion.js";
 import {
 	type CursorOwner,
+	currentCursorHarness,
 	currentCursorIdentity,
 	currentCursorOwner,
 	currentCursorPurpose,
@@ -180,7 +181,12 @@ export function createCursorOverlay(
 				labels.delete(pid);
 				keyboardIntents().delete(pid);
 			} else {
-				const label = overlayLabel(keyboardIntents().get(pid), currentCursorPurpose());
+				const label = overlayLabel(
+					currentCursorHarness(),
+					currentCursorOwner()?.agentName,
+					keyboardIntents().get(pid),
+					currentCursorPurpose(),
+				);
 				if (label !== labels.get(pid)) {
 					if (label === undefined) labels.delete(pid);
 					else labels.set(pid, label);
@@ -285,11 +291,17 @@ export function cursorColorIdentity(identity: string | undefined, owner: CursorO
 }
 
 /**
- * A cursor's label as one command line: what its keys do, then its purpose. Control and format characters (a newline
- * would end the command) become spaces.
+ * A cursor's label as one command line: whose hands it is (the harness, then a worker's name), what its keys do, then
+ * its purpose, as in "OmO · painter · draw row 7". The overlay cuts a long label at its end, so who it is stays shown.
+ * Control and format characters (a newline would end the command) become spaces.
  */
-function overlayLabel(keyboardIntent: string | undefined, purpose: string | undefined): string | undefined {
-	const label = [keyboardIntent, purpose]
+function overlayLabel(
+	harness: string | undefined,
+	worker: string | undefined,
+	keyboardIntent: string | undefined,
+	purpose: string | undefined,
+): string | undefined {
+	const label = [harness, worker, keyboardIntent, purpose]
 		.map((part) => part?.replace(/[\p{Cc}\p{Cf}]/gu, " ").trim())
 		.filter((part) => part !== undefined && part !== "")
 		.join(" · ");

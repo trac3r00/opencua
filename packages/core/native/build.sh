@@ -22,7 +22,8 @@ architectures=(-arch arm64 -arch x86_64)
 deployment_target=(-mmacosx-version-min=15.0)
 availability_errors=(-Werror=unguarded-availability -Werror=unguarded-availability-new)
 
-for source in sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m virtual-space.m; do
+# cursor-overlay.m and buddy-hud.m share opencua-control.h; buddy-hud.m also includes buddy-lasso.h and buddy-pill-view.h.
+for source in sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m virtual-space.m opencua-control.h buddy-lasso.h buddy-pill-view.h; do
 	if [[ ! -f "${native_dir}/${source}" ]]; then
 		echo "error: missing ${native_dir}/${source}" >&2
 		exit 1
@@ -117,7 +118,7 @@ clang \
 	-o "${native_dir}/virtual-space"
 echo "built ${native_dir}/virtual-space ($(lipo -archs "${native_dir}/virtual-space"))"
 
-(cd "${native_dir}" && shasum -a 256 build.sh sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m virtual-space.m >build-inputs.sha256)
+(cd "${native_dir}" && shasum -a 256 build.sh sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m permission-drag.m virtual-space.m opencua-control.h buddy-lasso.h buddy-pill-view.h >build-inputs.sha256)
 echo "recorded input hashes in ${native_dir}/build-inputs.sha256"
 
 # Sign the helpers with the stable identity (see scripts/sign-native.sh): ad-hoc builds change

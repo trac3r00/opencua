@@ -1,7 +1,12 @@
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { responsibleProcess } from "./macos-ffi/process-info.js";
+import {
+	listProcessIds,
+	parentProcessId,
+	processArguments,
+	processExecutablePath,
+	responsibleProcess,
+} from "./macos-ffi/process-info.js";
 import {
 	type DetectedVm,
 	type VmCliCapability,
@@ -9,36 +14,32 @@ import {
 	type VmProcess,
 	detectVirtualMachines,
 	vmCliCapabilities,
+	vmReadsArguments,
+	vmReadsOwner,
 } from "./vm.js";
 
-const PS_TIMEOUT_MILLISECONDS = 2_000;
-
 /**
- * The processes of two `ps` listings joined by pid: one of each executable's path, one of each whole command line. An
- * executable's path can hold spaces ("Parallels Desktop.app"), so it cannot be cut from the command line.
+ * Every process with its executable's path, read from the kernel in this process: running `ps` took about 80 ms per
+ * read and blocked the server's event loop for all of it. Only the processes detectVirtualMachines tells apart by their
+ * command line or owner are asked for those.
  */
-export function parseProcesses(executables: string, commandLines: string): readonly VmProcess[] {
-	const args = new Map<number, string>();
-	for (const line of commandLines.split("\n")) {
-		const found = /^\s*(\d+)\s+(.*)$/.exec(line);
-		if (found?.[1] !== undefined && found[2] !== undefined) args.set(Number(found[1]), found[2]);
-	}
+function readProcesses(): readonly VmProcess[] {
 	const processes: VmProcess[] = [];
-	for (const line of executables.split("\n")) {
-		const found = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-		if (found?.[1] === undefined || found[2] === undefined || found[3] === undefined) continue;
-		const pid = Number(found[1]);
-		processes.push({ pid, ppid: Number(found[2]), executable: found[3], args: args.get(pid) ?? found[3] });
+	for (const pid of listProcessIds()) {
+		const executable = processExecutablePath(pid);
+		if (executable === undefined) continue;
+		const ppid = vmReadsOwner(executable) ? parentProcessId(pid) : undefined;
+		// Only a service needs asking: every other guest process is started by its tool.
+		const responsiblePid = ppid === 1 ? responsibleProcess(pid) : undefined;
+		processes.push({
+			pid,
+			...(ppid === undefined ? {} : { ppid }),
+			...(responsiblePid === undefined ? {} : { responsiblePid }),
+			executable,
+			args: (vmReadsArguments(executable) ? processArguments(pid) : undefined) ?? executable,
+		});
 	}
 	return processes;
-}
-
-function ps(columns: string): string {
-	return execFileSync("/bin/ps", ["-axo", columns], {
-		encoding: "utf8",
-		timeout: PS_TIMEOUT_MILLISECONDS,
-		maxBuffer: 16 * 1024 * 1024,
-	});
 }
 
 /**
@@ -47,12 +48,7 @@ function ps(columns: string): string {
  */
 export function readVirtualMachines(windows: readonly VmHostWindow[]): readonly DetectedVm[] {
 	try {
-		const processes = parseProcesses(ps("pid=,ppid=,comm="), ps("pid=,args=")).map((process) => {
-			// Only a service needs asking: every other guest process is started by its tool.
-			const owner = process.ppid === 1 ? responsibleProcess(process.pid) : undefined;
-			return owner === undefined ? process : { ...process, responsiblePid: owner };
-		});
-		return detectVirtualMachines(processes, windows);
+		return detectVirtualMachines(readProcesses(), windows);
 	} catch {
 		return [];
 	}

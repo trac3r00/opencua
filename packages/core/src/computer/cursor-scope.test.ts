@@ -1,12 +1,32 @@
 import { describe, expect, it } from "bun:test";
 
 import {
+	currentCursorHarness,
 	currentCursorIdentity,
 	currentCursorOwner,
 	currentCursorPurpose,
+	setCursorHarness,
 	withCursorIdentity,
 	withCursorPurpose,
 } from "./cursor-scope.js";
+
+describe("setCursorHarness #given the harness name a client gives #when it labels cursors #then it is one short clean line", () => {
+	it("turns control and format characters into spaces, so no newline can end the overlay's label command", () => {
+		setCursorHarness(" Claude\nlabel x\u202e ");
+		expect(currentCursorHarness()).toBe("Claude label x");
+		setCursorHarness(undefined);
+	});
+
+	it("cuts a long custom name with an ellipsis, and removes the name when it is blank", () => {
+		setCursorHarness("a".repeat(40));
+		expect(currentCursorHarness()).toBe(`${"a".repeat(23)}…`);
+		setCursorHarness(" \t ");
+		expect(currentCursorHarness()).toBeUndefined();
+		setCursorHarness("OmO");
+		setCursorHarness(undefined);
+		expect(currentCursorHarness()).toBeUndefined();
+	});
+});
 
 function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
 	let resolvePromise: (() => void) | undefined;

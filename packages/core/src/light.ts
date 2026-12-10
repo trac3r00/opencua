@@ -42,6 +42,30 @@ export {
 	hudStarter,
 } from "./platform/activity-feed.js";
 export {
+	type ControlMode,
+	type ControlState,
+	type Harness,
+	type HarnessId,
+	type HudSettings,
+	detectHarnessName,
+	readControlState,
+	readHudSettings,
+	resolveControlMode,
+	writeControlState,
+	writeHudSettings,
+} from "./platform/hud-settings.js";
+export {
+	type BuddyContextBundle,
+	type BuddyDeps,
+	LassoCancelledError,
+	type LassoSelection,
+	buddyDir,
+	buildBuddyRequest,
+	lassoTriggerPath,
+	lastLassoPath,
+	parseLassoOutput,
+} from "./buddy/assistant.js";
+export {
 	type SpaceCommand,
 	type SpaceRecord,
 	listSpaces,

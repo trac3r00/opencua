@@ -1,6 +1,7 @@
 import { AppApprovalStore, MacOSHostComputer, listTopLevelWindows } from "@opencua/core";
 import type { GuardedComputerInterface, InputDelivery, WindowClaims, WindowProbe } from "@opencua/core";
 import { windowLeasesFromEnvironment, withWindowLeases } from "./lease-gate.js";
+import { runtimeGuardFlagsFromEnvironment, withRuntimeGuards } from "./runtime-guards.js";
 import { windowClaimsFromEnvironment, withWindowClaims } from "./window-claim-gate.js";
 
 export function allowedBundleIdsFromEnvironment(value: string | undefined): readonly string[] | undefined {
@@ -31,11 +32,15 @@ export function deliveryFromProcessEnvironment(): InputDelivery {
 
 /**
  * The host computer behind window claims, which keep one window to one session across every opencua process (off with
- * OPENCUA_WINDOW_CLAIMS=off), and behind window leases when OPENCUA_LEASE_HOLDER turns them on for this server.
+ * OPENCUA_WINDOW_CLAIMS=off), and behind window leases when OPENCUA_LEASE_HOLDER turns them on for this server. The
+ * opt-in runtime guards (OPENCUA_TASK_GOVERNANCE and the others in RuntimeGuardFlags) sit closest to the host.
  */
 export function createNativeComputer(platform: NodeJS.Platform = process.platform): GuardedComputerInterface {
 	const claims = windowClaimsFromEnvironment();
-	return withWindowClaims(withWindowLeases(hostComputer(platform, claims), windowLeasesFromEnvironment()), claims);
+	const { computer } = withRuntimeGuards(hostComputer(platform, claims), {
+		flags: runtimeGuardFlagsFromEnvironment(),
+	});
+	return withWindowClaims(withWindowLeases(computer, windowLeasesFromEnvironment()), claims);
 }
 
 function hostComputer(platform: NodeJS.Platform, windowClaims: WindowClaims | undefined): GuardedComputerInterface {

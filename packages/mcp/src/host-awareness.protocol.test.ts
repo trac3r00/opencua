@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { currentCursorHarness, setCursorHarness } from "@opencua/core";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 
 let closeHarness: (() => Promise<void>) | undefined;
@@ -45,6 +46,22 @@ describe("get_capabilities #given a client that names itself in initialize #when
 		expect(reported["source"]).toBe("client_info");
 		expect(reported["clientName"]).toBe(clientName);
 		expect(record(reported["workers"])["host"]).toBe(host);
+	});
+});
+
+describe("initialize #given a client that names its harness #when the connection is set up #then every cursor of this server is labeled with it", () => {
+	it.each([
+		["claude-code", "Claude"],
+		["bop", "Bop"],
+	])("labels a %s client's cursors %s", async (clientName, label) => {
+		setCursorHarness(undefined);
+		const harness = await createHarness(undefined, undefined, undefined, {
+			clientInfo: { name: clientName, version: "1.0.0" },
+		});
+		closeHarness = harness.close;
+		await harness.client.callTool({ name: "get_capabilities", arguments: {} });
+
+		expect(currentCursorHarness()).toBe(label);
 	});
 });
 

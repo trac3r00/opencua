@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, 
 import { type Socket, connect } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { currentCursorIdentity } from "../computer/cursor-scope.js";
+import { currentCursorHarness, currentCursorIdentity } from "../computer/cursor-scope.js";
 import { MOUTH_SCRIPT } from "../surface/mouth.js";
 import { cursorColor } from "./cursor-colors.js";
 import { withFileLock } from "./file-lock.js";
@@ -276,7 +276,10 @@ export function surfaceCursorFor(
 	purpose = owner?.purpose,
 ): { readonly tag: number; readonly name: string } {
 	const resolved = identity ?? SESSION_CURSOR_IDENTITY;
-	const name = owner?.agentName ?? (identity === undefined ? sessionCursorName : undefined) ?? resolved;
+	// A worker is named under its harness, as its desktop cursor is; the session's own name already leads with it.
+	const harness = currentCursorHarness();
+	const worker = owner === undefined || harness === undefined ? owner?.agentName : `${harness} · ${owner.agentName}`;
+	const name = worker ?? (identity === undefined ? sessionCursorName : undefined) ?? resolved;
 	return {
 		tag: surfaceCursorTag(resolved),
 		name: purpose === undefined ? name : `${name}: ${purpose}`,

@@ -25,8 +25,6 @@ beforeAll(async () => {
 		"clang",
 		"-fobjc-arc",
 		"-Wall",
-		// cursor-overlay.m keeps one pre-existing unused local in apply_set.
-		"-Wno-unused-variable",
 		"-Werror",
 		join(nativeDirectory, "test/cursor-overlay-stack.m"),
 		"-framework",

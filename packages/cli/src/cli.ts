@@ -15,6 +15,7 @@ import type {
 } from "@opencua/core";
 import { StopSwitch, resolveStateDir } from "@opencua/core/light";
 import { Command } from "commander";
+import { registerBuddyCommands } from "./buddy-commands.js";
 import { registerDaemonCommands } from "./daemon-commands.js";
 import { forwardToDaemon } from "./daemon.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
@@ -476,6 +477,7 @@ program
 
 registerLifecycleCommands(program, { isJsonOutput });
 registerHudCommands(program, { isJsonOutput });
+registerBuddyCommands(program, { isJsonOutput });
 registerKnowledgeCommands(program, { isJsonOutput });
 registerLeaseCommands(program, { isJsonOutput });
 registerSkillsCommands(program);

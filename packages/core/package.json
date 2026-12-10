@@ -24,6 +24,14 @@
 		"./light": {
 			"types": "./dist/light.d.ts",
 			"import": "./dist/light.js"
+		},
+		"./hud": {
+			"types": "./dist/platform/hud-settings.d.ts",
+			"import": "./dist/platform/hud-settings.js"
+		},
+		"./buddy": {
+			"types": "./dist/buddy/assistant.d.ts",
+			"import": "./dist/buddy/assistant.js"
 		}
 	},
 	"scripts": {
@@ -44,6 +52,9 @@
 		"native/opencua-surface.m",
 		"native/opencua-surface",
 		"native/buddy-hud.m",
+		"native/buddy-lasso.h",
+		"native/buddy-pill-view.h",
+		"native/opencua-control.h",
 		"native/buddy-hud",
 		"native/permission-drag.m",
 		"native/permission-drag",

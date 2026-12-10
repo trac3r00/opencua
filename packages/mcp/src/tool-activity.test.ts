@@ -4,7 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ActivityFeed } from "@opencua/core/light";
-import { activityReporter, agentLabel, describeToolCall, installToolActivity } from "./tool-activity.js";
+import type { HostInfo } from "./host-detection.js";
+import {
+	activityReporter,
+	agentLabel,
+	cursorHarnessName,
+	describeToolCall,
+	installToolActivity,
+} from "./tool-activity.js";
 
 describe("describeToolCall #given a tool call", () => {
 	it("#when it names an app #then the person reads what the agent does there", () => {
@@ -31,6 +38,44 @@ describe("agentLabel #given the connected harness", () => {
 		expect(agentLabel({ name: "claude-code", source: "client_info" })).toBe("Claude Code");
 		expect(agentLabel({ name: "unknown", source: "client_info", clientName: "my-bot" })).toBe("my-bot");
 		expect(agentLabel({ name: "unknown", source: "none" })).toBe("An agent");
+	});
+});
+
+describe("cursorHarnessName #given the connected client and the server's environment #when its cursors are labeled #then they carry the harness's short name", () => {
+	const client = (name: HostInfo["name"], clientName?: string): HostInfo => ({
+		name,
+		source: "client_info",
+		...(clientName === undefined ? {} : { clientName }),
+	});
+
+	it.each([
+		["claude-code", "Claude"],
+		["omo", "OmO"],
+		["codex", "Codex"],
+		["hermes", "Hermes"],
+		["gemini", "Gemini"],
+		["cursor", "Cursor"],
+		["openclaw", "OpenClaw"],
+	] as const)("names a %s client %s", (host, label) => {
+		expect(cursorHarnessName(client(host), {})).toBe(label);
+	});
+
+	it("names any other client by its own name, Bop included, and one that names nothing Agent", () => {
+		expect(cursorHarnessName(client("unknown", "bop"), {})).toBe("Bop");
+		expect(cursorHarnessName(client("unknown", "my-bot"), {})).toBe("my-bot");
+		expect(cursorHarnessName({ name: "unknown", source: "none" }, {})).toBe("Agent");
+	});
+
+	it("trusts a client that names a known harness over the environment it inherited, but not a custom name", () => {
+		expect(cursorHarnessName({ name: "omo", source: "environment", clientName: "bop" }, {})).toBe("Bop");
+		expect(cursorHarnessName({ name: "omo", source: "environment", clientName: "maxfast-probe" }, {})).toBe("OmO");
+		expect(cursorHarnessName({ name: "omo", source: "environment" }, {})).toBe("OmO");
+	});
+
+	it("lets OPENCUA_HARNESS name a harness built on another, and ignores a blank one", () => {
+		expect(cursorHarnessName(client("omo"), { OPENCUA_HARNESS: "Bop" })).toBe("Bop");
+		expect(cursorHarnessName(client("omo"), { OPENCUA_HARNESS: " hermes " })).toBe("Hermes");
+		expect(cursorHarnessName(client("omo"), { OPENCUA_HARNESS: "  " })).toBe("OmO");
 	});
 });
 

@@ -305,6 +305,9 @@ export const scrollSchema = z.object({
 	app: appSchema,
 	observation_token: observationTokenSchema,
 	...scrollFields,
+	element_index: elementIndexSchema.optional(),
+	x: coordinateSchema.optional(),
+	y: coordinateSchema.optional(),
 	full_state: fullStateSchema,
 	include_screenshot: includeScreenshotSchema,
 });

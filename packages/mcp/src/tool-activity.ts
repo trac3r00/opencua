@@ -1,5 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { ActivityFeed } from "@opencua/core/light";
+import { type ActivityFeed, detectHarnessName } from "@opencua/core/light";
 import type { HostInfo } from "./host-detection.js";
 
 // Puts "Claude Code · clicking in Safari" on the person's status pill while an agent drives their Mac through this
@@ -27,6 +27,20 @@ export function agentLabel(host: HostInfo): string {
 		return host.clientName.trim();
 	}
 	return HOST_LABELS[host.name];
+}
+
+/**
+ * The harness every cursor of this connection is labeled with ("Claude", "OmO", "Bop", "Hermes", or a client's own
+ * name). OPENCUA_HARNESS in the harness's MCP server config names it outright: harnesses built on OmO, such as Bop and
+ * Hermes, otherwise read as OmO. A client whose name is a known harness ("bop") is that harness even when the
+ * environment it inherited says another; a client that names nothing is "Agent".
+ */
+export function cursorHarnessName(host: HostInfo, environment: Readonly<Record<string, string | undefined>>): string {
+	const named = environment["OPENCUA_HARNESS"]?.trim();
+	if (named !== undefined && named !== "") return detectHarnessName(named).displayName;
+	const client = detectHarnessName(host.clientName ?? "");
+	if (host.source !== "client_info" && client.id !== "custom") return client.displayName;
+	return host.name === "unknown" ? client.displayName : detectHarnessName(HOST_LABELS[host.name]).displayName;
 }
 
 function appOf(input: unknown): string | undefined {

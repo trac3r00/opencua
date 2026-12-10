@@ -1,11 +1,16 @@
 import { describe, expect, it } from "bun:test";
-import { currentCursorIdentity, currentInputScope } from "@opencua/core";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { WindowClaims, currentCursorIdentity, currentInputScope } from "@opencua/core";
 import { copyForMatch, vi, whenSettled } from "@opencua/test-support";
 import { GuardedSession } from "./guarded-session.js";
 import * as notify from "./notify.js";
 import { Deferred, FakeGuardedComputer } from "./protocol-test-harness.js";
 import type { RunStep } from "./tool-schemas.js";
+import { withWindowClaims } from "./window-claim-gate.js";
 import { WorkerCoordinator } from "./worker-coordinator.js";
+import { fileWorkerRegistry } from "./worker-registry.js";
 
 const steps: readonly RunStep[] = [{ type: "set_value", element_index: "20", value: "worker" }];
 
@@ -429,6 +434,246 @@ describe("WorkerCoordinator #given a worker #when it is assigned or observed #th
 			]);
 		} finally {
 			await coordinator.close();
+		}
+	});
+});
+
+/** A coordinator on a clock the test moves, with workers' leases expiring after `leaseTtlMs` idle. */
+function leasedCoordinator(leaseTtlMs: number | undefined) {
+	const computer = new FakeGuardedComputer();
+	const session = new GuardedSession(computer);
+	const clock = { now: 0 };
+	const coordinator = new WorkerCoordinator(session, computer, undefined, {
+		...(leaseTtlMs === undefined ? {} : { leaseTtlMs }),
+		now: () => clock.now,
+	});
+	return { computer, session, clock, coordinator };
+}
+
+describe("WorkerCoordinator #given a lease TTL #when a worker sits idle past it #then the next conflict check releases it", () => {
+	it("lets a peer take the app of a worker whose release was forgotten", async () => {
+		const { clock, coordinator } = leasedCoordinator(1000);
+		try {
+			await coordinator.assign([{ worker_id: "forgotten", task: "edit", app: "Finder" }]);
+			clock.now += 1000;
+			await coordinator.assign([{ worker_id: "peer", task: "edit", app: "Finder" }]);
+			expect(coordinator.status().map(({ worker_id }) => worker_id)).toEqual(["peer"]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("keeps a worker still inside its lease", async () => {
+		const { clock, coordinator } = leasedCoordinator(1000);
+		try {
+			await coordinator.assign([{ worker_id: "fresh", task: "edit", app: "Finder" }]);
+			clock.now += 999;
+			await expect(coordinator.assign([{ worker_id: "peer", task: "edit", app: "Finder" }])).rejects.toThrow(
+				/already owned/,
+			);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("never expires a lease when no TTL is set", async () => {
+		const { clock, coordinator } = leasedCoordinator(undefined);
+		try {
+			await coordinator.assign([{ worker_id: "held", task: "edit", app: "Finder" }]);
+			clock.now += 1e12;
+			await expect(coordinator.assign([{ worker_id: "peer", task: "edit", app: "Finder" }])).rejects.toThrow(
+				/already owned/,
+			);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("counts the lease from the end of the worker's last run, not from its assignment", async () => {
+		const { clock, coordinator } = leasedCoordinator(1000);
+		try {
+			const [worker] = await coordinator.assign([{ worker_id: "active", task: "edit", app: "Finder" }]);
+			if (worker?.observation_token === undefined) throw new Error("missing worker token");
+			clock.now += 900;
+			await coordinator.run("active", worker.observation_token, steps, undefined);
+			clock.now += 900;
+			await expect(coordinator.assign([{ worker_id: "peer", task: "edit", app: "Finder" }])).rejects.toThrow(
+				/already owned/,
+			);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("never expires a worker in the middle of a run", async () => {
+		const { computer, clock, coordinator } = leasedCoordinator(1000);
+		const started = new Deferred<void>();
+		let releaseInput: (() => void) | undefined;
+		computer.inputGate = async () => {
+			started.resolve();
+			await new Promise<void>((resolve) => {
+				releaseInput = resolve;
+			});
+		};
+		try {
+			const [worker] = await coordinator.assign([{ worker_id: "running", task: "type", app: "Finder" }]);
+			if (worker?.observation_token === undefined) throw new Error("missing worker token");
+			const run = coordinator.run(
+				"running",
+				worker.observation_token,
+				[{ type: "type_text", text: "x" }],
+				undefined,
+			);
+			await started.promise;
+			clock.now += 5000;
+			await expect(coordinator.assign([{ worker_id: "peer", task: "edit", app: "Finder" }])).rejects.toThrow(
+				/already owned/,
+			);
+			releaseInput?.();
+			await run;
+		} finally {
+			releaseInput?.();
+			await coordinator.close();
+		}
+	});
+
+	it("never expires a worker a person took over", async () => {
+		const { clock, coordinator } = leasedCoordinator(1000);
+		try {
+			await coordinator.assign([{ worker_id: "taken-over", task: "edit", app: "Finder" }]);
+			coordinator.pause("taken-over");
+			clock.now += 5000;
+			await expect(coordinator.assign([{ worker_id: "peer", task: "edit", app: "Finder" }])).rejects.toThrow(
+				/already owned/,
+			);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("releases an expired worker when an unassigned call asks for its app", async () => {
+		const { session, clock, coordinator } = leasedCoordinator(1000);
+		try {
+			await coordinator.assign([{ worker_id: "forgotten", task: "edit", app: "Finder" }]);
+			clock.now += 1000;
+			await session.observe({ app: "Finder", diffOnly: false });
+			expect(coordinator.status()).toEqual([]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+});
+
+const waitStep: readonly RunStep[] = [{ type: "wait_for", target: { label: "No Such Sheet" }, gone: true }];
+
+describe("WorkerCoordinator #given Spine-Branch roles #when workers share an app #then one spine mutates and branches only read", () => {
+	it("assigns a branch on the app its spine holds and reports both roles", async () => {
+		const computer = new FakeGuardedComputer();
+		const coordinator = new WorkerCoordinator(new GuardedSession(computer), computer);
+		try {
+			await coordinator.assign([{ worker_id: "spine", role: "spine", task: "edit", app: "Finder" }]);
+			await coordinator.assign([{ worker_id: "reader", role: "branch", task: "read", app: "Finder" }]);
+			expect(coordinator.status().map(({ worker_id, role }) => ({ worker_id, role }))).toEqual([
+				{ worker_id: "spine", role: "spine" },
+				{ worker_id: "reader", role: "branch" },
+			]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("refuses a second spine on the same app", async () => {
+		const computer = new FakeGuardedComputer();
+		const coordinator = new WorkerCoordinator(new GuardedSession(computer), computer);
+		try {
+			await coordinator.assign([{ worker_id: "spine", role: "spine", task: "edit", app: "Finder" }]);
+			await expect(
+				coordinator.assign([{ worker_id: "rival", role: "spine", task: "edit", app: "Finder" }]),
+			).rejects.toThrow(/already owned/);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("refuses a branch's input step with WORKER_READ_ONLY and sends nothing", async () => {
+		const computer = new FakeGuardedComputer();
+		const coordinator = new WorkerCoordinator(new GuardedSession(computer), computer);
+		try {
+			const [branch] = await coordinator.assign([
+				{ worker_id: "reader", role: "branch", task: "read", app: "Finder" },
+			]);
+			if (branch?.observation_token === undefined) throw new Error("missing branch token");
+			await expect(coordinator.run("reader", branch.observation_token, steps, undefined)).rejects.toMatchObject({
+				code: "WORKER_READ_ONLY",
+				delivery: "not_sent",
+			});
+			expect(computer.effects).toEqual([]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("discards a branch when its run completes, handing back no token, and leaves the spine as it was", async () => {
+		const computer = new FakeGuardedComputer();
+		const coordinator = new WorkerCoordinator(new GuardedSession(computer), computer);
+		try {
+			const [spine] = await coordinator.assign([{ worker_id: "spine", role: "spine", task: "edit", app: "Finder" }]);
+			const [branch] = await coordinator.assign([
+				{ worker_id: "reader", role: "branch", task: "read", app: "Finder" },
+			]);
+			if (spine?.observation_token === undefined || branch?.observation_token === undefined) {
+				throw new Error("missing tokens");
+			}
+			const finished = await coordinator.run("reader", branch.observation_token, waitStep, undefined);
+			expect(finished.observation_token).toBeUndefined();
+			expect(
+				coordinator.status().map(({ worker_id, observation_token }) => ({ worker_id, observation_token })),
+			).toEqual([{ worker_id: "spine", observation_token: spine.observation_token }]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("does not let a branch alone hold its app against an unassigned caller", async () => {
+		const computer = new FakeGuardedComputer();
+		const session = new GuardedSession(computer);
+		const coordinator = new WorkerCoordinator(session, computer);
+		try {
+			await coordinator.assign([{ worker_id: "reader", role: "branch", task: "read", app: "Finder" }]);
+			const observed = await session.observe({ app: "Finder", diffOnly: false });
+			expect(observed.isError).not.toBe(true);
+		} finally {
+			await coordinator.close();
+		}
+	});
+});
+
+describe("WorkerCoordinator #given window claims and a shared registry #when a branch reads its spine's window #then it borrows the spine's claim and holds nothing itself", () => {
+	it("reads under the spine's claim, stays out of the registry, and leaves the spine's window held when discarded", async () => {
+		const directory = await realpath(await mkdtemp(join(tmpdir(), "opencua-spine-branch-")));
+		const claimsFor = (ownerPid: number) =>
+			new WindowClaims({ stateDir: () => directory, identify: () => "boot", ownerPid });
+		const computer = new FakeGuardedComputer();
+		computer.delivery = "background";
+		const gated = withWindowClaims(computer, claimsFor(100));
+		const registry = fileWorkerRegistry(directory, { identify: () => "boot", ownerPid: 100 });
+		const coordinator = new WorkerCoordinator(new GuardedSession(gated), gated, registry);
+		try {
+			await coordinator.assign([{ worker_id: "spine", role: "spine", task: "edit", app: "Finder" }]);
+			const [branch] = await coordinator.assign([
+				{ worker_id: "reader", role: "branch", task: "read", app: "Finder" },
+			]);
+			if (branch?.observation_token === undefined) throw new Error("missing branch token");
+			expect(registry.find("reader")).toBeUndefined();
+			expect(registry.find("spine")).toBeDefined();
+
+			await coordinator.run("reader", branch.observation_token, waitStep, undefined);
+			const windowId = computer.getInputObservation(1234)?.windowId;
+			if (windowId === undefined) throw new Error("missing observed window");
+			expect(claimsFor(200).claim({ appPid: 1234, windowId }, "observed")).toBeDefined();
+		} finally {
+			await coordinator.close();
+			await rm(directory, { recursive: true, force: true });
 		}
 	});
 });

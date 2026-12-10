@@ -1,6 +1,40 @@
 import { describe, expect, it } from "bun:test";
 
-import { type AxEventWaiter, createAxEventWaiter, isAxObserverAvailable, waitForAxQuiet } from "./ax-observer.js";
+import {
+	type AxEventWaiter,
+	AxEventWatches,
+	type AxObserverHandle,
+	createAxEventWaiter,
+	isAxObserverAvailable,
+	waitForAxQuiet,
+} from "./ax-observer.js";
+
+/** Observers whose events are queued by the test and delivered by the next drain, on a clock the test moves. */
+function fakeObservers() {
+	const clock = { value: 1_000 };
+	const queued = new Map<number, number>();
+	const onEvents = new Map<number, () => void>();
+	const opened: number[] = [];
+	const closed: number[] = [];
+	const watches = new AxEventWatches(
+		(pid, onEvent): AxObserverHandle => {
+			opened.push(pid);
+			onEvents.set(pid, onEvent);
+			return {
+				drain(milliseconds: number): void {
+					clock.value += milliseconds;
+					for (let event = queued.get(pid) ?? 0; event > 0; event -= 1) onEvent();
+					queued.set(pid, 0);
+				},
+				close(): void {
+					closed.push(pid);
+				},
+			};
+		},
+		() => clock.value,
+	);
+	return { clock, watches, opened, closed, send: (pid: number, events = 1) => queued.set(pid, events) };
+}
 
 function scriptedWaiter(drains: readonly number[], clock: { value: number }): AxEventWaiter {
 	let call = 0;
@@ -65,6 +99,78 @@ describe("#given a settle deadline that is already spent #when the quiet period 
 describe("#given an unusable application id #when a waiter is requested #then none is created", () => {
 	it.each([0, -1, 1.5, Number.NaN])("returns null for pid %s", (pid) => {
 		expect(createAxEventWaiter(pid)).toBeNull();
+	});
+});
+
+describe("AxEventWatches #given an app read again #when its observer is kept #then a read knows how long the app has been quiet", () => {
+	it("keeps one observer per app and dates its last event to the drain that delivered it", () => {
+		const { clock, watches, opened, send } = fakeObservers();
+		const first = watches.watch(42);
+		if (first === null) throw new Error("no watch");
+		expect(first.lastEventAt()).toBe(1_000);
+		send(42, 2);
+		clock.value = 1_500;
+		expect(first.drain(0)).toBe(2);
+		expect(first.lastEventAt()).toBe(1_500);
+		first.release();
+
+		clock.value = 2_000;
+		const second = watches.watch(42);
+		expect(second?.drain(0)).toBe(0);
+		expect(second?.lastEventAt()).toBe(1_500);
+		expect(opened).toEqual([42]);
+	});
+
+	it("counts events from each waiter's own start, so two reads at once both see an event either one delivered", () => {
+		const { watches, send } = fakeObservers();
+		const one = watches.watch(42);
+		const two = watches.watch(42);
+		send(42, 3);
+
+		expect(one?.drain(0)).toBe(3);
+		expect(two?.drain(0)).toBe(3);
+		expect(one?.drain(0)).toBe(0);
+		expect(one?.drain(-1)).toBe(0);
+	});
+
+	it("stops counting for a released waiter, and releasing twice holds the observer once", () => {
+		const { clock, watches, closed, send } = fakeObservers();
+		const waiter = watches.watch(42);
+		waiter?.release();
+		waiter?.release();
+		send(42);
+		expect(waiter?.drain(0)).toBe(0);
+
+		clock.value += 60_001;
+		watches.watch(7)?.release();
+		expect(closed).toEqual([42]);
+	});
+
+	it("closes an observer nobody read for a minute, but never one a read still holds", () => {
+		const { clock, watches, closed, opened } = fakeObservers();
+		watches.watch(1)?.release();
+		const held = watches.watch(2);
+		clock.value += 60_001;
+		watches.watch(3);
+
+		expect(closed).toEqual([1]);
+		held?.release();
+		watches.watch(1);
+		expect(opened).toEqual([1, 2, 3, 1]);
+	});
+
+	it("keeps at most sixteen idle observers, closing the oldest first", () => {
+		const { watches, closed } = fakeObservers();
+		for (let pid = 1; pid <= 17; pid += 1) watches.watch(pid)?.release();
+
+		expect(closed).toEqual([1]);
+	});
+
+	it("opens nothing for an unusable pid, and answers none when the app cannot be observed", () => {
+		const { watches, opened } = fakeObservers();
+		for (const pid of [0, -1, 1.5, Number.NaN]) expect(watches.watch(pid)).toBeNull();
+		expect(opened).toEqual([]);
+		expect(new AxEventWatches(() => null).watch(42)).toBeNull();
 	});
 });
 

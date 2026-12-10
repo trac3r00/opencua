@@ -826,12 +826,19 @@ export class GuardedSession {
 		private readonly hotFrames: HotFrameSource = new HotFrameSource(),
 	) {}
 
-	listApps(): Promise<ToolResult> {
+	/**
+	 * Every running app. `usage` adds each app's last-used date and use count, which Spotlight answers for every app on
+	 * each call (about 35 ms, and 120 ms on a process's first); a reply that leaves them out does not ask for them.
+	 */
+	listApps(options: { readonly usage?: boolean } = {}): Promise<ToolResult> {
 		return this.enqueue(undefined, async () =>
 			textResult(
 				JSON.stringify(
 					// Every listed app runs; only the one in front says so, which keeps the list a third smaller.
-					(await this.computer.listApps()).map(({ isRunning: _running, isFrontmost, ...app }) =>
+					(options.usage === false && this.computer.listAppIdentities !== undefined
+						? await this.computer.listAppIdentities()
+						: await this.computer.listApps()
+					).map(({ isRunning: _running, isFrontmost, ...app }) =>
 						isFrontmost === true ? { ...app, isFrontmost } : app,
 					),
 				),

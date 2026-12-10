@@ -102,6 +102,7 @@ vi.mock("./macos-ffi/file-panel-service.js", () => ({
 vi.mock("./macos-ffi/pasteboard.js", () => ({ pasteboardChangeCount: () => 1 }));
 vi.mock("./macos-ffi/ax-observer.js", () => ({
 	createAxEventWaiter: () => null,
+	watchAxEvents: () => null,
 	waitForAxQuiet: () => ({ quiet: true, events: 0, elapsedMs: 0 }),
 }));
 vi.mock("./keyboard-fence.js", () => ({

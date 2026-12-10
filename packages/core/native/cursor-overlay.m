@@ -18,6 +18,8 @@
 #import <sys/un.h>
 #import <unistd.h>
 
+#import "opencua-control.h"
+
 @interface OverlayPointerView : NSView
 @property(nonatomic, strong) NSNumber *markerKey;
 @property(nonatomic) CGFloat heading;
@@ -161,7 +163,6 @@ static void start_pulse(void) {
 // cues scheduled for an older target cannot fire after a retarget or hide.
 static uint64_t gGeneration = 0;
 static CGFloat gHeading = M_PI_4; // rest heading
-static NSString *gStyle = @"default";
 static NSTimer *gTrajTimer = nil;
 static double *gTrajSamples = NULL; // count * {t, x, y, heading}
 static size_t gTrajCount = 0;
@@ -186,129 +187,169 @@ static void cancel_trajectory(void) {
   gTrajCount = 0;
 }
 
-// The machine-wide stop switch lives in <state dir>/stop.json, the same file
-// StopSwitch in stop-switch.ts reads before every input. The overlay inherits
-// OPENCUA_STATE_DIR from the process that spawned it.
-static NSString *stop_file_path(void) {
-  NSDictionary<NSString *, NSString *> *env =
-      NSProcessInfo.processInfo.environment;
-  NSString *dir = env[@"OPENCUA_STATE_DIR"];
-  if (dir.length == 0) {
-    dir = env[@"APPLE_CUA_STATE_DIR"];
-  }
-  if (dir.length == 0) {
-    NSString *current =
-        [NSHomeDirectory() stringByAppendingPathComponent:@".opencua"];
-    NSString *legacy =
-        [NSHomeDirectory() stringByAppendingPathComponent:@".apple-cua"];
-    NSFileManager *files = NSFileManager.defaultManager;
-    dir = (![files fileExistsAtPath:current] && [files fileExistsAtPath:legacy])
-              ? legacy
-              : current;
-  }
-  return [dir stringByAppendingPathComponent:@"stop.json"];
-}
+// The person's controls (stop.json, hud/control.json, config.json) and Buddy's
+// lasso are read and written through opencua-control.h, shared with buddy-hud.
 
-static BOOL stop_engaged(void) {
-  return [NSFileManager.defaultManager fileExistsAtPath:stop_file_path()];
-}
-
-@interface StopMenuTarget : NSObject
-- (void)stopAll:(id)sender;
-- (void)resumeAll:(id)sender;
+@interface ControlMenuTarget : NSObject <NSMenuDelegate>
 @end
 
 static void update_status_item(void);
+static void fill_control_menu(NSMenu *menu);
 
-@implementation StopMenuTarget
-- (void)stopAll:(id)sender {
+@implementation ControlMenuTarget
+- (void)pauseAgents:(id)sender {
   (void)sender;
-  NSString *path = stop_file_path();
-  [NSFileManager.defaultManager
-            createDirectoryAtPath:path.stringByDeletingLastPathComponent
-      withIntermediateDirectories:YES
-                       attributes:nil
-                            error:nil];
-  NSISO8601DateFormatter *formatter = [[NSISO8601DateFormatter alloc] init];
-  formatter.formatOptions |= NSISO8601DateFormatWithFractionalSeconds;
-  NSDictionary *record = @{
-    @"stoppedAt" : [formatter stringFromDate:[NSDate date]],
-    @"reason" : @"stopped from the menu bar",
-    @"source" : @"menu",
-  };
-  NSData *data = [NSJSONSerialization dataWithJSONObject:record
-                                                 options:0
-                                                   error:nil];
-  [data writeToFile:path atomically:YES];
+  opencua_set_control(OpencuaControlPaused, @"paused from the menu bar");
   update_status_item();
 }
-- (void)resumeAll:(id)sender {
+- (void)resumeAgents:(id)sender {
   (void)sender;
-  [NSFileManager.defaultManager removeItemAtPath:stop_file_path() error:nil];
+  opencua_set_control(OpencuaControlAgent, @"resumed from the menu bar");
   update_status_item();
+}
+- (void)takeControl:(id)sender {
+  (void)sender;
+  opencua_set_control(OpencuaControlTakeover,
+                      @"the person took control from the menu bar");
+  update_status_item();
+}
+- (void)giveControlBack:(id)sender {
+  (void)sender;
+  opencua_set_control(OpencuaControlAgent,
+                      @"the person gave control back from the menu bar");
+  update_status_item();
+}
+- (void)startLasso:(id)sender {
+  (void)sender;
+  opencua_start_lasso(@"menu");
+}
+- (void)toggleHudHidden:(id)sender {
+  (void)sender;
+  opencua_set_hud_hidden(!opencua_hud_hidden());
+}
+- (void)toggleShowHarness:(id)sender {
+  (void)sender;
+  opencua_set_show_harness(!opencua_show_harness());
+  update_status_item();
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+  fill_control_menu(menu);
 }
 @end
 
-static StopMenuTarget *gStopTarget = nil;
+static ControlMenuTarget *gControlTarget = nil;
 
-// Builds the status menu on first use and refreshes it after: the read-only
-// state lines, then Stop all agents (enabled while agents may act) and Resume
-// agents (enabled while stopped).
-static NSMenu *control_menu(NSMenu *menu, NSArray<NSString *> *lines,
-                            BOOL stopped) {
-  if (menu == nil) {
-    menu = [[NSMenu alloc] initWithTitle:@"opencua"];
-    menu.autoenablesItems = NO;
-    for (NSString *text in lines) {
-      NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:text
-                                                    action:NULL
-                                             keyEquivalent:@""];
-      item.enabled = NO;
-      [menu addItem:item];
-    }
-    [menu addItem:[NSMenuItem separatorItem]];
-    if (gStopTarget == nil) {
-      gStopTarget = [[StopMenuTarget alloc] init];
-    }
-    NSMenuItem *stop = [[NSMenuItem alloc] initWithTitle:@"Stop all agents"
-                                                  action:@selector(stopAll:)
-                                           keyEquivalent:@""];
-    stop.target = gStopTarget;
-    [menu addItem:stop];
-    NSMenuItem *resume = [[NSMenuItem alloc] initWithTitle:@"Resume agents"
-                                                    action:@selector(resumeAll:)
-                                             keyEquivalent:@""];
-    resume.target = gStopTarget;
-    [menu addItem:resume];
+static ControlMenuTarget *control_target(void) {
+  if (gControlTarget == nil) {
+    gControlTarget = [[ControlMenuTarget alloc] init];
   }
-  for (NSUInteger index = 0; index < lines.count; index++) {
-    [menu itemAtIndex:index].title = lines[index];
-  }
-  [menu itemAtIndex:lines.count + 1].enabled = !stopped;
-  [menu itemAtIndex:lines.count + 2].enabled = stopped;
-  return menu;
+  return gControlTarget;
 }
 
-static NSArray<NSString *> *status_only_lines(BOOL stopped) {
-  return @[
-    @"opencua agent controls",
-    stopped ? @"State: all agents stopped" : @"State: agents may act",
-    @"Keyboard stop: Control+Option+Command",
-  ];
+static NSString *control_line(OpencuaControl control, NSString *harness) {
+  switch (control) {
+  case OpencuaControlAgent:
+    return harness == nil
+               ? @"Agents may act"
+               : [harness stringByAppendingString:@" has control"];
+  case OpencuaControlPaused:
+    return @"Agents are paused";
+  case OpencuaControlTakeover:
+    return @"You have control; agents are stopped";
+  }
+  return @"Agents may act";
 }
-// --status-only: a persistent menu bar control for the user, with no cursor.
+
+static void add_line(NSMenu *menu, NSString *title) {
+  NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
+                                                action:NULL
+                                         keyEquivalent:@""];
+  item.enabled = NO;
+  [menu addItem:item];
+}
+
+static NSMenuItem *add_action(NSMenu *menu, NSString *title, SEL action) {
+  NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
+                                                action:action
+                                         keyEquivalent:@""];
+  item.target = control_target();
+  [menu addItem:item];
+  return item;
+}
+
+// One line per agent working now, from the activeAgents the activity feed
+// writes into current.json.
+static void add_agent_lines(NSMenu *menu, NSDictionary *current) {
+  NSArray *agents = [current[@"activeAgents"] isKindOfClass:NSArray.class]
+                        ? current[@"activeAgents"]
+                        : @[];
+  NSUInteger shown = 0;
+  for (id agent in agents) {
+    if (![agent isKindOfClass:NSDictionary.class]) {
+      continue;
+    }
+    NSString *name = opencua_string(agent, @"agent") ?: @"Agent";
+    NSString *doing = opencua_string(agent, @"text")
+                          ?: opencua_string(agent, @"state") ?: @"working";
+    add_line(menu, [NSString stringWithFormat:@"%@ · %@", name, doing]);
+    shown++;
+  }
+  if (shown == 0) {
+    add_line(menu, @"No agent is working");
+  }
+}
+
+// The menu is filled from the files each time it opens: who has control, the
+// agents working now, the control actions, Buddy's lasso and the settings.
+static void fill_control_menu(NSMenu *menu) {
+  [menu removeAllItems];
+  menu.autoenablesItems = NO;
+  OpencuaControl control = opencua_control_mode();
+  NSDictionary *current = opencua_current_activity();
+  add_line(menu, control_line(control, opencua_active_harness(current)));
+  add_agent_lines(menu, current);
+  [menu addItem:[NSMenuItem separatorItem]];
+  if (control == OpencuaControlAgent) {
+    add_action(menu, @"Pause Agents", @selector(pauseAgents:));
+  } else {
+    add_action(menu, @"Resume Agents", @selector(resumeAgents:));
+  }
+  if (control == OpencuaControlTakeover) {
+    add_action(menu, @"Give Control Back", @selector(giveControlBack:));
+  } else {
+    add_action(menu, @"Take Control", @selector(takeControl:));
+  }
+  [menu addItem:[NSMenuItem separatorItem]];
+  add_action(menu, @"Buddy Quick Assistant (Lasso)…", @selector(startLasso:));
+  [menu addItem:[NSMenuItem separatorItem]];
+  NSMenu *settings = [[NSMenu alloc] initWithTitle:@"Settings"];
+  settings.autoenablesItems = NO;
+  add_action(settings, @"Hide Bottom HUD", @selector(toggleHudHidden:)).state =
+      opencua_hud_hidden() ? NSControlStateValueOn : NSControlStateValueOff;
+  add_action(settings, @"Show Agent Name in Menu Bar",
+             @selector(toggleShowHarness:))
+      .state =
+      opencua_show_harness() ? NSControlStateValueOn : NSControlStateValueOff;
+  NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings"
+                                                        action:NULL
+                                                 keyEquivalent:@""];
+  settingsItem.submenu = settings;
+  [menu addItem:settingsItem];
+  add_line(menu, @"Keyboard stop: Control+Option+Command");
+}
+
+// --status-only: opencua's one menu bar item, with no cursor. No other helper
+// adds an item, so the menu bar never carries two.
 static BOOL gStatusOnly = NO;
 
 // opencua shows one menu bar item, however many servers run, from one helper
 // process. Every server starts a status-only helper; it records its server in
 // stop-menu-parents and exits at once unless it can take stop-menu.lock. The
-// helper holding the lock lives while any recorded server runs. While
-// cua-history holds menubar-history.lock, its own menu carries Stop and
-// Resume, so the helper shows no item at all.
+// helper holding the lock lives while any recorded server runs.
 static int gStopMenuLock = -1;
 
 static int open_state_lock(NSString *name) {
-  NSString *dir = stop_file_path().stringByDeletingLastPathComponent;
+  NSString *dir = opencua_state_dir();
   [NSFileManager.defaultManager createDirectoryAtPath:dir
                           withIntermediateDirectories:YES
                                            attributes:nil
@@ -335,8 +376,7 @@ static BOOL hold_stop_menu_lock(void) {
 }
 
 static NSString *stop_menu_parents_dir(void) {
-  return [stop_file_path().stringByDeletingLastPathComponent
-      stringByAppendingPathComponent:@"stop-menu-parents"];
+  return opencua_state_path(@"stop-menu-parents");
 }
 
 // Start time in microseconds, so a pid reused by another process never counts
@@ -388,113 +428,69 @@ static BOOL stop_menu_parent_alive(void) {
   return alive;
 }
 
-static BOOL history_menu_running(void) {
-  int fd = open_state_lock(@"menubar-history.lock");
-  if (fd < 0) {
-    return NO;
-  }
-  BOOL held = flock(fd, LOCK_EX | LOCK_NB) != 0;
-  close(fd);
-  return held;
-}
-
-static BOOL stop_menu_visible(void) {
-  return hold_stop_menu_lock() && !history_menu_running();
-}
-
-// Whether another process holds stop-menu.lock, that is, a status-only helper
-// already shows opencua's menu bar item.
-static BOOL stop_menu_held_elsewhere(void) {
-  if (gStopMenuLock >= 0) {
-    return NO;
-  }
-  int fd = open_state_lock(@"stop-menu.lock");
-  if (fd < 0) {
-    return NO;
-  }
-  BOOL held = flock(fd, LOCK_EX | LOCK_NB) != 0;
-  close(fd);
-  return held;
-}
-
-// A drawing overlay adds its own item only when neither a status-only helper
-// nor cua-history shows opencua's control, so the menu bar never carries two
-// opencua items while an agent acts.
-static BOOL drawing_status_visible(void) {
-  return !stop_menu_held_elsewhere() && !history_menu_running();
-}
-
 static void ensure_status_item(void);
 static void remove_status_item(void);
 
 static void refresh_stop_menu(void) {
-  if (stop_menu_visible()) {
+  if (hold_stop_menu_lock()) {
     ensure_status_item();
   } else {
     remove_status_item();
   }
 }
 
+// The item names who has control: the harness of the agent working now, Paused,
+// or You during a takeover; refreshed every second and after each menu action.
 static void update_status_item(void) {
   if (gStatusItem == nil) {
     return;
   }
-  NSString *mode = gMode == 1   ? @"scroll"
-                   : gMode == 2 ? @"thinking"
-                   : gMode == 3 ? @"keyboard"
-                                : @"pointer";
-  NSString *label = [NSString
-      stringWithFormat:@"opencua running, mode %@, motion %@", mode, gStyle];
+  OpencuaControl control = opencua_control_mode();
+  NSString *harness = opencua_active_harness(opencua_current_activity());
+  NSString *symbol = @"cursorarrow";
+  NSString *title = @"";
+  switch (control) {
+  case OpencuaControlAgent:
+    symbol = harness == nil ? @"cursorarrow" : @"cursorarrow.rays";
+    title = harness != nil && opencua_show_harness() ? harness : @"";
+    break;
+  case OpencuaControlPaused:
+    symbol = @"pause.circle.fill";
+    title = @"Paused";
+    break;
+  case OpencuaControlTakeover:
+    symbol = @"person.fill";
+    title = @"You";
+    break;
+  }
+  NSString *state =
+      [@"opencua: " stringByAppendingString:control_line(control, harness)];
   // Setting the button's image and title lays the menu bar item out again even
   // when nothing changed, so only a change is applied.
-  NSString *shown = [NSString
-      stringWithFormat:@"%@|%d|%d", label, stop_engaged(), gStatusOnly];
+  NSString *shown =
+      [NSString stringWithFormat:@"%@|%@|%@", symbol, title, state];
   if ([shown isEqualToString:gShownStatus]) {
     return;
   }
   gShownStatus = shown;
   NSStatusBarButton *button = gStatusItem.button;
-  NSString *symbol = gMode == 3 ? @"keyboard" : @"cursorarrow";
   NSImage *image = [NSImage imageWithSystemSymbolName:symbol
-                             accessibilityDescription:@"opencua running"];
+                             accessibilityDescription:state];
   image.template = YES;
   button.image = image;
-  button.title = @"opencua";
-  button.toolTip = label;
-  [button setAccessibilityLabel:label];
-  BOOL stopped = stop_engaged();
-  NSArray<NSString *> *lines = gStatusOnly ? status_only_lines(stopped) : @[
-    @"opencua running",
-    [@"Mode: " stringByAppendingString:mode],
-    [@"Motion: " stringByAppendingString:gStyle],
-  ];
-  if (gStatusOnly) {
-    NSString *state =
-        stopped ? @"opencua: all agents stopped" : @"opencua: agents may act";
-    NSImage *control = [NSImage
-        imageWithSystemSymbolName:stopped ? @"stop.circle.fill" : @"stop.circle"
-         accessibilityDescription:state];
-    control.template = YES;
-    button.image = control;
-    button.title = stopped ? @"stopped" : @"";
-    button.toolTip = state;
-    [button setAccessibilityLabel:state];
-  }
-  NSMenu *menu = control_menu(gStatusItem.menu, lines, stopped);
-  if (gStatusItem.menu != menu) {
-    gStatusItem.menu = menu;
-  }
+  button.title = title;
+  button.toolTip = state;
+  [button setAccessibilityLabel:state];
 }
 
 static void ensure_status_item(void) {
-  if (!gStatusOnly && !drawing_status_visible()) {
-    remove_status_item();
-    return;
-  }
   if (gStatusItem == nil) {
     gStatusItem = [[NSStatusBar systemStatusBar]
         statusItemWithLength:NSVariableStatusItemLength];
     gStatusItem.button.imagePosition = NSImageLeft;
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"opencua"];
+    menu.delegate = control_target();
+    gStatusItem.menu = menu;
   }
   update_status_item();
 }
@@ -695,7 +691,6 @@ static void apply_mode(const char *name, NSNumber *markerKey) {
                      : strcmp(name, "scroll right") == 0 ? 4
                                                          : 0;
   gMode = mode;
-  update_status_item();
   if (mode == 1 || mode == 2) {
     start_pulse();
   } else {
@@ -1705,15 +1700,12 @@ static CGFloat primary_screen_height(void) {
 
 static void apply_set(double x, double y) {
   NSWindow *window = gWindow;
-  NSView *view = gPointerView;
   if (window == nil) {
     return;
   }
   gGeneration++;
   cancel_trajectory();
   gHeading = M_PI_4;
-  gStyle = @"default";
-  ensure_status_item();
   CGFloat screenHeight = primary_screen_height();
   // Cocoa window origins are bottom-left; the tip sits kHotspotY below the
   // window's top edge.
@@ -1819,7 +1811,6 @@ static void apply_direct_set(double x, double y) {
   [window orderFrontRegardless];
   gShown = YES;
   refresh_label(nil, target);
-  ensure_status_item();
 }
 
 static void apply_highlight(double x, double y, double w, double h,
@@ -1845,8 +1836,6 @@ static void apply_highlight(double x, double y, double w, double h,
   }
   if (window == nil)
     return;
-  if (key == nil)
-    ensure_status_item();
   CGFloat screenHeight = primary_screen_height();
   [window setFrame:NSMakeRect(x, screenHeight - y - h, w, h) display:YES];
   [window.contentView setNeedsDisplay:YES];
@@ -1983,7 +1972,6 @@ static void apply_hide(NSNumber *markerKey) {
     [gWindow orderOut:nil];
     gShown = NO;
   }
-  remove_status_item();
 }
 
 static NSPoint origin_for_point(double x, double y) {
@@ -2044,8 +2032,7 @@ static void play_marker_trajectory(double *samples, size_t count,
 }
 
 // Take ownership of samples (count * {t, x, y, heading}) and play them back.
-static void play_trajectory(double *samples, size_t count, double arrival,
-                            NSString *style) {
+static void play_trajectory(double *samples, size_t count, double arrival) {
   NSWindow *window = gWindow;
   NSView *view = gPointerView;
   if (window == nil) {
@@ -2057,8 +2044,6 @@ static void play_trajectory(double *samples, size_t count, double arrival,
     // First move: appear at the target, nothing to travel from.
     apply_set(last[1], last[2]);
     gHeading = last[3];
-    gStyle = style;
-    update_status_item();
     free(samples);
     return;
   }
@@ -2068,8 +2053,6 @@ static void play_trajectory(double *samples, size_t count, double arrival,
     [gScootTimer invalidate];
     gScootTimer = nil;
   }
-  gStyle = style;
-  ensure_status_item();
   [gWindow orderFrontRegardless];
   gTrajSamples = samples;
   gTrajCount = count;
@@ -2126,7 +2109,6 @@ static void play_trajectory(double *samples, size_t count, double arrival,
                       }];
   gTrajTimer = timer;
   [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-  update_status_item();
 }
 
 static void write_all(int fd, const char *bytes, size_t length) {
@@ -2320,7 +2302,7 @@ static int dispatch_command_line(const char *line, int replyFd) {
       if (markerKey != nil) {
         play_marker_trajectory(samples, count, arrival, markerKey);
       } else {
-        play_trajectory(samples, count, arrival, style);
+        play_trajectory(samples, count, arrival);
       }
       reset_idle_timer();
     });

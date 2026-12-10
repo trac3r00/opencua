@@ -78,7 +78,11 @@ mock.module("@opencua/core", () => ({
 	},
 	createCursorOverlay: () => ({ setMode: noop }),
 }));
+// The real module stays underneath the overrides: a command module another test in this worker already loaded keeps
+// every export it links against when this mock replaces the module.
+const realLight = await import("@opencua/core/light");
 mock.module("@opencua/core/light", () => ({
+	...realLight,
 	AppApprovalStore: class {},
 	StopSwitch: class {},
 	resolveStateDir: () => scratch,
