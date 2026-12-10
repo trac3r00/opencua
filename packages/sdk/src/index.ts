@@ -1,4 +1,24 @@
 export { OpenCUA, createOpenCUA } from "./client.js";
+export {
+	type McpContent,
+	type McpTool,
+	type McpToolResult,
+	OpenCUAMcpClient,
+	type OpenCUAMcpOptions,
+	connectOpenCUA,
+	defaultServerCommand,
+} from "./mcp-client.js";
+export {
+	type AnthropicTool,
+	type OpenAITool,
+	type ToolCall,
+	type ToolCallOutcome,
+	anthropicToolResult,
+	openAIToolMessage,
+	runToolCall,
+	toAnthropicTools,
+	toOpenAITools,
+} from "./agent-tools.js";
 export { SdkError, type SdkErrorCode, type SdkErrorOptions } from "./errors.js";
 export { Observation, type ObservationDiff } from "./observation.js";
 export { ObservationIndex } from "./observation-index.js";

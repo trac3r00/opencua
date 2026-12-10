@@ -6,7 +6,10 @@ export type SdkErrorCode =
 	| "WAIT_TIMEOUT"
 	| "ABORTED"
 	| "EXPECTATION_FAILED"
-	| "STEP_FAILED";
+	| "STEP_FAILED"
+	| "MCP_TIMEOUT"
+	| "MCP_SERVER_EXITED"
+	| "MCP_ERROR";
 
 export interface SdkErrorOptions {
 	readonly code: SdkErrorCode;
