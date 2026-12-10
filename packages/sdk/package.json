@@ -1,6 +1,6 @@
 {
 	"name": "@opencua/sdk",
-	"version": "0.5.0",
+	"version": "0.6.0",
 	"type": "module",
 	"description": "High-level TypeScript SDK for native macOS computer-use automation with OpenCUA",
 	"keywords": ["computer-use", "macos", "sdk", "automation", "accessibility", "opencua", "agent"],
