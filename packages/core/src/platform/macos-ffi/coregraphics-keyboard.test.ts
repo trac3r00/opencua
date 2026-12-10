@@ -33,6 +33,7 @@ const koffiMock = vi.hoisted(() => {
 		CGEventSetFlags: vi.fn(),
 		CGEventSetType: vi.fn(),
 		CGEventSetIntegerValueField: vi.fn(),
+		CGEventSetDoubleValueField: vi.fn(),
 		CGEventSetTimestamp: vi.fn(),
 		CGEventSetLocation: vi.fn(),
 		CGEventGetLocation: vi.fn(),

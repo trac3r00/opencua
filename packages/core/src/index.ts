@@ -19,6 +19,7 @@ export {
 	AppKnowledge,
 	type AppKnowledgeOptions,
 	type AppKnowledgeRecord,
+	type CachedSpot,
 	KNOWN_MAX_BYTES,
 	type KnowledgeApp,
 	type KnowledgeListing,
@@ -27,10 +28,24 @@ export {
 	type KnownSection,
 	type KnownTarget,
 	type LearnableStep,
+	MAX_SPOTS_PER_APP,
+	MAX_SPOT_APPS,
+	type RelativeRect,
+	type ResolvedSpot,
+	SPOT_CACHE_SCHEMA,
+	SPOT_CACHE_TTL_ENV,
+	SPOT_CACHE_TTL_MS,
+	SPOT_MISS_EVICT_THRESHOLD,
 	type SeenControl,
+	SpotCache,
+	type SpotCacheOptions,
+	type SpotCacheStats,
+	type SpotQuery,
 	learningEnabled,
 	locateControl,
 	parseControlName,
+	resolveSpotCacheTtlMs,
+	spotKey,
 } from "./knowledge/index.js";
 export {
 	AX_PRESS_ACTION,
@@ -122,7 +137,16 @@ export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list
 export { onlineDisplaysWithSpaces } from "./platform/macos-ffi/display-list.js";
 export { ownerAtScreenPoint } from "./platform/macos-ffi/accessibility.js";
 export { captureDisplayImage, screenCaptureAllowed } from "./platform/macos-ffi/screenshot.js";
-export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
+export { type TypingRhythm, humanKeyHoldDelay, typingRhythm } from "./platform/typing-rhythm.js";
+export {
+	type GesturePhase,
+	type HumanCurveOptions,
+	type PinchStep,
+	humanCurvePoint,
+	humanPath,
+	humanScrollTimings,
+	pinchEventPlan,
+} from "./platform/human-motion.js";
 export {
 	applicationIsHidden,
 	getRunningApplications,
@@ -383,6 +407,7 @@ export type {
 	AppStateOptions,
 	KeyModifierName,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	Rect,

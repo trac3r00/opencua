@@ -40,11 +40,13 @@ mock.module("./mutation-actions.js", () => ({
 		return { route: "accessibility", delivery: "background" };
 	},
 	pressKeys: () => Promise.resolve({}),
+	pinch: () => Promise.resolve({}),
 	scroll: () => Promise.resolve({}),
 	selectText: () => Promise.resolve({}),
 	typeText: () => Promise.resolve({}),
 	validateClick: () => undefined,
 	validateDrag: () => undefined,
+	validatePinch: () => undefined,
 }));
 mock.module("./step-actions.js", () => ({
 	createRunStepDriver: () => ({}),
@@ -57,6 +59,7 @@ mock.module("./tool-schemas.js", () => ({
 	keySequenceEntries: (keys: unknown) => (Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : []),
 	parseRunSteps: () => [],
 	performSecondaryActionSchema: {},
+	pinchSchema: {},
 	pressKeysSchema: {},
 	runStepsSchema: {},
 	scrollSchema: {},
@@ -238,12 +241,13 @@ describe("desktop-mutation-tools properties", () => {
 			"select_text",
 			"drag",
 			"scroll",
+			"pinch",
 			"type_text",
 			"press_keys",
 		];
 		const run = exhaustive<[string]>([names], (name) => {
 			const { tools, calls, computerCalls, tool } = setup(undefined, false);
-			expect(tools.length).toBe(11);
+			expect(tools.length).toBe(12);
 			expect(tools.filter((entry) => entry.name === name).length).toBe(1);
 			const entry = tools.find((candidate) => candidate.name === name);
 			expect(entry?.config.annotations).toEqual({ readOnlyHint: false, destructiveHint: true });
@@ -254,6 +258,7 @@ describe("desktop-mutation-tools properties", () => {
 				element_index: "1",
 				value: "v",
 				text: "t",
+				scale: 1.5,
 				action: "AXShowMenu",
 				steps: [],
 				updates: [],
@@ -267,6 +272,6 @@ describe("desktop-mutation-tools properties", () => {
 			}
 			expect(computerCalls.length).toBe(0);
 		});
-		expect(run.cases).toBe(11);
+		expect(run.cases).toBe(12);
 	});
 });

@@ -1,8 +1,10 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { DragOptions, Point, Rect } from "../types/index.js";
+import { dragProfile } from "./drag-profile.js";
+import { humanCurvePoint } from "./human-motion.js";
 import type { MouseButton } from "./macos-ffi/coregraphics.js";
 import type { SkyLightTargetWindow } from "./macos-ffi/skylight.js";
-import { dragSteps, interpolatePointDrag, pointerTravelDuration } from "./macos-input-drag.js";
+import { dragSteps, pointerTravelDuration } from "./macos-input-drag.js";
 import type { GestureSleepOptions } from "./macos-targeted-gesture.js";
 
 /** `flags` is the held-modifier CGEventFlags mask to stamp on the event; undefined leaves the flags alone. */
@@ -156,7 +158,10 @@ export async function postDragSequence(
 					await sleep(Math.ceil(remaining));
 				}
 				checkpoint();
-				const position = interpolatePointDrag(from, to, step / steps);
+				const position = humanCurvePoint(from, to, step / steps, {
+					profile: dragProfile(),
+					bounds: targetWindow?.bounds,
+				});
 				await post("drag", position, button, 1, targetWindow, flags);
 				at = position;
 			}

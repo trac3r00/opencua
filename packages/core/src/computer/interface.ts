@@ -5,6 +5,7 @@ import type {
 	DragOptions,
 	InputDelivery,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	Rect,
@@ -57,6 +58,7 @@ export interface ComputerInterface {
 	key(key: string, options?: KeyOptions): Promise<void>;
 	scroll(options: ScrollOptions): Promise<void>;
 	drag(options: DragOptions): Promise<void>;
+	pinch?(options: PinchOptions): Promise<void>;
 	getCursorPosition(): Promise<Point>;
 	getScreenSize(): Promise<{ width: number; height: number }>;
 	getAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState>;

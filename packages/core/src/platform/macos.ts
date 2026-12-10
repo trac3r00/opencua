@@ -29,6 +29,7 @@ import type {
 	AppStateOptions,
 	DragOptions,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	Rect,
@@ -1229,6 +1230,10 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	async scroll(options: ScrollOptions): Promise<void> {
 		await this.inputLock.run(() => this.input.scroll(options));
+	}
+
+	async pinch(options: PinchOptions): Promise<void> {
+		await this.inputLock.run(() => this.input.pinch(options));
 	}
 
 	async drag(options: DragOptions): Promise<void> {

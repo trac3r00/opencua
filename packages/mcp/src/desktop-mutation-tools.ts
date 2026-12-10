@@ -12,6 +12,7 @@ import {
 	clickResolvedTarget,
 	drag,
 	performSecondaryAction,
+	pinch,
 	pressKeys,
 	scroll,
 	selectText,
@@ -19,6 +20,7 @@ import {
 	typeText,
 	validateClick,
 	validateDrag,
+	validatePinch,
 } from "./mutation-actions.js";
 import {
 	type ScreenHandoff,
@@ -37,6 +39,7 @@ import {
 	keySequenceEntries,
 	parseRunSteps,
 	performSecondaryActionSchema,
+	pinchSchema,
 	pressKeysSchema,
 	runStepsSchema,
 	scrollSchema,
@@ -403,6 +406,28 @@ export function registerDesktopMutationTools(
 				outcomeOptions(input),
 			);
 		},
+	);
+
+	server.registerTool(
+		"pinch",
+		{
+			description: mutationDescription(
+				"Pinch-to-zoom (trackpad magnify gesture) at an observed element, screenshot coordinates x,y, or window centre. scale > 1 zooms in, 0 < scale < 1 zooms out.",
+			),
+			inputSchema: pinchSchema,
+			annotations: MUTATION_ANNOTATIONS,
+		},
+		async (input) =>
+			await session.mutate(
+				input.observation_token,
+				input.app,
+				(observation) => validatePinch(input, observation),
+				async (targetPid, observation) => await pinch(resolvedComputer, targetPid, observation, input),
+				{
+					...outcomeOptions(input),
+					screenPoints: input.x !== undefined && input.y !== undefined && input.element_index === undefined,
+				},
+			),
 	);
 
 	server.registerTool(

@@ -312,6 +312,19 @@ export const scrollSchema = z.object({
 	include_screenshot: includeScreenshotSchema,
 });
 
+export const pinchSchema = z.object({
+	app: appSchema,
+	observation_token: observationTokenSchema,
+	scale: z.number().finite().gt(0).lte(10),
+	x: coordinateSchema.optional(),
+	y: coordinateSchema.optional(),
+	element_index: elementIndexSchema.optional(),
+	duration_ms: z.number().finite().min(0).max(30_000).optional(),
+	modifiers: modifiersSchema,
+	full_state: fullStateSchema,
+	include_screenshot: includeScreenshotSchema,
+});
+
 const typeTextFields = {
 	text: z.string(),
 };
@@ -931,6 +944,7 @@ export const runParallelSchema = z.object({
 
 export type ClickInput = z.infer<typeof clickSchema>;
 export type DragInput = z.infer<typeof dragSchema>;
+export type PinchInput = z.infer<typeof pinchSchema>;
 export type PressKeysInput = z.infer<typeof pressKeysSchema>;
 export type SelectTextInput = z.infer<typeof selectTextSchema>;
 export type RunStep = z.infer<typeof runStepSchema>;
@@ -939,5 +953,6 @@ export type HandsSpecInput = z.infer<typeof handsSpecSchema>;
 
 export type ClickActionInput = Omit<ClickInput, "app" | "observation_token" | "full_state">;
 export type DragActionInput = Omit<DragInput, "app" | "observation_token" | "full_state">;
+export type PinchActionInput = Omit<PinchInput, "app" | "observation_token" | "full_state">;
 export type PressKeysActionInput = Omit<PressKeysInput, "app" | "observation_token" | "full_state">;
 export type SelectTextActionInput = Omit<SelectTextInput, "app" | "observation_token" | "full_state">;

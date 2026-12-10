@@ -7,6 +7,7 @@ import {
 	HandsCoordinator,
 	HotFrameSource,
 	InputInterrupted,
+	SPOT_CACHE_TTL_MS,
 	ToolFailure,
 	UrlBlockedError,
 	appWindowsSettled,
@@ -1700,6 +1701,16 @@ export class GuardedSession {
 		const token = this.tokenByPid.get(this.laneKey(pid));
 		const live = token === undefined ? undefined : this.tokens.get(token);
 		const read = live?.read;
+		const cachedSpot =
+			app === undefined
+				? undefined
+				: this.knowledge?.lookupSpot(app, {
+						role: query.role,
+						label: query.label,
+						labelContains: query.labelContains,
+						text: query.text,
+					});
+		const maxAge = cachedSpot !== undefined ? SPOT_CACHE_TTL_MS : FRESH_TOKEN_MILLISECONDS;
 		if (
 			app === undefined ||
 			live === undefined ||
@@ -1708,10 +1719,10 @@ export class GuardedSession {
 			query.labelContains !== undefined ||
 			query.valueContains !== undefined ||
 			query.text !== undefined ||
-			Date.now() - read.at > FRESH_TOKEN_MILLISECONDS ||
+			Date.now() - read.at > maxAge ||
 			this.computer.getInputObservation(pid) !== live.observation ||
 			(windowId ?? this.boundWindows.get(pid) ?? live.observation.windowId) !== live.observation.windowId ||
-			this.knowledge?.stable(app, { label: query.label, role: query.role }) !== true
+			(cachedSpot === undefined && this.knowledge?.stable(app, { label: query.label, role: query.role }) !== true)
 		) {
 			return undefined;
 		}

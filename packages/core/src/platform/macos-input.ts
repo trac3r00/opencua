@@ -21,12 +21,14 @@ import type {
 	InputDelivery,
 	KeyModifierName,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	Rect,
 	ScrollOptions,
 } from "../types/index.js";
 import { type AppTurnOptions, AppTurns, type InputTurnKeeper } from "./app-turn.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
+import { humanCurvePoint, pinchEventPlan } from "./human-motion.js";
 import { readRealCursorPosition } from "./macos-cursor.js";
 import {
 	focusWindowInApp,
@@ -46,6 +48,7 @@ import {
 	type MouseButton,
 	postKeyboardEvent,
 	postMouseEvent,
+	postPinchEvent,
 	postScrollEvent,
 	postUnicodeText,
 } from "./macos-ffi/coregraphics.js";
@@ -67,7 +70,7 @@ import { listOnscreenWindows, listWindows } from "./macos-ffi/window-list.js";
 import { selectedListItemNames } from "./macos-ffi/window-text-field.js";
 import { activateApplication, applicationIsHidden } from "./macos-ffi/workspace.js";
 import { startFocusStealWatch } from "./macos-focus-watch.js";
-import { dragSteps, interpolatePointEased, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
+import { dragSteps, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
 import { pointerModifierFlags, withHeldModifiers } from "./macos-input-modifiers.js";
 import {
 	type MousePost,
@@ -86,7 +89,7 @@ import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import { isOwnedSurfacePid } from "./owned-surfaces.js";
 import { resolveStateDir } from "./stop-switch.js";
-import { humanBaseForText, humanCharacterDelay, typingRhythm } from "./typing-rhythm.js";
+import { humanBaseForText, humanCharacterDelay, humanKeyHoldDelay, typingRhythm } from "./typing-rhythm.js";
 import { type RaisedSurface, editorClosedForPerson, readUserPresence, userPresentWouldRaise } from "./user-presence.js";
 import { windowMinimizedState } from "./window-minimized.js";
 
@@ -1933,7 +1936,7 @@ export class MacOSInputController {
 			this.pointerCue(call.pid);
 			for (let step = 1; step <= steps; step += 1) {
 				this.checkpoint(call);
-				const at = interpolatePointEased(from, position, step / steps);
+				const at = humanCurvePoint(from, position, step / steps, { bounds: window?.bounds });
 				await this.mousePost(call)("move", at, "left", undefined, window);
 				this.trackPointer(at, call.pid);
 				if (step < steps) {
@@ -1964,7 +1967,7 @@ export class MacOSInputController {
 					const remaining = started + (duration * step) / steps - performance.now();
 					if (remaining > 0) await delayMilliseconds(Math.ceil(remaining));
 					this.checkpoint(call);
-					const at = interpolatePointEased(from, position, step / steps);
+					const at = humanCurvePoint(from, position, step / steps, { bounds: window?.bounds });
 					await post("move", at, button, clickState, window, flags);
 					this.trackPointer(at, call.pid);
 				}
@@ -2083,7 +2086,24 @@ export class MacOSInputController {
 				);
 			}
 			this.assertDeliverable(keyboardPid);
-			postUnicodeText(segment, this.routedPid(keyboardPid), targetWindow);
+			const fastTestPacing = process.env["OPENCUA_GESTURE_HOVER_MS"] === "1";
+			const hold =
+				rhythm === "human" && !fastTestPacing ? humanKeyHoldDelay(segment, humanBase, Math.random, pacing) : 0;
+			if (hold > 0) {
+				const routed = this.routedPid(keyboardPid);
+				postKeyboardEvent({ keyCode: 0, keyDown: true, flags: 0, text: segment, targetPid: routed, targetWindow });
+				await delayMilliseconds(hold);
+				postKeyboardEvent({
+					keyCode: 0,
+					keyDown: false,
+					flags: 0,
+					text: undefined,
+					targetPid: routed,
+					targetWindow,
+				});
+			} else {
+				postUnicodeText(segment, this.routedPid(keyboardPid), targetWindow);
+			}
 			if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
 			this.noteKeyboardInput(call.pid);
 			const next = segments[i + 1];
@@ -2130,8 +2150,14 @@ export class MacOSInputController {
 		});
 		if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
 		try {
-			if (options?.holdMilliseconds !== undefined) {
-				await this.holdKey(call, options.holdMilliseconds);
+			const pacing = typeCharacterDelayMilliseconds();
+			const holdMs =
+				options?.holdMilliseconds ??
+				(typingRhythm() === "human" && pacing > 4
+					? humanKeyHoldDelay(key, humanBaseForText(1, pacing), Math.random, pacing)
+					: undefined);
+			if (holdMs !== undefined && holdMs > 0) {
+				await this.holdKey(call, holdMs);
 			}
 		} finally {
 			// The release goes out even when a stop cuts the hold short: a key left down keeps repeating.
@@ -2245,6 +2271,55 @@ export class MacOSInputController {
 					position: options.position ?? (targetWindow === undefined ? undefined : position),
 				});
 			}
+		});
+	}
+
+	async pinch(options: PinchOptions): Promise<void> {
+		const plan = pinchEventPlan(options.scale, options.duration);
+		const call = this.beginCall("pinch");
+		await this.serialize(call.pid, async () => {
+			this.beforeInput();
+			const targetWindow = await this.requireSessionWindow(call, "pinch");
+			const position: Point =
+				options.position ??
+				(targetWindow !== undefined
+					? {
+							x: targetWindow.bounds.x + targetWindow.bounds.width / 2,
+							y: targetWindow.bounds.y + targetWindow.bounds.height / 2,
+						}
+					: this.pointerFor(call.pid).position());
+			if (options.position !== undefined) {
+				await this.pointerWindow(call, position);
+			}
+			if (plan.length === 0) {
+				return;
+			}
+			await this.glidePointer(position, call.pid);
+			if (this.postsGlobally(call.pid)) {
+				await this.mousePost(call)("move", position, "left", undefined, targetWindow);
+			}
+			const duration = options.duration ?? (process.env["OPENCUA_GESTURE_HOVER_MS"] === "1" ? 0 : 260);
+			await this.holdModifiers(call, options.modifiers, targetWindow, "wheel", async (flags) => {
+				const started = performance.now();
+				for (const [index, step] of plan.entries()) {
+					if (index > 0 && duration > 0) {
+						const remaining = started + (duration * index) / plan.length - performance.now();
+						if (remaining > 0) {
+							await delayMilliseconds(Math.ceil(remaining));
+						}
+					}
+					this.checkpoint(call);
+					this.assertDeliverable(call.pid);
+					postPinchEvent({
+						magnification: step.magnification,
+						phase: step.phase,
+						targetPid: this.routedPid(call.pid),
+						targetWindow,
+						flags,
+						position,
+					});
+				}
+			});
 		});
 	}
 
@@ -2607,7 +2682,7 @@ export class MacOSInputController {
 	private async boundWindow(
 		pid: number,
 		windowId: number,
-		action: "pointer" | "keyboard" | "scroll",
+		action: "pointer" | "keyboard" | "scroll" | "pinch",
 		windows?: readonly MacOSWindowInfo[],
 	): Promise<SkyLightTargetWindow> {
 		// An observed window on another Space stays the target in both modes: background input reaches it per process, and
@@ -2756,7 +2831,7 @@ export class MacOSInputController {
 	 */
 	private async requireSessionWindow(
 		call: InputCall,
-		action: "keyboard" | "scroll",
+		action: "keyboard" | "scroll" | "pinch",
 	): Promise<SkyLightTargetWindow | undefined> {
 		const pid = call.pid;
 		if (pid === undefined) {

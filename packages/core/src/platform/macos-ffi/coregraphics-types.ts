@@ -45,10 +45,35 @@ export type ScrollEventOptions = {
 	readonly position?: CGPoint | undefined;
 };
 
+export type PinchEventOptions = {
+	readonly magnification: number;
+	readonly phase: "begin" | "change" | "end";
+	readonly targetPid: number | undefined;
+	readonly targetWindow?: SkyLightTargetWindow | undefined;
+	readonly flags?: number | undefined;
+	readonly position?: CGPoint | undefined;
+};
+
 export const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE = 1;
 export const K_CG_HID_EVENT_TAP = 0;
 export const K_CG_EVENT_FLAGS_CHANGED = 12;
+export const K_CG_EVENT_GESTURE = 29;
+export const K_CG_GESTURE_TYPE_MAGNIFY = 30;
+export const K_CG_EVENT_GESTURE_HID_TYPE = 110;
+export const K_CG_EVENT_GESTURE_ZOOM_VALUE = 113;
+export const K_CG_EVENT_GESTURE_PHASE = 132;
 export const K_CG_SCROLL_EVENT_UNIT_PIXEL = 0;
+
+export function gesturePhaseCode(phase: "begin" | "change" | "end"): number {
+	switch (phase) {
+		case "begin":
+			return 1;
+		case "change":
+			return 4;
+		case "end":
+			return 8;
+	}
+}
 export const K_CG_MOUSE_EVENT_CLICK_STATE = 1;
 export const K_CG_MOUSE_EVENT_BUTTON_NUMBER = 3;
 export const K_CG_MOUSE_EVENT_SUBTYPE = 7;

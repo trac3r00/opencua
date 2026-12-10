@@ -27,6 +27,7 @@ export const STANDARD_ONLY_TOOL_NAMES = [
 	"select_text",
 	"drag",
 	"scroll",
+	"pinch",
 	"type_text",
 	"press_keys",
 	"invoke_menu",

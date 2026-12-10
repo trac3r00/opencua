@@ -127,6 +127,12 @@ export interface DragOptions extends PointerOptions {
 	button?: "left" | "right" | "middle";
 }
 
+export interface PinchOptions extends PointerOptions {
+	scale: number;
+	position?: Point;
+	duration?: number;
+}
+
 export interface ComputerCapabilities {
 	supportsScreenshot: boolean;
 	supportsInput: boolean;

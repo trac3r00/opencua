@@ -15,10 +15,20 @@ export {
 } from "./computer/window-lease.js";
 export {
 	type AppKnowledgeRecord,
+	type CachedSpot,
 	type KnowledgeListing,
 	KnowledgeStore,
+	type ResolvedSpot,
+	SPOT_CACHE_TTL_ENV,
+	SPOT_CACHE_TTL_MS,
+	SpotCache,
+	type SpotCacheOptions,
+	type SpotCacheStats,
+	type SpotQuery,
 	describeEffect,
 	learningEnabled,
+	resolveSpotCacheTtlMs,
+	spotKey,
 } from "./knowledge/index.js";
 export { AppApprovalStore } from "./permission/app-approval.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";

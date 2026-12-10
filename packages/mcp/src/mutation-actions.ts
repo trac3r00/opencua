@@ -30,7 +30,13 @@ import { FINDER_BUNDLE_ID } from "./finder-items.js";
 import { observedPointToScreen, validateElement, validatePoint } from "./guarded-session.js";
 import type { ActionDelivery, ActionDispatch } from "./tool-result.js";
 import { keySequenceEntries } from "./tool-schemas.js";
-import type { ClickActionInput, DragActionInput, PressKeysActionInput, SelectTextActionInput } from "./tool-schemas.js";
+import type {
+	ClickActionInput,
+	DragActionInput,
+	PinchActionInput,
+	PressKeysActionInput,
+	SelectTextActionInput,
+} from "./tool-schemas.js";
 
 export function validateClick(input: ClickActionInput, observation: InputObservation): void {
 	if (input.element_index !== undefined) {
@@ -436,6 +442,65 @@ const SCROLL_MODIFIERS_REFUSAL =
  * could carry them does not scroll a background app, so a scroll with modifiers is refused before anything
  * is dispatched.
  */
+export function validatePinch(input: PinchActionInput, observation: InputObservation): void {
+	if (!Number.isFinite(input.scale) || input.scale <= 0 || input.scale > 10) {
+		throw new ToolFailure("pinch scale must be a finite number in (0, 10].", {
+			code: "INVALID_ARGUMENT",
+			delivery: "not_sent",
+			retry: "safe",
+			hint: "Use scale > 1 to zoom in (e.g. 1.5) or 0 < scale < 1 to zoom out (e.g. 0.5).",
+		});
+	}
+	if (input.element_index !== undefined) {
+		validateElement(observation, parseElementIndex(input.element_index));
+		return;
+	}
+	if (input.x !== undefined || input.y !== undefined) {
+		if (input.x === undefined || input.y === undefined) {
+			throw new ToolFailure("pinch requires both x and y when coordinates are provided.", {
+				code: "INVALID_ARGUMENT",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Provide both x and y, or omit both to pinch at the window centre.",
+			});
+		}
+		validatePoint(observation, { x: input.x, y: input.y });
+	}
+}
+
+export async function pinch(
+	computer: ComputerInterface,
+	targetPid: number,
+	observation: InputObservation,
+	input: PinchActionInput,
+): Promise<ActionDispatch> {
+	if (computer.pinch === undefined) {
+		throw new ToolFailure("pinch gesture is not supported by this computer driver.", {
+			code: "UNSUPPORTED_OPERATION",
+			delivery: "not_sent",
+			retry: "safe",
+			hint: "Use keyboard zoom shortcuts (cmd++ / cmd+-) on drivers without trackpad pinch support.",
+		});
+	}
+	const modifiers = normalizeModifiers(input.modifiers);
+	let position: Point | undefined;
+	if (input.element_index !== undefined) {
+		position = await elementCentre(computer, targetPid, parseElementIndex(input.element_index), "pinch");
+	} else if (input.x !== undefined && input.y !== undefined) {
+		position = observedPointToScreen(observation, { x: input.x, y: input.y });
+	}
+	const pinchFn = computer.pinch.bind(computer);
+	await withTargetedApp(computer, targetPid, async () => {
+		await pinchFn({
+			scale: input.scale,
+			...(position === undefined ? {} : { position }),
+			...(input.duration_ms === undefined ? {} : { duration: input.duration_ms }),
+			...(modifiers.length === 0 ? {} : { modifiers }),
+		});
+	});
+	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+}
+
 export async function scroll(
 	computer: ComputerInterface,
 	targetPid: number,
