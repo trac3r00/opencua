@@ -565,3 +565,16 @@ export {
 	shouldCompileProcedure,
 	synthesizeSoftProcedure,
 } from "./knowledge/macro-executor.js";
+export {
+	type ClassifyIphoneMirroringOptions,
+	type HidKeystrokeStep,
+	IPHONE_MIRRORING_APP_NAME,
+	IPHONE_MIRRORING_BUNDLE_ID,
+	type IphoneMirroringConnectionState,
+	type IphoneMirroringRetryButton,
+	type IphoneMirroringStatus,
+	classifyIphoneMirroringState,
+	isIphoneMirroringBundle,
+	planHidKeystrokes,
+} from "./platform/iphone-mirroring.js";
+export { clearVisionOcrCache } from "./platform/macos-ffi/vision.js";

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6.svg" alt="License: MIT" /></a>
-  <a href="#requirements"><img src="https://img.shields.io/badge/macOS-15%20Sequoia%20%7C%2026%20Tahoe-111827.svg?logo=apple" alt="macOS 15 and 26" /></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/macOS-15%20Sequoia%20%7C%2026%20Tahoe%20%7C%2027-111827.svg?logo=apple" alt="macOS 15, 26, and 27" /></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/Apple%20Silicon%20%7C%20Intel-universal-6366f1.svg" alt="Apple Silicon and Intel" /></a>
   <a href="#works-with-your-agent"><img src="https://img.shields.io/badge/MCP-stdio%20server-8b5cf6.svg" alt="MCP stdio server" /></a>
 </p>
@@ -100,7 +100,7 @@ backed up before it changes.
 
 ### Requirements
 
-- **macOS 15 (Sequoia) or macOS 26 (Tahoe)**, on **Apple Silicon or Intel** (native binaries are universal)
+- **macOS 15 (Sequoia), macOS 26 (Tahoe), or macOS 27**, on **Apple Silicon or Intel** (native binaries are universal)
 - **Xcode Command Line Tools** — the installer tells you to run `xcode-select --install` if they are missing
 - Node.js 20+ is optional; the installer fetches it when needed
 

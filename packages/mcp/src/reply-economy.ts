@@ -414,6 +414,12 @@ function compactState(ledger: ReplyLedger, call: ReplyCall, state: Payload, toke
 	if (state["frontmost"] === false) drop(out, ["frontmost"]);
 	if (state["axAvailable"] === true) drop(out, ["axAvailable"]);
 	if (state["contentKind"] === "ax") drop(out, ["contentKind"]);
+	if (state["appInstructions"] !== undefined && !ledger.news(`instructions:${pid}`, state["appInstructions"])) {
+		drop(out, ["appInstructions"]);
+	}
+	if (state["mirroring"] !== undefined && !ledger.news(`mirroring:${scope}`, state["mirroring"])) {
+		drop(out, ["mirroring"]);
+	}
 	if (state["windowBounds"] !== undefined && !ledger.news(`bounds:${scope}`, state["windowBounds"])) {
 		drop(out, ["windowBounds"]);
 	}

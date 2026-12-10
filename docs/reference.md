@@ -68,7 +68,7 @@ not been validated on devices here.
 curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash
 ```
 
-One command on a Mac with **macOS 15 (Sequoia) or macOS 26 (Tahoe)**, **Apple Silicon or Intel**. It clones OpenCUA
+One command on a Mac with **macOS 15 (Sequoia), macOS 26 (Tahoe), or macOS 27**, **Apple Silicon or Intel**. It clones OpenCUA
 into `~/.opencua/app`, runs its `scripts/setup.sh`, and puts the `opencua` command into `~/.local/bin`. Use
 `bash -s -- --add-to-path` to also add the one line that puts `~/.local/bin` on your `PATH` (your shell startup file
 is backed up first). In a checkout of your own, `./scripts/setup.sh` does the same for that checkout.
@@ -1012,7 +1012,7 @@ Every tool/action exposed by the CLI and MCP:
 
 ## Permissions
 
-OpenCUA supports **macOS 15 (Sequoia) and macOS 26 (Tahoe)**, the latest release and the one before it, **on Apple
+OpenCUA supports **macOS 15 (Sequoia), macOS 26 (Tahoe), and macOS 27**, **on Apple
 Silicon and Intel Macs**; setup and the doctor refuse anything older. The native binaries are universal (arm64 +
 x86_64) and target macOS 15.0, enforced at build time, and CI builds and tests all four combinations. When the capture
 library cannot load (for example a binary without this Mac's slice), screenshots fall back to CoreGraphics and

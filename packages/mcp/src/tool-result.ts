@@ -1818,6 +1818,8 @@ function observationContext(state: AppState, pictured: boolean): Record<string, 
 		...(state.space === undefined || state.space.current ? {} : { space: state.space }),
 		...(state.spaceUnknown === true ? { spaceUnknown: true } : {}),
 		...(state.contentKind === undefined ? {} : { contentKind: state.contentKind }),
+		...(state.appInstructions === undefined ? {} : { appInstructions: state.appInstructions }),
+		...(state.mirroring === undefined ? {} : { mirroring: state.mirroring }),
 		...overlayFields(state, true),
 	};
 }

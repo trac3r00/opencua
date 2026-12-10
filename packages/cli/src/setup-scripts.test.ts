@@ -52,6 +52,45 @@ describe("#given a Mac older than macOS 15 #when setup or the installer runs #th
 		},
 		30_000,
 	);
+
+	it.each(["scripts/setup.sh", "install.sh"])(
+		"%s refuses malformed macOS 26/27 version strings before changing anything",
+		(script) => {
+			for (const bad of ["27.beta", "26abc", "27."]) {
+				const result = run(script, [], { OPENCUA_MACOS_VERSION: bad });
+
+				expect(result.status).toBe(1);
+				expect(result.stderr).toContain(`runs macOS ${bad}`);
+				expect(readdirSync(home)).toEqual([]);
+			}
+		},
+		30_000,
+	);
+
+	it("setup.sh version_at_least accepts macOS 15, 26, and 27 together and rejects older or malformed strings", () => {
+		const probe = spawnSync(
+			"/bin/bash",
+			[
+				"-c",
+				`
+				eval "$(awk '/^version_at_least\\(\\)/,/^}/' "$1")"
+				for v in 15.0 15.7.2 26 26.0 26.7 27 27.0 27.2.1; do
+					version_at_least "$v" 15.0 || { echo "rejected:$v"; exit 1; }
+				done
+				for v in 14.7 14.99 27.beta 26abc 27. "" 26..1; do
+					if version_at_least "$v" 15.0; then echo "accepted:$v"; exit 1; fi
+				done
+				echo "ok"
+				`,
+				"_",
+				join(repo, "scripts/setup.sh"),
+			],
+			{ encoding: "utf8" },
+		);
+
+		expect(probe.status).toBe(0);
+		expect(probe.stdout.trim()).toBe("ok");
+	});
 });
 
 describe("#given the helper build script #when it is asked for its inputs digest #then it reports the identity inputs only", () => {

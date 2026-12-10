@@ -1482,6 +1482,106 @@ describe("#given a known app #when get_app_state runs #then it includes the app-
 
 		expect(state.appInstructions).toContain("World Clock");
 	});
+
+	it("reports mirroring status, image contentKind, and appInstructions for connected iPhone Mirroring", async () => {
+		childProcessMock.execFile.mockReset();
+		childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+			callback(
+				null,
+				JSON.stringify([
+					{ name: "iPhone Mirroring", bundleId: "com.apple.ScreenContinuity", pid: TARGET_PID, isActive: false },
+				]),
+				"",
+			);
+		});
+		childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+			callback(null, fakePng(390, 844), "");
+		});
+		accessibilityMock.extractAccessibilityTree.mockReturnValueOnce({
+			elements: [
+				{
+					id: 0,
+					role: "AXWindow",
+					label: "iPhone Mirroring",
+					value: null,
+					frame: { x: 300, y: 150, width: 390, height: 844 },
+					actions: [],
+					children: [1],
+				},
+				{
+					id: 1,
+					role: "AXButton",
+					label: "Close",
+					value: null,
+					frame: { x: 310, y: 160, width: 14, height: 14 },
+					actions: ["AXPress"],
+					children: [],
+				},
+			],
+			truncated: false,
+			axAvailable: true,
+			walkKey: "mirror-connected",
+		});
+		const computer = new MacOSHostComputer();
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 250 });
+
+		expect(state.contentKind).toBe("image");
+		expect(state.mirroring).toEqual({ state: "connected", connected: true });
+		expect(state.appInstructions).toContain("Home Screen");
+	});
+
+	it("reports paused mirroring status with retryButton and ax contentKind for interstitial iPhone Mirroring", async () => {
+		childProcessMock.execFile.mockReset();
+		childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+			callback(
+				null,
+				JSON.stringify([
+					{ name: "iPhone Mirroring", bundleId: "com.apple.ScreenContinuity", pid: TARGET_PID, isActive: false },
+				]),
+				"",
+			);
+		});
+		childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+			callback(null, fakePng(390, 844), "");
+		});
+		accessibilityMock.extractAccessibilityTree.mockReturnValueOnce({
+			elements: [
+				{
+					id: 0,
+					role: "AXStaticText",
+					label: null,
+					value: "Connection Paused",
+					frame: { x: 340, y: 300, width: 200, height: 30 },
+					actions: [],
+					children: [],
+				},
+				{
+					id: 1,
+					role: "AXButton",
+					label: "Resume",
+					value: null,
+					frame: { x: 380, y: 400, width: 120, height: 40 },
+					actions: ["AXPress"],
+					children: [],
+				},
+			],
+			truncated: false,
+			axAvailable: true,
+			walkKey: "mirror-paused",
+		});
+		const computer = new MacOSHostComputer();
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 0 });
+
+		expect(state.contentKind).toBe("ax");
+		expect(state.mirroring).toEqual({
+			state: "paused",
+			connected: false,
+			message: ["Connection Paused"],
+			retryButton: { id: 1, label: "Resume" },
+		});
+	});
 });
 
 describe("#given a Retina display #when get_app_state runs #then it reports display geometry and backing scale", () => {

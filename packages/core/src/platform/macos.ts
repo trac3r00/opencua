@@ -49,6 +49,7 @@ import { execFileStdout, execFileStdoutBuffer } from "./exec-util.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
 import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
+import { classifyIphoneMirroringState, isIphoneMirroringBundle } from "./iphone-mirroring.js";
 import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
 import {
 	accessibilitySnapshotPids,
@@ -1549,9 +1550,10 @@ export class MacOSHostComputer implements ComputerInterface {
 						: screenCaptureAllowed()
 							? undefined
 							: ("screen-recording-permission" as const);
+		const isIphoneMirroring = isIphoneMirroringBundle(app.bundleId);
 		const captured = await this.captureSettledObservation({
 			pid: app.pid,
-			settleMs,
+			settleMs: isIphoneMirroring ? 0 : settleMs,
 			walkOptions: captureTree ? walkOptions : undefined,
 			screenshot:
 				options?.includeScreenshot === false || screenshotUnavailable !== undefined || windowless
@@ -1686,10 +1688,15 @@ export class MacOSHostComputer implements ComputerInterface {
 				...(tree.walkScopeKey === undefined ? {} : { walkScopeKey: tree.walkScopeKey }),
 			});
 		}
+		const mirroring = isIphoneMirroring
+			? classifyIphoneMirroringState(elements, { hasWindow: targetWindow !== undefined })
+			: undefined;
 		const contentKind =
-			tree === undefined
-				? undefined
-				: classifyContentKind(elements, { width: screenshot.width, height: screenshot.height });
+			mirroring?.connected === true
+				? "image"
+				: tree === undefined
+					? undefined
+					: classifyContentKind(elements, { width: screenshot.width, height: screenshot.height });
 		const diffOnly = options?.diffOnly === true && previousTree !== undefined && tree !== undefined;
 		const observationKey = currentObservationKey(app.pid);
 		// An app-level read names the app's focused dialog too: an Open panel its menu command opened is followed.
@@ -1745,6 +1752,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			...(axChanges !== undefined ? { axChanges } : {}),
 			...(diffOnly ? { treeOmitted: true } : {}),
 			...(appInstructions !== undefined ? { appInstructions } : {}),
+			...(mirroring !== undefined ? { mirroring } : {}),
 			...(windowBounds !== undefined ? { windowBounds } : {}),
 			...(windowDisplayId === undefined ? {} : { windowDisplayId }),
 			...(windowOverlaps.length === 0

@@ -248,13 +248,13 @@ can_ask() {
 version_at_least() {
 	local -a have want
 	local index count
+	[[ "$1" =~ ^[0-9]+(\.[0-9]+)*$ && "$2" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
 	IFS=. read -r -a have <<<"$1"
 	IFS=. read -r -a want <<<"$2"
 	count=${#want[@]}
 	((${#have[@]} > count)) && count=${#have[@]}
 	for ((index = 0; index < count; index++)); do
 		local left="${have[index]:-0}" right="${want[index]:-0}"
-		[[ "$left" =~ ^[0-9]+$ && "$right" =~ ^[0-9]+$ ]] || return 1
 		if ((10#$left > 10#$right)); then return 0; fi
 		if ((10#$left < 10#$right)); then return 1; fi
 	done

@@ -1,3 +1,4 @@
+import type { IphoneMirroringStatus } from "../platform/iphone-mirroring.js";
 import type { SystemPrompt } from "../platform/system-prompts.js";
 export interface AXTreeElement {
 	/**
@@ -179,6 +180,7 @@ export interface AppState {
 	 */
 	axChanges?: AxTreeChanges;
 	appInstructions?: string;
+	mirroring?: IphoneMirroringStatus;
 	/**
 	 * Target window rect in global logical screen points, present when the
 	 * screenshot is scoped to a single app window. Screenshot pixel coordinates

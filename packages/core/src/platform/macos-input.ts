@@ -29,6 +29,7 @@ import type {
 import { type AppTurnOptions, AppTurns, type InputTurnKeeper } from "./app-turn.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
 import { humanCurvePoint, pinchEventPlan } from "./human-motion.js";
+import { isIphoneMirroringBundle, planHidKeystrokes } from "./iphone-mirroring.js";
 import { readRealCursorPosition } from "./macos-cursor.js";
 import {
 	focusWindowInApp,
@@ -44,6 +45,7 @@ import {
 	windowIdsAtScreenPoint,
 	windowTitlesForPid,
 } from "./macos-ffi/accessibility.js";
+import { K_CG_EVENT_FLAG_MASK_SHIFT } from "./macos-ffi/coregraphics-types.js";
 import {
 	type MouseButton,
 	postKeyboardEvent,
@@ -68,7 +70,7 @@ import {
 } from "./macos-ffi/skylight.js";
 import { listOnscreenWindows, listWindows } from "./macos-ffi/window-list.js";
 import { selectedListItemNames } from "./macos-ffi/window-text-field.js";
-import { activateApplication, applicationIsHidden } from "./macos-ffi/workspace.js";
+import { activateApplication, applicationIsHidden, findRunningApplication } from "./macos-ffi/workspace.js";
 import { startFocusStealWatch } from "./macos-focus-watch.js";
 import { dragSteps, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
 import { pointerModifierFlags, withHeldModifiers } from "./macos-input-modifiers.js";
@@ -154,6 +156,44 @@ let appHiddenSource: (pid: number) => boolean = applicationIsHidden;
 /** Test seam for whether the person hid an app; production asks AppKit. */
 export function setAppHiddenSourceForTesting(source: (pid: number) => boolean): void {
 	appHiddenSource = source;
+}
+
+const PID_BUNDLE_CACHE_MAX = 128;
+const pidBundleIdCache = new Map<number, string | null>();
+let pidBundleIdResolver: (pid: number) => string | undefined = (pid) => {
+	try {
+		return findRunningApplication(pid)?.bundleId;
+	} catch {
+		return undefined;
+	}
+};
+
+export function setPidBundleIdResolverForTesting(resolver: ((pid: number) => string | undefined) | undefined): void {
+	pidBundleIdCache.clear();
+	pidBundleIdResolver =
+		resolver ??
+		((pid) => {
+			try {
+				return findRunningApplication(pid)?.bundleId;
+			} catch {
+				return undefined;
+			}
+		});
+}
+
+function resolveBundleIdForPid(pid: number | undefined): string | undefined {
+	if (pid === undefined) return undefined;
+	const cached = pidBundleIdCache.get(pid);
+	if (cached !== undefined) {
+		return cached === null ? undefined : cached;
+	}
+	const resolved = pidBundleIdResolver(pid);
+	if (pidBundleIdCache.size >= PID_BUNDLE_CACHE_MAX) {
+		const oldest = pidBundleIdCache.keys().next().value;
+		if (oldest !== undefined) pidBundleIdCache.delete(oldest);
+	}
+	pidBundleIdCache.set(pid, resolved ?? null);
+	return resolved;
 }
 
 /** Whether the person hid the app (Cmd-H), through the same source input refusals read. */
@@ -2068,6 +2108,87 @@ export class MacOSInputController {
 		// so a single delivery per char is reliable (no drops) without doubling.
 		const pacing = typeCharacterDelayMilliseconds();
 		const rhythm = typingRhythm();
+		const isIphoneMirroring = isIphoneMirroringBundle(resolveBundleIdForPid(keyboardPid ?? call.pid));
+		if (isIphoneMirroring) {
+			const steps = planHidKeystrokes(text);
+			const humanBase = humanBaseForText(steps.length, pacing);
+			const routed = this.routedPid(keyboardPid);
+			const shiftKeyCode = virtualKeyCodeFor("shift");
+			const fastTestPacing = process.env["OPENCUA_GESTURE_HOVER_MS"] === "1";
+			for (let i = 0; i < steps.length; i++) {
+				const step = steps[i];
+				if (step === undefined) continue;
+				this.checkpoint(call);
+				if (i > 0 && i % KEY_FOCUS_RECHECK_INTERVAL === 0) {
+					await this.assertKeysStillHeld(
+						call,
+						targetWindow,
+						`after ${i} of ${steps.length} characters`,
+						keyboardPid,
+					);
+				}
+				this.assertDeliverable(keyboardPid);
+				if (step.kind === "key") {
+					const hold =
+						rhythm === "human" && !fastTestPacing
+							? humanKeyHoldDelay(step.key, humanBase, Math.random, pacing)
+							: 0;
+					const keyFlags = step.shift ? K_CG_EVENT_FLAG_MASK_SHIFT : 0;
+					if (step.shift) {
+						postKeyboardEvent({
+							keyCode: shiftKeyCode,
+							keyDown: true,
+							flags: K_CG_EVENT_FLAG_MASK_SHIFT,
+							text: undefined,
+							targetPid: routed,
+							targetWindow,
+						});
+					}
+					try {
+						postKeyboardEvent({
+							keyCode: step.keyCode,
+							keyDown: true,
+							flags: keyFlags,
+							text: undefined,
+							targetPid: routed,
+							targetWindow,
+						});
+						if (hold > 0) await delayMilliseconds(hold);
+						postKeyboardEvent({
+							keyCode: step.keyCode,
+							keyDown: false,
+							flags: keyFlags,
+							text: undefined,
+							targetPid: routed,
+							targetWindow,
+						});
+					} finally {
+						if (step.shift) {
+							postKeyboardEvent({
+								keyCode: shiftKeyCode,
+								keyDown: false,
+								flags: 0,
+								text: undefined,
+								targetPid: routed,
+								targetWindow,
+							});
+						}
+					}
+				} else {
+					for (const segment of Array.from(step.text)) {
+						this.checkpoint(call);
+						this.assertDeliverable(keyboardPid);
+						postUnicodeText(segment, routed, targetWindow);
+					}
+				}
+				if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
+				this.noteKeyboardInput(call.pid);
+				if (pacing > 0 && i < steps.length - 1) {
+					await delayMilliseconds(pacing);
+				}
+			}
+			return;
+		}
 		const segments = Array.from(text);
 		const humanBase = humanBaseForText(segments.length, pacing);
 		for (let i = 0; i < segments.length; i++) {
@@ -2140,36 +2261,57 @@ export class MacOSInputController {
 		await this.cueKeyboard(keyPressIntent(key, options?.modifiers), call.pid, keyboardPid, targetWindow, false);
 		this.checkpoint(call);
 		this.assertDeliverable(keyboardPid);
-		postKeyboardEvent({
-			keyCode,
-			keyDown: true,
-			flags,
-			text: undefined,
-			targetPid: this.routedPid(keyboardPid),
-			targetWindow,
-		});
-		if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
-		try {
-			const pacing = typeCharacterDelayMilliseconds();
-			const holdMs =
-				options?.holdMilliseconds ??
-				(typingRhythm() === "human" && pacing > 4
-					? humanKeyHoldDelay(key, humanBaseForText(1, pacing), Math.random, pacing)
-					: undefined);
-			if (holdMs !== undefined && holdMs > 0) {
-				await this.holdKey(call, holdMs);
-			}
-		} finally {
-			// The release goes out even when a stop cuts the hold short: a key left down keeps repeating.
+		const routed = this.routedPid(keyboardPid);
+		const isIphoneMirroring = isIphoneMirroringBundle(resolveBundleIdForPid(keyboardPid ?? call.pid));
+		const postKeyEvents = async (effectiveFlags: number): Promise<void> => {
 			postKeyboardEvent({
 				keyCode,
-				keyDown: false,
-				flags,
+				keyDown: true,
+				flags: effectiveFlags,
 				text: undefined,
-				targetPid: this.routedPid(keyboardPid),
+				targetPid: routed,
 				targetWindow,
 			});
-			this.noteKeyboardInput(call.pid);
+			if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
+			try {
+				const pacing = typeCharacterDelayMilliseconds();
+				const holdMs =
+					options?.holdMilliseconds ??
+					(typingRhythm() === "human" && pacing > 4
+						? humanKeyHoldDelay(key, humanBaseForText(1, pacing), Math.random, pacing)
+						: undefined);
+				if (holdMs !== undefined && holdMs > 0) {
+					await this.holdKey(call, holdMs);
+				}
+			} finally {
+				postKeyboardEvent({
+					keyCode,
+					keyDown: false,
+					flags: effectiveFlags,
+					text: undefined,
+					targetPid: routed,
+					targetWindow,
+				});
+				this.noteKeyboardInput(call.pid);
+			}
+		};
+		if (isIphoneMirroring && (options?.modifiers?.length ?? 0) > 0) {
+			await withHeldModifiers(
+				options?.modifiers,
+				(modKeyCode, keyDown, modFlags) => {
+					postKeyboardEvent({
+						keyCode: modKeyCode,
+						keyDown,
+						flags: modFlags,
+						text: undefined,
+						targetPid: routed,
+						targetWindow,
+					});
+				},
+				async (heldFlags) => postKeyEvents(heldFlags ?? flags),
+			);
+		} else {
+			await postKeyEvents(flags);
 		}
 	}
 
