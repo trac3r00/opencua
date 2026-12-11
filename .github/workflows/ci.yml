@@ -16,7 +16,7 @@ concurrency:
     cancel-in-progress: true
 
 jobs:
-    # Seconds on Linux: catches formatting, type, shell and workflow mistakes before four macOS runners spend minutes each.
+    # Seconds on Linux: catches formatting, type, shell, workflow, and CLI source-bridge mistakes before four macOS runners spend minutes each.
     preflight:
         name: preflight (Biome, typecheck, shellcheck, actionlint)
         runs-on: ubuntu-latest
@@ -32,6 +32,8 @@ jobs:
               with:
                   node-version: 22
                   cache: pnpm
+            - name: CLI source bridges
+              run: node --experimental-strip-types --import ./scripts/register-cli-ts-specifiers.mjs scripts/test-support/cli-source-bridges.ts
             # Types only: no install scripts, so no native addon builds on Linux.
             - name: Typecheck
               run: pnpm install --frozen-lockfile --ignore-scripts && pnpm typecheck

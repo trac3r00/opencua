@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nodeExecutable } from "@opencua/test-support";
+import { cliSourceNodeArgs } from "../../../scripts/test-support/cli-source-bridges.js";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const setup = join(repo, "scripts/setup.sh");
@@ -80,7 +81,7 @@ describe("#given opencua config with stdin from a pipe in a terminal #when it as
 	it("asks on the terminal and saves the answers", () => {
 		const transcript = expectScript(
 			[
-				`spawn /bin/bash -c {${nodeExecutable()} --experimental-strip-types ${cli} config < /dev/null}`,
+				`spawn /bin/bash -c {${nodeExecutable()} ${cliSourceNodeArgs(cli).join(" ")} config < /dev/null}`,
 				"expect -re {Restrict to apps[^\\n]*: }",
 				'send "com.apple.TextEdit\\r"',
 				"expect -re {Delivery[^\\n]*: }",
