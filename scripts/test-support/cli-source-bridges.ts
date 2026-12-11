@@ -12,6 +12,9 @@ export const CLI_SOURCE_BRIDGE_FIX =
 	"Do not add a .js file beside a CLI .ts module. Node's type-stripping runner does not remap a .js specifier to the .ts source; buddy-commands.js and the other bridges under packages/cli/src existed for that. Load the source with scripts/register-cli-ts-specifiers.mjs, which resolves a missing relative .js import to the .ts file. A --experimental-strip-types command has to pass that hook.";
 
 const FROM_SPECIFIER = /(?:from\s*|import\s*\(\s*)["']([^"']+)["']/g;
+const SCANNED = /\.(?:[cm]?[jt]s|sh|json|ya?ml)$/;
+const FLAG_BINDING = new RegExp(`=\\s*["']${STRIP_TYPES}["']`);
+const LAUNCH_DIRECTORIES = ["packages", "scripts", ".github"] as const;
 
 export function cliSourceNodeArgs(entry: string, root = repositoryRoot()): string[] {
 	return [STRIP_TYPES, "--import", join(root, CLI_TS_REGISTER), entry];
@@ -24,17 +27,35 @@ export function findCliSourceBridgeProblems(root = repositoryRoot()): string[] {
 		if (!path.endsWith(".js")) return;
 		problems.push(`${display(root, path)}: delete this bridge`);
 	});
-	for (const directory of [join(root, "packages"), join(root, "scripts")]) {
-		walk(directory, (path) => {
-			if (!scanned(path)) return;
-			const text = readFileSync(path, "utf8");
-			if (text.includes(STRIP_TYPES) && !text.includes(CLI_TS_REGISTER)) {
-				problems.push(`${display(root, path)}: ${STRIP_TYPES} does not load ${CLI_TS_REGISTER}`);
-			}
-		});
-	}
+	problems.push(...findCliSourceLaunchProblems(root));
 	problems.push(...proveResolver(root));
 	return problems;
+}
+
+/** A type-stripping command must load the resolver on that same line. */
+export function findCliSourceLaunchProblems(root = repositoryRoot()): string[] {
+	const problems: string[] = [];
+	for (const name of ["package.json", "install.sh"]) {
+		const path = join(root, name);
+		if (existsSync(path)) collectLaunchProblems(root, path, problems);
+	}
+	for (const name of LAUNCH_DIRECTORIES) {
+		const directory = join(root, name);
+		if (!existsSync(directory)) continue;
+		walk(directory, (path) => {
+			if (!SCANNED.test(path)) return;
+			collectLaunchProblems(root, path, problems);
+		});
+	}
+	problems.sort();
+	return problems;
+}
+
+function collectLaunchProblems(root: string, path: string, problems: string[]): void {
+	const missing = readFileSync(path, "utf8")
+		.split("\n")
+		.some((line) => line.includes(STRIP_TYPES) && !line.includes(CLI_TS_REGISTER) && !FLAG_BINDING.test(line));
+	if (missing) problems.push(`${display(root, path)}: ${STRIP_TYPES} does not load ${CLI_TS_REGISTER}`);
 }
 
 function proveResolver(root: string): string[] {
@@ -93,10 +114,6 @@ function nodeBinary(): string {
 		if (!basename(realpathSync(candidate)).startsWith("bun")) return candidate;
 	}
 	return process.execPath;
-}
-
-function scanned(path: string): boolean {
-	return path.endsWith(".ts") || path.endsWith(".mjs") || path.endsWith(".sh");
 }
 
 function display(root: string, path: string): string {
