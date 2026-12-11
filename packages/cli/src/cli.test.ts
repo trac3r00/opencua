@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { nodeExecutable } from "@opencua/test-support";
 import { execa } from "execa";
+import { cliSourceNodeArgs } from "../../../scripts/test-support/cli-source-bridges.js";
 
 type PackageJson = {
 	version: string;
@@ -17,14 +18,14 @@ const cliPath = join(__dirname, "cli.ts");
 const packageJson: PackageJson = JSON.parse(readFileSync(join(__dirname, "../package.json"), "utf8")) as PackageJson;
 
 function runCli(args: string[]) {
-	return execa(nodeExecutable(), ["--experimental-strip-types", cliPath, ...args], {
+	return execa(nodeExecutable(), [...cliSourceNodeArgs(cliPath), ...args], {
 		cwd: workspaceRoot,
 		env: { ...process.env, FORCE_COLOR: "0" },
 	});
 }
 
 function runCliAllowingFailure(args: string[]) {
-	return execa(nodeExecutable(), ["--experimental-strip-types", cliPath, ...args], {
+	return execa(nodeExecutable(), [...cliSourceNodeArgs(cliPath), ...args], {
 		cwd: workspaceRoot,
 		env: { ...process.env, FORCE_COLOR: "0" },
 		reject: false,
@@ -40,19 +41,15 @@ describe.concurrent("opencua CLI", () => {
 	it("#given default app access #when config registers a client #then its environment omits the app restriction", async () => {
 		const home = mkdtempSync(join(tmpdir(), "opencua-default-registration-"));
 		try {
-			const result = await execa(
-				nodeExecutable(),
-				["--experimental-strip-types", cliPath, "config", "--register", "omo"],
-				{
-					cwd: workspaceRoot,
-					env: {
-						...process.env,
-						HOME: home,
-						OPENCUA_HOME: join(home, ".opencua"),
-						FORCE_COLOR: "0",
-					},
+			const result = await execa(nodeExecutable(), [...cliSourceNodeArgs(cliPath), "config", "--register", "omo"], {
+				cwd: workspaceRoot,
+				env: {
+					...process.env,
+					HOME: home,
+					OPENCUA_HOME: join(home, ".opencua"),
+					FORCE_COLOR: "0",
 				},
-			);
+			});
 			const registered: {
 				mcpServers: Record<string, { env: Record<string, string> }>;
 			} = JSON.parse(readFileSync(join(home, ".omo/agent/mcp.json"), "utf8"));
@@ -84,7 +81,7 @@ describe.concurrent("opencua CLI", () => {
 	)("#given no explicit target #when %j runs #then input is refused", async (args) => {
 		const stateDir = mkdtempSync(join(tmpdir(), "opencua-target-required-"));
 		try {
-			const result = await execa(nodeExecutable(), ["--experimental-strip-types", cliPath, ...args], {
+			const result = await execa(nodeExecutable(), [...cliSourceNodeArgs(cliPath), ...args], {
 				cwd: workspaceRoot,
 				env: { ...process.env, OPENCUA_STATE_DIR: stateDir, FORCE_COLOR: "0" },
 				reject: false,
@@ -179,7 +176,7 @@ describe.concurrent("opencua CLI", () => {
 		try {
 			const env = { ...process.env, HOME: home, OPENCUA_HOME: join(home, ".opencua"), FORCE_COLOR: "0" };
 			const run = (args: string[]) =>
-				execa(nodeExecutable(), ["--experimental-strip-types", cliPath, ...args], { cwd: workspaceRoot, env });
+				execa(nodeExecutable(), [...cliSourceNodeArgs(cliPath), ...args], { cwd: workspaceRoot, env });
 
 			const registered = await run([
 				"config",
