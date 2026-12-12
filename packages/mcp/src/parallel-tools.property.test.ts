@@ -15,6 +15,8 @@ let resolve: (app: string) => number | undefined = () => undefined;
 let identities: string[] = [];
 
 mock.module("@opencua/core", () => ({
+	// The generators use only app aliases, missing names and numeric PIDs, never system UI targets.
+	systemUiTargetOf: () => undefined,
 	resolveAppPid: async (...args: readonly unknown[]) => {
 		const pid = resolve(String(args[1]));
 		if (pid === undefined) throw new Error("not found");

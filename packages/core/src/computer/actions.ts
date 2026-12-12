@@ -119,7 +119,10 @@ export async function stillNamesApp(computer: ComputerInterface, app: string, pi
 	return identity !== undefined && namesAppExactly(identity, app);
 }
 
-export async function resolveAppPid(computer: ComputerInterface, app: string): Promise<number> {
+export async function resolveAppPid(
+	computer: Pick<ComputerInterface, "listApps" | "listAppIdentities">,
+	app: string,
+): Promise<number> {
 	const normalizedApp = app.trim().toLowerCase();
 	if (normalizedApp.length === 0) {
 		throw new Error("app must be a non-empty app name, bundle id, or pid");
