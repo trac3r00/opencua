@@ -3516,20 +3516,62 @@ export function savePanelNameFieldFocused(pid: number): boolean {
 	}
 }
 
-/**
- * Empty the Save panel's name field that holds the keys of `pid`, when it holds a name. True when it did; false for
- * any other focus and for a field already empty.
- */
-export function emptyFocusedSavePanelName(pid: number): boolean {
+/** A different field window must itself be a sheet on the target. The app's AXFocusedWindow proves neither. */
+function saveFieldBelongsToWindow(field: AXUIElementRef, windowId: number): boolean {
+	if (windowId <= 0) return false;
+	const fieldId = windowIdOf(field);
+	const named = copyOptionalAttributeValue(field, "AXWindow");
+	let ancestor: AXUIElementRef | null = null;
+	try {
+		let sheetIdToVerify = fieldId === 0 ? undefined : fieldId;
+		// AXWindow and AXParent are independent evidence. A matching parent cannot overrule a foreign window.
+		if (named !== null) {
+			const namedId = windowIdOf(named);
+			if (namedId !== windowId) {
+				if (!namedId || copyStringAttribute(named, K_AX_ROLE_ATTRIBUTE) !== "AXSheet") return false;
+				if (sheetIdToVerify !== undefined && sheetIdToVerify !== namedId) return false;
+				sheetIdToVerify = namedId;
+			}
+		}
+		if (fieldId === windowId) return true;
+		ancestor = copyOptionalAttributeValue(field, "AXParent") ?? (named === null ? null : cfRetain(named));
+		for (let depth = 0; ancestor !== null && depth < MAX_WINDOW_ANCESTORS; depth++) {
+			const role = copyStringAttribute(ancestor, K_AX_ROLE_ATTRIBUTE);
+			if (role === "AXApplication") return false;
+			if (role !== null && WINDOW_ROLES.has(role)) {
+				const id = windowIdOf(ancestor);
+				if (sheetIdToVerify !== undefined && id !== sheetIdToVerify) return false;
+				if (id === windowId) return true;
+				if (role !== "AXSheet") return false;
+				sheetIdToVerify = undefined;
+			}
+			const parent = copyOptionalAttributeValue(ancestor, "AXParent");
+			cfRelease(ancestor);
+			ancestor = parent;
+		}
+		return false;
+	} finally {
+		cfRelease(ancestor);
+		cfRelease(named);
+	}
+}
+
+/** Empty a focused Save name before slash. Even an empty foreign field must stop the subsequent keystroke. */
+export function emptyFocusedSavePanelName(pid: number, windowId?: number): boolean {
 	const field = focusedTextEntryElement(pid);
 	if (field === null) return false;
 	try {
-		if (
-			copyStringAttribute(field, "AXIdentifier") !== SAVE_PANEL_NAME_FIELD ||
-			(copyStringValueAttribute(field) ?? "") === ""
-		) {
-			return false;
+		if (copyStringAttribute(field, "AXIdentifier") !== SAVE_PANEL_NAME_FIELD) return false;
+		if (windowId !== undefined && !saveFieldBelongsToWindow(field, windowId)) {
+			throw new ToolFailure(`Cannot verify that the focused Save name belongs to window ${windowId}.`, {
+				code: "KEY_FOCUS_NOT_OWNED",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Nothing was sent. Observe the intended Save panel again before sending slash.",
+				evidence: { window_id: windowId },
+			});
 		}
+		if ((copyStringValueAttribute(field) ?? "") === "") return false;
 		setStringAttributeValue(field, K_AX_VALUE_ATTRIBUTE, "");
 		return true;
 	} finally {

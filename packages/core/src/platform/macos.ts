@@ -498,7 +498,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	 * chosen, which is the order the refusal of a path names. A tilde is left alone: a file name can hold one.
 	 */
 	private async emptySaveNameForGoToFolder(pid: number | undefined, text: string): Promise<void> {
-		if (pid !== undefined && text === "/" && emptyFocusedSavePanelName(pid)) {
+		if (pid === undefined || text !== "/") return;
+		if (emptyFocusedSavePanelName(pid, this.inputWindowId(pid))) {
 			await this.settleAccessibilityWrite(pid);
 		}
 	}
@@ -975,13 +976,18 @@ export class MacOSHostComputer implements ComputerInterface {
 		return report;
 	}
 
+	/** Keep NO_WINDOW_ID distinct from an unbound call: it cannot authorize clearing a focused Save field. */
+	private inputWindowId(pid: number): number | undefined {
+		const target = currentInputScope()?.target;
+		return target?.pid === pid ? target.windowId : this.inputObservations.get(pid)?.windowId;
+	}
+
 	/**
 	 * The window an Edit command of this call is meant for in background delivery: the window its input scope is bound to,
 	 * else the app's observed one; undefined when neither names a window.
 	 */
 	private editWindowId(pid: number): number | undefined {
-		const target = currentInputScope()?.target;
-		const windowId = target?.pid === pid ? target.windowId : this.inputObservations.get(pid)?.windowId;
+		const windowId = this.inputWindowId(pid);
 		return this.delivery !== "background" || windowId === undefined || windowId === NO_WINDOW_ID
 			? undefined
 			: windowId;
