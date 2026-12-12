@@ -3533,8 +3533,12 @@ function saveFieldBelongsToWindow(field: AXUIElementRef, windowId: number): bool
 				sheetIdToVerify = namedId;
 			}
 		}
-		if (fieldId === windowId) return true;
 		ancestor = copyOptionalAttributeValue(field, "AXParent") ?? (named === null ? null : cfRetain(named));
+		if (fieldId === windowId) {
+			if (ancestor === null) return true;
+			// The field may report the document ID. Its parent sheet must still lead back to that document.
+			sheetIdToVerify = undefined;
+		}
 		for (let depth = 0; ancestor !== null && depth < MAX_WINDOW_ANCESTORS; depth++) {
 			const role = copyStringAttribute(ancestor, K_AX_ROLE_ATTRIBUTE);
 			if (role === "AXApplication") return false;

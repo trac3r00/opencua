@@ -97,13 +97,23 @@ for (const action of ["type", "key"] as const) {
 		{ where: "a foreign field under a matching parent", owner: { windowId: other.windowId, AXParent: observed } },
 		{ where: "a foreign AXWindow despite a matching AXParent", owner: { AXWindow: other, AXParent: observed } },
 		{ where: "a foreign AXParent despite a matching AXWindow", owner: { AXWindow: observed, AXParent: other } },
+		{
+			where: "a foreign parent window despite matching field and AXWindow IDs",
+			owner: { windowId: observed.windowId, AXWindow: observed, AXParent: other },
+		},
+		{
+			where: "a sheet attached elsewhere despite matching field and AXWindow IDs",
+			owner: { windowId: observed.windowId, AXWindow: observed, AXParent: { ...sheet, AXParent: other } },
+		},
 		{ where: "an empty foreign panel", owner: { AXValue: "", windowId: other.windowId } },
 	])(`${action} / refuses $where without writing or sending input`, async ({ owner }) => {
 		field = { ...field, ...owner };
+		const original = field.AXValue;
 
 		const failure = await bound(() => computer[action]("/")).catch((error: unknown) => error);
 
 		expect(events).toEqual([]);
+		expect(field.AXValue).toBe(original);
 		expect(failure).toMatchObject({ code: "KEY_FOCUS_NOT_OWNED", delivery: "not_sent" });
 	});
 
@@ -130,12 +140,20 @@ it("preserves unbound slash delivery when no window has been observed", async ()
 	expect(events).toEqual(["AXValue=", "type:/"]);
 });
 
-it("accepts an attached sheet when AXWindow names the document and AXParent names its sheet", async () => {
-	field = { ...field, AXWindow: observed, AXParent: sheet, windowId: sheet.windowId };
+it.each([sheet.windowId, observed.windowId])("accepts an attached sheet with field window ID %i", async (windowId) => {
+	field = { ...field, AXWindow: observed, AXParent: sheet, windowId };
 
 	await bound(() => computer.type("/"));
 
 	expect(events).toEqual(["AXValue=", "type:/"]);
+});
+
+it("accepts a directly bound sheet without requiring its document to match the sheet ID", async () => {
+	field = { ...field, windowId: sheet.windowId, AXWindow: sheet, AXParent: sheet };
+
+	await runInInputScope({ target: { pid: process.pid, windowId: sheet.windowId } }, () => computer.key("/"));
+
+	expect(events).toEqual(["AXValue=", "key:/"]);
 });
 
 it("accepts the bound panel by the field's own id without requiring a parent", async () => {
