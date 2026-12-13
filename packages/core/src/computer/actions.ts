@@ -66,6 +66,17 @@ function appNames(candidate: Pick<AppInfo, "name" | "path">): string[] {
 	return names;
 }
 
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
+
+/**
+ * An absolute bundle or executable path in a comparable form (trailing separators dropped, lowercase: the default
+ * macOS and Windows volumes ignore case); undefined for a name or bundle id.
+ */
+function comparablePath(value: string): string | undefined {
+	const trimmed = value.trim();
+	return ABSOLUTE_PATH.test(trimmed) ? trimmed.replace(/(?<=.)[/\\]+$/, "").toLowerCase() : undefined;
+}
+
 /** Every lowercase key an app answers to: its names and its bundle id. */
 function appKeys(candidate: AppNaming): string[] {
 	return [...appNames(candidate), candidate.bundleId.toLowerCase()];
@@ -105,6 +116,11 @@ function similarApps(apps: readonly AppInfo[], app: string): AppInfo[] {
 
 /** Whether `app`, as given, is this app's display name, bundle file name or bundle id. */
 function namesAppExactly(candidate: AppNaming, app: string): boolean {
+	// A path names one installation, never another copy with the same bundle file name (issue #85).
+	const requestedPath = comparablePath(app);
+	if (requestedPath !== undefined) {
+		return candidate.path !== undefined && comparablePath(candidate.path) === requestedPath;
+	}
 	return appKeys(candidate).includes(app.trim().toLowerCase());
 }
 

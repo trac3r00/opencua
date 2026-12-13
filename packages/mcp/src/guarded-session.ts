@@ -153,6 +153,7 @@ import {
 import { elementQueryFromInput, keySequenceEntries } from "./tool-schemas.js";
 import type { ElementQueryInput, RunStep } from "./tool-schemas.js";
 import { VM_NOTE, vmListing } from "./vm-report.js";
+import { explainBlockedRead, unlistedOccluders } from "./window-occlusion.js";
 import { windowRef } from "./window-refs.js";
 import { appOwnedByWorker } from "./worker-registry.js";
 
@@ -916,6 +917,7 @@ export class GuardedSession {
 									...(window.stacking.frontmost === true ? { frontmost: true } : {}),
 								}),
 					})),
+					...unlistedOccluders(windows),
 					...(spaces.length === 0 ? {} : { spaces: spacesListing(spaces) }),
 					...(vms.length === 0 ? {} : { vms: vms.map(vmListing), vm_note: VM_NOTE }),
 					...(windows.some((window) => window.space?.current === false) ? { space_note: OFF_SPACE_NOTE } : {}),
@@ -5202,6 +5204,9 @@ export class GuardedSession {
 					this.boundWindows.set(pid, bound);
 				}
 				this.reinstate(live);
+			}
+			if (windowId !== undefined && this.windowProbe !== undefined) {
+				throw await explainBlockedRead(error, { pid, windowId }, this.windowProbe);
 			}
 			throw error;
 		}

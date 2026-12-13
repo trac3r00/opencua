@@ -152,7 +152,7 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 				const lost = grantsLostOnRebuild(facts);
 				if (lost.length > 0) {
 					deps.print(
-						`  warning: "${HELPER_DISPLAY_NAME}" is signed ad hoc and holds ${lost.join(", ")} now. Rebuilding it makes a new app to macOS, so those grants stop applying and you grant them again (${GRANT_COMMAND}). To keep grants across later rebuilds, create the signing identity first: scripts/create-signing-identity.sh in the checkout.`,
+						`  warning: "${HELPER_DISPLAY_NAME}" is signed ad hoc and holds ${lost.join(", ")} now. Rebuilding it makes a new app to macOS, so those grants stop applying and you grant them again (${GRANT_COMMAND}). This is the last time: the rebuild is signed with this Mac's own signing identity, so later rebuilds keep their grants.`,
 					);
 				}
 				// Dropping grants a person already made takes --rebuild-helper; a yes to a general question is not enough.

@@ -680,6 +680,14 @@ clear_legacy_entries() {
 }
 
 step "signed helper app (\"opencua-mcp\")"
+# macOS keeps a grant for the helper's designated requirement. Ad hoc that is one build's hash, so every rebuild (an
+# update that changes the launcher, --rebuild-helper) loses the grants; this Mac's own certificate keeps them.
+signing_ready=1
+if ! signing_output="$(bash "$repo/scripts/create-signing-identity.sh" --if-missing 2>&1)"; then
+	signing_ready=0
+	warn "could not make this Mac's signing identity, so a rebuilt helper is signed ad hoc and loses its permission grants"
+fi
+[[ -z "$signing_output" ]] || printf '%s\n' "$signing_output" | sed 's/^/          /'
 helper_reason=""
 if ((rebuild_helper)); then
 	helper_reason="--rebuild-helper was given"
@@ -697,9 +705,12 @@ if [[ -z "$helper_reason" ]]; then
 else
 	if [[ -d "$helper_app" ]]; then
 		warn "rebuilding the helper because $helper_reason"
-		if [[ ! -f "$repo/.signing/opencua-signing.keychain-db" && ! -f "$repo/.signing/apple-cua-signing.keychain-db" ]]; then
+		if ((!signing_ready)); then
 			warn "the rebuild is ad-hoc signed, a new code identity: macOS refuses the Accessibility and Screen Recording entries it holds, so both are granted once more"
-			info "to make this the last time, create the signing identity before a later rebuild: $repo/scripts/create-signing-identity.sh"
+			info "to make this the last time, fix what create-signing-identity.sh reported above and re-run setup"
+		elif [[ "$(helper_requirement)" == cdhash* ]]; then
+			warn "the helper it replaces was signed ad hoc, so macOS refuses its Accessibility and Screen Recording entries: both are granted once more"
+			info "this is the last time: the new helper is signed with this Mac's own identity, and later rebuilds keep its grants"
 		fi
 		info "helpers built before the opencua-mcp name was used are listed as \"node\" in Privacy & Security;"
 		info "that entry is no longer used and can be removed there with the minus button"

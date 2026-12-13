@@ -1033,11 +1033,15 @@ async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): P
 
 // --- update and uninstall ------------------------------------------------------------------------------------------
 
-/** See UpdateDependencies.rebuildKeepsGrants: a signing keychain in the checkout and an unchanged bundle id. */
+/**
+ * See UpdateDependencies.rebuildKeepsGrants: a signing keychain in the checkout, a helper already signed with a
+ * certificate (an ad-hoc one's grants are bound to its own hash) and an unchanged bundle id.
+ */
 function rebuildKeepsGrants(layout: Layout): boolean {
-	const signed = ["opencua", "apple-cua"].some((name) =>
-		existsSync(join(layout.checkout, `.signing/${name}-signing.keychain-db`)),
-	);
+	const signed =
+		["opencua", "apple-cua"].some((name) =>
+			existsSync(join(layout.checkout, `.signing/${name}-signing.keychain-db`)),
+		) && readCodeIdentity(layout.helperApp)?.requirement.startsWith("cdhash") === false;
 	let current: string | undefined;
 	try {
 		current = /<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/.exec(

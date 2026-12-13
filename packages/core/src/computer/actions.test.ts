@@ -148,3 +148,37 @@ describe("#given Windows apps #when matched by name or executable #then backslas
 		expect(await stillNamesApp(winHost, "code", 5100)).toBe(true);
 	});
 });
+
+describe("#given an absolute bundle path #when matching running apps #then only that installation matches (issue #85)", () => {
+	const at = (pid: number, path: string): AppInfo => ({
+		name: "Sample Editor",
+		bundleId: "org.example.sample-editor",
+		pid,
+		isRunning: true,
+		path,
+	});
+	const apps = [at(1, "/Users/me/Applications/Sample Editor.app"), at(2, "/Applications/Sample Editor.app")];
+
+	it("matches the exact path, ignoring a trailing slash and letter case", () => {
+		expect(findMatchingApp(apps, "/Applications/Sample Editor.app")?.pid).toBe(2);
+		expect(findMatchingApp(apps, "/Users/me/Applications/Sample Editor.app/")?.pid).toBe(1);
+		expect(findMatchingApp(apps, "/applications/sample editor.app")?.pid).toBe(2);
+	});
+
+	it("never falls back to the bundle file name or a partial path", () => {
+		expect(findMatchingApp(apps, "/Volumes/Backup/Sample Editor.app")).toBeUndefined();
+		expect(findMatchingApp([apps[0] as AppInfo], "/Applications/Sample Editor.app")).toBeUndefined();
+	});
+
+	it("matches a Windows executable path the same way", () => {
+		const win: AppInfo = {
+			name: "Code",
+			bundleId: "code",
+			pid: 7,
+			isRunning: true,
+			path: "C:\\Program Files\\Code\\Code.exe",
+		};
+		expect(findMatchingApp([win], "c:\\program files\\code\\code.exe")?.pid).toBe(7);
+		expect(findMatchingApp([win], "D:\\Code\\Code.exe")).toBeUndefined();
+	});
+});

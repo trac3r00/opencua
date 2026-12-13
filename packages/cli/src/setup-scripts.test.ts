@@ -278,3 +278,70 @@ describe("#given a cua-history login service from an earlier version #when setup
 		expect(outcome.result.stdout).toBe("");
 	});
 });
+
+describe("#given a Mac without opencua's signing identity #when setup asks for one #then it is made without asking the person and kept on every later run", () => {
+	function identity(args: readonly string[]) {
+		const bin = join(home, "bin");
+		mkdirSync(bin, { recursive: true });
+		// Records every security call and refuses trust changes, which show the person a password dialog.
+		writeFileSync(
+			join(bin, "security"),
+			`#!/bin/bash\necho "$1" >>"${join(home, "security-calls")}"\ncase "$1" in add-trusted-cert | trust-settings-import) exit 99 ;; esac\nexec /usr/bin/security "$@"\n`,
+			{ mode: 0o755 },
+		);
+		return run("scripts/create-signing-identity.sh", args, {
+			OPENCUA_SIGNING_DIR: join(home, "signing"),
+			PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+		});
+	}
+	const keychain = () => join(home, "signing/opencua-signing.keychain-db");
+	const fingerprint = () =>
+		spawnSync(
+			"/usr/bin/openssl",
+			["x509", "-in", join(home, "signing/opencua-signing.crt"), "-noout", "-fingerprint"],
+			{
+				encoding: "utf8",
+			},
+		).stdout;
+
+	it("signs with a requirement every rebuild keeps, never touching the trust settings, and keeps the identity on a second run", () => {
+		const first = identity(["--if-missing"]);
+		expect(first.stderr).toBe("");
+		expect(first.status).toBe(0);
+		const binary = join(home, "probe");
+		writeFileSync(binary, readFileSync("/bin/echo"), { mode: 0o755 });
+		const signed = spawnSync(
+			"/usr/bin/codesign",
+			["--force", "--sign", "opencua dev", "--keychain", keychain(), binary],
+			{
+				encoding: "utf8",
+			},
+		);
+		expect(signed.status).toBe(0);
+		const requirement = spawnSync("/usr/bin/codesign", ["-d", "-r-", binary], { encoding: "utf8" });
+		expect(requirement.stdout).toContain('certificate root = H"');
+		expect(readFileSync(join(home, "security-calls"), "utf8")).not.toContain("trust");
+
+		const before = fingerprint();
+		const second = identity(["--if-missing"]);
+		expect(second.status).toBe(0);
+		expect(second.stdout).toBe("");
+		expect(fingerprint()).toBe(before);
+	});
+
+	it("finishes an identity whose keychain is missing with the same certificate, and refuses to replace it on a plain run", () => {
+		expect(identity(["--if-missing"]).status).toBe(0);
+		const before = fingerprint();
+		rmSync(keychain());
+
+		const repaired = identity(["--if-missing"]);
+		expect(repaired.status).toBe(0);
+		expect(existsSync(keychain())).toBe(true);
+		expect(fingerprint()).toBe(before);
+
+		const replaced = identity([]);
+		expect(replaced.status).toBe(1);
+		expect(replaced.stderr).toContain("already exists");
+		expect(fingerprint()).toBe(before);
+	});
+});
