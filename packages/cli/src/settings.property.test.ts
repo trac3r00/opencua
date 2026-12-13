@@ -117,27 +117,24 @@ describe("#given settings and env #when mapped and compared #then properties hol
 		},
 	);
 
-	it.failing(
-		"#given normalized allowedApps #when changeSettings runs #then the list has no case-insensitive duplicates nor empty, untrimmed or comma entries (invariant inv-208)",
-		() => {
-			const run = forAll(
-				gen.tuple(
-					distinctIds(0),
-					gen.array(gen.oneOf(idGen, gen.pick(["foo", "bar"])), { max: 3 }),
-					gen.pick(["x,y", "", " z ", "com.a.b"]),
-					gen.bool(),
-				),
-				([existing, extra, output, flip]) => {
-					const settings: Settings = { ...DEFAULT_SETTINGS, allowedApps: existing };
-					const allow = [...existing.map((id) => (flip ? id.toLowerCase() : id.toUpperCase())), ...extra];
-					const result = changeSettings(settings, { allow }, () => output);
-					return normalizedList(result.settings.allowedApps);
-				},
-				{ cases: 200 },
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given normalized allowedApps #when changeSettings runs #then the list has no case-insensitive duplicates nor empty, untrimmed or comma entries (invariant inv-208)", () => {
+		const run = forAll(
+			gen.tuple(
+				distinctIds(0),
+				gen.array(gen.oneOf(idGen, gen.pick(["foo", "bar"])), { max: 3 }),
+				gen.pick(["x,y", "", " z ", "com.a.b"]),
+				gen.bool(),
+			),
+			([existing, extra, output, flip]) => {
+				const settings: Settings = { ...DEFAULT_SETTINGS, allowedApps: existing };
+				const allow = [...existing.map((id) => (flip ? id.toLowerCase() : id.toUpperCase())), ...extra];
+				const result = changeSettings(settings, { allow }, () => output);
+				return normalizedList(result.settings.allowedApps);
+			},
+			{ cases: 200 },
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it.failing(
 		"#given Settings pairs differing in allow list order or comma joins #when compared #then sameSettings and envMatchesSettings agree (invariant inv-211)",

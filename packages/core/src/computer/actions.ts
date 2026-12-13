@@ -57,11 +57,11 @@ type AppNaming = Pick<AppInfo, "name" | "bundleId" | "path">;
 function appNames(candidate: Pick<AppInfo, "name" | "path">): string[] {
 	const names = [candidate.name.toLowerCase()];
 	const bundleFile = candidate.path
-		?.split("/")
+		?.split(/[/\\]+/)
 		.filter((part) => part.length > 0)
 		.pop();
 	if (bundleFile !== undefined) {
-		names.push(bundleFile.toLowerCase().replace(/\.app$/, ""));
+		names.push(bundleFile.toLowerCase().replace(/\.(?:app|exe)$/, ""));
 	}
 	return names;
 }
@@ -77,8 +77,7 @@ function appKeys(candidate: AppNaming): string[] {
  */
 export function findMatchingApp(apps: readonly AppInfo[], app: string): AppInfo | undefined {
 	const normalizedApp = app.trim().toLowerCase();
-	// "zoom.us.app" names the bundle file; the request as given is still tried first, since a bundle id can end in .app.
-	const withoutSuffix = normalizedApp.replace(/\.app$/, "");
+	const withoutSuffix = normalizedApp.replace(/\.(?:app|exe)$/, "");
 	const triesSuffixless = withoutSuffix.length > 0 && withoutSuffix !== normalizedApp;
 	return (
 		apps.find((candidate) => namesAppExactly(candidate, app)) ??

@@ -6,6 +6,7 @@ import {
 	isSckitAvailable,
 	probeHostCapabilities,
 	requestAccessibility,
+	requestMicrophone,
 	requestScreenRecording,
 	tccDecision,
 } from "@opencua/core";
@@ -38,7 +39,7 @@ export interface SelfCheckSources {
 	/** Reads the Automation permission for an app without asking. */
 	readonly automation: (bundleId: string) => AutomationStatus;
 	/** Reads macOS's decision on record for a permission without asking. */
-	readonly tccDecision: (permission: "accessibility" | "screen-recording") => TccDecision;
+	readonly tccDecision: (permission: "accessibility" | "screen-recording" | "microphone") => TccDecision;
 }
 
 /**
@@ -51,21 +52,29 @@ export interface SelfCheckSources {
  */
 export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSources()): Record<string, unknown> {
 	const { toolset } = resolveServerOptions();
+	const capabilities = capabilityReport({
+		delivery: deliveryFromProcessEnvironment(),
+		probeHost: sources.probeHost,
+		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
+		stop: sources.stop,
+		toolset,
+		toolNames: toolNamesFor(toolset),
+	});
+	const microphoneDecision = sources.tccDecision("microphone");
+	const permissions =
+		typeof capabilities["permissions"] === "object" && capabilities["permissions"] !== null
+			? { ...(capabilities["permissions"] as Record<string, unknown>), microphone: microphoneDecision === "granted" }
+			: capabilities["permissions"];
 	return {
-		...capabilityReport({
-			delivery: deliveryFromProcessEnvironment(),
-			probeHost: sources.probeHost,
-			allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
-			stop: sources.stop,
-			toolset,
-			toolNames: toolNamesFor(toolset),
-		}),
+		...capabilities,
+		permissions,
 		process: { node: process.version, arch: process.arch, execPath: process.execPath, pid: process.pid },
 		nativeCapture: sources.nativeCapture(),
 		automation: Object.fromEntries(AUTOMATION_TARGETS.map((bundleId) => [bundleId, sources.automation(bundleId)])),
 		tccDecisions: {
 			accessibility: sources.tccDecision("accessibility"),
 			screenRecording: sources.tccDecision("screen-recording"),
+			microphone: microphoneDecision,
 		},
 	};
 }
@@ -73,6 +82,7 @@ export function selfCheckReport(sources: SelfCheckSources = nativeSelfCheckSourc
 export type PermissionRequest =
 	| { readonly kind: "accessibility" }
 	| { readonly kind: "screen-recording" }
+	| { readonly kind: "microphone" }
 	| { readonly kind: "automation"; readonly bundleId: string; readonly ask: boolean };
 
 export function parsePermissionRequests(value: string): PermissionRequest[] {
@@ -81,14 +91,14 @@ export function parsePermissionRequests(value: string): PermissionRequest[] {
 		.map((item) => item.trim())
 		.filter((item) => item !== "")
 		.map((item): PermissionRequest => {
-			if (item === "accessibility" || item === "screen-recording") {
+			if (item === "accessibility" || item === "screen-recording" || item === "microphone") {
 				return { kind: item };
 			}
 			const [prefix = "", ...rest] = item.split(":");
 			const bundleId = rest.join(":").trim();
 			if ((prefix !== "automation" && prefix !== "automation-status") || bundleId === "") {
 				throw new Error(
-					`unknown permission request "${item}" (accessibility, screen-recording, automation:<bundle id>, automation-status:<bundle id>)`,
+					`unknown permission request "${item}" (accessibility, screen-recording, microphone, automation:<bundle id>, automation-status:<bundle id>)`,
 				);
 			}
 			return { kind: "automation", bundleId, ask: prefix === "automation" };
@@ -98,6 +108,7 @@ export function parsePermissionRequests(value: string): PermissionRequest[] {
 export interface PermissionRequestSources {
 	readonly requestAccessibility: () => boolean;
 	readonly requestScreenRecording: () => boolean;
+	readonly requestMicrophone?: () => boolean;
 	readonly automation: (bundleId: string, ask: boolean) => AutomationStatus;
 	/** Starts System Events in the background; it has no window, and Automation can only be asked of a running app. */
 	readonly launchSystemEvents: () => void;
@@ -107,6 +118,7 @@ export interface PermissionRequestSources {
 export interface PermissionRequestReport {
 	accessibility?: boolean;
 	screenRecording?: boolean;
+	microphone?: boolean;
 	automation?: Record<string, AutomationStatus>;
 }
 
@@ -121,6 +133,8 @@ export function requestPermissions(
 			report.accessibility = sources.requestAccessibility();
 		} else if (request.kind === "screen-recording") {
 			report.screenRecording = sources.requestScreenRecording();
+		} else if (request.kind === "microphone") {
+			report.microphone = sources.requestMicrophone?.() ?? false;
 		} else {
 			let status = sources.automation(request.bundleId, false);
 			if (status === "not-running" && request.bundleId === SYSTEM_EVENTS) {
@@ -144,6 +158,7 @@ function nativePermissionRequestSources(): PermissionRequestSources {
 	return {
 		requestAccessibility,
 		requestScreenRecording,
+		requestMicrophone,
 		automation: automationPermission,
 		launchSystemEvents: () => {
 			spawnSync("/usr/bin/open", ["-g", "-j", "-b", SYSTEM_EVENTS], { stdio: "ignore" });

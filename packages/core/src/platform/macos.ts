@@ -81,6 +81,7 @@ import {
 	sheetOwnersForPid,
 	typeIntoFocusedAXElement,
 	windowDocumentPath,
+	windowMinimizedForPid,
 	windowTitlesForPid,
 } from "./macos-ffi/accessibility.js";
 import type { AccessibilityTreeOptions } from "./macos-ffi/accessibility.js";
@@ -169,6 +170,7 @@ import { type OpenUrlReport, openUrlInApp, openableUrl } from "./macos-open-url.
 import { observedWindowForPid, openWindowsForTargeting } from "./macos-open-windows.js";
 import { waitForTypingPause } from "./macos-physical-intent.js";
 import { readScreenStack } from "./macos-top-level-windows.js";
+import type { WindowAction, WindowStateController } from "./macos-window-state.js";
 import { selectAccessibilityTargetWindow } from "./macos-window-target-fallback.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
@@ -270,6 +272,13 @@ const SURFACE_PAGE_POLL_MILLISECONDS = 75;
 const AX_SETTLE_QUIET_MILLISECONDS = 60;
 /** How often, and how many times, a scrolled-into-view element's frame is re-read until it holds still. */
 const SCROLL_SETTLE_POLL_MILLISECONDS = 25;
+/**
+ * How long the border an observation alone drew stays up. A read the agent acts on within this time hands the border to
+ * the task's input, which holds it between steps (see task-hold.ts); a read nothing follows releases it after this,
+ * instead of after the whole task hold. Back-to-back calls of one flow land well inside it, so the border does not
+ * blink between them.
+ */
+export const OBSERVATION_FRAME_GRACE_MILLISECONDS = 5_000;
 const SCROLL_SETTLE_MAX_POLLS = 12;
 /** Element budget for settle polls: enough to see the visible tree change, far cheaper to walk. */
 const SETTLE_SIGNATURE_MAX_ELEMENTS = 250;
@@ -331,6 +340,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	/** The keys the latest value write to each app left to be typed, until they are asked for (see takeValueKeys). */
 	private readonly valueKeys = new Map<number, string>();
 	private readonly observedAxPids = new Set<number>();
+	private windowStates?: WindowStateController;
 	private readonly appApproval: AppApprovalStore | undefined;
 	readonly delivery: InputDelivery;
 	private readonly urlBlocklist: readonly string[];
@@ -339,6 +349,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly highlightedApps = new Set<number>();
 	/** Apps whose window an observation marked, unmarked when the task ends. */
 	private readonly framedPids = new Set<number>();
+	/** The pending release of each border an observation alone drew (see OBSERVATION_FRAME_GRACE_MILLISECONDS). */
+	private readonly observationFrameReleases = new Map<number, ReturnType<typeof setTimeout>>();
 	private readonly inputObservations = new CursorKeyedObservations<InputObservation>(hasCursorLanes);
 	/** The ids elements are observed under, when they outlive a walk (see MacOSHostComputerOptions.stableElementIds). */
 	private readonly elementIds: ObservedElementIds | undefined;
@@ -402,12 +414,50 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	/** The task ended: release what it held (apps told active, window marks, the idle-sleep hold). */
 	endTask(): void {
+		this.windowStates?.clear();
 		this.input.endTask();
+		this.cancelObservationFrameReleases();
 		for (const pid of this.framedPids) {
 			this.overlay.hide(pid);
 		}
 		this.framedPids.clear();
 		this.highlightedApps.clear();
+	}
+
+	/**
+	 * A border an observation drew belongs to that read, not to a task. Unless input of the task marks the window within
+	 * the grace (the input controller then holds the border between steps), it is taken down, with whatever else of this
+	 * app the overlay shows.
+	 */
+	private releaseObservationFrameLater(pid: number): void {
+		clearTimeout(this.observationFrameReleases.get(pid));
+		const release = setTimeout(() => {
+			this.observationFrameReleases.delete(pid);
+			if (this.input.holdsMark(pid)) return;
+			this.framedPids.delete(pid);
+			this.overlay.hide(pid);
+		}, OBSERVATION_FRAME_GRACE_MILLISECONDS);
+		release.unref?.();
+		this.observationFrameReleases.set(pid, release);
+	}
+
+	private cancelObservationFrameReleases(): void {
+		for (const release of this.observationFrameReleases.values()) clearTimeout(release);
+		this.observationFrameReleases.clear();
+	}
+
+	/**
+	 * Outline the part of an app's window the agent reads or acts in (global logical points), inside the border this
+	 * session draws on that window. A window this session does not mark (held by another session, cues off, a window it
+	 * never read) gets none, so the outline never outlives or strays from its border.
+	 */
+	showReadingRegion(targetPid: number, frame: Rect): void {
+		if (this.overlay.region === undefined) return;
+		if (!this.framedPids.has(targetPid) && !this.input.holdsMark(targetPid)) return;
+		const window = this.lastViewportByPid.get(targetPid)?.windowBounds;
+		const region = window === undefined ? frame : intersectRect(frame, window);
+		if (region === undefined || !(region.width > 0 && region.height > 0)) return;
+		this.overlay.region(region, targetPid);
 	}
 
 	async screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult> {
@@ -1679,7 +1729,12 @@ export class MacOSHostComputer implements ComputerInterface {
 			});
 		}
 		const ocrText =
-			tree?.windowContentUnavailable === true && targetWindow !== undefined
+			options?.allowOcrFallback !== false &&
+			tree?.windowContentUnavailable === true &&
+			targetWindow !== undefined &&
+			!locked &&
+			offscreen?.minimized !== true &&
+			screenshotUnavailable === undefined
 				? await this.readWindowText(screenshot, size, targetWindow)
 				: undefined;
 		const displays = displayInventory;
@@ -1710,6 +1765,10 @@ export class MacOSHostComputer implements ComputerInterface {
 				if (this.overlay.frame !== undefined) {
 					this.framedPids.add(app.pid);
 					this.overlay.frame(viewport.windowBounds, app.pid, targetWindow.id);
+					this.releaseObservationFrameLater(app.pid);
+					// A read of one part of the window (a pane, a list) outlines that part: element 0 of a subtree walk is its root.
+					const scope = options?.subtreeOf === undefined ? undefined : tree?.elements.find(({ id }) => id === 0);
+					if (scope !== undefined) this.showReadingRegion(app.pid, scope.frame);
 				} else if (!this.highlightedApps.has(app.pid)) {
 					this.highlightedApps.add(app.pid);
 					this.overlay.highlight(viewport.windowBounds, app.pid);
@@ -1867,6 +1926,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					bounds: { ...bounds },
 				},
 				observedElementIds: new Set(elements.map((element) => element.id)),
+				...(offscreen?.minimized ? { minimized: true as const } : {}),
 				...(windowless ? { windowless: true as const } : {}),
 			});
 		}
@@ -2341,9 +2401,10 @@ export class MacOSHostComputer implements ComputerInterface {
 		} catch {
 			return undefined;
 		}
-		return frame !== undefined && frame.width > 0 && frame.height > 0
-			? { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 }
-			: undefined;
+		if (frame === undefined || !(frame.width > 0 && frame.height > 0)) return undefined;
+		// The element the action is about to land on is where the agent's eyes are.
+		this.showReadingRegion(targetPid, frame);
+		return { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
 	}
 
 	/** Glide the drawn cursor onto the element and wait for it, so the action happens where the cursor is. */
@@ -2475,6 +2536,16 @@ export class MacOSHostComputer implements ComputerInterface {
 		return this.inputObservations.get(targetPid);
 	}
 
+	async changeWindowState(observation: InputObservation, action: WindowAction) {
+		// Reading a window does not need AppKit's screen geometry or an AX frame writer.
+		const { WindowStateController } = await import("./macos-window-state.js");
+		if (this.delivery !== "background" || this.getInputObservation(observation.pid) !== observation) {
+			throw new Error("window_state requires a current background observation");
+		}
+		this.windowStates ??= new WindowStateController();
+		return this.windowStates.change(observation, action);
+	}
+
 	/** The position in the app's latest walk of the element observed under `id`: `id` itself when ids are walk positions. */
 	private walkElementId(targetPid: number, id: number): number {
 		return this.elementIds === undefined ? id : this.elementIds.walkId(targetPid, id);
@@ -2549,12 +2620,17 @@ export class MacOSHostComputer implements ComputerInterface {
 				? { ok: true }
 				: { ok: false, reason: "window-missing", detail: WINDOWLESS_INPUT_DETAIL };
 		}
+		if (stored.minimized && !options?.restoreMinimized) {
+			return { ok: false, reason: "window-missing", detail: "Observed minimized; restore it or observe again." };
+		}
 
 		let targetWindow: Awaited<ReturnType<typeof queryVisibleTargetWindow>>;
 		try {
 			// Off-Space windows stay legal targets in both modes: attended input brings the app forward first, and another
 			// app's activation (a parallel batch) can move an observed window off the current Space.
-			targetWindow = await queryVisibleTargetWindow(expected.pid, expected.windowId, true);
+			const restore =
+				options?.restoreMinimized === true && stored.minimized === true && this.delivery === "background";
+			targetWindow = await queryVisibleTargetWindow(expected.pid, expected.windowId, true, restore);
 		} catch (error) {
 			if (error instanceof Error) {
 				return { ok: false, reason: "window-missing" };
@@ -2598,6 +2674,7 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	async close(): Promise<void> {
 		try {
+			this.cancelObservationFrameReleases();
 			this.input.close();
 		} finally {
 			this.inputObservations.clear();
@@ -2632,7 +2709,7 @@ function appWindowsOnEverySpaceOnce(pid: number): () => Promise<readonly MacOSWi
 	};
 }
 
-async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOffscreen = false) {
+async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOffscreen = false, restore = false) {
 	let windows = await openWindowsForTargeting();
 	const onscreen = currentOnscreenWindowIds();
 	if (windowId !== undefined) {
@@ -2644,6 +2721,7 @@ async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOff
 		if (requested.kind !== "resolved") {
 			return undefined;
 		}
+		if (restore) return windowMinimizedForPid(pid, windowId) === true ? requested.window : undefined;
 		if (allowOffscreen && !onscreen?.includes(windowId) && windowMinimizedState(pid, windowId) !== false) {
 			return undefined;
 		}
@@ -2703,6 +2781,7 @@ function sameObservation(left: InputObservation, right: InputObservation): boole
 		left.pid === right.pid &&
 		left.bundleId === right.bundleId &&
 		left.windowId === right.windowId &&
+		left.minimized === right.minimized &&
 		sameRect(left.windowBounds, right.windowBounds) &&
 		left.screenshotViewport.width === right.screenshotViewport.width &&
 		left.screenshotViewport.height === right.screenshotViewport.height &&
@@ -2715,6 +2794,15 @@ function sameObservation(left: InputObservation, right: InputObservation): boole
 export function agentCursorEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
 	const value = environment["OPENCUA_CURSOR"]?.trim().toLowerCase();
 	return !(value === "off" || value === "0" || value === "false" || value === "no");
+}
+
+/** The part of `rect` inside `bounds`; undefined when they do not overlap. */
+function intersectRect(rect: Rect, bounds: Rect): Rect | undefined {
+	const x = Math.max(rect.x, bounds.x);
+	const y = Math.max(rect.y, bounds.y);
+	const right = Math.min(rect.x + rect.width, bounds.x + bounds.width);
+	const bottom = Math.min(rect.y + rect.height, bounds.y + bounds.height);
+	return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : undefined;
 }
 
 function sameRect(left: Rect, right: Rect): boolean {

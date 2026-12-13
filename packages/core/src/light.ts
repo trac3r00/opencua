@@ -38,7 +38,8 @@ export {
 	cursorMotionFromEnvironment,
 	parseCursorMotion,
 } from "./platform/macos-ffi/cursor-motion-config.js";
-export { StopSwitch, type StopStatusSource, describeUserStop, resolveStateDir } from "./platform/stop-switch.js";
+export { type StopStatusSource, describeUserStop, resolveStateDir } from "./platform/stop-switch.js";
+export { StopSwitch } from "./platform/windows/windows-stop.js";
 export {
 	type ActivityEntry,
 	ActivityFeed,
@@ -87,6 +88,8 @@ export {
 	type ElementMatch,
 	type ElementQuery,
 	describeQuery,
+	hasElementMatch,
+	incompleteWindowTree,
 	matchElements,
 	normalizeText,
 	suggestNearMisses,
@@ -139,6 +142,7 @@ export {
 	runInInputScope,
 } from "./computer/input-scope.js";
 export { pressKeySequence, type KeySequenceEntry, type KeySequenceOptions } from "./computer/key-sequence.js";
+export * from "./phone/index.js";
 export {
 	type FailureDelivery,
 	type FailureRetry,

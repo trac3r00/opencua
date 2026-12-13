@@ -59,7 +59,7 @@ mock.module("./tool-schemas.js", () => ({
 	keySequenceEntries: (keys: unknown) => (Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : []),
 	parseRunSteps: () => [],
 	performSecondaryActionSchema: {},
-	pinchSchema: {},
+	macosPinchSchema: {},
 	pressKeysSchema: {},
 	runStepsSchema: {},
 	scrollSchema: {},

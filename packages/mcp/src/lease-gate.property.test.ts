@@ -86,34 +86,31 @@ describe("lease-gate properties", () => {
 		expect(run.cases).toBe(200);
 	});
 
-	it.failing(
-		"#given a running app whose name or bundle id normalises to the request #when refuse is asked with a granted lease #then the app is found and allowed (invariant inv-1384)",
-		() => {
-			decision = { lease: {} };
-			const run = forAll(
-				gen.record({
-					base: gen.string({ chars: "abcXYZ", min: 1, max: 8 }),
-					byBundle: gen.bool(),
-					candSuffix: gen.bool(),
-					candSpace: gen.pick(["", " ", "\t"]),
-					reqUpper: gen.bool(),
-					reqSpace: gen.pick(["", " ", "  "]),
-					reqSuffix: gen.pick(["", ".app", ".APP"]),
-				}),
-				(c) => {
-					const field = `${c.candSpace}${c.base}${c.candSuffix ? ".app" : ""}${c.candSpace}`;
-					const app = c.byBundle
-						? { name: "zzz-other", bundleId: field, pid: 7 }
-						: { name: field, bundleId: "zzz.other", pid: 7 };
-					const gate = appLeaseGate({ holder: "h", stateDir, owned: () => false, apps: () => [app] });
-					if (gate === undefined) throw new Error("no gate");
-					const request = `${c.reqSpace}${c.reqUpper ? c.base.toUpperCase() : c.base}${c.reqSuffix}${c.reqSpace}`;
-					expect(gate.refuse(request, "click")).toBeUndefined();
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given a running app whose name or bundle id normalises to the request #when refuse is asked with a granted lease #then the app is found and allowed (invariant inv-1384)", () => {
+		decision = { lease: {} };
+		const run = forAll(
+			gen.record({
+				base: gen.string({ chars: "abcXYZ", min: 1, max: 8 }),
+				byBundle: gen.bool(),
+				candSuffix: gen.bool(),
+				candSpace: gen.pick(["", " ", "\t"]),
+				reqUpper: gen.bool(),
+				reqSpace: gen.pick(["", " ", "  "]),
+				reqSuffix: gen.pick(["", ".app", ".APP"]),
+			}),
+			(c) => {
+				const field = `${c.candSpace}${c.base}${c.candSuffix ? ".app" : ""}${c.candSpace}`;
+				const app = c.byBundle
+					? { name: "zzz-other", bundleId: field, pid: 7 }
+					: { name: field, bundleId: "zzz.other", pid: 7 };
+				const gate = appLeaseGate({ holder: "h", stateDir, owned: () => false, apps: () => [app] });
+				if (gate === undefined) throw new Error("no gate");
+				const request = `${c.reqSpace}${c.reqUpper ? c.base.toUpperCase() : c.base}${c.reqSuffix}${c.reqSpace}`;
+				expect(gate.refuse(request, "click")).toBeUndefined();
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it("#given an addressed input and an input scope #when the gate checks the lease #then the window is the scope window only for the same pid and otherwise the latest observation (invariant inv-1387)", async () => {
 		decision = { lease: {} };

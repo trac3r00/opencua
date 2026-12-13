@@ -19,6 +19,8 @@ import {
 	describeUserStop,
 	findMatchingApp,
 	hasCursorLanes,
+	hasElementMatch,
+	incompleteWindowTree,
 	isAxMessagingTimeout,
 	isDateTimePickerRole,
 	locateControl,
@@ -31,6 +33,7 @@ import {
 	resolveAppPid,
 	runInInputScope,
 	setElementValue,
+	spaceOfWindow,
 	stillNamesApp,
 	suggestNearMisses,
 	systemUiTargetOf,
@@ -101,6 +104,7 @@ import {
 } from "./scroll-find.js";
 import { staleRef } from "./snapshot-refs.js";
 import { type SpacesAccess, spacesListing } from "./spaces-access.js";
+import { failurePayload } from "./tool-errors.js";
 import {
 	type ActionDispatch,
 	type BoundWindowClosed,
@@ -694,7 +698,14 @@ export function assertEditableElement(index: number, element: Parameters<typeof 
 const READ_REUSE_MILLISECONDS = 300;
 
 /** Steps that act on screen points, so a moved or resized window must stop a fast-paced chain. */
-const POINTER_STEP_TYPES: ReadonlySet<string> = new Set(["click", "drag", "scroll"]);
+export const POINTER_STEP_TYPES: ReadonlySet<RunStep["type"]> = new Set(["click", "drag", "scroll", "hover", "pinch"]);
+
+function needsSameBounds(step: RunStep): boolean {
+	if (step.type === "window_state") return true;
+	if (step.type === "drag" || step.type === "hover" || step.type === "pinch") return true;
+	return step.type === "click" && !step.element_index && !step.target && !step.control;
+}
+
 /** Steps that need no window: a batch of only these may run on a windowless (menu bar) observation. */
 const APP_LEVEL_STEP_TYPES: ReadonlySet<string> = new Set(["invoke_menu", "wait_for"]);
 
@@ -962,16 +973,22 @@ export class GuardedSession {
 		if (window === undefined) {
 			throw new Error(`window ${windowId} is not an open window; list_windows names the open ones`);
 		}
-		const space = spaces
-			.layout(windows)
-			.flatMap((display) => display.spaces)
-			.find((candidate) => candidate.windows.includes(windowId));
+		const place = spaceOfWindow(spaces.layout(windows), windowId);
+		if (
+			!window.space ||
+			place?.displayId === undefined ||
+			place.space.current !== window.space.current ||
+			!window.space.spaceIds.includes(place.space.id) ||
+			(window.space.display && window.space.display.toUpperCase() !== place.display.toUpperCase())
+		) {
+			throw new Error(`Space membership of window ${windowId} is missing or changed; list_windows again`);
+		}
 		const answer = {
 			window_id: windowId,
 			app: window.ownerName,
-			...(space === undefined ? {} : { space: space.name }),
+			space: place.space.name,
 		};
-		if (window.space?.current !== false) {
+		if (place.space.current) {
 			return { shown: true, already: true, ...answer };
 		}
 		const away = this.computer.delivery !== "attended";
@@ -1189,6 +1206,8 @@ export class GuardedSession {
 				);
 				const matches = matchElements(observed.state.elements, request.query);
 				const found = matches.length > 0;
+				// The best match is where the agent looks next: it is outlined in the window's border.
+				this.showReadingRegion(targetPid, observed.observation, matches[0]?.element.frame);
 				return targetStateResult(
 					observed.state,
 					{
@@ -1675,7 +1694,7 @@ export class GuardedSession {
 		}
 		this.rememberFinderRead(observation.pid, observation, state);
 		this.noteRead(state, observation);
-		const whole = state.treeOmitted !== true && state.elementsTruncated !== true;
+		const whole = state.treeOmitted !== true && partialRead(state) === undefined;
 		return this.issue(observation, observedElementIdentity(state), false, whole ? state : undefined);
 	}
 
@@ -2260,19 +2279,17 @@ export class GuardedSession {
 					token,
 					app,
 					(observation) => {
+						if (steps.length !== 1 && steps.some((step) => step.type === "window_state")) {
+							throw new Error("window_state must run alone; observe the window again before further input");
+						}
 						for (const step of steps) {
 							driver.validate(step, observation);
 						}
 					},
-					steps.some(
-						(step) =>
-							step.type === "drag" ||
-							(step.type === "click" &&
-								step.element_index === undefined &&
-								step.target === undefined &&
-								step.control === undefined),
-					),
+					steps.some(needsSameBounds),
 					steps.every((step) => APP_LEVEL_STEP_TYPES.has(step.type)),
+					undefined,
+					steps[0]?.type === "window_state" && steps[0].action === "restore",
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -2647,16 +2664,17 @@ export class GuardedSession {
 						deselected = expectedSelection.filter((name) => !selectedNow.includes(name));
 					}
 					const failure =
-						draggedItems?.moved === false
+						dispatch.unconfirmed ??
+						(draggedItems?.moved === false
 							? `the drag was sent but Finder still lists ${dragged.join(", ")} here: nothing moved`
 							: deselected.length > 0
 								? `the command-click replaced the selection instead of adding to it: ${deselected.join(", ")} ${deselected.length === 1 ? "is" : "are"} no longer selected. Add a row with perform_secondary_action select_add instead`
-								: undefined;
+								: undefined);
 					reports.push({
 						step: position,
 						type: step.type,
-						input_dispatched: true,
-						status: failure === undefined ? "dispatched" : "failed",
+						input_dispatched: dispatch.alreadySatisfied !== true,
+						status: failure !== undefined ? "failed" : dispatch.alreadySatisfied ? "satisfied" : "dispatched",
 						...(failure === undefined ? {} : { reason: failure }),
 						route: dispatch.route,
 						delivery: dispatch.delivery,
@@ -2728,7 +2746,7 @@ export class GuardedSession {
 					reports.push({
 						step: position,
 						type: step.type,
-						input_dispatched: false,
+						...failedDelivery(error),
 						status: "failed",
 						...(error instanceof ToolFailure && error.delivery === "not_sent"
 							? { refusal: { code: error.code, hint: error.hint } }
@@ -2864,7 +2882,7 @@ export class GuardedSession {
 				);
 			} catch (error: unknown) {
 				this.clearTokenFor(expected.pid);
-				return postActionErrorResult(error, { runSteps: report });
+				return postActionErrorResult(error, { runSteps: report, ...batchDelivery(report.steps) });
 			}
 		});
 	}
@@ -2890,10 +2908,11 @@ export class GuardedSession {
 					request.app,
 					(observation) => {
 						for (const step of allSteps) {
+							if (step.type === "window_state") throw new Error("window_state requires a separate run_steps");
 							driver.validate(step, observation);
 						}
 					},
-					allSteps.some((step) => step.type === "click" && step.element_index === undefined),
+					allSteps.some(needsSameBounds),
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -2977,6 +2996,17 @@ export class GuardedSession {
 					}
 					return reports;
 				} catch (error: unknown) {
+					const step = steps[reports.length];
+					const delivery = failedDelivery(error);
+					if (step && delivery.failure) {
+						reports.push({
+							step: reports.length,
+							type: step.type,
+							status: "failed",
+							reason: handsErrorText(error),
+							...delivery,
+						});
+					}
 					throw new HandsLaneError(reports, error);
 				}
 			};
@@ -3170,6 +3200,7 @@ export class GuardedSession {
 				this.clearTokenFor(expected.pid);
 				const { report } = this.handsReport(hands, run, request, undefined);
 				return postActionErrorResult(error, {
+					...batchDelivery(report.lanes.flatMap((lane) => lane.steps)),
 					hands: {
 						policy: report.policy,
 						overlap_ms: report.overlap_ms,
@@ -3212,26 +3243,40 @@ export class GuardedSession {
 		if (hands.aborted || hands.lanes.some((lane) => !lane.ok) || checkMissed) {
 			// Part of the input may have gone out with no dispatch report to trust, or the app is not where a chunk's
 			// expect said it would be: read the result live instead of deferring it, exactly as a failed mutation would.
-			const outcome = await this.readOutcome(
-				expected.pid,
-				expected.observation,
-				{ fullState: false, includeScreenshot: false },
-				expected.elements,
-				beforeAction,
-			);
-			const finalOutcome = this.outcomeFromState(expected.pid, expected.observation, outcome.state, outcome.timing);
-			const windowEvents = await this.describeWindowSideEffects(beforeAction, expected.pid);
-			return observedHandsResult(
-				finalOutcome.state,
-				this.handsReport(hands, run, request, undefined).report,
-				undefined,
-				finalOutcome.contextUnchanged,
-				finalOutcome.nextToken,
-				windowEvents,
-				handsDispatch(hands.lanes),
-				finalOutcome.timing,
-				[],
-			);
+			const { report } = this.handsReport(hands, run, request, undefined);
+			try {
+				const outcome = await this.readOutcome(
+					expected.pid,
+					expected.observation,
+					{ fullState: false, includeScreenshot: false },
+					expected.elements,
+					beforeAction,
+				);
+				const finalOutcome = this.outcomeFromState(
+					expected.pid,
+					expected.observation,
+					outcome.state,
+					outcome.timing,
+				);
+				const windowEvents = await this.describeWindowSideEffects(beforeAction, expected.pid);
+				return observedHandsResult(
+					finalOutcome.state,
+					report,
+					undefined,
+					finalOutcome.contextUnchanged,
+					finalOutcome.nextToken,
+					windowEvents,
+					handsDispatch(hands.lanes),
+					finalOutcome.timing,
+					[],
+				);
+			} catch (error) {
+				this.clearTokenFor(expected.pid);
+				return postActionErrorResult(error, {
+					hands: report,
+					...batchDelivery(report.lanes.flatMap((lane) => lane.steps)),
+				});
+			}
 		}
 		const inputDispatched = hands.lanes.some(
 			(lane) => isStepReports(lane.value) && lane.value.some((step) => step.input_dispatched),
@@ -3539,6 +3584,7 @@ export class GuardedSession {
 			const state = await this.computer.getAppState(targetPid, {
 				...STRICT_STATE_OPTIONS,
 				includeScreenshot: false,
+				allowOcrFallback: false,
 				settleMs: 0,
 				...windowOption,
 			});
@@ -3546,8 +3592,11 @@ export class GuardedSession {
 			changed = changed || hasAxChange(state);
 			const unmet: string[] = [];
 			if (wait.query !== undefined) {
-				const present = matchElements(state.elements, wait.query).length > 0;
-				if (present === wait.gone) {
+				const present = hasElementMatch(state.elements, wait.query);
+				const incomplete = present ? undefined : incompleteWindowTree(state);
+				if (incomplete !== undefined) {
+					unmet.push(`${describeQuery(wait.query)}: ${incomplete}`);
+				} else if (present === wait.gone) {
 					unmet.push(`${describeQuery(wait.query)} is ${wait.gone ? "still shown" : "not shown"}`);
 				}
 			}
@@ -3625,6 +3674,7 @@ export class GuardedSession {
 			const state = await this.computer.getAppState(targetPid, {
 				...STRICT_STATE_OPTIONS,
 				includeScreenshot: false,
+				allowOcrFallback: false,
 				settleMs: 0,
 				...windowOption,
 				...(probe === true ? { probe } : {}),
@@ -3656,16 +3706,17 @@ export class GuardedSession {
 			// A described element is found anew in this read, so its id there is part of the evidence.
 			const found = (evidence: string): string =>
 				described && element !== undefined ? `element ${element.id} ${evidence}` : evidence;
+			const incomplete = element === undefined ? incompleteWindowTree(state) : undefined;
 			if (check.exists === false) {
 				checks.push({
 					check: `${subject} is absent`,
-					verified: element === undefined,
-					actual: element === undefined ? "absent" : found(describeElement(element)),
+					verified: element === undefined && incomplete === undefined,
+					actual: element === undefined ? (incomplete ?? "absent") : found(describeElement(element)),
 				});
 				continue;
 			}
 			if (element === undefined) {
-				checks.push({ check: `${subject} exists`, verified: false, actual: "absent" });
+				checks.push({ check: `${subject} exists`, verified: false, actual: incomplete ?? "absent" });
 				continue;
 			}
 			if (check.value !== undefined) {
@@ -3710,6 +3761,9 @@ export class GuardedSession {
 				});
 			}
 		}
+		if (checks.length === 0) {
+			checks.push({ check: "verification condition", verified: false, actual: "provide checks or window_title" });
+		}
 		return { verified: checks.every((check) => check.verified), checks };
 	}
 
@@ -3732,6 +3786,7 @@ export class GuardedSession {
 		appLevel = false,
 		/** The observed element the action presses, when it names one: the drawn cursor heads for it at once. */
 		aim?: number,
+		restoreMinimized = false,
 	): Promise<{
 		readonly pid: number;
 		readonly observation: InputObservation;
@@ -3759,6 +3814,9 @@ export class GuardedSession {
 			if (error instanceof InputRefusal) {
 				throw error;
 			}
+			if (error instanceof ToolFailure && error.delivery === "not_sent") {
+				throw new InputRefusal(error.code, error.message, failurePayload(error).failure);
+			}
 			// A blocked URL is host policy a person must lift, not a stale observation to re-read.
 			throw new InputRefusal(
 				error instanceof UrlBlockedError ? "url-blocked" : "element-not-observed",
@@ -3774,6 +3832,7 @@ export class GuardedSession {
 			this.computer.preflightInput(active.observation, {
 				requireSameBounds: screenPoints,
 				...(appLevel ? { appLevel } : {}),
+				...(restoreMinimized ? { restoreMinimized } : {}),
 			}),
 		);
 		if (!preflight.ok) {
@@ -3867,7 +3926,7 @@ export class GuardedSession {
 	 * needs a point at all.
 	 */
 	private aimAt(pid: number, observation: InputObservation, frame: Rect | undefined): void {
-		if (this.computer.aimPointer === undefined || frame === undefined || !(frame.width > 0 && frame.height > 0)) {
+		if (frame === undefined || !(frame.width > 0 && frame.height > 0)) {
 			return;
 		}
 		const centre = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
@@ -3875,7 +3934,15 @@ export class GuardedSession {
 		if (!(centre.x >= 0 && centre.y >= 0 && centre.x < width && centre.y < height)) {
 			return;
 		}
-		this.computer.aimPointer(pid, observedPointToScreen(observation, centre));
+		this.showReadingRegion(pid, observation, frame);
+		this.computer.aimPointer?.(pid, observedPointToScreen(observation, centre));
+	}
+
+	/** Outline an observed frame (screenshot pixels of `observation`) as the part of the window the agent reads. */
+	private showReadingRegion(pid: number, observation: InputObservation | undefined, frame: Rect | undefined): void {
+		if (this.computer.showReadingRegion === undefined || observation === undefined || frame === undefined) return;
+		const region = observedRectToScreen(observation, frame);
+		if (region !== undefined) this.computer.showReadingRegion(pid, region);
 	}
 
 	private async chainGuard(
@@ -3975,7 +4042,12 @@ export class GuardedSession {
 		this.clearTokenFor(pid);
 		const halt = this.userStopped();
 		return {
-			...postActionErrorResult(error, { ...partial, refused: halt?.reason ?? "interrupted" }),
+			...postActionErrorResult(error, {
+				...partial,
+				refused: halt?.reason ?? "interrupted",
+				...(error.failure ? { failure: error.failure } : {}),
+				...(error.delivery === "unknown" ? { actionDispatched: undefined } : {}),
+			}),
 			isError: true,
 		};
 	}
@@ -5185,11 +5257,14 @@ export class GuardedSession {
 	/** Keep the complete tree of a settled read so the next action can resolve its target against it. */
 	private rememberRead(pid: number, observation: InputObservation | undefined, state: AppState): void {
 		this.rememberFinderRead(pid, observation, state);
+		// Reusing an actually observed control is not proof that an unlisted control is absent.
+		// A menu-only observation can still be reused for menu commands.
 		if (
 			observation === undefined ||
-			state.treeSkipped === true ||
-			state.treeOmitted === true ||
-			state.elementsTruncated === true ||
+			state.treeSkipped ||
+			state.treeOmitted ||
+			state.axAvailable === false ||
+			partialRead(state) !== undefined ||
 			!observationMatchesState(observation, state)
 		) {
 			this.reusableReads.delete(this.laneKey(pid));
@@ -5406,6 +5481,27 @@ export class GuardedSession {
 
 type HandsLaneSnapshot = HandsRunResult<unknown>["lanes"][number];
 
+/** A failed post can have delivered events. Preserve uncertainty rather than authorizing a blind retry. */
+function failedDelivery(error: unknown): Pick<RunStepReport, "input_dispatched" | "failure"> {
+	const failure = error instanceof InputInterrupted ? error.failure : failurePayload(error).failure;
+	if (!failure) return { input_dispatched: false };
+	return {
+		failure,
+		...(failure.delivery === "unknown" ? {} : { input_dispatched: failure.delivery === "sent" }),
+	};
+}
+
+/** A lost outcome read cannot turn an unknown post into a success or a refused step into a write. */
+function batchDelivery(steps: readonly RunStepReport[]) {
+	if (steps.some((step) => step.input_dispatched)) return { actionDispatched: true };
+	const unknown = steps.find((step) => step.failure?.delivery === "unknown");
+	const failure = unknown?.failure ?? steps.find((step) => step.failure)?.failure;
+	return {
+		actionDispatched: unknown || !steps.length ? undefined : false,
+		...(failure ? { failure } : {}),
+	};
+}
+
 class HandsLaneError extends Error {
 	constructor(
 		readonly reports: readonly RunStepReport[],
@@ -5595,6 +5691,20 @@ function lastSeenFrame(
 	if (index === undefined) return undefined;
 	const located = findObservedElement(index, identities?.get(index))(elements);
 	return "found" in located ? located.found.frame : undefined;
+}
+
+/** An observed frame (screenshot pixels of `observation`) in global logical points; undefined for an empty frame. */
+export function observedRectToScreen(observation: InputObservation, frame: Rect): Rect | undefined {
+	const viewport = observation.screenshotViewport;
+	if (!(frame.width > 0 && frame.height > 0 && viewport.width > 0 && viewport.height > 0)) return undefined;
+	const scaleX = viewport.bounds.width / viewport.width;
+	const scaleY = viewport.bounds.height / viewport.height;
+	return {
+		x: viewport.bounds.x + frame.x * scaleX,
+		y: viewport.bounds.y + frame.y * scaleY,
+		width: frame.width * scaleX,
+		height: frame.height * scaleY,
+	};
 }
 
 export function observedPointToScreen(observation: InputObservation, point: Point): Point {

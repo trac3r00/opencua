@@ -88,116 +88,101 @@ const junk = [
 ];
 
 describe("read-commands properties", () => {
-	it.failing(
-		"#given any string #when parseInteger returns n #then the trimmed string is a canonical integer and Number(value) equals n (invariant inv-199)",
-		() => {
-			const run = forAll(
-				gen.oneOf(gen.pick(junk), gen.string({ chars: "0123456789+-. exa,%_" })),
-				(value) => {
-					let n: number;
-					try {
-						n = parseInteger(value, "v");
-					} catch {
-						return true;
-					}
-					return /^[+-]?\d+$/.test(value.trim()) && Number(value) === n;
-				},
-				{ cases: 300 },
-			);
-			expect(run.cases).toBe(300);
-		},
-	);
+	it("#given any string #when parseInteger returns n #then the trimmed string is a canonical integer and Number(value) equals n (invariant inv-199)", () => {
+		const run = forAll(
+			gen.oneOf(gen.pick(junk), gen.string({ chars: "0123456789+-. exa,%_" })),
+			(value) => {
+				let n: number;
+				try {
+					n = parseInteger(value, "v");
+				} catch {
+					return true;
+				}
+				return /^[+-]?\d+$/.test(value.trim()) && Number(value) === n;
+			},
+			{ cases: 300 },
+		);
+		expect(run.cases).toBe(300);
+	});
 
-	it.failing(
-		"#given decimal-looking strings #when parsePositiveInteger succeeds #then it returns a safe integer at least 1 equal to the typed number (invariant inv-200)",
-		() => {
-			const run = forAll(
-				gen.oneOf(gen.pick(junk), gen.string({ chars: "0123456789.e%_", min: 1 })),
-				(value) => {
-					let n: number;
-					try {
-						n = parsePositiveInteger(value);
-					} catch {
-						return true;
-					}
-					return Number.isSafeInteger(n) && n >= 1 && Number(value) === n;
-				},
-				{ cases: 300 },
-			);
-			expect(run.cases).toBe(300);
-		},
-	);
+	it("#given decimal-looking strings #when parsePositiveInteger succeeds #then it returns a safe integer at least 1 equal to the typed number (invariant inv-200)", () => {
+		const run = forAll(
+			gen.oneOf(gen.pick(junk), gen.string({ chars: "0123456789.e%_", min: 1 })),
+			(value) => {
+				let n: number;
+				try {
+					n = parsePositiveInteger(value);
+				} catch {
+					return true;
+				}
+				return Number.isSafeInteger(n) && n >= 1 && Number(value) === n;
+			},
+			{ cases: 300 },
+		);
+		expect(run.cases).toBe(300);
+	});
 
-	it.failing(
-		"#given apps state argv with --max-elements or --window-id #when the command runs #then getAppStateForApp receives a finite positive integer (invariant inv-202)",
-		async () => {
-			const run = await forAllAsync(
-				gen.tuple(
-					gen.pick(["--max-elements", "--window-id"]),
-					gen.pick(["abc", "", "-5", "0", "1.7", "1e9", "12", "7px"]),
-				),
-				async ([flag, value]) => {
-					capturedStateOptions = undefined;
-					const sink: CommandResult[] = [];
-					const apps = quiet(new Command("apps"));
-					registerAppsStateCommand(apps, makeHost(true, {}, sink));
-					try {
-						await apps.parseAsync(["state", "Finder", `${flag}=${value}`], { from: "user" });
-					} catch {
-						return true;
-					}
-					const key = flag === "--max-elements" ? "maxElements" : "windowId";
-					const delivered = capturedStateOptions?.[key];
-					return typeof delivered === "number" && Number.isSafeInteger(delivered) && delivered >= 1;
-				},
-				{ cases: 100 },
-			);
-			expect(run.cases).toBe(100);
-		},
-	);
+	it("#given apps state argv with --max-elements or --window-id #when the command runs #then getAppStateForApp receives a finite positive integer (invariant inv-202)", async () => {
+		const run = await forAllAsync(
+			gen.tuple(
+				gen.pick(["--max-elements", "--window-id"]),
+				gen.pick(["abc", "", "-5", "0", "1.7", "1e9", "12", "7px"]),
+			),
+			async ([flag, value]) => {
+				capturedStateOptions = undefined;
+				const sink: CommandResult[] = [];
+				const apps = quiet(new Command("apps"));
+				registerAppsStateCommand(apps, makeHost(true, {}, sink));
+				try {
+					await apps.parseAsync(["state", "Finder", `${flag}=${value}`], { from: "user" });
+				} catch {
+					return true;
+				}
+				const key = flag === "--max-elements" ? "maxElements" : "windowId";
+				const delivered = capturedStateOptions?.[key];
+				return typeof delivered === "number" && Number.isSafeInteger(delivered) && delivered >= 1;
+			},
+			{ cases: 100 },
+		);
+		expect(run.cases).toBe(100);
+	});
 
-	it.failing(
-		"#given comma separated region tokens #when screenshot parses --region #then a region is positive and exact or the arity message is thrown (invariant inv-203)",
-		async () => {
-			const tokens = ["0", "1", "-10", "7", "1.5", "12abc", "x", "", " 3 ", "1e3"];
-			const run = await forAllAsync(
-				gen.map(gen.array(gen.pick(tokens), { min: 1, max: 6 }), (parts) => parts.join(",")),
-				async (value) => {
-					let region: unknown;
-					const computer = {
-						screenshot: async (options: { region?: unknown }) => {
-							region = options.region;
-							return { data: new Uint8Array([1]), mimeType: "image/png", width: 1, height: 1 };
-						},
-					};
-					const parts = value.split(",").map((part) => part.trim());
-					const numbers = parts.map((part) => (/^[+-]?\d+$/.test(part) ? Number(part) : Number.NaN));
-					const valid =
-						parts.length === 4 &&
-						numbers.every((n) => Number.isSafeInteger(n)) &&
-						(numbers[2] ?? 0) > 0 &&
-						(numbers[3] ?? 0) > 0;
-					const program = quiet(new Command());
-					registerScreenshotCommand(program, makeHost(true, computer, []));
-					try {
-						await program.parseAsync(["screenshot", `--region=${value}`, "-o", "shot.png"], { from: "user" });
-					} catch (error) {
-						return !valid && error instanceof Error && error.message === "region must be x,y,width,height";
-					}
-					if (!valid || typeof region !== "object" || region === null) return false;
-					const r = region as Record<string, unknown>;
-					return (
-						r["x"] === numbers[0] &&
-						r["y"] === numbers[1] &&
-						r["width"] === numbers[2] &&
-						r["height"] === numbers[3]
-					);
-				},
-				{ cases: 200 },
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given comma separated region tokens #when screenshot parses --region #then a region is positive and exact or the arity message is thrown (invariant inv-203)", async () => {
+		const tokens = ["0", "1", "-10", "7", "1.5", "12abc", "x", "", " 3 ", "1e3"];
+		const run = await forAllAsync(
+			gen.map(gen.array(gen.pick(tokens), { min: 1, max: 6 }), (parts) => parts.join(",")),
+			async (value) => {
+				let region: unknown;
+				const computer = {
+					screenshot: async (options: { region?: unknown }) => {
+						region = options.region;
+						return { data: new Uint8Array([1]), mimeType: "image/png", width: 1, height: 1 };
+					},
+				};
+				const parts = value.split(",").map((part) => part.trim());
+				const numbers = parts.map((part) => (/^[+-]?\d+$/.test(part) ? Number(part) : Number.NaN));
+				const valid =
+					parts.length === 4 &&
+					numbers.every((n) => Number.isSafeInteger(n)) &&
+					(numbers[2] ?? 0) > 0 &&
+					(numbers[3] ?? 0) > 0;
+				const program = quiet(new Command());
+				registerScreenshotCommand(program, makeHost(true, computer, []));
+				try {
+					await program.parseAsync(["screenshot", `--region=${value}`, "-o", "shot.png"], { from: "user" });
+				} catch (error) {
+					return !valid && error instanceof Error && error.message === "region must be x,y,width,height";
+				}
+				if (!valid || typeof region !== "object" || region === null) return false;
+				const r = region as Record<string, unknown>;
+				return (
+					r["x"] === numbers[0] && r["y"] === numbers[1] && r["width"] === numbers[2] && r["height"] === numbers[3]
+				);
+			},
+			{ cases: 200 },
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it("#given a window controller list result #when windows list runs in JSON mode #then stdout is one line of valid JSON (invariant inv-204)", async () => {
 		const cyclic: Record<string, unknown> = { a: 1 };

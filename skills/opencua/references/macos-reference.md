@@ -117,8 +117,8 @@ Keep one controller for the desktop.
    were away, its reply carries `user_away: true`. Any reply, `open_app`'s included, carries
    `raised_over_user` when a window the action opened or moved now hides part of a window of the
    person's (`over` names the apps it covers), with `user_away` `true` or `false`: `false` means
-   it came up over their work while they were at the Mac, so move it off their windows with
-   `set_window_frame` at once. An element's actions are listed without the AX prefix (`ShowMenu`,
+   it came up over their work. Stop rather than moving more windows while the person is present;
+   `set_window_frame` also requires them to be away. Element actions omit the AX prefix (`ShowMenu`,
    `Press`); either form names the same action, and `Raise` is refused in background delivery.
 3. **Use the actual observation.** Every mutating MCP call requires the returned
    `observation_token`. `element_index` is an element's returned **`id`**, never its array
@@ -140,7 +140,15 @@ Keep one controller for the desktop.
    the window is on a Space no display shows; `list_displays` (full toolset) names each
    display's shown Space and which display holds the person's pointer. Target the
    window where it already is; never move it to the main display to operate it.
-   When you can describe the control you want instead of naming it, prefer one `click_target`
+   To see what appears on hover without pressing anything, use `app.hover(query)` in `run_script`.
+   `app.pinch(1.5)` requests zoom at the window centre. Either can take an observed id or a screenshot
+   point as its target; observe again to check the result. Neither gesture is read-only.
+   Do not repeat a gesture with `sent` or `unknown` failure delivery without verifying its effect.
+   For a window bound by id, `app.windowState("minimize"|"maximize"|"restore")` requires the
+   person to be away. Use one `window_state` step alone with `action` in `run_steps`.
+   Check `detail.verified`. Restore unminimizes first, then can undo this task's maximize
+   in a separate call before cleanup. Reobserve after each transition.
+   When you intend to press a control you can describe, prefer one `click_target`
    call over observe-scan-click-verify: it observes, resolves the description, waits up to
    `timeout_ms` for the element to appear, hovers to it first when `hover_first` is set,
    presses it through its AXPress action when the control advertises one (or clicks its centre
@@ -241,7 +249,9 @@ Keep one controller for the desktop.
    expectation: an element still exists, an element is gone, a `value`/`label` matches, or a
    window titled `window_title` is open. Name the element by `target` (`role`, `label`, `text`, ...)
    rather than `element_index` when the action can insert or remove rows, since ids shift; it is
-   matched in the fresh read. Each check returns `verified` plus the `actual`
+   matched in the fresh read. Never infer disappearance from a truncated, timed-out, omitted,
+   menu-only or inaccessible tree. `exists:false` and `gone:true` require a complete read.
+   Each check returns `verified` plus the `actual`
    value found, so a failed check tells you what is true instead of only that you were wrong;
    `timeout_ms` polls until every check passes or the deadline passes, which is how to wait
    for a slow screen change without guessing a sleep. Never treat `suspected_noop` or a
@@ -373,7 +383,11 @@ an open Dock menu and cancelling a menu show nothing new and always run.
 System UI is also a target of the ordinary tools: pass `app` as `menubar`,
 `dock`, `controlcenter`, `notificationcenter` or `spotlight` to
 `get_app_state` and `find_elements`, then `click` or
-`perform_secondary_action` an observed id with that observation's token.
+`perform_secondary_action` an observed id with that observation's token, with one exception:
+`notificationcenter` does not accept clicks. Read `notifications.status` first. Only when
+`open`, pass a single `element_index` and `action` pair from the chosen item's `actions`
+to `perform_secondary_action`. Never guess a Close button or clear a group. Panel closure or
+an incomplete read yields `notification_effect:"unverifiable"`, not proof of dismissal.
 `menubar` lists the front app's menus (`kind: app_menu`), every menu extra
 (`extra`, Apple's and each app's status item, with its `owner`) and the items
 of a status item's menu (`menu_item`) while that menu is closed. `dock` lists

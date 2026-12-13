@@ -6,6 +6,21 @@ import { type WindowFrameDependencies, framesApproximatelyEqual, setWindowFrame 
 
 const requested = { x: 10, y: 20, width: 800, height: 600 };
 
+it.each([undefined, 73])("stops correcting if the observed window disappears or changes owner to %s", async (owner) => {
+	const fake = fakeDependencies([requested]);
+	let reads = 0;
+	fake.dependencies.windowFrames = async () => {
+		if (++reads === 1) return [{ id: 71, pid: 42, frame: { ...requested, x: 0 } }];
+		return owner === undefined ? [] : [{ id: 71, pid: owner, frame: requested }];
+	};
+	expect(await setWindowFrame(42, 71, requested, fake.dependencies)).toMatchObject({
+		verified: false,
+		applied: null,
+		attempts: 1,
+	});
+	expect(fake.writes).toEqual(["position:10,20", "size:800,600"]);
+});
+
 describe("setWindowFrame #given a top-level AX window #when geometry settles in stages #then only mismatched components are rewritten", () => {
 	it("writes position before size and reports independent WindowServer geometry", async () => {
 		const frames = [

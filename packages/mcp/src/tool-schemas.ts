@@ -312,18 +312,37 @@ export const scrollSchema = z.object({
 	include_screenshot: includeScreenshotSchema,
 });
 
-export const pinchSchema = z.object({
-	app: appSchema,
-	observation_token: observationTokenSchema,
-	scale: z.number().finite().gt(0).lte(10),
+const gestureTarget = {
 	x: coordinateSchema.optional(),
 	y: coordinateSchema.optional(),
 	element_index: elementIndexSchema.optional(),
+};
+
+const pinchFields = {
+	...gestureTarget,
+	scale: z.number().finite().gt(0).lte(10),
 	duration_ms: z.number().finite().min(0).max(30_000).optional(),
 	modifiers: modifiersSchema,
+};
+
+export const pinchSchema = z.object({
+	app: appSchema,
+	observation_token: observationTokenSchema,
+	...pinchFields,
 	full_state: fullStateSchema,
 	include_screenshot: includeScreenshotSchema,
 });
+
+// The Windows compatibility endpoint also accepts the common wheel/zoom argument bag.
+// On macOS an unrecognized selector must never silently become a window-centre gesture.
+export const macosPinchSchema = pinchSchema
+	.strict()
+	.refine(
+		(input) =>
+			(input.x === undefined) === (input.y === undefined) &&
+			(input.element_index === undefined || input.x === undefined),
+		"Use an element, x and y together, or the window centre",
+	);
 
 const typeTextFields = {
 	text: z.string(),
@@ -459,10 +478,10 @@ const optionalElementIndex = { element_index: elementIndexSchema.optional() };
 
 /**
  * One ordered action inside a run_steps batch. Element steps name their element by id from the
- * token observation or by `target`; `wait_for` pauses the batch until the UI shows (or stops
+ * token observation, `target` or `control`; `wait_for` pauses the batch until the UI shows (or stops
  * showing) something, so a whole flow can run in one call without guessing sleeps.
  */
-export const runStepSchema = z.discriminatedUnion("type", [
+const stepVariants = z.discriminatedUnion("type", [
 	z.object({
 		type: z.literal("click"),
 		...clickFields,
@@ -478,7 +497,17 @@ export const runStepSchema = z.discriminatedUnion("type", [
 	z.object({ type: z.literal("set_value"), ...setValueFields, ...optionalElementIndex, ...stepTargetFields }),
 	z.object({ type: z.literal("select_text"), ...selectTextFields, ...optionalElementIndex, ...stepTargetFields }),
 	z.object({ type: z.literal("drag"), ...dragFields }),
-	z.object({ type: z.literal("scroll"), ...scrollFields, ...optionalElementIndex, ...stepTargetFields }),
+	z.object({ type: z.literal("hover"), ...gestureTarget, ...stepTargetFields }).strict(),
+	z.object({ type: z.literal("pinch"), ...pinchFields, ...stepTargetFields }).strict(),
+	z.object({
+		type: z.literal("scroll"),
+		...scrollFields,
+		...optionalElementIndex,
+		...stepTargetFields,
+		// Windows also accepts a point for a wheel event on an observed window.
+		x: coordinateSchema.optional(),
+		y: coordinateSchema.optional(),
+	}),
 	/** Scroll the described target into view (default bounded find) and stop: no click, edit, or other action on it. */
 	z
 		.object({
@@ -509,6 +538,7 @@ export const runStepSchema = z.discriminatedUnion("type", [
 		width: z.number().positive().finite(),
 		height: z.number().positive().finite(),
 	}),
+	z.object({ type: z.literal("window_state"), action: z.enum(["minimize", "maximize", "restore"]) }).strict(),
 	z.object({
 		type: z.literal("clipboard_write"),
 		text: z.string().optional(),
@@ -520,6 +550,25 @@ export const runStepSchema = z.discriminatedUnion("type", [
 		.object({ type: z.literal("open_url"), url: z.string().min(1) })
 		.strict(),
 ]);
+
+export const runStepSchema = stepVariants.refine((step) => {
+	if (
+		step.type !== "click" &&
+		step.type !== "hover" &&
+		step.type !== "pinch" &&
+		step.type !== "scroll" &&
+		step.type !== "perform_secondary_action" &&
+		step.type !== "set_value" &&
+		step.type !== "select_text"
+	) {
+		return true;
+	}
+	const selectors = [step.element_index, step.target, step.control].filter((value) => value !== undefined);
+	if ("x" in step || "y" in step) {
+		return step.x !== undefined && step.y !== undefined && selectors.length === 0;
+	}
+	return selectors.length === 1 || (step.type === "pinch" && selectors.length === 0);
+}, "Provide exactly one of element_index, target, control or a supported x/y point");
 
 const paceSchema = z
 	.enum(["verified", "fast"])
@@ -557,6 +606,8 @@ const STEP_TYPES = [
 	"set_value",
 	"select_text",
 	"drag",
+	"hover",
+	"pinch",
 	"scroll",
 	"reveal",
 	"wait_for",
@@ -564,6 +615,7 @@ const STEP_TYPES = [
 	"press_keys",
 	"invoke_menu",
 	"set_window_frame",
+	"window_state",
 	"clipboard_write",
 	"open_url",
 ] as const;
@@ -596,7 +648,7 @@ export const compactStepSchema = z
 		window_title: z.string().optional().describe("wait_for: any part, any case."),
 		timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),
 	})
-	.describe("{type, ...the fields of the tool that type names}. reveal only scrolls its target into view.");
+	.describe("Tool fields by type. reveal scrolls only. window_state alone: action=minimize|maximize|restore.");
 
 /** The arguments a short step lists after its type, in order; a type not listed here is written as an object. */
 const SHORT_STEP_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
@@ -707,7 +759,7 @@ const handsKeyboardSchema = workerStepsSchema.describe(
 	"Same step objects as run_steps.steps; only type_text and press_keys.",
 );
 const handsPointerSchema = workerStepsSchema.describe(
-	"Same step objects as run_steps.steps; only click, drag, and scroll with explicit targets.",
+	"run_steps pointer steps: click, drag, scroll, hover, pinch. Use ids or x/y.",
 );
 const handsVisionSchema = z.object({
 	include_screenshot: includeScreenshotSchema.describe("default true"),

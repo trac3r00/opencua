@@ -382,10 +382,12 @@ export function resolveApps(inputs: readonly string[], resolver: AppResolver): {
 		if (item === "") {
 			continue;
 		}
-		const id = looksLikeBundleId(item) ? item : resolver(item);
+		// A resolved id is stored in a comma-separated list, so an empty or comma-bearing answer matches no app.
+		const resolved = looksLikeBundleId(item) ? item : resolver(item)?.trim();
+		const id = resolved === undefined || resolved === "" || resolved.includes(",") ? undefined : resolved;
 		if (id === undefined) {
 			unknown.push(item);
-		} else if (!ids.includes(id)) {
+		} else if (!ids.some((other) => other.toLowerCase() === id.toLowerCase())) {
 			ids.push(id);
 		}
 	}
@@ -421,7 +423,10 @@ export function changeSettings(
 	// Bundle ids are case-insensitive to LaunchServices, so withdrawing one is too.
 	const withdrawn = removed.ids.map((id) => id.toLowerCase());
 	const kept = removeAll ? [] : settings.allowedApps.filter((id) => !withdrawn.includes(id.toLowerCase()));
-	const allowedApps = [...kept, ...added.ids.filter((id) => !kept.includes(id))];
+	const allowedApps = [
+		...kept,
+		...added.ids.filter((id) => !kept.some((other) => other.toLowerCase() === id.toLowerCase())),
+	];
 	const unregister = change.unregister ?? [];
 	const clients = CLIENT_NAMES.filter(
 		(name) =>

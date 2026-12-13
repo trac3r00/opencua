@@ -11,6 +11,7 @@ import {
 	axUnavailableNote,
 	isPrivateBrowserTitle,
 } from "@opencua/core";
+import { textResult } from "./text-result.js";
 import { UNTRUSTED_CONTENT_NOTE, detectUntrustedContent } from "./untrusted-content.js";
 import { windowRef } from "./window-refs.js";
 
@@ -96,6 +97,7 @@ export type ActionEvidenceKind =
 	| "selection_readback"
 	| "clipboard_change"
 	| "file_saved"
+	| "window_state"
 	| "ax_change"
 	| "ax_events"
 	| "window_change";
@@ -132,7 +134,7 @@ export interface ActionDispatch {
 	 * What the action itself read back that proves it took effect where the window's tree shows nothing: the selection
 	 * it set (select_text), the pasteboard's change count moving (Edit > Copy), the document's file written (File > Save).
 	 */
-	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved";
+	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved" | "window_state";
 	/** The key equivalent of the menu item a menu command pressed, as the app publishes it. */
 	readonly shortcut?: string;
 }
@@ -323,6 +325,8 @@ export interface SetFieldsReport {
 /** How one batch step actually dispatched, plus any detail the dispatcher itself reports. */
 export interface StepDispatch extends ActionDispatch {
 	readonly detail?: unknown;
+	readonly unconfirmed?: string;
+	readonly alreadySatisfied?: boolean;
 }
 
 export interface RunHandsLaneReport {
@@ -384,8 +388,10 @@ export interface RunHandsReport {
 export interface RunStepReport {
 	readonly step: number;
 	readonly type: string;
-	readonly input_dispatched: boolean;
-	/** `satisfied` is a wait_for step whose condition held; it dispatches no input. */
+	/** Absent only if a driver failed during a post and could not say whether input reached the app. */
+	readonly input_dispatched?: boolean;
+	readonly failure?: ToolFailureFields;
+	/** `satisfied` means the requested state already held; it dispatches no input. */
 	readonly status: "dispatched" | "satisfied" | "skipped" | "failed";
 	readonly reason?: string;
 	/** A check refused the step before anything was sent, saying why (SAVE_NAME_IS_PATH): its code and how to go on. */
@@ -529,9 +535,7 @@ export function refusalResult(reason: string, detail?: string, failure?: ToolFai
 	};
 }
 
-export function textResult(text: string): ToolResult {
-	return { content: [{ type: "text", text }] };
-}
+export { textResult };
 
 /** `result` with `fields` added to its JSON answer; a result that carries no JSON object is returned as it is. */
 export function withAnswerFields(result: ToolResult, fields: Record<string, unknown>): ToolResult {
@@ -818,12 +822,27 @@ function readingRows(
 	const listedParent = new Map<number, AXTreeElement>();
 	const kept = elements.filter((element) => !leftOut.has(element.id));
 	for (const element of kept) {
+		if (element.children.length === 0) continue;
 		const held = listedUnder(element, new Set([element.id]));
 		holds.set(element.id, held);
 		for (const child of held) listedParent.set(child, element);
 	}
 	const top = kept.filter((element) => !listedParent.has(element.id)).map((element) => element.id);
 
+	// A wide list can have thousands of labels next to the same controls. Index those controls
+	// once per visible parent, after wrapper removal, rather than rescanning the list for every label.
+	const labelsByParent = new Map<number | undefined, Set<string>>();
+	const beside = (parent: AXTreeElement | undefined): Set<string> => {
+		const cached = labelsByParent.get(parent?.id);
+		if (cached !== undefined) return cached;
+		const labels = new Set<string>();
+		for (const id of parent === undefined ? top : (holds.get(parent.id) ?? [])) {
+			const other = byId.get(id);
+			if (other?.label && !READ_ONLY_TEXT_ROLES.has(other.role)) labels.add(other.label);
+		}
+		labelsByParent.set(parent?.id, labels);
+		return labels;
+	};
 	const repeats = new Set<number>();
 	for (const element of kept) {
 		if (
@@ -834,16 +853,10 @@ function readingRows(
 		) {
 			continue;
 		}
-		const said = [element.label, element.value].filter((text): text is string => text !== null && text !== "");
+		const said = element.label || element.value;
+		if (!said || (element.value && element.value !== said)) continue;
 		const parent = listedParent.get(element.id);
-		const beside = (parent === undefined ? top : (holds.get(parent.id) ?? [])).flatMap((id) => {
-			const other = byId.get(id);
-			return other === undefined || other === element || READ_ONLY_TEXT_ROLES.has(other.role) ? [] : [other.label];
-		});
-		const saidAlready = [parent?.label, ...beside].some(
-			(label) => label !== null && label !== undefined && said.every((text) => text === label),
-		);
-		if (said.length > 0 && saidAlready) repeats.add(element.id);
+		if (parent?.label === said || beside(parent).has(said)) repeats.add(element.id);
 	}
 
 	const listed = kept.filter((element) => !repeats.has(element.id));
@@ -953,6 +966,8 @@ export function observedActionResult(
 
 function actionEnvelope(input: {
 	readonly dispatch: ActionDispatch | undefined;
+	/** A batch knows its outcome across all steps, not just the last AX observation. */
+	readonly batchEffect?: ActionEffect;
 	readonly observationStatus: "changed" | "unchanged" | "unavailable" | "context-changed";
 	readonly windowChanged: boolean;
 	readonly readbackConfirmed?: boolean;
@@ -966,7 +981,7 @@ function actionEnvelope(input: {
 	readonly commitNeeded?: boolean;
 }): ActionEnvelope {
 	const confirmedByAction = input.dispatch?.confirmed;
-	const effect: ActionEffect =
+	const observedEffect: ActionEffect =
 		input.commitNeeded === true
 			? "unverifiable"
 			: input.readbackConfirmed === true || confirmedByAction !== undefined
@@ -982,8 +997,9 @@ function actionEnvelope(input: {
 								: input.observationStatus === "changed"
 									? "observed_change"
 									: "unverifiable";
+	const effect = input.batchEffect ?? observedEffect;
 	const evidence: ActionEvidence[] = [];
-	if (input.readbackConfirmed === true && input.commitNeeded !== true) {
+	if (input.readbackConfirmed === true && effect === "confirmed") {
 		evidence.push({ kind: "value_readback" });
 	}
 	if (confirmedByAction !== undefined && effect === "confirmed") {
@@ -1043,6 +1059,7 @@ export function observedSetFieldsResult(
 		report.verified === 0 ? "unverifiable" : report.outcomeVerified ? "confirmed" : "partial";
 	const envelope = actionEnvelope({
 		dispatch: { route: "accessibility", delivery: "background" },
+		batchEffect: effect,
 		observationStatus,
 		windowChanged: false,
 		readbackConfirmed: report.outcomeVerified,
@@ -1056,7 +1073,7 @@ export function observedSetFieldsResult(
 			needsExplicitObservation: observationToken === undefined,
 			setFields: report,
 			...(timing === undefined ? {} : { timing_ms: timing }),
-			...envelopeFields({ ...envelope, effect }),
+			...envelopeFields(envelope),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},
 		{ boundDiff: true },
@@ -1126,9 +1143,12 @@ export function observedHandsResult(
 ): ToolResult {
 	const observationStatus = contextUnchanged ? axObservationStatus(state) : "context-changed";
 	const anyDispatched = report.lanes.some((lane) => lane.steps.some((step) => step.input_dispatched));
+	const unknown =
+		!anyDispatched && report.lanes.some((lane) => lane.steps.some((step) => step.failure?.delivery === "unknown"));
 	const anyFailed = report.lanes.some((lane) => lane.status === "failed" || lane.status === "aborted");
-	const effect: ActionEffect =
-		verification?.verified === true
+	const effect: ActionEffect = unknown
+		? "unverifiable"
+		: verification?.verified === true && !anyFailed
 			? "confirmed"
 			: !anyDispatched
 				? "refused"
@@ -1143,6 +1163,7 @@ export function observedHandsResult(
 								: "unverifiable";
 	const envelope = actionEnvelope({
 		dispatch: dispatch ?? { route: "unknown", delivery: "unknown" },
+		batchEffect: effect,
 		observationStatus,
 		windowChanged: windowChanged(windowEvents, state),
 		readbackConfirmed: verification?.verified === true,
@@ -1150,14 +1171,14 @@ export function observedHandsResult(
 	return stateToolResult(
 		state,
 		{
-			actionDispatched: anyDispatched,
+			...(unknown ? {} : { actionDispatched: anyDispatched }),
 			observationStatus,
 			paused: observationToken === undefined,
 			needsExplicitObservation: observationToken === undefined,
 			hands: report,
 			...(timing === undefined ? {} : { timing_ms: timing }),
 			...(verification === undefined ? {} : { verification }),
-			...envelopeFields({ ...envelope, effect }),
+			...envelopeFields(envelope),
 			...windowEventFields(windowEvents, state),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},
@@ -1179,6 +1200,7 @@ export function observedRunStepsResult(
 	// A wait dispatches no input: a run of waits that were all satisfied confirmed what it waited for.
 	const waitedOnly = report.steps.length > 0 && report.steps.every((step) => step.status === "satisfied");
 	const dispatched = report.steps.filter((step) => step.input_dispatched).length;
+	const unknown = dispatched === 0 && report.steps.some((step) => step.failure?.delivery === "unknown");
 	// The final read is compared with the batch's own last read (a wait, a step's read-back), so "unchanged" there only
 	// says nothing changed since: a change the batch's reads already saw (the folder its AXOpen opened) is its effect.
 	const seen = observationStatus === "unchanged" && report.uiChanged === true ? "changed" : observationStatus;
@@ -1189,8 +1211,9 @@ export function observedRunStepsResult(
 	const selfConfirmed =
 		dispatched > 0 && report.steps.every((step) => !step.input_dispatched || step.evidence !== undefined);
 	const windowsChanged = windowChanged(windowEvents, state) || (report.closed_windows?.length ?? 0) > 0;
-	const effect: ActionEffect =
-		verification?.verified === true || waitedOnly || (selfConfirmed && !report.stoppedEarly)
+	const effect: ActionEffect = unknown
+		? "unverifiable"
+		: !report.stoppedEarly && (verification?.verified === true || waitedOnly || selfConfirmed)
 			? "confirmed"
 			: dispatched > 0 && report.stoppedEarly
 				? "partial"
@@ -1214,32 +1237,25 @@ export function observedRunStepsResult(
 			route: routes.size === 1 ? ([...routes][0] ?? "unknown") : "unknown",
 			delivery: deliveries.size === 1 ? ([...deliveries][0] ?? "unknown") : "unknown",
 		},
+		batchEffect: effect,
 		observationStatus: seen,
 		windowChanged: windowsChanged,
 		readbackConfirmed: verification?.verified === true,
 	});
-	// With evidence of its own the batch is no suspected no-op, so the envelope's escalation for one does not apply.
-	const answered: ActionEnvelope =
-		readBack.length === 0
-			? { ...envelope, effect }
-			: {
-					effect,
-					route: envelope.route,
-					delivery: envelope.delivery,
-					evidence: [...envelope.evidence, ...readBack.map((kind) => ({ kind }))],
-					...(envelope.fallback === undefined ? {} : { fallback: envelope.fallback }),
-				};
 	return stateToolResult(
 		state,
 		{
-			actionDispatched: dispatched > 0,
+			...(unknown ? {} : { actionDispatched: dispatched > 0 }),
 			observationStatus,
 			paused: observationToken === undefined,
 			needsExplicitObservation: observationToken === undefined,
 			runSteps: report,
 			...(timing === undefined ? {} : { timing_ms: timing }),
 			...(verification === undefined ? {} : { verification }),
-			...envelopeFields(answered),
+			...envelopeFields({
+				...envelope,
+				evidence: [...envelope.evidence, ...readBack.map((kind) => ({ kind }))],
+			}),
 			...windowEventFields(windowEvents, state),
 			...(observationToken === undefined ? {} : { observation_token: observationToken }),
 		},

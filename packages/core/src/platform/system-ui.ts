@@ -1,5 +1,6 @@
 import type { AXTreeElement } from "../accessibility/types.js";
 import { ToolFailure } from "../computer/tool-failure.js";
+import { type NotificationCenter, isNotificationDismiss, notificationCenter } from "./notification-center.js";
 
 /**
  * The parts of the screen no app window holds, addressed like apps: the menu bar (the front app's menus and every menu
@@ -43,6 +44,8 @@ export interface SystemUiSnapshot {
 	readonly truncated: boolean;
 	/** A panel target: whether its panel is shown now. Absent for the menu bar and the Dock. */
 	readonly open?: boolean;
+	/** Single-item actions are only those listed here, not arbitrary controls of the hosting process. */
+	readonly notifications?: NotificationCenter;
 	/** Apps that did not answer accessibility in time: their menu extras are not listed. */
 	readonly unanswered: readonly string[];
 	/** The app whose menus the menu bar shows. */
@@ -51,8 +54,8 @@ export interface SystemUiSnapshot {
 
 export interface SystemUiSource {
 	read(target: SystemUiTarget, options?: { readonly maxElements?: number }): Promise<SystemUiSnapshot>;
-	/** Performs `action` on an element of the newest observation of its target; refuses when it no longer stands. */
-	act(snapshot: SystemUiSnapshot, elementId: number, action: string): Promise<void>;
+	/** Revalidate the newest observation, then dispatch unless the final policy check returns false. */
+	act(snapshot: SystemUiSnapshot, elementId: number, action: string, beforeDispatch?: () => boolean): Promise<void>;
 	close(): void;
 }
 
@@ -91,6 +94,8 @@ export interface SystemUiAccess<Ref> {
 	roots(pid: number, part: SystemUiPart): readonly Ref[];
 	facts(ref: Ref): SystemUiFacts;
 	children(ref: Ref): readonly Ref[];
+	/** Two independent walks can return different wrappers for the same native AX object. */
+	equal?(left: Ref, right: Ref): boolean;
 	perform(ref: Ref, action: string): void;
 	release(ref: Ref): void;
 	now(): number;
@@ -205,6 +210,12 @@ const classifyPanel: Classify = (facts) => {
 		: { descend: true };
 };
 
+// Keep even unnamed boundaries: flattening a group can attach its Clear All to one of its children.
+const classifyNotifications: Classify = (facts, within) => {
+	if (within === undefined && facts.role !== "AXWindow") return { descend: false };
+	return { kind: "control", descend: facts.role !== "AXWindow" || facts.subrole === "AXSystemDialog" };
+};
+
 export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUiSource {
 	const latest = new Map<SystemUiTarget, SystemUiSnapshot>();
 	const held = new WeakMap<SystemUiSnapshot, ReadonlyMap<number, Ref>>();
@@ -240,15 +251,17 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 		): void {
 			let kept = false;
 			try {
+				if (classify === classifyNotifications && this.unanswered.includes(process.name)) return;
 				if (this.elements.length >= this.maxElements) {
 					this.truncated = true;
 					return;
 				}
 				const facts = access.facts(ref);
+				if (classify === classifyNotifications && facts.role === "") this.truncated = true;
 				const walked = classify(facts, within);
 				let element = parent;
 				if (walked.kind !== undefined) {
-					element = this.list(process, facts, walked.kind, parent);
+					element = this.list(process, facts, walked.kind, parent, classify === classifyNotifications);
 					this.refs.set(element.id, ref);
 					kept = true;
 				}
@@ -260,6 +273,10 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 				for (const child of access.children(ref)) {
 					this.walk(process, child, classify, depthLeft - 1, facts, element);
 				}
+			} catch (error) {
+				if (classify !== classifyNotifications || !access.unanswered(error)) throw error;
+				unansweredAt.set(process.pid, access.now());
+				this.unanswered.push(process.name);
 			} finally {
 				if (!kept) access.release(ref);
 			}
@@ -270,6 +287,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			facts: SystemUiFacts,
 			kind: SystemUiKind,
 			parent: SystemUiElement | undefined,
+			notification: boolean,
 		): SystemUiElement {
 			const element: SystemUiElement = {
 				id: this.elements.length,
@@ -283,8 +301,9 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 						: facts.label,
 				value: facts.value,
 				frame: facts.frame,
-				// Apps add actions of their own under made-up names ("Name:Remove from Menu Bar…"): only AX ones are offered.
-				actions: facts.actions.filter((action) => action.startsWith("AX")),
+				actions: facts.actions.filter(
+					(action) => action.startsWith("AX") || (notification && isNotificationDismiss(action)),
+				),
 				children: [],
 				kind,
 				owner: process.name,
@@ -347,7 +366,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 		read.collect(dock, read.rootsOf(dock, "children"), classifyDock, MENU_DEPTH);
 	}
 
-	function readPanel(read: Read, panel: PanelTarget): Pick<SystemUiSnapshot, "open"> {
+	function readPanel(read: Read, panel: PanelTarget): Pick<SystemUiSnapshot, "open" | "notifications"> {
 		// The opener first, so that it is listed however much the panel holds.
 		const opener = new Read(Number.POSITIVE_INFINITY);
 		for (const host of extrasHosts()) {
@@ -365,6 +384,30 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			}
 		}
 		const process = access.process(panel.bundleId);
+		if (panel === PANELS.notificationcenter) {
+			if (process !== undefined) {
+				read.collect(
+					{ ...process, name: panel.name },
+					read.rootsOf(process, "children"),
+					classifyNotifications,
+					PANEL_DEPTH,
+				);
+			}
+			const notifications = notificationCenter(
+				read.elements,
+				process !== undefined,
+				read.truncated || read.unanswered.length > 0,
+			);
+			return {
+				notifications,
+				open: read.elements.some(
+					(element) =>
+						element.role === "AXWindow" &&
+						element.subrole === "AXSystemDialog" &&
+						!notifications.widgets.includes(element.id),
+				),
+			};
+		}
 		if (process === undefined) return { open: false };
 		const before = read.elements.length;
 		read.collect({ ...process, name: panel.name }, read.rootsOf(process, "children"), classifyPanel, PANEL_DEPTH);
@@ -376,10 +419,56 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 		};
 	}
 
+	/** A retained Close can still answer after the notification it belonged to has gone or been recycled. */
+	function verifyNotification(
+		snapshot: SystemUiSnapshot,
+		refs: ReadonlyMap<number, Ref>,
+		observed: SystemUiElement,
+		action: string,
+	): void {
+		const before = snapshot.notifications;
+		if (
+			before?.status !== "open" ||
+			!before.items.some((item) =>
+				item.actions.some((entry) => entry.element_index === String(observed.id) && entry.action === action),
+			)
+		) {
+			throw changed("this is not an unambiguous observed single-notification action");
+		}
+		const live = new Read(Math.max(DEFAULT_MAX_ELEMENTS, snapshot.elements.length));
+		try {
+			const fresh = readPanel(live, PANELS.notificationcenter);
+			// Compare the ordered tree, including text, parent ids, identifiers, enabled state and action names.
+			// The menu clock itself changes independently of the dialog.
+			const controls = (elements: readonly SystemUiElement[]) =>
+				JSON.stringify(elements.filter((element) => element.kind === "control"));
+			if (
+				fresh.notifications?.status !== "open" ||
+				controls(live.elements) !== controls(snapshot.elements) ||
+				JSON.stringify(fresh.notifications) !== JSON.stringify(before)
+			) {
+				throw changed("the Notification Center items or their order changed");
+			}
+			const equal = access.equal ?? Object.is;
+			// Even an identical rendering can be a new item. Check the control, its item and every ancestor.
+			let node: SystemUiElement | undefined = observed;
+			while (node !== undefined) {
+				const old = refs.get(node.id);
+				const current = live.refs.get(node.id);
+				if (old === undefined || current === undefined || !equal(old, current)) {
+					throw changed("the notification or its control was replaced");
+				}
+				node = node.parent === undefined ? undefined : snapshot.elements[node.parent];
+			}
+		} finally {
+			for (const ref of live.refs.values()) access.release(ref);
+		}
+	}
+
 	return {
 		async read(target, options = {}): Promise<SystemUiSnapshot> {
 			const read = new Read(options.maxElements ?? DEFAULT_MAX_ELEMENTS);
-			let extra: Pick<SystemUiSnapshot, "frontApp" | "open"> = {};
+			let extra: Pick<SystemUiSnapshot, "frontApp" | "open" | "notifications"> = {};
 			try {
 				if (target === "menubar") extra = readMenuBar(read);
 				else if (target === "dock") readDock(read);
@@ -401,7 +490,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			return snapshot;
 		},
 
-		async act(snapshot, elementId, action): Promise<void> {
+		async act(snapshot, elementId, action, beforeDispatch): Promise<void> {
 			const refs = held.get(snapshot);
 			if (latest.get(snapshot.target) !== snapshot || refs === undefined) {
 				throw changed(`the ${snapshot.target} observation is stale: a newer one replaced it`);
@@ -414,11 +503,17 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			if (!observed.actions.includes(action)) {
 				throw changed(`${describe(observed)} does not advertise ${action}`);
 			}
+			if (snapshot.target === "notificationcenter") verifyNotification(snapshot, refs, observed, action);
 			const live = access.facts(ref);
 			const label = live.label === null || live.label.trim() === "" ? null : live.label;
 			if (
 				live.role !== observed.role ||
-				(label !== null && label !== observed.label) ||
+				(snapshot.target === "notificationcenter"
+					? label !== observed.label ||
+						live.identifier !== observed.identifier ||
+						live.subrole !== observed.subrole ||
+						live.value !== observed.value
+					: label !== null && label !== observed.label) ||
 				!live.actions.includes(action)
 			) {
 				throw changed(`${describe(observed)} no longer matches the element observed`);
@@ -426,6 +521,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			if (live.enabled === false) {
 				throw changed(`${describe(observed)} is disabled`);
 			}
+			if (beforeDispatch?.() === false) return;
 			access.perform(ref, action);
 		},
 

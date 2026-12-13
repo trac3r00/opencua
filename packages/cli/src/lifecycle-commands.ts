@@ -788,10 +788,12 @@ function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantM
 			}
 			const accessibility = answer["accessibility"];
 			const screenRecording = answer["screenRecording"];
+			const microphone = answer["microphone"];
 			const automation = automationAnswer(answer["automation"]);
 			return {
 				...(typeof accessibility === "boolean" ? { accessibility } : {}),
 				...(typeof screenRecording === "boolean" ? { screenRecording } : {}),
+				...(typeof microphone === "boolean" ? { microphone } : {}),
 				...(automation === undefined ? {} : { automation }),
 			};
 		},
@@ -860,16 +862,32 @@ function approvedBrowsers(layout: Layout): string[] {
 	}
 }
 
-function runGrant(layout: Layout, say: Say, open: boolean, mode: GrantMode): Promise<GrantOutcome> {
+function runGrant(
+	layout: Layout,
+	say: Say,
+	open: boolean,
+	mode: GrantMode,
+	includeMicrophone = false,
+): Promise<GrantOutcome> {
 	return grantPermissions(
 		{
 			mode,
 			openPanes: open,
 			helperApp: layout.helperApp,
 			extraAutomationTargets: approvedBrowsers(layout),
+			...(includeMicrophone ? { includeMicrophone: true } : {}),
 		},
 		grantDependencies(layout, say, open, mode),
 	);
+}
+
+/** Runs HeyClicky-style Buddy permission onboarding: Microphone first, then Accessibility & Screen Recording drag-and-drop. */
+export async function runBuddyPermissionsGrant(
+	options: { readonly open: boolean; readonly wait: boolean },
+	json: boolean,
+): Promise<GrantOutcome> {
+	const layout = resolveLayout();
+	return runGrant(layout, json ? quiet : print, options.open, await grantMode(options.wait, !json), true);
 }
 
 async function runPermissionsGrantCommand(

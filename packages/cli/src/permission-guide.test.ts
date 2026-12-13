@@ -15,6 +15,7 @@ interface FakeMac {
 	state: {
 		accessibility: boolean;
 		screenRecording: boolean;
+		microphone?: boolean;
 		automation: Record<string, AutomationStatus>;
 	};
 	/** What the person does when a dialog or pane shows up for a kind. */
@@ -27,7 +28,9 @@ interface FakeMac {
 
 /** The person switches on what the pane the guide opened last is for. */
 function switchOnOpenedPane(mac: FakeMac): void {
-	if (mac.pane === PRIVACY_PANES.accessibility) {
+	if (mac.pane === PRIVACY_PANES.microphone) {
+		mac.state.microphone = true;
+	} else if (mac.pane === PRIVACY_PANES.accessibility) {
 		mac.state.accessibility = true;
 	} else if (mac.pane === PRIVACY_PANES.screenRecording) {
 		mac.state.screenRecording = true;
@@ -83,7 +86,12 @@ function fake(mac: FakeMac) {
 						return [bundleId, mac.state.automation[bundleId] ?? "not-running"];
 					}),
 			);
-			return { accessibility: mac.state.accessibility, screenRecording: mac.state.screenRecording, automation };
+			return {
+				accessibility: mac.state.accessibility,
+				screenRecording: mac.state.screenRecording,
+				...(mac.state.microphone !== undefined ? { microphone: mac.state.microphone } : {}),
+				automation,
+			};
 		},
 		openUrl: async (url) => {
 			calls.push(`open ${url}`);
@@ -729,5 +737,105 @@ describe("#given opencua permissions request #when the permission is already aut
 		);
 		expect(denied).toEqual({ alreadyGranted: false });
 		expect(requested).toEqual(["accessibility"]);
+	});
+});
+
+describe("#given buddy onboarding with includeMicrophone #when permissions are granted in HeyClicky order #then Microphone is requested first before Accessibility and Screen Recording drag-and-drop", () => {
+	it("requests Microphone first, grants it via native dialog without opening Privacy_Microphone, then opens Accessibility and Screen Recording with drag panel", async () => {
+		const mac: FakeMac = {
+			state: {
+				microphone: false,
+				accessibility: false,
+				screenRecording: false,
+				automation: {},
+			},
+			onRequest: {
+				microphone: () => {
+					mac.state.microphone = true;
+				},
+				"switch-on": () => switchOnOpenedPane(mac),
+			},
+			switchesOn: [true, true],
+		};
+		const { deps, calls } = fake(mac);
+		const shown: ShownPanel[] = [];
+		const outcome = await grantPermissions(
+			{
+				mode: "terminal",
+				openPanes: true,
+				extraAutomationTargets: [],
+				helperApp: "/Applications/opencua-mcp.app",
+				includeMicrophone: true,
+			},
+			{ ...deps, dragPanel: fakeDragPanel(calls, true, shown) },
+		);
+
+		expect(calls[0]).toBe("request microphone");
+		expect(calls).not.toContain(`open ${PRIVACY_PANES.microphone}`);
+		expect(calls).toContain(`open ${PRIVACY_PANES.accessibility}`);
+		expect(calls).toContain(`open ${PRIVACY_PANES.screenRecording}`);
+		expect(shown.length).toBe(2);
+		expect(outcome.granted).toEqual(["Microphone", "Accessibility", "Screen Recording"]);
+		expect(outcome.missing).toEqual([]);
+	});
+
+	it("opens Privacy_Microphone and waits when the native Microphone prompt is denied", async () => {
+		const mac: FakeMac = {
+			state: {
+				microphone: false,
+				accessibility: true,
+				screenRecording: true,
+				automation: {},
+			},
+			onRequest: {
+				"switch-on": () => switchOnOpenedPane(mac),
+			},
+			switchesOn: [true],
+		};
+		const { deps, calls } = fake(mac);
+
+		const outcome = await grantPermissions(
+			{
+				mode: "terminal",
+				openPanes: true,
+				extraAutomationTargets: [],
+				includeMicrophone: true,
+			},
+			deps,
+		);
+
+		expect(calls).toContain("request microphone");
+		expect(calls).toContain(`open ${PRIVACY_PANES.microphone}`);
+		expect(outcome.granted).toEqual(["Microphone"]);
+		expect(outcome.missing).toEqual([]);
+	});
+
+	it("skips all prompts and opens zero panes when Microphone, Accessibility, and Screen Recording are already granted", async () => {
+		const mac: FakeMac = {
+			state: {
+				microphone: true,
+				accessibility: true,
+				screenRecording: true,
+				automation: {},
+			},
+			onRequest: {},
+			switchesOn: [],
+		};
+		const { deps, calls, printed } = fake(mac);
+
+		const outcome = await grantPermissions(
+			{
+				mode: "terminal",
+				openPanes: true,
+				extraAutomationTargets: [],
+				includeMicrophone: true,
+			},
+			deps,
+		);
+
+		expect(calls).toEqual([]);
+		expect(outcome.granted).toEqual([]);
+		expect(outcome.missing).toEqual([]);
+		expect(printed()).toContain("Microphone is granted");
 	});
 });

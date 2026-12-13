@@ -10,6 +10,8 @@ import {
 	readControlState,
 	readHudSettings,
 	resolveControlMode,
+	resolveCursorFollow,
+	resolveHudPlacement,
 	writeControlState,
 	writeHudSettings,
 } from "./hud-settings.js";
@@ -26,6 +28,40 @@ function freshStateDir(): string {
 }
 
 describe("HUD settings #given a state folder", () => {
+	it("round trips Buddy UI language and tour completion independently of speech settings", () => {
+		const dir = freshStateDir();
+		for (const language of ["auto", "en", "ko"] as const) {
+			writeHudSettings(dir, { buddyUiLanguage: language, buddyTourCompleted: true });
+			expect(readHudSettings(dir)).toMatchObject({ buddyUiLanguage: language, buddyTourCompleted: true });
+			writeHudSettings(dir, { buddyTourCompleted: false });
+			expect(readHudSettings(dir)).toMatchObject({ buddyUiLanguage: language, buddyTourCompleted: false });
+		}
+	});
+
+	it("drops unsupported UI languages and non-boolean tour values", () => {
+		const dir = freshStateDir();
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ buddyUiLanguage: "ko-KR", buddyTourCompleted: "true" }));
+		expect(readHudSettings(dir)).toEqual({ hudHidden: false, showHarnessInMenubar: true });
+	});
+
+	it("preserves explicit answer streaming choices and ignores non-boolean values", () => {
+		const dir = freshStateDir();
+		for (const buddyStreamAnswers of [false, true]) {
+			writeHudSettings(dir, { buddyStreamAnswers });
+			expect(readHudSettings(dir).buddyStreamAnswers).toBe(buddyStreamAnswers);
+		}
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ buddyStreamAnswers: "false" }));
+		expect(readHudSettings(dir).buddyStreamAnswers).toBeUndefined();
+	});
+
+	it("#when saving a speech voice #then it round trips and an empty name restores auto", () => {
+		const dir = freshStateDir();
+		writeHudSettings(dir, { buddyTtsVoice: "Flo" });
+		expect(readHudSettings(dir).buddyTtsVoice).toBe("Flo");
+		writeHudSettings(dir, { buddyTtsVoice: "" });
+		expect(readHudSettings(dir).buddyTtsVoice).toBeUndefined();
+	});
+
 	it("#when nothing was saved #then the pill shows and the menu bar names the harness", () => {
 		expect(readHudSettings(freshStateDir())).toEqual({ hudHidden: false, showHarnessInMenubar: true });
 	});
@@ -45,6 +81,30 @@ describe("HUD settings #given a state folder", () => {
 		expect(() => writeHudSettings(dir, { hudHidden: true })).toThrow();
 		expect(readFileSync(join(dir, "config.json"), "utf8")).toBe("{half");
 		expect(readHudSettings(dir).hudHidden).toBe(false);
+	});
+	it("#when Hex is the saved voice provider #then it reads back and an unknown provider is dropped", () => {
+		const dir = freshStateDir();
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ buddyVoiceProvider: "hex" }));
+		expect(readHudSettings(dir).buddyVoiceProvider).toBe("hex");
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ buddyVoiceProvider: "hexx" }));
+		expect(readHudSettings(dir).buddyVoiceProvider).toBeUndefined();
+	});
+
+	it("#when notch placement and cursor-follow settings are saved #then they persist and resolve cleanly", () => {
+		const dir = freshStateDir();
+		expect(resolveHudPlacement(readHudSettings(dir))).toBe("bottom");
+		expect(resolveCursorFollow(readHudSettings(dir))).toBe(false);
+
+		const saved = writeHudSettings(dir, {
+			hudPlacement: "notch",
+			cursorFollow: true,
+			cursorFollowSide: "left",
+		});
+		expect(saved.hudPlacement).toBe("notch");
+		expect(saved.cursorFollow).toBe(true);
+		expect(saved.cursorFollowSide).toBe("left");
+		expect(resolveHudPlacement(readHudSettings(dir))).toBe("notch");
+		expect(resolveCursorFollow(readHudSettings(dir))).toBe(true);
 	});
 });
 
@@ -100,6 +160,11 @@ describe("detectHarnessName #given the name an agent reports", () => {
 			["oh-my-opencode", "omo", "OmO"],
 			["Bop", "bop", "Bop"],
 			["hermes agent", "hermes", "Hermes"],
+			["OpenClaw", "openclaw", "OpenClaw"],
+			["open-claw-bot", "openclaw", "OpenClaw"],
+			["Grok", "grok", "Grok Bot"],
+			["Grok Bot", "grok", "Grok Bot"],
+			["grokbot", "grok", "Grok Bot"],
 		];
 		for (const [raw, id, displayName] of rows) {
 			const harness = detectHarnessName(raw);

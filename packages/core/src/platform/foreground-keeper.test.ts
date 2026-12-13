@@ -19,6 +19,7 @@ interface Desk {
 	now: number;
 	buttonDown: boolean;
 	switchKeyDown: boolean;
+	typing: boolean;
 	pointer: { x: number; y: number };
 	dock: Frame[];
 	windows: { pid: number; frame: Frame }[];
@@ -40,6 +41,7 @@ function harness(restoring?: (desk: Desk, unopposed: () => boolean) => Promise<b
 		now: 1_000,
 		buttonDown: false,
 		switchKeyDown: false,
+		typing: false,
 		pointer: { x: 1280, y: 700 },
 		dock: [],
 		windows: [],
@@ -48,6 +50,7 @@ function harness(restoring?: (desk: Desk, unopposed: () => boolean) => Promise<b
 	const keeper = new ForegroundKeeper(
 		{
 			frontmostPid: () => desk.front,
+			keyboardBusy: () => desk.typing,
 			person: {
 				mouseButtonDown: () => desk.buttonDown,
 				switchKeyDown: () => desk.switchKeyDown,
@@ -372,6 +375,118 @@ describe("#given nothing sent to a touched app in the last 300 ms #when it comes
 		desk.front = OTHER;
 
 		expect(keeper.takeLeftInFront()).toBeUndefined();
+	});
+});
+
+describe("a restore decision is valid only for the observed steal", () => {
+	it("revokes the retry callback when the restore finishes, even during a continuing launch watch", async () => {
+		let retry = () => false;
+		const { keeper, desk } = harness(async (_, unopposed) => {
+			retry = unopposed;
+			return true;
+		});
+		keeper.noteOpened(CHROME, PERSON);
+		desk.front = CHROME;
+		await keeper.check();
+		expect(retry()).toBe(false);
+	});
+
+	it("an intervention observed by a concurrent poll invalidates the pending hand-back", async () => {
+		const { keeper, desk } = harness(async (_, unopposed) => {
+			await Promise.resolve();
+			return unopposed();
+		});
+		keeper.noteOpened(CHROME, PERSON);
+		desk.front = CHROME;
+		const check = keeper.check();
+		desk.front = OTHER;
+		const poll = keeper.check();
+		desk.front = CHROME;
+		expect(await poll).toBeUndefined();
+		expect((await check)?.ok).toBe(false);
+	});
+
+	it.each(["stop", "retouch", "third app", "expired input", "expired watch", "typing", "click"])(
+		"invalidates a pending retry after %s, even if the thief is back later",
+		async (change) => {
+			const decisions: boolean[] = [];
+			const { keeper, desk } = harness(async (_, unopposed) => {
+				decisions.push(unopposed());
+				await Promise.resolve();
+				decisions.push(unopposed());
+				desk.front = CHROME;
+				desk.typing = false;
+				desk.buttonDown = false;
+				decisions.push(unopposed());
+				return false;
+			});
+			const finish = keeper.noteInput(CHROME);
+			desk.front = CHROME;
+			const pending = keeper.check();
+			switch (change) {
+				case "stop":
+					keeper.stop();
+					break;
+				case "retouch":
+					keeper.noteInput(OTHER)();
+					break;
+				case "third app":
+					desk.front = OTHER;
+					break;
+				case "expired input":
+					finish();
+					desk.now += 301;
+					break;
+				case "expired watch":
+					desk.now += 8_001;
+					break;
+				case "typing":
+					desk.typing = true;
+					break;
+				case "click":
+					desk.buttonDown = true;
+					break;
+			}
+			await pending;
+			expect(decisions).toEqual([true, false, false]);
+			if (change === "retouch") {
+				desk.front = OTHER;
+				expect(await keeper.check()).toEqual({ thief: OTHER, restored: PERSON, ok: false });
+			} else {
+				expect(await keeper.check()).toBeUndefined();
+			}
+		},
+	);
+
+	it("does not initiate or defer a hand-back over ordinary typing", async () => {
+		const { keeper, desk, restored } = harness();
+		keeper.noteOpened(CHROME, PERSON);
+		desk.front = CHROME;
+		desk.typing = true;
+		await keeper.check();
+		desk.typing = false;
+		await idle(keeper, desk, 1_000);
+		expect(restored).toEqual([]);
+	});
+
+	it("does not revive an old launch watch after a third app was observed", async () => {
+		const { keeper, desk, restored } = harness();
+		keeper.noteOpened(CHROME, PERSON);
+		desk.front = OTHER;
+		await keeper.check();
+		desk.front = CHROME;
+		await keeper.check();
+		expect(restored).toEqual([]);
+	});
+
+	it("a new front owner does not inherit the former owner's launch credits", async () => {
+		const { keeper, desk, restored } = harness();
+		keeper.noteOpened(CHROME, PERSON);
+		desk.front = OTHER;
+		keeper.noteInput(400)();
+		desk.front = CHROME;
+		await keeper.check();
+		expect(restored).toEqual([]);
 	});
 });
 

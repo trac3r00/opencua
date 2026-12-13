@@ -41,7 +41,7 @@ import { elementQueryFromInput, registerDesktopMutationTools } from "./desktop-m
 import { listDisplaysResult } from "./display-list-result.js";
 import { DockGuardSession } from "./dock-session.js";
 import { ExtrasGuardSession } from "./extras-session.js";
-import { installFreshObservation } from "./fresh-observation.js";
+import { withFreshObservation } from "./fresh-observation.js";
 import { installFrontAppReport, leftInFront } from "./front-app-report.js";
 import { GuardedSession } from "./guarded-session.js";
 import { registerHandsTools } from "./hands-tools.js";
@@ -58,7 +58,7 @@ import { registerParallelTools } from "./parallel-tools.js";
 import { registerPhoneTools } from "./phone-tools.js";
 import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
-import { type SessionFacts, installReplyEconomy } from "./reply-economy.js";
+import { ReplyLedger, type SessionFacts, compactToolResult } from "./reply-economy.js";
 import { rulesForApp, rulesProfileLoader, rulesProfilePath } from "./rules-profile.js";
 import { NO_SCREEN, ScreenSession, nativeScreenSources, screenTargetOf } from "./screen-session.js";
 import { registerScriptTools } from "./script-tools.js";
@@ -116,13 +116,21 @@ class ComputerMcpServer extends McpServer {
 		sessionFacts: SessionFacts,
 	) {
 		super(SERVER_INFO, { instructions: serverInstructionsFor(toolset, replies) });
-		// The first installed is the last to see an answer: a fresh observation is added to the error envelope's answer,
-		// and the whole of it is then written compactly.
+		// Validate once at the SDK boundary, normalize failures, then refresh and compact in that order.
 		if (replies === "compact") {
-			installReplyEconomy(this, sessionFacts);
-			installFreshObservation(this, (app, windowId) => this.session.observeAgain(app, windowId));
+			const ledger = new ReplyLedger(sessionFacts);
+			installToolErrorEnvelope(this, async (call, result, parse) => {
+				const fresh = await withFreshObservation(
+					call,
+					result,
+					(app, id) => this.session.observeAgain(app, id),
+					parse,
+				);
+				return compactToolResult(ledger, call, fresh, parse);
+			});
+		} else {
+			installToolErrorEnvelope(this);
 		}
-		installToolErrorEnvelope(this);
 		installLeanToolList(this);
 		this.server.onclose = () => {
 			this.stopChord?.stop();

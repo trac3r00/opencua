@@ -29,6 +29,12 @@ class FakeCommand {
 	argument(): this {
 		return this;
 	}
+	allowExcessArguments(): this {
+		return this;
+	}
+	alias(): this {
+		return this;
+	}
 	hook(): this {
 		return this;
 	}
@@ -108,8 +114,12 @@ mock.module("./lease-commands.js", () => ({ registerLeaseCommands: noop }));
 mock.module("./lifecycle-commands.js", () => ({
 	registerLifecycleCommands: noop,
 	resolveCursorMotion: () => undefined,
+	runBuddyPermissionsGrant: async () => ({ granted: [], missing: [], optionalMissing: [], notAsked: [] }),
 }));
+const { parseInteger, parsePositiveInteger } = await import("./read-commands.js");
 mock.module("./read-commands.js", () => ({
+	parseInteger,
+	parsePositiveInteger,
 	registerAppsListCommand: noop,
 	registerAppsStateCommand: noop,
 	registerCursorCommand: noop,
@@ -260,69 +270,70 @@ it("#given a sequence of polled states or the noop overlay #when waitForCursorOv
 	expect(run.cases).toBe(200);
 });
 
-it.failing(
-	"#given strings with a numeric prefix and junk #when the integer option parsers run #then only whole canonical decimal integers are accepted (invariant inv-115)",
-	() => {
-		const flags = ["-x, --x <x>", "-y, --y <y>", "--target-pid <pid>", "-d, --duration <ms>"];
-		const run = forAll(
-			gen.record({
-				flag: gen.pick(flags),
-				text: gen.oneOf(
-					gen.pick(["12abc", "1.9", "1e3", "0x10", "5,6", " 7 ", "100px", "", "-3", "007"]),
-					gen.string({ chars: "0123456789 -+.ex,abc", max: 8 }),
-				),
-			}),
-			(c) => {
-				const parse = parserFor(c.flag);
-				const result = outcome(() => parse(c.text));
-				if (!result.ok) return;
-				expect(/^\s*[+-]?\d+\s*$/.test(c.text)).toBe(true);
-				expect(Number(c.text.trim())).toBe(result.value as number);
-			},
-		);
-		expect(run.cases).toBe(200);
-	},
-);
-
-it.failing(
-	"#given element index strings #when apps set-value runs #then the JSON index equals the sent index and is a non-negative safe integer (invariant inv-118)",
-	async () => {
-		const setValue = actions.get("set-value");
-		if (setValue === undefined) throw new Error("set-value action not registered");
-		const run = await forAllAsync(
-			gen.oneOf(
-				gen.pick(["", " ", "1e3", "0x10", "1.0", "9007199254740993", "1e21", "-0", "007", "-1", "abc", "2.5"]),
-				gen.string({ chars: "0123456789e.x-", max: 6 }),
+it("#given strings with a numeric prefix and junk #when the integer option parsers run #then only whole canonical decimal integers are accepted (invariant inv-115)", () => {
+	const flags = ["-x, --x <x>", "-y, --y <y>", "--target-pid <pid>", "-d, --duration <ms>"];
+	const run = forAll(
+		gen.record({
+			flag: gen.pick(flags),
+			text: gen.oneOf(
+				gen.pick(["12abc", "1.9", "1e3", "0x10", "5,6", " 7 ", "100px", "", "-3", "007"]),
+				gen.string({ chars: "0123456789 -+.ex,abc", max: 8 }),
 			),
-			async (raw) => {
-				sentIndices.length = 0;
-				const captured: string[] = [];
-				const original = process.stdout.write;
-				globalOpts["json"] = true;
-				process.stdout.write = ((chunk: unknown) => {
-					captured.push(String(chunk));
-					return true;
-				}) as unknown as typeof process.stdout.write;
-				let accepted = true;
-				try {
-					await setValue("Calculator", raw, "v");
-				} catch {
-					accepted = false;
-				} finally {
-					process.stdout.write = original;
-					globalOpts["json"] = false;
-				}
-				if (!accepted) return;
-				const line = captured.join("").trim();
-				const written = JSON.parse(line) as { elementIndex: unknown };
-				const sent = sentIndices[0];
-				expect(written.elementIndex).toBe(sent);
-				expect(Number.isSafeInteger(sent) && (sent ?? -1) >= 0).toBe(true);
-			},
-		);
-		expect(run.cases).toBe(200);
-	},
-);
+		}),
+		(c) => {
+			const parse = parserFor(c.flag);
+			const result = outcome(() => parse(c.text));
+			if (!result.ok) return;
+			expect(/^\s*[+-]?\d+\s*$/.test(c.text)).toBe(true);
+			expect(Number(c.text.trim())).toBe(result.value as number);
+		},
+	);
+	expect(run.cases).toBe(200);
+});
+
+it("#given element index strings #when apps set-value runs #then only safe decimal ids are sent and reported (invariant inv-118)", async () => {
+	const setValue = actions.get("set-value");
+	if (setValue === undefined) throw new Error("set-value action not registered");
+	const run = await forAllAsync(
+		gen.oneOf(
+			gen.pick(["", " ", "1e3", "0x10", "1.0", "9007199254740993", "1e21", "-0", "007", "-1", "abc", "2.5"]),
+			gen.string({ chars: "0123456789e.x-", max: 6 }),
+		),
+		async (raw) => {
+			sentIndices.length = 0;
+			const captured: string[] = [];
+			const original = process.stdout.write;
+			globalOpts["json"] = true;
+			process.stdout.write = ((chunk: unknown) => {
+				captured.push(String(chunk));
+				return true;
+			}) as unknown as typeof process.stdout.write;
+			let accepted = true;
+			try {
+				await setValue("Calculator", raw, "v");
+			} catch {
+				accepted = false;
+			} finally {
+				process.stdout.write = original;
+				globalOpts["json"] = false;
+			}
+			const valid = /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw));
+			expect(accepted).toBe(valid);
+			expect(sentIndices).toEqual(valid ? [Number(raw)] : []);
+			if (!accepted) return;
+			const line = captured.join("").trim();
+			const written = JSON.parse(line) as { elementIndex: unknown };
+			const sent = sentIndices[0];
+			expect(written.elementIndex).toBe(sent);
+			expect(Number.isSafeInteger(sent) && (sent ?? -1) >= 0).toBe(true);
+		},
+	);
+	expect(run.cases).toBe(200);
+});
+
+it.each(["menu", "pinch"])("#given apps commands #then %s is registered on the CLI", (verb) => {
+	expect(actions.has(verb)).toBe(true);
+});
 
 it("#given each option parser #when called with a previous value as Commander does #then the result depends on the argument alone (invariant inv-116)", () => {
 	const flags = [

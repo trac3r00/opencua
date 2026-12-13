@@ -140,34 +140,31 @@ describe("tool error normalization properties", () => {
 		expect(run.cases).toBe(200);
 	});
 
-	it.failing(
-		"#given a payload with legacy ok code retry suggestion disposition keys #when normalizing #then forced fields win and code is a non-empty string (invariant inv-1600)",
-		() => {
-			const junk = [1, "x", null, true, { a: 1 }, [], "safe", "sent", ""];
-			const payloadGen: Gen<{ payload: Record<string, unknown>; readOnly: boolean }> = (random, size) => {
-				const payload: Record<string, unknown> = {};
-				for (const key of ["ok", "code", "retry", "suggestion", "disposition", "error"]) {
-					if (random.bool()) payload[key] = random.pick(junk);
-				}
-				if (random.bool(0.8))
-					payload["reason"] = random.pick(["", "", "user-stopped", "window-missing", gen.string()(random, size)]);
-				return { payload, readOnly: random.bool() };
-			};
-			const run = forAll(payloadGen, ({ payload, readOnly }) => {
-				const out = normalizeToolError({ isError: true, content: [textItem(JSON.stringify(payload))] }, readOnly);
-				const env = envelopeOf(out);
-				const disposition = asRecord(env["disposition"]);
-				expect(env["ok"]).toBe(false);
-				expect(env["retry"]).toBe(disposition?.["retry"]);
-				expect(env["suggestion"]).toBe(disposition?.["hint"]);
-				expect(["safe", "unsafe", "never"]).toContain(String(env["retry"]));
-				expect(["not_sent", "sent", "unknown"]).toContain(String(disposition?.["delivery"]));
-				expect(typeof env["code"]).toBe("string");
-				expect(String(env["code"]).length).toBeGreaterThan(0);
-			});
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given a payload with legacy ok code retry suggestion disposition keys #when normalizing #then forced fields win and code is a non-empty string (invariant inv-1600)", () => {
+		const junk = [1, "x", null, true, { a: 1 }, [], "safe", "sent", ""];
+		const payloadGen: Gen<{ payload: Record<string, unknown>; readOnly: boolean }> = (random, size) => {
+			const payload: Record<string, unknown> = {};
+			for (const key of ["ok", "code", "retry", "suggestion", "disposition", "error"]) {
+				if (random.bool()) payload[key] = random.pick(junk);
+			}
+			if (random.bool(0.8))
+				payload["reason"] = random.pick(["", "", "user-stopped", "window-missing", gen.string()(random, size)]);
+			return { payload, readOnly: random.bool() };
+		};
+		const run = forAll(payloadGen, ({ payload, readOnly }) => {
+			const out = normalizeToolError({ isError: true, content: [textItem(JSON.stringify(payload))] }, readOnly);
+			const env = envelopeOf(out);
+			const disposition = asRecord(env["disposition"]);
+			expect(env["ok"]).toBe(false);
+			expect(env["retry"]).toBe(disposition?.["retry"]);
+			expect(env["suggestion"]).toBe(disposition?.["hint"]);
+			expect(["safe", "unsafe", "never"]).toContain(String(env["retry"]));
+			expect(["not_sent", "sent", "unknown"]).toContain(String(disposition?.["delivery"]));
+			expect(typeof env["code"]).toBe("string");
+			expect(String(env["code"]).length).toBeGreaterThan(0);
+		});
+		expect(run.cases).toBe(200);
+	});
 
 	it("#given any ToolFailure #when its failurePayload is normalized #then the envelope carries its code retry delivery hint and evidence (invariant inv-1602)", () => {
 		const evidences: readonly (Record<string, unknown> | undefined)[] = [

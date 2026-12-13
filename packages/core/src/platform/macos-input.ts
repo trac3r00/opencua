@@ -874,6 +874,34 @@ interface InputCall {
 	readonly scope: InputScope | undefined;
 }
 
+/** Posting can throw during cleanup. A failed first post is ambiguous; a later failure cannot undo earlier posts. */
+class GestureDelivery {
+	private attempted = false;
+	private sent = 0;
+
+	begin(): void {
+		this.attempted = true;
+	}
+
+	posted(): void {
+		this.sent++;
+	}
+
+	failed(gesture: string, error: unknown): never {
+		if (!this.attempted) throw error;
+		const fields = {
+			code: error instanceof InputInterrupted ? "INPUT_INTERRUPTED" : "GESTURE_DELIVERY_FAILED",
+			delivery: this.sent > 0 ? "sent" : "unknown",
+			retry: "unsafe",
+			hint: "Some events may have reached the app. Observe the window and verify the effect before retrying.",
+			evidence: { posted: this.sent, cause: error instanceof Error ? error.message : String(error) },
+		} as const;
+		// GuardedSession recognizes cancellation by class, even after a partial dispatch.
+		if (error instanceof InputInterrupted) throw new InputInterrupted(error.message, fields);
+		throw new ToolFailure(`${gesture} stopped after input started. Check the app before repeating.`, fields);
+	}
+}
+
 /**
  * The task's hold (see task-hold.ts): how long the task's marks and idle-sleep hold last without another call, and
  * the bound on an app kept told it is active for a menu the session opened (see MacOSInputController.menuHolds). No
@@ -1178,6 +1206,7 @@ export class MacOSInputController {
 		targetWindow: SkyLightTargetWindow | undefined,
 		activation: "pointer" | "wheel",
 		gesture: (flags: number | undefined) => Promise<T>,
+		beforeModifiers?: () => Promise<void>,
 	): Promise<T> {
 		// Read first: an unknown modifier name is refused here, before anything is posted.
 		const modified = pointerModifierFlags(modifiers) !== 0;
@@ -1204,6 +1233,7 @@ export class MacOSInputController {
 			) {
 				await this.activateBehind(holder, targetWindow);
 			}
+			if (modified && beforeModifiers !== undefined) await beforeModifiers();
 			return await this.postWithHeldModifiers(call, modifiers, targetWindow, gesture);
 		} finally {
 			if (holder !== undefined) this.dropActivationHold(holder);
@@ -1956,12 +1986,45 @@ export class MacOSInputController {
 		return targetWindow;
 	}
 
+	/** Snapshot before queuing: a later window lookup must not replace the bounds the caller observed. */
+	private observedGestureWindow(call: InputCall): SkyLightTargetWindow | undefined {
+		if (!this.isBackground || call.pid === undefined || call.windowId === undefined) return undefined;
+		const remembered = this.targetWindowsByPid.get(call.pid);
+		return remembered?.id === call.windowId ? remembered : undefined;
+	}
+
+	/** A point still being inside is not enough: after a move the same point addresses different content. */
+	private async gestureWindow(
+		call: InputCall,
+		position: Point,
+		expected: SkyLightTargetWindow | undefined,
+	): Promise<SkyLightTargetWindow | undefined> {
+		const window = await this.pointerWindow(call, position);
+		this.requirePointerWindow(call, window);
+		if (
+			window !== undefined &&
+			(!rectContains(window.bounds, position) ||
+				(expected !== undefined && (window.id !== expected.id || !sameRect(window.bounds, expected.bounds))))
+		) {
+			throw new ToolFailure("Gesture refused: the target window changed or the point is outside it.", {
+				code: "STALE_TARGET",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Observe the window again and choose a point inside its current bounds.",
+			});
+		}
+		this.checkpoint(call);
+		assertScreenUnlocked(this.isLocked());
+		return window;
+	}
+
 	async move(position: Point): Promise<void> {
 		const call = this.beginCall("move the pointer");
+		const observed = this.observedGestureWindow(call);
+		const delivery = new GestureDelivery();
 		await this.serialize(call.pid, async () => {
 			this.beforeInput();
-			const window = await this.pointerWindow(call, position);
-			this.requirePointerWindow(call, window);
+			const window = await this.gestureWindow(call, position, observed);
 			const previous = this.pointerFor(call.pid).position();
 			// An app-targeted path starts inside that window, never through another app or display.
 			let from = previous;
@@ -1975,15 +2038,20 @@ export class MacOSInputController {
 			const steps = dragSteps(duration);
 			this.pointerCue(call.pid);
 			for (let step = 1; step <= steps; step += 1) {
+				if (window !== undefined) await this.gestureWindow(call, position, window);
 				this.checkpoint(call);
-				const at = humanCurvePoint(from, position, step / steps, { bounds: window?.bounds });
+				// Rounding the last sub-pixel point can put it on the exclusive right or bottom edge.
+				const at =
+					step === steps ? position : humanCurvePoint(from, position, step / steps, { bounds: window?.bounds });
+				delivery.begin();
 				await this.mousePost(call)("move", at, "left", undefined, window);
+				delivery.posted();
 				this.trackPointer(at, call.pid);
 				if (step < steps) {
 					await delayMilliseconds(duration / steps);
 				}
 			}
-		});
+		}).catch((error: unknown) => delivery.failed("hover", error));
 	}
 
 	private async postMove(call: InputCall, position: Point): Promise<void> {
@@ -2418,10 +2486,20 @@ export class MacOSInputController {
 
 	async pinch(options: PinchOptions): Promise<void> {
 		const plan = pinchEventPlan(options.scale, options.duration);
+		if (plan.length === 0) {
+			throw new ToolFailure("Pinch scale is too close to 1 to send a magnification event.", {
+				code: "INVALID_ARGUMENT",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Choose a scale meaningfully above or below 1.",
+			});
+		}
 		const call = this.beginCall("pinch");
+		const observed = this.observedGestureWindow(call);
+		const delivery = new GestureDelivery();
 		await this.serialize(call.pid, async () => {
 			this.beforeInput();
-			const targetWindow = await this.requireSessionWindow(call, "pinch");
+			const targetWindow = observed ?? (await this.requireSessionWindow(call, "pinch"));
 			const position: Point =
 				options.position ??
 				(targetWindow !== undefined
@@ -2430,18 +2508,22 @@ export class MacOSInputController {
 							y: targetWindow.bounds.y + targetWindow.bounds.height / 2,
 						}
 					: this.pointerFor(call.pid).position());
-			if (options.position !== undefined) {
-				await this.pointerWindow(call, position);
-			}
-			if (plan.length === 0) {
-				return;
-			}
+			await this.gestureWindow(call, position, targetWindow);
 			await this.glidePointer(position, call.pid);
+			const beforeModifiers = async (): Promise<void> => {
+				await this.gestureWindow(call, position, targetWindow);
+				delivery.begin();
+			};
+			if (this.postsGlobally(call.pid) || options.modifiers?.length) {
+				await this.gestureWindow(call, position, targetWindow);
+			}
 			if (this.postsGlobally(call.pid)) {
+				delivery.begin();
 				await this.mousePost(call)("move", position, "left", undefined, targetWindow);
+				delivery.posted();
 			}
 			const duration = options.duration ?? (process.env["OPENCUA_GESTURE_HOVER_MS"] === "1" ? 0 : 260);
-			await this.holdModifiers(call, options.modifiers, targetWindow, "wheel", async (flags) => {
+			const magnify = async (flags: number | undefined): Promise<void> => {
 				const started = performance.now();
 				for (const [index, step] of plan.entries()) {
 					if (index > 0 && duration > 0) {
@@ -2450,8 +2532,10 @@ export class MacOSInputController {
 							await delayMilliseconds(Math.ceil(remaining));
 						}
 					}
+					await this.gestureWindow(call, position, targetWindow);
 					this.checkpoint(call);
 					this.assertDeliverable(call.pid);
+					delivery.begin();
 					postPinchEvent({
 						magnification: step.magnification,
 						phase: step.phase,
@@ -2460,9 +2544,11 @@ export class MacOSInputController {
 						flags,
 						position,
 					});
+					delivery.posted();
 				}
-			});
-		});
+			};
+			await this.holdModifiers(call, options.modifiers, targetWindow, "wheel", magnify, beforeModifiers);
+		}).catch((error: unknown) => delivery.failed("pinch", error));
 	}
 
 	async drag(options: DragOptions): Promise<void> {
@@ -2575,6 +2661,11 @@ export class MacOSInputController {
 	 * Keep the window being driven marked while input goes to it. The overlay is told which window it is, so the mark
 	 * follows that window when it moves, resizes or is raised after this.
 	 */
+	/** Whether input of this task marked the app's window: that border is held for the task, not for one read. */
+	holdsMark(pid: number): boolean {
+		return this.markedPids.has(pid);
+	}
+
 	private frameWindow(pid: number | undefined, window: SkyLightTargetWindow | undefined): void {
 		if (pid === undefined || window === undefined || (this.isBackground && !this.backgroundCues)) return;
 		this.markedPids.add(pid);

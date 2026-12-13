@@ -1097,6 +1097,17 @@ export function windowDocumentPath(pid: number, windowId: number): string | unde
 	}
 }
 
+export function setWindowMinimized(pid: number, windowId: number, minimized: boolean, beforeWrite: () => void): void {
+	const window = copyWindowElementForPid(pid, windowId);
+	if (window === null) throw new Error("window_state: the observed AX window is no longer available");
+	try {
+		beforeWrite();
+		setAttributeValue(window, "AXMinimized", minimized ? cfBooleanTrue() : cfBooleanFalse());
+	} finally {
+		cfRelease(window);
+	}
+}
+
 /** Returns the AXMinimized state for a reachable window, or undefined when unavailable. */
 export function windowMinimizedForPid(pid: number, windowId: number): boolean | undefined {
 	let minimized: CFTypeRef | null = null;

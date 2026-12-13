@@ -1,7 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod/v4";
 import type { GuardedSession } from "./guarded-session.js";
-import { type ToolContent, type ToolResult, textResult } from "./tool-result.js";
+import { textResult } from "./text-result.js";
+import type { ToolContent, ToolResult } from "./tool-result.js";
 import { parseVisualAnalysis, visualAnalysisPrompt } from "./visual-analysis.js";
 
 const analyzeScreenSchema = z.object({
@@ -21,7 +22,7 @@ const MAX_SAMPLE_TOKENS = 16_000;
 const SAMPLE_TIMEOUT_MILLISECONDS = 180_000;
 const MAX_FAILURE_DETAIL_LENGTH = 500;
 
-export function registerVisualTools(server: McpServer, session: GuardedSession): void {
+export function registerVisualTools(server: McpServer, session: Pick<GuardedSession, "observe">): void {
 	server.registerTool(
 		"analyze_screen",
 		{

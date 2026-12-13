@@ -1,9 +1,22 @@
 import { AX_PRESS_ACTION } from "../computer/actions.js";
+import { firstInOrder, readingOrder, webPageElementIds } from "./element-ranking.js";
 import { areSynonyms, hasSynonyms } from "./intent-match.js";
 import { normalizeText } from "./normalize-text.js";
-import type { AXTreeElement } from "./types.js";
+import type { AXTreeElement, AppState } from "./types.js";
 
 export { normalizeText };
+
+/** A match in a partial walk is useful. A miss cannot establish absence without a whole window tree. */
+export function incompleteWindowTree(state: AppState): string | undefined {
+	if (!state.axAvailable || state.axUnavailable)
+		return `incomplete: ${state.axUnavailable ?? "accessibility unavailable"}`;
+	if (state.windowContentUnavailable || state.unboundWindow) return "incomplete: target window content unavailable";
+	if (state.readTimedOut) return "incomplete: accessibility read timed out";
+	if (state.elementsTruncated) return "incomplete: accessibility tree truncated";
+	if (state.treeSkipped || state.treeOmitted) return "incomplete: no full tree read";
+	if (state.windowless || state.appOnly) return "incomplete: no window tree";
+	return undefined;
+}
 
 /**
  * What a caller means when it names a control: any combination of constraints, all of which
@@ -41,7 +54,6 @@ const SCORE_LABEL_PREFIX = 10;
 /** The app's own control over one in a web page it shows (Safari's address field over a form's "Email address"). */
 const SCORE_NATIVE = 6;
 const MIN_TOKEN_LENGTH = 3;
-const WEB_AREA_ROLE = "AXWebArea";
 
 function normalizeRole(role: string): string {
 	const normalized = normalizeText(role);
@@ -97,7 +109,12 @@ function hasConstraint(query: ElementQuery): boolean {
 	return false;
 }
 
-function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boolean): ElementMatch | undefined {
+interface RankedMatch {
+	readonly match: ElementMatch;
+	readonly labelLength: number;
+}
+
+function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boolean): RankedMatch | undefined {
 	const matchedBy: string[] = [];
 	let score = 0;
 
@@ -108,7 +125,8 @@ function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boole
 		matchedBy.push("role");
 		score += SCORE_ROLE;
 	}
-	const label = normalizeText(element.label);
+	const needsLabel = query.label !== undefined || query.labelContains !== undefined || query.text !== undefined;
+	const label = needsLabel ? normalizeText(element.label) : "";
 	if (query.label !== undefined) {
 		if (query.label.length === 0 || label !== query.label) {
 			return undefined;
@@ -123,9 +141,9 @@ function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boole
 		matchedBy.push("label_contains");
 		score = Math.max(score, SCORE_LABEL_CONTAINS);
 	}
-	const value = normalizeText(element.value);
+	const value = query.valueContains !== undefined ? normalizeText(element.value) : undefined;
 	if (query.valueContains !== undefined) {
-		if (query.valueContains.length === 0 || !value.includes(query.valueContains)) {
+		if (query.valueContains.length === 0 || !value?.includes(query.valueContains)) {
 			return undefined;
 		}
 		matchedBy.push("value_contains");
@@ -137,7 +155,7 @@ function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boole
 			return undefined;
 		}
 		const onLabel = label.includes(wanted);
-		if (!onLabel && !value.includes(wanted)) {
+		if (!onLabel && !(value ?? normalizeText(element.value)).includes(wanted)) {
 			return undefined;
 		}
 		matchedBy.push("text");
@@ -160,24 +178,22 @@ function matchOne(element: AXTreeElement, query: CompiledQuery, inWebPage: boole
 	if (element.frame.width > 0 && element.frame.height > 0) {
 		score += SCORE_VISIBLE;
 	}
-	return { element, score, matchedBy };
+	return {
+		match: { element, score, matchedBy },
+		labelLength: needle.length > 0 && query.label === undefined ? label.length : 0,
+	};
 }
 
-function readingOrder(left: AXTreeElement, right: AXTreeElement): number {
-	const vertical = left.frame.y - right.frame.y;
-	if (vertical !== 0) {
-		return vertical;
-	}
-	const horizontal = left.frame.x - right.frame.x;
-	if (horizontal !== 0) {
-		return horizontal;
-	}
-	return left.id - right.id;
+/** Presence checks need neither a winner nor the web ancestry used only to rank it. */
+export function hasElementMatch(elements: readonly AXTreeElement[], query: ElementQuery): boolean {
+	if (!hasConstraint(query)) return false;
+	const compiled = compileQuery(query);
+	return elements.some((element) => matchOne(element, compiled, false) !== undefined);
 }
 
 /**
  * Every element that satisfies the query, best first. Ranking is deterministic: score, then
- * reading order, so the same screen always resolves the same target and a repeated call cannot
+ * shorter normalized label for substring ties, then reading order, so a repeated call cannot
  * drift onto a different control. An empty query matches nothing, so no caller can click
  * "whatever is first".
  */
@@ -186,66 +202,22 @@ export function matchElements(elements: readonly AXTreeElement[], query: Element
 		return [];
 	}
 	const compiled = compileQuery(query);
-	const webPage = webPageElementIds(elements);
-	const matches: ElementMatch[] = [];
+	const bySubstring = query.label === undefined && (query.labelContains ?? query.text) !== undefined;
+	const webPage = bySubstring ? webPageElementIds(elements) : undefined;
+	const matches: RankedMatch[] = [];
 	for (const element of elements) {
-		const match = matchOne(element, compiled, webPage.has(element.id));
+		const match = matchOne(element, compiled, webPage?.has(element.id) ?? false);
 		if (match !== undefined) {
 			matches.push(match);
 		}
 	}
-	// Among equally good substring matches the shorter label is the closer one.
-	const bySubstring = query.label === undefined && (query.labelContains ?? query.text) !== undefined;
-	const labelLength = (match: ElementMatch) => (bySubstring ? normalizeText(match.element.label).length : 0);
-	return matches.sort(
+	matches.sort(
 		(left, right) =>
-			right.score - left.score ||
-			labelLength(left) - labelLength(right) ||
-			readingOrder(left.element, right.element),
+			right.match.score - left.match.score ||
+			left.labelLength - right.labelLength ||
+			readingOrder(left.match.element, right.match.element),
 	);
-}
-
-/** Every element inside a web page (below an AXWebArea) of the read. */
-function webPageElementIds(elements: readonly AXTreeElement[]): ReadonlySet<number> {
-	const byId = new Map(elements.map((element) => [element.id, element] as const));
-	const inside = new Set<number>();
-	const pending = elements.filter((element) => element.role === WEB_AREA_ROLE).flatMap((area) => area.children);
-	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
-		if (!inside.has(id)) {
-			inside.add(id);
-			pending.push(...(byId.get(id)?.children ?? []));
-		}
-	}
-	return inside;
-}
-
-/** Past this many, bounded selection loses to a full sort: each insertion may shift every kept item. */
-const BOUNDED_SELECTION_MAX = 32;
-
-/**
- * The first `limit` items in stable `compare` order: what sorting a copy and slicing returns, without sorting the
- * rest. A near-miss answer names a handful of controls out of a whole tree.
- */
-function firstInOrder<T>(items: readonly T[], compare: (left: T, right: T) => number, limit: number): T[] {
-	if (limit > BOUNDED_SELECTION_MAX) {
-		return [...items].sort(compare).slice(0, limit);
-	}
-	const kept: T[] = [];
-	for (const item of items) {
-		// After every kept item it does not precede, so equal items keep their input order.
-		let at = kept.length;
-		for (
-			let previous = kept[at - 1];
-			previous !== undefined && compare(item, previous) < 0;
-			previous = kept[at - 1]
-		) {
-			at -= 1;
-		}
-		if (at >= limit) continue;
-		kept.splice(at, 0, item);
-		if (kept.length > limit) kept.pop();
-	}
-	return kept;
+	return matches.map(({ match }) => match);
 }
 
 function queryTokens(query: ElementQuery): readonly string[] {

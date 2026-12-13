@@ -45,7 +45,8 @@ const nativeDependencies: SurfaceListenDependencies = {
 	surfaceStartedAt: (pid, options) => {
 		const surface = readOwnedSurfaces(options).find((entry) => entry.pid === pid);
 		const startedAt = surface === undefined ? Number.NaN : Date.parse(surface.startedAt);
-		return Number.isFinite(startedAt) ? startedAt : undefined;
+		// Compare at ps lstart's precision even when the registry includes milliseconds.
+		return Number.isFinite(startedAt) ? Math.floor(startedAt / 1_000) * 1_000 : undefined;
 	},
 };
 

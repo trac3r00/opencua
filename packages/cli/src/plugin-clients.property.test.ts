@@ -132,26 +132,23 @@ describe("plugin-clients properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given a marketplace table with a TOML string source #when readCodexState reads it #then it does not throw and the source is defined (invariant inv-281)",
-		() => {
-			const root = mkdtempSync(join(tmpdir(), "opencua-prop-281-"));
-			try {
-				const run = exhaustive<[string]>(
-					[['"/plain/path"', '"caf\\u00e9"', '"\\U0001F600"', '"a\\eb"', '"a\tb"', "'C:\\Users\\x'"]],
-					(form) => {
-						const dir = mkdtempSync(join(root, "c-"));
-						writeFileSync(join(dir, "config.toml"), `[marketplaces.opencua-local]\nsource = ${form}\n`);
-						const state = readCodexState(dir, { CODEX_HOME: dir }, undefined);
-						expect(state.marketplaceSource).toBeDefined();
-					},
-				);
-				expect(run.cases).toBe(6);
-			} finally {
-				rmSync(root, { recursive: true, force: true });
-			}
-		},
-	);
+	it("#given a marketplace table with a TOML string source #when readCodexState reads it #then it does not throw and the source is defined (invariant inv-281)", () => {
+		const root = mkdtempSync(join(tmpdir(), "opencua-prop-281-"));
+		try {
+			const run = exhaustive<[string]>(
+				[['"/plain/path"', '"caf\\u00e9"', '"\\U0001F600"', '"a\\eb"', '"a\tb"', "'C:\\Users\\x'"]],
+				(form) => {
+					const dir = mkdtempSync(join(root, "c-"));
+					writeFileSync(join(dir, "config.toml"), `[marketplaces.opencua-local]\nsource = ${form}\n`);
+					const state = readCodexState(dir, { CODEX_HOME: dir }, undefined);
+					expect(state.marketplaceSource).toBeDefined();
+				},
+			);
+			expect(run.cases).toBe(6);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
 
 	it("#given client files already at the target with approval written by the edits #when install is planned #then no steps run and the outcome is unchanged (invariant inv-282)", () => {
 		const root = mkdtempSync(join(tmpdir(), "opencua-prop-282-"));

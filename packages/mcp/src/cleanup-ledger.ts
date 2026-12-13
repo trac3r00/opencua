@@ -1,12 +1,17 @@
 import {
+	InputInterrupted,
 	type Rect,
 	type StaleFilePanel,
+	ToolFailure,
 	cancelFilePanel,
+	currentInputScope,
 	frontProcessPid,
 	getRunningApplications,
+	readUserPresence,
 	setWindowFrame,
 	staleFilePanels,
 	terminateApplication,
+	userPresentWouldRaise,
 } from "@opencua/core";
 
 /**
@@ -152,6 +157,15 @@ export class CleanupLedger {
 		}
 		this.panels.clear();
 		const restoredFrames: { app: string; windowId: number; ok: boolean }[] = [];
+		const restore = async (window: MovedWindow, app: string): Promise<void> => {
+			restoredFrames.push({
+				app,
+				windowId: window.windowId,
+				ok: await deps.setFrame(window.pid, window.windowId, window.original).catch(() => false),
+			});
+		};
+		// Wait for the quit decision: the person can switch apps while other frames are being restored.
+		const launchedWindows: MovedWindow[] = [];
 		for (const [key, window] of [...this.moved.entries()]) {
 			const launched = this.launched.get(window.pid);
 			const app = launched?.name ?? deps.nameOf(window.pid);
@@ -159,17 +173,12 @@ export class CleanupLedger {
 			if (keeps(window, app, launched?.bundleId)) {
 				continue;
 			}
-			if (launched !== undefined || !deps.isRunning(window.pid)) {
-				// A window of an app about to quit, or already gone, has nothing to restore.
-				continue;
+			if (launched !== undefined) {
+				launchedWindows.push(window);
+			} else if (deps.isRunning(window.pid)) {
+				await restore(window, app);
 			}
-			restoredFrames.push({
-				app,
-				windowId: window.windowId,
-				ok: await deps.setFrame(window.pid, window.windowId, window.original).catch(() => false),
-			});
 		}
-		const front = deps.frontmostPid();
 		const quit: { app: string; ok: boolean }[] = [];
 		for (const app of [...this.launched.values()]) {
 			if (!deps.isRunning(app.pid)) {
@@ -181,8 +190,11 @@ export class CleanupLedger {
 				kept.push({ app: app.name, reason: "kept" });
 				continue;
 			}
-			if (app.pid === front) {
+			if (app.pid === deps.frontmostPid()) {
 				kept.push({ app: app.name, reason: "in use: the person has it in front" });
+				for (const window of launchedWindows) {
+					if (window.pid === app.pid) await restore(window, app.name);
+				}
 				continue;
 			}
 			this.launched.delete(app.pid);
@@ -226,13 +238,41 @@ function isRunning(pid: number): boolean {
 	}
 }
 
+/** Guard each position, size and correction separately. Never label a partial move as safe to repeat. */
+export function frameWriteGuard(onFirstWrite?: () => void): () => void {
+	let started = false;
+	const check = () => {
+		const stopped = currentInputScope()?.interruption?.();
+		const presence = readUserPresence();
+		if (stopped !== undefined || presence.present || !presence.away) {
+			if (started) {
+				throw new ToolFailure("Window resize interrupted after a frame write", {
+					code: "FRAME_INTERRUPTED",
+					delivery: "sent",
+					retry: "unsafe",
+					hint: "Reobserve the window before attempting another move.",
+				});
+			}
+			if (stopped !== undefined) throw new InputInterrupted(stopped);
+			throw userPresentWouldRaise("Moving the window", presence, "window");
+		}
+	};
+	check();
+	return () => {
+		check();
+		if (!started) onFirstWrite?.();
+		started = true;
+	};
+}
+
 /** The macOS host: graceful quit, the WindowServer's front process, and verified frame restores. */
 export const nativeCleanupDeps: CleanupDeps = {
 	nameOf: (pid) => getRunningApplications().find((app) => app.pid === pid)?.name ?? `pid ${pid}`,
 	frontmostPid: frontProcessPid,
 	isRunning,
 	quit: terminateApplication,
-	setFrame: async (pid, windowId, frame) => (await setWindowFrame(pid, windowId, frame)).verified,
+	setFrame: async (pid, windowId, frame) =>
+		(await setWindowFrame(pid, windowId, frame, undefined, frameWriteGuard())).verified,
 	cancelPanel: cancelFilePanel,
 	stalePanels: staleFilePanels,
 };

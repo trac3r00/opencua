@@ -44,6 +44,12 @@ export interface PointerOverlay {
 	 * `windowId` the overlay follows that window itself: its border moves, resizes and is raised with it.
 	 */
 	frame?(rect: Rect, pid: number, windowId?: number): void;
+	/**
+	 * Outline the part of the marked window the agent reads or is about to act in (a pane read on its own, a matched
+	 * control): a thin bracket outline inside the window's border that moves there from the last part it outlined and
+	 * fades out by itself after a moment. `hide(pid)` takes it down with the border.
+	 */
+	region?(rect: Rect, pid: number): void;
 	setMode(mode: PointerMode, pid?: number): void;
 	setScrollMode?(direction: ScrollDirection, pid?: number): void;
 	/**
@@ -236,6 +242,12 @@ export function createCursorOverlay(
 		frame(rect: Rect, pid: number, windowId?: number): void {
 			const bounds = `${Math.round(rect.x)} ${Math.round(rect.y)} ${Math.round(rect.width)} ${Math.round(rect.height)}`;
 			send(windowId === undefined ? `frame ${bounds}\n` : `frame ${bounds} ${windowId}\n`, pid);
+		},
+		region(rect: Rect, pid: number): void {
+			send(
+				`region ${Math.round(rect.x)} ${Math.round(rect.y)} ${Math.round(rect.width)} ${Math.round(rect.height)}\n`,
+				pid,
+			);
 		},
 		setMode(mode: PointerMode, pid?: number): void {
 			if (mode !== "keyboard") keyboardIntents().delete(pid);

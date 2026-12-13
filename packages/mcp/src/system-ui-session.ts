@@ -213,6 +213,11 @@ export class SystemUiSession {
 			const snapshot = this.take(target, token);
 			const refusal = this.policyRefusal(target, true);
 			if (refusal !== undefined) return refusal;
+			if (target === "notificationcenter") {
+				throw invalid(
+					"Use perform_secondary_action with one action listed in notifications.items; clicks are unsafe.",
+				);
+			}
 			if (click.button === "middle") throw invalid("system UI takes left and right clicks only");
 			const button = click.button ?? "left";
 			if (click.elementId !== undefined) {
@@ -238,13 +243,31 @@ export class SystemUiSession {
 	}
 
 	private async perform(snapshot: SystemUiSnapshot, element: SystemUiElement, action: string): Promise<ToolResult> {
-		const away = this.requireAwayToShow(
-			systemUiActionShows(element, action),
-			`${action} on ${describe(element)}`,
-			"system-ui",
-		);
+		const checkPresence = () =>
+			this.requireAwayToShow(systemUiActionShows(element, action), `${action} on ${describe(element)}`, "system-ui");
+		const away = checkPresence();
+		const sent = { route: "accessibility", action };
+		if (snapshot.target === "notificationcenter") {
+			const center = snapshot.notifications;
+			const item = center?.items.find((item) =>
+				item.actions.some((entry) => entry.element_index === String(element.id) && entry.action === action),
+			);
+			if (center?.status !== "open" || item === undefined) {
+				throw invalid("Choose one observed element_index and action from notifications.items.");
+			}
+			// The full identity walk may take time. Check the stop switch, host policy and presence again at dispatch.
+			let refusal: ToolResult | undefined;
+			await this.source.act(snapshot, element.id, action, () => {
+				refusal = this.policyRefusal(snapshot.target, true);
+				if (refusal !== undefined) return false;
+				checkPresence();
+				return true;
+			});
+			if (refusal !== undefined) return refusal;
+			return await this.outcome(snapshot, element, sent, away, item.id);
+		}
 		await this.source.act(snapshot, element.id, action);
-		return await this.outcome(snapshot, element, { route: "accessibility", action }, away);
+		return await this.outcome(snapshot, element, sent, away);
 	}
 
 	private async point(
@@ -274,6 +297,7 @@ export class SystemUiSession {
 		element: SystemUiElement,
 		sent: Record<string, unknown>,
 		away: boolean,
+		notificationId?: number,
 	): Promise<ToolResult> {
 		await this.settle(SETTLE_MILLISECONDS);
 		const fresh = await this.source.read(before.target);
@@ -286,12 +310,20 @@ export class SystemUiSession {
 			}
 		}
 		const changed =
-			opened.length > 0 || fresh.open !== before.open || facts(fresh.elements) !== facts(before.elements);
+			notificationId === undefined
+				? opened.length > 0 || fresh.open !== before.open || facts(fresh.elements) !== facts(before.elements)
+				: notificationGone(before, fresh, notificationId);
 		return textResult(
 			JSON.stringify({
 				...this.observation(fresh),
 				actionDispatched: true,
 				effect: changed ? "observed_change" : "unverifiable",
+				...(notificationId === undefined
+					? {}
+					: {
+							notification_id: notificationId,
+							notification_effect: changed ? "no_longer_observed" : "unverifiable",
+						}),
 				delivery: this.options.delivery,
 				...sent,
 				element: compact(element),
@@ -314,6 +346,7 @@ export class SystemUiSession {
 		return {
 			...(snapshot.frontApp === undefined ? {} : { front_app: snapshot.frontApp }),
 			...(snapshot.open === undefined ? {} : { open: snapshot.open }),
+			...(snapshot.notifications === undefined ? {} : { notifications: snapshot.notifications }),
 			truncated: snapshot.truncated,
 			...(snapshot.unanswered.length === 0 ? {} : { unanswered: snapshot.unanswered }),
 			delivery: { mode: this.options.delivery },
@@ -383,6 +416,24 @@ export class SystemUiSession {
 		);
 		return result;
 	}
+}
+
+/** Evidence of absence, not a promise of dismissal. Closing the panel or changing another item proves nothing. */
+function notificationGone(before: SystemUiSnapshot, fresh: SystemUiSnapshot, id: number): boolean {
+	const previous = before.notifications;
+	const current = fresh.notifications;
+	if (
+		previous?.status !== "open" ||
+		current?.status !== "open" ||
+		!fresh.open ||
+		fresh.truncated ||
+		fresh.unanswered.length > 0 ||
+		current.groups.some((group) => group.item_ids.length === 0)
+	) {
+		return false;
+	}
+	const remaining = previous.items.filter((item) => item.id !== id);
+	return JSON.stringify(remaining.map((item) => item.text)) === JSON.stringify(current.items.map((item) => item.text));
 }
 
 function centre(frame: SystemUiElement["frame"]): Point {

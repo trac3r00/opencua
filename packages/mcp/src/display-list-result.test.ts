@@ -22,4 +22,33 @@ describe("listDisplaysResult #given the agent's cursor on one display and the pe
 			[2, true],
 		]);
 	});
+
+	it("samples the current inventory and pointer together after async app enumeration", async () => {
+		const left = {
+			id: 7,
+			isMain: true,
+			x: -1200,
+			y: -20,
+			width: 1100,
+			height: 900,
+			scaleFactor: 1,
+			activeSpaceId: 8,
+		};
+		let connected = false;
+		const result = await listDisplaysResult({
+			displays: () => (connected ? [left] : displays),
+			computer: {
+				getCursorPosition: async () => ({ x: 0, y: 0 }),
+				listApps: async () => {
+					connected = true;
+					return [];
+				},
+			},
+			personPointer: () => (connected ? { x: -1100, y: 0 } : { x: 0, y: 0 }),
+		});
+		const first = result.content[0];
+		expect(JSON.parse(first?.type === "text" ? first.text : "{}")).toMatchObject({
+			displays: [{ id: 7, active_space_id: 8, has_cursor: true }],
+		});
+	});
 });

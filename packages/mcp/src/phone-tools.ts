@@ -8,7 +8,7 @@ import {
 	PhoneGuardError,
 	PhonePolicyError,
 	PhoneSelectorError,
-} from "@opencua/core";
+} from "@opencua/core/light";
 import { z } from "zod";
 
 const PHONE_TOOL_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true } as const;

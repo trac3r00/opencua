@@ -136,37 +136,34 @@ describe("activity-feed properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given long text with emoji near the cut #when composed #then text and detail are bounded trimmed and well formed (invariant inv-383)",
-		() => {
-			const run = forAll(
-				gen.tuple<[number, string, string]>(
-					gen.int(140, 170),
-					gen.string({ chars: "x 😀\t\né", max: 40 }),
-					gen.pick(["A", "Claude Code"]),
-				),
-				([count, tail, agent]) => {
-					const text = `${"x".repeat(count)}😀${tail}`;
-					const result = composeActivity(
-						[{ source: "s", agent, state: "working", text, detail: text, updatedAt: NOW }],
-						NOW,
-						alive,
-					);
-					for (const value of [result.text, result.detail]) {
-						expect(typeof value).toBe("string");
-						const s = value ?? "";
-						expect(s.length).toBeGreaterThan(0);
-						expect(s.length).toBeLessThanOrEqual(160);
-						expect(/\s\s/.test(s)).toBe(false);
-						expect(s).toBe(s.trim());
-						expect(LONE_SURROGATE.test(s)).toBe(false);
-					}
-					return true;
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given long text with emoji near the cut #when composed #then text and detail are bounded trimmed and well formed (invariant inv-383)", () => {
+		const run = forAll(
+			gen.tuple<[number, string, string]>(
+				gen.int(140, 170),
+				gen.string({ chars: "x 😀\t\né", max: 40 }),
+				gen.pick(["A", "Claude Code"]),
+			),
+			([count, tail, agent]) => {
+				const text = `${"x".repeat(count)}😀${tail}`;
+				const result = composeActivity(
+					[{ source: "s", agent, state: "working", text, detail: text, updatedAt: NOW }],
+					NOW,
+					alive,
+				);
+				for (const value of [result.text, result.detail]) {
+					expect(typeof value).toBe("string");
+					const s = value ?? "";
+					expect(s.length).toBeGreaterThan(0);
+					expect(s.length).toBeLessThanOrEqual(160);
+					expect(/\s\s/.test(s)).toBe(false);
+					expect(s).toBe(s.trim());
+					expect(LONE_SURROGATE.test(s)).toBe(false);
+				}
+				return true;
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it.failing(
 		"#given random write and clear sequences #when each returns #then current.json and the disk entries agree with the result (invariant inv-384)",

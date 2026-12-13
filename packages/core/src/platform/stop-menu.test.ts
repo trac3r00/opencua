@@ -60,7 +60,11 @@ afterAll(async () => {
 });
 
 /** Each step of the harness: the files' state after it, the top-level actions offered, and the Hide Bottom HUD check. */
-function menuSteps(stdout: string): { step: string; actions: string[]; hudHiddenChecked: boolean }[] {
+function menuSteps(stdout: string): {
+	step: string;
+	actions: string[];
+	hudHiddenChecked: boolean;
+}[] {
 	return stdout
 		.split("== ")
 		.filter((section) => section.length > 0)
@@ -69,8 +73,8 @@ function menuSteps(stdout: string): { step: string; actions: string[]; hudHidden
 			return {
 				step,
 				actions: lines
-					.filter((line) => line.endsWith("|on") && !line.startsWith(" ") && line !== "Settings|on")
-					.map((line) => line.slice(0, -"|on".length)),
+					.filter((line) => !line.startsWith(" ") && line.includes("|on") && line !== "Settings|on")
+					.map((line) => line.split("|")[0] ?? ""),
 				hudHiddenChecked: lines.includes("  Hide Bottom HUD|on|checked"),
 			};
 		});
@@ -84,37 +88,37 @@ describe("#given the menu bar control #when the person pauses, takes control and
 		const result = await run([binary, "menu"], { OPENCUA_STATE_DIR: stateDir });
 
 		expect({ exitCode: result.exitCode, stderr: result.stderr }).toEqual({ exitCode: 0, stderr: "" });
-		const lasso = "Buddy Quick Assistant (Lasso)…";
+		const buddy = ["Open Buddy Panel", "Lasso…", "Voice Input", "Companion Cursor", "Buddy Settings…"];
 		expect(menuSteps(result.stdout)).toEqual([
-			{ step: "initial", actions: ["Pause Agents", "Take Control", lasso], hudHiddenChecked: false },
+			{ step: "initial", actions: ["Pause Agents", "Take Control", ...buddy], hudHiddenChecked: false },
 			{
 				step: "after Pause Agents (stop engaged, control paused, hudHidden no)",
-				actions: ["Resume Agents", "Take Control", lasso],
+				actions: ["Resume Agents", "Take Control", ...buddy],
 				hudHiddenChecked: false,
 			},
 			{
 				step: "after Resume Agents (stop clear, control agent, hudHidden no)",
-				actions: ["Pause Agents", "Take Control", lasso],
+				actions: ["Pause Agents", "Take Control", ...buddy],
 				hudHiddenChecked: false,
 			},
 			{
 				step: "after Take Control (stop engaged, control user-takeover, hudHidden no)",
-				actions: ["Resume Agents", "Give Control Back", lasso],
+				actions: ["Resume Agents", "Give Control Back", ...buddy],
 				hudHiddenChecked: false,
 			},
 			{
 				step: "after Give Control Back (stop clear, control agent, hudHidden no)",
-				actions: ["Pause Agents", "Take Control", lasso],
+				actions: ["Pause Agents", "Take Control", ...buddy],
 				hudHiddenChecked: false,
 			},
 			{
 				step: "after Hide Bottom HUD (stop clear, control agent, hudHidden yes)",
-				actions: ["Pause Agents", "Take Control", lasso],
+				actions: ["Pause Agents", "Take Control", ...buddy],
 				hudHiddenChecked: true,
 			},
 			{
 				step: "after Hide Bottom HUD (stop clear, control agent, hudHidden no)",
-				actions: ["Pause Agents", "Take Control", lasso],
+				actions: ["Pause Agents", "Take Control", ...buddy],
 				hudHiddenChecked: false,
 			},
 		]);

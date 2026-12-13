@@ -23,6 +23,8 @@ export interface InputObservation {
 	 * bounds are empty. Only app-level input (see {@link PreflightOptions.appLevel}) may use it.
 	 */
 	readonly windowless?: true;
+	/** Only an explicit restore of this observed minimized window can bypass the normal visibility gate. */
+	readonly minimized?: true;
 }
 
 type PreflightRefusalReason =
@@ -58,6 +60,7 @@ export interface PreflightOptions {
 	readonly requireSameBounds?: boolean;
 	/** The input acts on the app, not a window (a menu command), so a windowless observation may authorize it. */
 	readonly appLevel?: boolean;
+	readonly restoreMinimized?: boolean;
 }
 
 export interface GuardedComputerInterface extends ComputerInterface {

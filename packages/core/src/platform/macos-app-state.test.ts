@@ -100,7 +100,7 @@ const { observedWindowForPid, setOpenWindowsSourceForTesting } = await import(".
 const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const displayList = await import("./macos-ffi/display-list.js");
-const { MacOSHostComputer } = await import("./macos.js");
+const { MacOSHostComputer, OBSERVATION_FRAME_GRACE_MILLISECONDS } = await import("./macos.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 const { setWindowPlacementSourcesForTesting } = await import("./window-minimized.js");
 // The in-process WindowServer listings, current-Space and all-Spaces, are pinned away so the get-windows fixtures
@@ -201,6 +201,31 @@ beforeEach(() => {
 });
 
 describe("#given one observation #when the driver resolves its target window and its inventory #then it enumerates the window list once", () => {
+	it.each([
+		{ allowed: true, fallback: false },
+		{ allowed: false, fallback: true },
+	])("does not capture pixels for AX-only queries or when recording is denied: %j", async ({ allowed, fallback }) => {
+		accessibilityMock.extractAccessibilityTree.mockReturnValue({
+			axAvailable: true,
+			windowContentUnavailable: true,
+			truncated: false,
+			walkKey: "unavailable-window",
+			elements: [],
+		});
+		screenshotMock.screenCaptureAllowed.mockReturnValue(allowed);
+		const calls = screenshotMock.captureWindowImage.mock.calls.length;
+		try {
+			const options = { settleMs: 0, includeScreenshot: false, allowOcrFallback: fallback, probe: true };
+			const state = await new MacOSHostComputer({ delivery: "background" }).getAppState(TARGET_PID, options);
+			expect(state.windowContentUnavailable).toBe(true);
+			expect(state.ocrText).toBeUndefined();
+			expect(screenshotMock.captureWindowImage.mock.calls.length).toBe(calls);
+			expect(screenshotMock.captureDisplayImage).not.toHaveBeenCalled();
+		} finally {
+			screenshotMock.screenCaptureAllowed.mockReturnValue(true);
+		}
+	});
+
 	it("uses the matched accessibility title when WindowServer does not expose one", async () => {
 		accessibilityMock.extractAccessibilityTree.mockReturnValue({
 			axAvailable: true,
@@ -556,6 +581,168 @@ describe("#given window claims #when a session reads a window #then only the ses
 			expect(overlay.frame).not.toHaveBeenCalled();
 			expect(overlay.highlight).not.toHaveBeenCalled();
 		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given a window border an observation drew #when no action follows #then the border goes after a short grace", () => {
+	const framingOverlay = () => ({
+		set: vi.fn(),
+		track: vi.fn(),
+		highlight: vi.fn(),
+		frame: vi.fn(),
+		region: vi.fn(),
+		setMode: vi.fn(),
+		hide: vi.fn(),
+		close: vi.fn(),
+	});
+	beforeEach(() => {
+		// Every read looks the app up again; no read here captures pixels.
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(
+				null,
+				JSON.stringify([{ name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: true }]),
+				"",
+			);
+		});
+	});
+	const ROOT = {
+		id: 0,
+		role: "AXSplitGroup",
+		label: "Sidebar",
+		value: null,
+		frame: { x: 300, y: 180, width: 640, height: 1570 },
+		actions: [],
+		children: [],
+	};
+
+	async function observe(computer: InstanceType<typeof MacOSHostComputer>, subtreeOf?: number): Promise<void> {
+		const read = computer.getAppState(TARGET_PID, {
+			settleMs: 0,
+			includeScreenshot: false,
+			...(subtreeOf === undefined ? {} : { subtreeOf }),
+		});
+		await vi.advanceTimersByTimeAsync(200);
+		await read;
+	}
+
+	it("#when a read-only capture ends #then its border is taken down within the grace, not the 120 s task hold", async () => {
+		vi.useFakeTimers();
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+		try {
+			await observe(computer);
+			expect(overlay.frame).toHaveBeenCalledWith(WINDOW_BOUNDS, TARGET_PID, 99);
+			expect(overlay.hide).not.toHaveBeenCalled();
+
+			await vi.advanceTimersByTimeAsync(OBSERVATION_FRAME_GRACE_MILLISECONDS);
+
+			expect(overlay.hide).toHaveBeenCalledWith(TARGET_PID);
+		} finally {
+			vi.useRealTimers();
+			await computer.close();
+		}
+	});
+
+	it("#when reads follow each other within the grace #then the border stays up between them", async () => {
+		vi.useFakeTimers();
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+		try {
+			await observe(computer);
+			await vi.advanceTimersByTimeAsync(OBSERVATION_FRAME_GRACE_MILLISECONDS - 1_000);
+			await observe(computer);
+			await vi.advanceTimersByTimeAsync(OBSERVATION_FRAME_GRACE_MILLISECONDS - 1_000);
+
+			expect(overlay.hide).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+			await computer.close();
+		}
+	});
+
+	it("#when input of the task marked the window #then the border stays for the task's hold", async () => {
+		vi.useFakeTimers();
+		const holds = vi.spyOn(MacOSInputController.prototype, "holdsMark").mockReturnValue(true);
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+		try {
+			await observe(computer);
+			await vi.advanceTimersByTimeAsync(OBSERVATION_FRAME_GRACE_MILLISECONDS * 2);
+
+			expect(overlay.hide).not.toHaveBeenCalled();
+		} finally {
+			holds.mockRestore();
+			vi.useRealTimers();
+			await computer.close();
+		}
+	});
+
+	it("#when the task ends before the grace #then the border goes at once and no late hide follows", async () => {
+		vi.useFakeTimers();
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+		try {
+			await observe(computer);
+			computer.endTask();
+			expect(overlay.hide).toHaveBeenCalledTimes(1);
+
+			await vi.advanceTimersByTimeAsync(OBSERVATION_FRAME_GRACE_MILLISECONDS * 2);
+
+			expect(overlay.hide).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+			await computer.close();
+		}
+	});
+
+	it("#when one pane is read #then that pane is outlined inside the border and goes with it", async () => {
+		vi.useFakeTimers();
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+		try {
+			await observe(computer);
+			expect(overlay.region).not.toHaveBeenCalled();
+			accessibilityMock.extractAccessibilityTree.mockReturnValue({
+				axAvailable: true,
+				truncated: false,
+				walkKey: "subtree",
+				elements: [ROOT],
+			});
+
+			await observe(computer, 5);
+
+			expect(overlay.region).toHaveBeenCalledWith(ROOT.frame, TARGET_PID);
+			await vi.advanceTimersByTimeAsync(OBSERVATION_FRAME_GRACE_MILLISECONDS);
+			expect(overlay.hide).toHaveBeenCalledWith(TARGET_PID);
+		} finally {
+			vi.useRealTimers();
+			await computer.close();
+		}
+	});
+
+	it("#when this session marks no border on the window #then no region is drawn on it", () => {
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+
+		computer.showReadingRegion(TARGET_PID, { x: 400, y: 200, width: 50, height: 50 });
+
+		expect(overlay.region).not.toHaveBeenCalled();
+	});
+
+	it("#when a region reaches past the window #then only the part inside the window is outlined", async () => {
+		vi.useFakeTimers();
+		const overlay = framingOverlay();
+		const computer = new MacOSHostComputer({ delivery: "background", overlay });
+		try {
+			await observe(computer);
+
+			computer.showReadingRegion(TARGET_PID, { x: 200, y: 100, width: 300, height: 200 });
+
+			expect(overlay.region).toHaveBeenCalledWith({ x: 300, y: 150, width: 200, height: 150 }, TARGET_PID);
+		} finally {
+			vi.useRealTimers();
 			await computer.close();
 		}
 	});

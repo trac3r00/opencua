@@ -45,8 +45,12 @@ export function cursorHarnessName(host: HostInfo, environment: Readonly<Record<s
 
 function appOf(input: unknown): string | undefined {
 	if (typeof input !== "object" || input === null) return undefined;
-	const app = (input as Record<string, unknown>)["app"];
-	return typeof app === "string" && app.trim().length > 0 ? app.trim() : undefined;
+	try {
+		const app = (input as Record<string, unknown>)["app"];
+		return typeof app === "string" && app.trim().length > 0 ? app.trim() : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 const VERBS: readonly (readonly [RegExp, string])[] = [
@@ -66,7 +70,8 @@ export function describeToolCall(name: string, input: unknown): string | undefin
 	const verb = VERBS.find(([pattern]) => pattern.test(name))?.[1];
 	if (verb === "looking around") return app === undefined ? verb : `looking at ${app}`;
 	if (verb !== undefined) return app === undefined ? verb.replace(/ (in|at)$/, "") : `${verb} ${app}`;
-	const words = name.replace(/_/g, " ");
+	const words = name.replace(/_/g, " ").trim();
+	if (!words) return app;
 	return app === undefined ? words : `${words} · ${app}`;
 }
 
@@ -97,7 +102,11 @@ export function installToolActivity(server: McpServer, reporter: ActivityReporte
 	const original = server.registerTool.bind(server);
 	server.registerTool = ((name, config, callback) => {
 		const wrapped = ((...invocation: unknown[]) => {
-			reporter.report(name, config.inputSchema === undefined ? undefined : invocation[0]);
+			try {
+				reporter.report(name, config.inputSchema === undefined ? undefined : invocation[0]);
+			} catch {
+				// An unavailable activity display must never suppress the tool itself.
+			}
 			return Reflect.apply(callback, undefined, invocation);
 		}) as typeof callback;
 		return original(name, config, wrapped);

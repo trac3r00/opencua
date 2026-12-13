@@ -35,33 +35,30 @@ describe("viewport properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given any input point #when screenshotPointToScreen runs #then the result is finite and inside windowBounds (invariant inv-240)",
-		() => {
-			const coord = gen.oneOf(
-				gen.float(-5000, 5000),
-				gen.pick([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1]),
-			);
-			const pointGen = gen.map(gen.tuple(coord, coord), ([x, y]): Point => ({ x, y }));
-			const rectGen = gen.map(
-				gen.tuple(gen.float(-3000, 3000), gen.float(-3000, 3000), gen.float(1, 3000), gen.float(1, 3000)),
-				([x, y, width, height]): Rect => ({ x, y, width, height }),
-			);
-			const generator = gen.tuple(pointGen, rectGen, gen.int(1, 2560), gen.int(1, 2560));
-			const run = forAll(
-				generator,
-				([point, windowBounds, screenshotWidth, screenshotHeight]) => {
-					const viewport: ScreenshotViewport = { windowBounds, screenshotWidth, screenshotHeight };
-					const result = screenshotPointToScreen(point, viewport);
-					expect(Number.isFinite(result.x) && Number.isFinite(result.y)).toBe(true);
-					expect(result.x >= windowBounds.x && result.x <= windowBounds.x + windowBounds.width).toBe(true);
-					expect(result.y >= windowBounds.y && result.y <= windowBounds.y + windowBounds.height).toBe(true);
-				},
-				{ cases: CASES },
-			);
-			expect(run.cases).toBe(CASES);
-		},
-	);
+	it("#given any input point #when screenshotPointToScreen runs #then the result is finite and inside windowBounds (invariant inv-240)", () => {
+		const coord = gen.oneOf(
+			gen.float(-5000, 5000),
+			gen.pick([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -1]),
+		);
+		const pointGen = gen.map(gen.tuple(coord, coord), ([x, y]): Point => ({ x, y }));
+		const rectGen = gen.map(
+			gen.tuple(gen.float(-3000, 3000), gen.float(-3000, 3000), gen.float(1, 3000), gen.float(1, 3000)),
+			([x, y, width, height]): Rect => ({ x, y, width, height }),
+		);
+		const generator = gen.tuple(pointGen, rectGen, gen.int(1, 2560), gen.int(1, 2560));
+		const run = forAll(
+			generator,
+			([point, windowBounds, screenshotWidth, screenshotHeight]) => {
+				const viewport: ScreenshotViewport = { windowBounds, screenshotWidth, screenshotHeight };
+				const result = screenshotPointToScreen(point, viewport);
+				expect(Number.isFinite(result.x) && Number.isFinite(result.y)).toBe(true);
+				expect(result.x >= windowBounds.x && result.x <= windowBounds.x + windowBounds.width).toBe(true);
+				expect(result.y >= windowBounds.y && result.y <= windowBounds.y + windowBounds.height).toBe(true);
+			},
+			{ cases: CASES },
+		);
+		expect(run.cases).toBe(CASES);
+	});
 
 	it.failing(
 		"#given invalid screenshot dimensions #when screenRectToScreenshot runs #then it throws instead of returning non-finite fields (invariant inv-242)",

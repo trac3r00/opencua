@@ -57,6 +57,17 @@ describe("#given 400 seeded tool results #when timing and refs are applied #then
 });
 
 describe("#given a tool usage registry #when samples exceed its bounded ring #then counters remain exact", () => {
+	it("reports independent tail latency for each tool using only its latest 512 samples", () => {
+		const registry = new ToolUsageRegistry();
+		for (let i = 0; i < 512; i++) registry.record("read", 900, false, 10);
+		for (let i = 1; i <= 512; i++) registry.record("read", i, false, 10);
+		registry.record("write", 20, true, 2);
+		expect(registry.snapshot().by_tool).toMatchObject({
+			read: { calls: 1024, bytes: 10240, p50_ms: 256, p95_ms: 487, max_ms: 512 },
+			write: { calls: 1, errors: 1, p50_ms: 20, p95_ms: 20, max_ms: 20 },
+		});
+	});
+
 	it("retains exact calls, errors, and bytes after eviction", () => {
 		const registry = new ToolUsageRegistry(() => 123);
 		for (let index = 0; index < 600; index++) registry.record("capture", index, index % 3 === 0, 2);
@@ -81,6 +92,18 @@ describe("#given recorded latencies #when snapshotting #then quantiles use neare
 });
 
 describe("#given JSON tool output #when timing is merged #then existing capture timing remains", () => {
+	it("preserves structured results, metadata and text annotations through both timing paths", () => {
+		for (const text of ['{"ok":true}', "plain text"]) {
+			const item = { type: "text" as const, text, annotations: { priority: 0.5 } };
+			const result = { content: [item], structuredContent: { value: 42 }, _meta: { source: "driver" } };
+			for (const finish of [mergeTiming, finishToolResult]) {
+				const timed = finish(result, { total: 1 });
+				expect(timed).toMatchObject({ structuredContent: result.structuredContent, _meta: result._meta });
+				expect(timed.content.at(-1)).toMatchObject({ annotations: item.annotations });
+			}
+		}
+	});
+
 	it("merges timing into the final JSON object", () => {
 		const result = mergeTiming(
 			{ content: [{ type: "text", text: '{"ok":true,"timing_ms":{"capture":12}}' }] },
@@ -181,6 +204,34 @@ describe("#given a progress token #when a heartbeat runs #then progress increase
 
 		expect(sent).toEqual([1, 2]);
 		expect(clears).toBe(1);
+	});
+
+	it("recovers after both synchronous and asynchronous send failures", async () => {
+		let tick: (() => void) | undefined;
+		let sends = 0;
+		const heartbeat = new TimingHeartbeat({
+			progressToken: 0,
+			now: () => Number.NaN,
+			schedule: (fn) => {
+				tick = fn;
+				return {};
+			},
+			cancel: () => {},
+			send: () => {
+				sends++;
+				if (sends === 1) throw new Error("disconnected");
+				if (sends === 2) return Promise.reject(new Error("rejected"));
+				return undefined;
+			},
+		});
+		heartbeat.start();
+		tick?.();
+		tick?.();
+		await Promise.resolve();
+		tick?.();
+		heartbeat.stop();
+		tick?.();
+		expect(sends).toBe(3);
 	});
 
 	it("does not schedule without a progress token", () => {

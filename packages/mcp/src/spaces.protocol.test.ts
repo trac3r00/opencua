@@ -34,11 +34,12 @@ const WINDOWS: readonly TopLevelWindow[] = [
 
 async function setup(
 	options: { readonly presence?: UserPresence; readonly delivery?: "background" | "attended" } = {},
+	inventory: readonly TopLevelWindow[] = WINDOWS,
 ) {
 	const shown: Array<readonly [number, number]> = [];
 	const computer = new FakeGuardedComputer();
 	computer.delivery = options.delivery ?? "background";
-	const harness = await createHarness(computer, async () => WINDOWS, undefined, {
+	const harness = await createHarness(computer, async () => inventory, undefined, {
 		serverOptions: {
 			toolset: "full",
 			spaces: {
@@ -168,6 +169,21 @@ describe("apple.spaces() #given a window on another Space #when a script asks to
 
 		expect(jsonPayload(result)).toMatchObject({ ok: true, value: { shown: true, space: "Desktop 2" } });
 		expect(shown).toEqual([[21113, 7285]]);
+	});
+
+	it("does not infer shown or switch when membership is missing, stale or conflicts with the layout", async () => {
+		const { space: _missing, ...bare } = window(20, 90, "Code", 4, true);
+		const { harness, shown } = await setup({}, [
+			bare,
+			window(21, 90, "Code", 5, true),
+			window(22, 90, "Code", 99, false),
+		]);
+		for (const id of [20, 21, 22]) {
+			const result = await script(harness, `return await apple.spaces().show(${id});`);
+			expect(result.isError).toBe(true);
+			expect(jsonPayload(result)).toMatchObject({ actionDispatched: false });
+		}
+		expect(shown).toEqual([]);
 	});
 
 	it("does nothing for a window already on the Space shown", async () => {

@@ -5,6 +5,7 @@ import {
 	processSerialNumbersMatch,
 	restoreFrontProcessNoWindows,
 } from "./macos-ffi/skylight.js";
+import { keyboardBusy } from "./macos-focus-keyboard.js";
 import { hidPhysicalInputProbe } from "./macos-physical-intent.js";
 import { type PhysicalInputProbe, SWITCH_SLACK_MILLISECONDS, createDeliberateSwitchDetector } from "./person-switch.js";
 
@@ -19,10 +20,32 @@ const FOCUS_LATE_CHECK_MILLISECONDS = 800;
 /** A click or a Command-Tab can start after the poll window ends, so the devices are sampled until the late check. */
 const FOCUS_DEVICE_SAMPLE_INTERVAL_MILLISECONDS = 50;
 
+interface WatchLease {
+	readonly startedAt: number;
+	readonly cancelled: Int32Array;
+}
+
+// A new front owner invalidates even jobs already posted to the worker. Watches on the same physical
+// desktop for the same owner may cover parallel targets, but must all yield to an observed user switch.
+const owners = new WeakMap<PhysicalInputProbe, { previous: Buffer; cancelled: Int32Array }>();
+
+function leaseFor(previous: Buffer, probe: PhysicalInputProbe, startedAt: number): WatchLease {
+	let owner = owners.get(probe);
+	if (owner !== undefined && !processSerialNumbersMatch(owner.previous, previous)) {
+		Atomics.store(owner.cancelled, 0, 1);
+	}
+	if (owner === undefined || Atomics.load(owner.cancelled, 0) !== 0) {
+		owner = { previous, cancelled: new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)) };
+		owners.set(probe, owner);
+	}
+	return { startedAt, cancelled: owner.cancelled };
+}
+
 export interface FocusWatchOptions {
 	/** Physical keyboard and mouse state; the HID system state unless a test supplies one. */
 	readonly physicalInput?: PhysicalInputProbe;
 	readonly nowMilliseconds?: () => number;
+	readonly lease?: WatchLease;
 }
 
 /**
@@ -35,23 +58,48 @@ export interface FocusWatchOptions {
  */
 export function watchForFocusSteal(guard: FocusRestoreToken, options: FocusWatchOptions = {}): void {
 	const now = options.nowMilliseconds ?? Date.now;
-	const detector = createDeliberateSwitchDetector(options.physicalInput ?? hidPhysicalInputProbe, now);
+	const probe = options.physicalInput ?? hidPhysicalInputProbe;
+	const lease = options.lease ?? leaseFor(guard.previousPsn, probe, now());
+	const elapsed = now() - lease.startedAt;
+	if (elapsed < 0 || elapsed >= FOCUS_LATE_CHECK_MILLISECONDS || Atomics.load(lease.cancelled, 0) !== 0) return;
+	const detector = createDeliberateSwitchDetector(probe, now);
 	/** When the front was last seen held by the app the watch started from. */
-	let elsewhereAt = now();
+	let elsewhereAt = lease.startedAt;
 	const timers: NodeJS.Timeout[] = [];
+	let stopped = false;
 	const stop = (): void => {
+		stopped = true;
 		for (const timer of timers) {
 			clearInterval(timer);
 			clearTimeout(timer);
 		}
 	};
+	const current = (): boolean => {
+		const age = now() - lease.startedAt;
+		// Allow ordinary timer jitter, not a fresh watch window after a stalled event loop.
+		return (
+			!stopped &&
+			Atomics.load(lease.cancelled, 0) === 0 &&
+			age >= 0 &&
+			age <= FOCUS_LATE_CHECK_MILLISECONDS + FOCUS_DEVICE_SAMPLE_INTERVAL_MILLISECONDS
+		);
+	};
 	const check = (): void => {
-		const front = frontProcessSerialNumber();
+		const front = current() ? frontProcessSerialNumber() : null;
 		if (front === null) {
-			return;
-		}
-		if (processSerialNumbersMatch(front, guard.targetPsn)) {
-			if (detector.signal(guard.targetPid, elsewhereAt - SWITCH_SLACK_MILLISECONDS) !== undefined) {
+			stop();
+		} else if (processSerialNumbersMatch(front, guard.targetPsn)) {
+			if (
+				detector.signal(guard.targetPid, elsewhereAt - SWITCH_SLACK_MILLISECONDS) !== undefined ||
+				(options.physicalInput === undefined && keyboardBusy())
+			) {
+				Atomics.store(lease.cancelled, 0, 1);
+				stop();
+				return;
+			}
+			// The pointer hit test can enumerate windows while the person switches or another watch starts.
+			const latest = frontProcessSerialNumber();
+			if (latest === null || !processSerialNumbersMatch(latest, guard.targetPsn) || !current()) {
 				stop();
 			} else {
 				restoreFrontProcessNoWindows(guard);
@@ -70,11 +118,11 @@ export function watchForFocusSteal(guard: FocusRestoreToken, options: FocusWatch
 	timers.push(
 		poller,
 		deviceSampler,
-		setTimeout(() => clearInterval(poller), FOCUS_POLL_WINDOW_MILLISECONDS),
+		setTimeout(() => clearInterval(poller), Math.max(0, FOCUS_POLL_WINDOW_MILLISECONDS - elapsed)),
 		setTimeout(() => {
-			clearInterval(deviceSampler);
 			check();
-		}, FOCUS_LATE_CHECK_MILLISECONDS),
+			stop();
+		}, FOCUS_LATE_CHECK_MILLISECONDS - elapsed),
 	);
 	for (const timer of timers) {
 		timer.unref();
@@ -85,6 +133,7 @@ export interface FocusWatchJob {
 	readonly previousPsn: Uint8Array;
 	readonly targetPsn: Uint8Array;
 	readonly targetPid?: number;
+	readonly lease: WatchLease;
 }
 
 /**
@@ -114,18 +163,20 @@ function startWorker(): Worker {
 }
 
 export function startFocusStealWatch(guard: FocusRestoreToken): void {
+	const lease = leaseFor(guard.previousPsn, hidPhysicalInputProbe, Date.now());
 	if (workerFailed) {
-		watchForFocusSteal(guard);
+		watchForFocusSteal(guard, { lease });
 		return;
 	}
 	worker ??= startWorker();
 	if (!workerReady) {
 		// This job belongs to the local watcher for its entire lifetime. Queuing it in the
 		// worker too would create a second detector that could undo a deliberate app switch.
-		watchForFocusSteal(guard);
+		watchForFocusSteal(guard, { lease });
 		return;
 	}
 	const job: FocusWatchJob = {
+		lease,
 		previousPsn: guard.previousPsn,
 		targetPsn: guard.targetPsn,
 		...(guard.targetPid === undefined ? {} : { targetPid: guard.targetPid }),

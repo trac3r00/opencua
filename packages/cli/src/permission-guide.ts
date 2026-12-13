@@ -22,6 +22,8 @@ export interface HelperPermissions {
 	readonly accessibility: boolean;
 	readonly screenRecording: boolean;
 	readonly automation: Readonly<Record<string, AutomationStatus>>;
+	/** Optional Microphone permission for Buddy voice / push-to-talk onboarding. */
+	readonly microphone?: boolean | undefined;
 	/** macOS's decision on record per permission; absent from a server that predates the check. */
 	readonly decisions?: PermissionDecisions | undefined;
 }
@@ -30,6 +32,7 @@ export interface HelperPermissions {
 export interface PermissionRequestAnswer {
 	readonly accessibility?: boolean;
 	readonly screenRecording?: boolean;
+	readonly microphone?: boolean;
 	readonly automation?: Readonly<Record<string, AutomationStatus>>;
 }
 
@@ -84,6 +87,12 @@ export interface GrantOptions {
 	readonly extraAutomationTargets: readonly string[];
 	/** The helper app's path, for adding it by hand when macOS leaves it out of a privacy list. */
 	readonly helperApp?: string;
+	/**
+	 * When true (Buddy onboarding), ask for Microphone permission first via macOS's native prompt (falling back to
+	 * System Settings > Privacy & Security > Microphone only if denied/dismissed), before Accessibility & Screen
+	 * Recording drag-and-drop.
+	 */
+	readonly includeMicrophone?: boolean;
 }
 
 export interface GrantOutcome {
@@ -253,8 +262,12 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 	// System Settings is open.
 	const leftAlone = new Set<TccService>();
 	const off = REQUIRED_GRANTS.filter((grant) => !grant.has(state));
+	const needsMicrophone = options.includeMicrophone === true && state.microphone !== true;
 	const allAutomationGranted = targets.every((bundleId) => state.automation[bundleId] === "granted");
-	if (off.length === 0 && allAutomationGranted) {
+	if (!needsMicrophone && off.length === 0 && allAutomationGranted) {
+		if (options.includeMicrophone === true) {
+			deps.print(`ok  Microphone is granted to ${NAME}.`);
+		}
 		for (const grant of REQUIRED_GRANTS) {
 			deps.print(`ok  ${grant.label} is granted to ${NAME}.`);
 		}
@@ -262,6 +275,48 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 			deps.print(`ok  ${NAME} may control ${automationAppName(bundleId)}.`);
 		}
 		return { granted, missing, optionalMissing, notAsked };
+	}
+
+	// HeyClicky-style Buddy onboarding: ask Microphone first via macOS's native dialog before opening System Settings
+	// for Accessibility & Screen Recording drag-and-drop. Already-granted Microphone is skipped cleanly.
+	if (options.includeMicrophone === true) {
+		if (state.microphone === true) {
+			deps.print(`ok  Microphone is granted to ${NAME}.`);
+		} else if (!walks) {
+			if (options.mode === "register") {
+				const answer = deps.request(["microphone"]);
+				if (answer?.microphone === true || deps.read()?.microphone === true) {
+					deps.print(`ok  Microphone is granted to ${NAME}.`);
+					granted.push("Microphone");
+				} else {
+					deps.print(`missing  Microphone for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
+					missing.push("Microphone");
+				}
+			} else {
+				deps.print(`missing  Microphone for ${NAME}: run ${GRANT_COMMAND} while you are at this Mac.`);
+				missing.push("Microphone");
+			}
+		} else {
+			deps.print(`\nMicrophone lets ${NAME} hear your voice when you hold the Buddy push-to-talk shortcut.`);
+			deps.print(`  If macOS asks to allow ${NAME} to access the microphone, choose Allow.`);
+			const answer = deps.request(["microphone"]);
+			if (answer?.microphone === true || deps.read()?.microphone === true) {
+				deps.print("  ok  Microphone is granted.");
+				granted.push("Microphone");
+			} else {
+				deps.print(`  Turn ${NAME} on in System Settings > Privacy & Security > Microphone.`);
+				await open(PRIVACY_PANES.microphone, "Microphone");
+				deps.print(waiting);
+				await deps.waitFor(() => deps.read()?.microphone === true);
+				if (deps.read()?.microphone === true) {
+					deps.print("  ok  Microphone is granted.");
+					granted.push("Microphone");
+				} else {
+					deps.print(`${notInTime}: the latest check from ${NAME} still reports Microphone off.`);
+					missing.push("Microphone");
+				}
+			}
+		}
 	}
 	if (options.mode !== "report" && off.length > 0) {
 		const plan = (settingsOpen: boolean) =>

@@ -682,10 +682,13 @@ export class WorkerCoordinator {
 	private lookup(workerId: string, sessionId = DEFAULT_WORKER_SESSION): WorkerState | undefined {
 		const key = workerKey(sessionId, workerId);
 		const cached = this.workers.get(key);
+		if (cached !== undefined && !this.adopted.has(key)) return cached;
+		const shared = this.registry?.find(key);
 		// An adopted worker lives only while the lease it was adopted under does: a release in the assigning process
 		// ends it here too, together with any token this process issued for it. A later claim of the same worker id by
 		// anyone is a different worker, adopted afresh below.
-		if (cached !== undefined && this.adopted.has(key) && this.registry?.find(key)?.lease !== cached.lease) {
+		if (cached !== undefined) {
+			if (shared !== undefined && shared.lease === cached.lease) return cached;
 			if (cached.assignment.observation_token !== undefined) {
 				this.session.revokeToken(cached.assignment.observation_token);
 			}
@@ -693,9 +696,7 @@ export class WorkerCoordinator {
 			this.workers.delete(key);
 			this.adopted.delete(key);
 		}
-		const local = this.workers.get(key);
-		const shared = local === undefined ? this.registry?.find(key) : undefined;
-		if (shared === undefined) return local;
+		if (shared === undefined) return undefined;
 		const worker: WorkerState = {
 			assignment: {
 				worker_id: workerId,

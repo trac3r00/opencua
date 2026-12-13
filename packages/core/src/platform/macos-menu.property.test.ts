@@ -229,26 +229,33 @@ function buildKeyTree(spec: TreeSpec): { readonly bar: MenuNode; readonly target
 	return { bar, target };
 }
 
-it.failing(
-	"#given a menu item carrying a key equivalent #when findMenuKeyEquivalent returns its path #then pressMenuItem resolves that path to the same item (invariant inv-894)",
-	() => {
-		const run = forAll(
-			treeSpec,
-			(spec) => {
-				const { bar, target } = buildKeyTree(spec);
-				const found = findMenuKeyEquivalent(1, "k", ["cmd"], fakeAccessibility(bar).accessibility);
-				expect(found).toBeDefined();
-				if (found === undefined) return;
-				const fake = fakeAccessibility(bar);
-				pressMenuItem(1, found.path, fake.accessibility);
-				expect(fake.performed.length).toBe(1);
-				expect(fake.performed[0]?.node).toBe(target);
-			},
-			{ cases: 150 },
-		);
-		expect(run.cases).toBe(150);
-	},
-);
+it("#given a menu item carrying a key equivalent #when findMenuKeyEquivalent returns its path #then pressMenuItem resolves that path to the same item (invariant inv-894)", () => {
+	const run = forAll(
+		treeSpec,
+		(spec) => {
+			const { bar, target } = buildKeyTree(spec);
+			const found = findMenuKeyEquivalent(1, "k", ["cmd"], fakeAccessibility(bar).accessibility);
+			expect(found).toBeDefined();
+			if (found === undefined) return;
+			const fake = fakeAccessibility(bar);
+			pressMenuItem(1, found.path, fake.accessibility);
+			expect(fake.performed.length).toBe(1);
+			expect(fake.performed[0]?.node).toBe(target);
+		},
+		{ cases: 150 },
+	);
+	expect(run.cases).toBe(150);
+});
+
+it("refuses a same-titled replacement that no longer owns the observed shortcut", () => {
+	const bars = [{ title: "File", leaves: ["Open", "Save"].map((title) => ({ title, sub: [] })) }];
+	const before = fakeAccessibility(buildKeyTree({ bars, target: 0 }).bar);
+	const found = findMenuKeyEquivalent(1, "k", ["cmd"], before.accessibility);
+	if (found === undefined) throw new Error("missing shortcut");
+	const after = fakeAccessibility(buildKeyTree({ bars, target: 1 }).bar);
+	expect(() => pressMenuItem(1, found.path, after.accessibility)).toThrow("no longer matches");
+	expect(after.attempted).toEqual([]);
+});
 
 interface PaddedSpec {
 	readonly bars: readonly string[];
@@ -268,44 +275,52 @@ const paddedSpec: Gen<PaddedSpec> = (random) => {
 	return { bars, leaves, barIndex: random.int(0, bars.length - 1), leafIndex: random.int(0, leaves.length - 1) };
 };
 
-it.failing(
-	"#given menu items with unique whitespace padded titles #when invokeMenu is given the exact titles #then the item is reached and pressed (invariant inv-895)",
-	async () => {
-		const run = await forAllAsync(
-			paddedSpec,
-			async (spec) => {
-				let target: MenuNode | undefined;
-				const bar: MenuNode = {
-					role: "AXMenuBar",
-					title: null,
-					children: spec.bars.map((barTitle, barIndex) => ({
-						role: "AXMenuBarItem",
-						title: barTitle,
-						actions: ["AXPress"],
-						children: withMenu(
-							spec.leaves.map((leafTitle, leafIndex) => {
-								const node: MenuNode = {
-									role: "AXMenuItem",
-									title: leafTitle,
-									enabled: true,
-									actions: ["AXPress"],
-								};
-								if (barIndex === spec.barIndex && leafIndex === spec.leafIndex) target = node;
-								return node;
-							}),
-						),
-					})),
-				};
-				const path = [spec.bars[spec.barIndex] ?? "", spec.leaves[spec.leafIndex] ?? ""];
-				const fake = fakeAccessibility(bar);
-				await invokeMenu(1, path, fake.accessibility);
-				expect(fake.performed[fake.performed.length - 1]?.node).toBe(target);
-			},
-			{ cases: 150 },
-		);
-		expect(run.cases).toBe(150);
-	},
-);
+it("#given menu items with unique whitespace padded titles #when invokeMenu is given the exact titles #then the item is reached and pressed (invariant inv-895)", async () => {
+	const run = await forAllAsync(
+		paddedSpec,
+		async (spec) => {
+			let target: MenuNode | undefined;
+			const bar: MenuNode = {
+				role: "AXMenuBar",
+				title: null,
+				children: spec.bars.map((barTitle, barIndex) => ({
+					role: "AXMenuBarItem",
+					title: barTitle,
+					actions: ["AXPress"],
+					children: withMenu(
+						spec.leaves.map((leafTitle, leafIndex) => {
+							const node: MenuNode = {
+								role: "AXMenuItem",
+								title: leafTitle,
+								enabled: true,
+								actions: ["AXPress"],
+							};
+							if (barIndex === spec.barIndex && leafIndex === spec.leafIndex) target = node;
+							return node;
+						}),
+					),
+				})),
+			};
+			const path = [spec.bars[spec.barIndex] ?? "", spec.leaves[spec.leafIndex] ?? ""];
+			const fake = fakeAccessibility(bar);
+			await invokeMenu(1, path, fake.accessibility);
+			if (target === undefined) throw new Error("no target built");
+			expect(fake.performed[fake.performed.length - 1]?.node).toBe(target);
+		},
+		{ cases: 150 },
+	);
+	expect(run.cases).toBe(150);
+});
+
+it("prefers the exact padded title even when its trimmed spelling names another command", async () => {
+	const { bar, target } = buildKeyTree({
+		bars: [{ title: "File", leaves: ["Save", "Save "].map((title) => ({ title, sub: [] })) }],
+		target: 1,
+	});
+	const fake = fakeAccessibility(bar);
+	await invokeMenu(1, ["File", "Save "], fake.accessibility);
+	expect(fake.performed[0]?.node).toBe(target);
+});
 
 type Operation = "invoke" | "press" | "find" | "wait";
 
@@ -369,41 +384,38 @@ const pressSpec: Gen<PressSpec> = (random) => ({
 	nested: random.bool(),
 });
 
-it.failing(
-	"#given a resolvable enabled leaf whose perform throws #when invokeMenu runs a path of two or more segments #then the rejection is an invoke_menu failure naming the hop (invariant inv-897)",
-	async () => {
-		const run = await forAllAsync(
-			pressSpec,
-			async (spec) => {
-				const leaf: MenuNode = { role: "AXMenuItem", title: "Open", enabled: true, actions: ["AXPress"] };
-				const extras = spec.extras.map((title): MenuNode => ({ role: "AXMenuItem", title, actions: ["AXPress"] }));
-				const inner: MenuNode[] = spec.nested
-					? [
-							{ role: "AXMenuItem", title: "Sub", actions: ["AXPress"], children: withMenu([leaf, ...extras]) },
-							...extras,
-						]
-					: [leaf, ...extras];
-				const bar: MenuNode = {
-					role: "AXMenuBar",
-					title: null,
-					children: [{ role: "AXMenuBarItem", title: spec.bar, actions: ["AXPress"], children: withMenu(inner) }],
-				};
-				const path = spec.nested ? [spec.bar, "Sub", "Open"] : [spec.bar, "Open"];
-				const fake = fakeAccessibility(bar, { performFails: () => true });
-				let message = "";
-				try {
-					await invokeMenu(1, path, fake.accessibility);
-				} catch (error) {
-					message = error instanceof Error ? error.message : String(error);
-				}
-				expect(message.startsWith("invoke_menu:")).toBe(true);
-				expect(message).toContain(`path segment ${path.length - 1}`);
-			},
-			{ cases: 150 },
-		);
-		expect(run.cases).toBe(150);
-	},
-);
+it("#given a resolvable enabled leaf whose perform throws #when invokeMenu runs a path of two or more segments #then the rejection is an invoke_menu failure naming the hop (invariant inv-897)", async () => {
+	const run = await forAllAsync(
+		pressSpec,
+		async (spec) => {
+			const leaf: MenuNode = { role: "AXMenuItem", title: "Open", enabled: true, actions: ["AXPress"] };
+			const extras = spec.extras.map((title): MenuNode => ({ role: "AXMenuItem", title, actions: ["AXPress"] }));
+			const inner: MenuNode[] = spec.nested
+				? [
+						{ role: "AXMenuItem", title: "Sub", actions: ["AXPress"], children: withMenu([leaf, ...extras]) },
+						...extras,
+					]
+				: [leaf, ...extras];
+			const bar: MenuNode = {
+				role: "AXMenuBar",
+				title: null,
+				children: [{ role: "AXMenuBarItem", title: spec.bar, actions: ["AXPress"], children: withMenu(inner) }],
+			};
+			const path = spec.nested ? [spec.bar, "Sub", "Open"] : [spec.bar, "Open"];
+			const fake = fakeAccessibility(bar, { performFails: () => true });
+			let message = "";
+			try {
+				await invokeMenu(1, path, fake.accessibility);
+			} catch (error) {
+				message = error instanceof Error ? error.message : String(error);
+			}
+			expect(message.startsWith("invoke_menu:")).toBe(true);
+			expect(message).toContain(`path segment ${path.length - 1}`);
+		},
+		{ cases: 150 },
+	);
+	expect(run.cases).toBe(150);
+});
 
 const FAILURES = ["none", "notFound", "disabled", "noAction", "performThrows", "delayThrows"] as const;
 type Failure = (typeof FAILURES)[number];

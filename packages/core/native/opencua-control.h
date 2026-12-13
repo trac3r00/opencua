@@ -90,6 +90,37 @@ static inline NSString *opencua_now_iso(void) {
   return [formatter stringFromDate:[NSDate date]];
 }
 
+// Appends one timestamped line to <state>/logs/buddy-hud.log. Buddy runs under
+// launchd with stderr discarded, so this file is the only trace of a press,
+// a helper launch, a voice result or an agent exit.
+static inline void opencua_hud_log(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static inline void opencua_hud_log(NSString *format, ...) {
+  va_list args;
+  va_start(args, format);
+  NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+  va_end(args);
+  NSString *path = opencua_state_path(@"logs/buddy-hud.log");
+  NSString *line = [NSString
+      stringWithFormat:@"%@ [%d] %@\n", opencua_now_iso(), getpid(), message];
+  NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+  @synchronized(NSFileManager.class) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path]) {
+      [fm createDirectoryAtPath:path.stringByDeletingLastPathComponent
+          withIntermediateDirectories:YES
+                           attributes:@{NSFilePosixPermissions : @0700}
+                                error:nil];
+      [fm createFileAtPath:path
+                  contents:nil
+                attributes:@{NSFilePosixPermissions : @0600}];
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    [handle seekToEndOfFile];
+    [handle writeData:data];
+    [handle closeFile];
+  }
+}
+
 static inline BOOL opencua_stop_engaged(void) {
   return [NSFileManager.defaultManager fileExistsAtPath:opencua_stop_path()];
 }
@@ -218,6 +249,57 @@ static inline void opencua_set_hud_hidden(BOOL hidden) {
 
 static inline void opencua_set_show_harness(BOOL shown) {
   opencua_save_setting(@"showHarnessInMenubar", shown);
+}
+
+static inline BOOL opencua_cursor_follow_enabled(void) {
+  return opencua_true(opencua_settings(), @"cursorFollow");
+}
+
+static inline void opencua_set_cursor_follow(BOOL enabled) {
+  opencua_save_setting(@"cursorFollow", enabled);
+}
+
+static inline NSString *opencua_buddy_command_path(void) {
+  return opencua_state_path(@"hud/buddy-command.json");
+}
+
+// Ensures the Buddy add-on helper (`buddy-hud --status --feed <state>/hud`) is
+// running when invoked from OpenCUA's unified menu bar.
+static inline void opencua_ensure_buddy_running(void) {
+  NSString *feed = opencua_state_path(@"hud");
+  NSString *pidPath = [feed stringByAppendingPathComponent:@".hud.pid"];
+  NSString *pidStr = [NSString stringWithContentsOfFile:pidPath
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+  int pid = pidStr.intValue;
+  if (pid > 1 && kill((pid_t)pid, 0) == 0) {
+    return;
+  }
+  NSString *helper = [NSBundle.mainBundle.executablePath
+                          .stringByDeletingLastPathComponent
+      stringByAppendingPathComponent:@"buddy-hud"];
+  if (![NSFileManager.defaultManager isExecutableFileAtPath:helper]) {
+    return;
+  }
+  NSTask *task = [NSTask new];
+  task.executableURL = [NSURL fileURLWithPath:helper];
+  task.arguments = @[ @"--status", @"--feed", feed ];
+  task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+  task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+  task.standardError = NSFileHandle.fileHandleWithNullDevice;
+  [task launchAndReturnError:nil];
+}
+
+// Sends a command from OpenCUA's unified menu bar to the Buddy add-on daemon.
+static inline void opencua_send_buddy_command(NSString *command) {
+  if (command.length == 0)
+    return;
+  opencua_write_json(opencua_buddy_command_path(), @{
+    @"command" : command,
+    @"id" : NSUUID.UUID.UUIDString,
+    @"requestedAt" : opencua_now_iso(),
+  });
+  opencua_ensure_buddy_running();
 }
 
 // The last JSON object `buddy-hud --lasso` printed (parseLassoOutput in

@@ -200,5 +200,8 @@ export function keyPressIntent(key: string, modifiers: NonNullable<KeyOptions["m
 
 function normalizeKey(key: string): string {
 	const trimmed = key.trim();
+	if (trimmed === "" && key.includes(" ")) {
+		return " ";
+	}
 	return trimmed.length === 1 ? trimmed.toLowerCase() : trimmed.toLowerCase().replaceAll(" ", "");
 }

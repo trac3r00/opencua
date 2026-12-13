@@ -4,6 +4,7 @@ import type { activeWindow, openWindows } from "get-windows";
 import type { WindowInfo, WindowInterface } from "./interface.js";
 
 const execFileAsync = promisify(execFile);
+const WINDOW_QUERY_TIMEOUT_MS = 5_000;
 
 type ActiveWindowResult = Awaited<ReturnType<typeof activeWindow>>;
 type OpenWindowResult = Awaited<ReturnType<typeof openWindows>>[number];
@@ -12,13 +13,13 @@ type GetWindowResult = NonNullable<ActiveWindowResult> | OpenWindowResult;
 export class MacOSWindows implements WindowInterface {
 	async active(): Promise<WindowInfo | null> {
 		const { activeWindow } = await import("get-windows");
-		const window = await activeWindow();
+		const window = await withTimeout(activeWindow(), WINDOW_QUERY_TIMEOUT_MS, "activeWindow");
 		return window ? mapWindow(window) : null;
 	}
 
 	async list(): Promise<readonly WindowInfo[]> {
 		const { openWindows } = await import("get-windows");
-		const windows = await withTimeout(openWindows(), 5_000, "openWindows");
+		const windows = await withTimeout(openWindows(), WINDOW_QUERY_TIMEOUT_MS, "openWindows");
 		return windows.map(mapWindow);
 	}
 

@@ -85,23 +85,20 @@ describe("cleanup-ledger properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given a launched app with a moved window kept because it is in front #when cleanUp runs twice with it still in front #then its window frame is restored (invariant inv-1248)",
-		async () => {
-			const run = await forAllAsync(
-				gen.tuple<[number, number, Rect]>(gen.int(1, 100000), gen.int(0, 1000), rectGen),
-				async ([pid, windowId, original]) => {
-					const ledger = new CleanupLedger();
-					ledger.noteLaunched({ pid, name: "Editor", bundleId: "com.example.editor" });
-					ledger.noteFrameChange({ pid, windowId, original });
-					const frames: { pid: number; windowId: number }[] = [];
-					const deps = okDeps(pid, new Map(), frames);
-					await ledger.cleanUp(deps);
-					await ledger.cleanUp(deps);
-					expect(frames).toContainEqual({ pid, windowId });
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given a launched app with a moved window kept because it is in front #when cleanUp runs twice with it still in front #then its window frame is restored (invariant inv-1248)", async () => {
+		const run = await forAllAsync(
+			gen.tuple<[number, number, Rect]>(gen.int(1, 100000), gen.int(0, 1000), rectGen),
+			async ([pid, windowId, original]) => {
+				const ledger = new CleanupLedger();
+				ledger.noteLaunched({ pid, name: "Editor", bundleId: "com.example.editor" });
+				ledger.noteFrameChange({ pid, windowId, original });
+				const frames: { pid: number; windowId: number }[] = [];
+				const deps = okDeps(pid, new Map(), frames);
+				await ledger.cleanUp(deps);
+				await ledger.cleanUp(deps);
+				expect(frames).toContainEqual({ pid, windowId });
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 });

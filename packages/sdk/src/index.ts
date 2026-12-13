@@ -7,6 +7,7 @@ export {
 	type OpenCUAMcpOptions,
 	connectOpenCUA,
 	defaultServerCommand,
+	resolveServerSpawn,
 } from "./mcp-client.js";
 export {
 	type AnthropicTool,
@@ -40,6 +41,7 @@ export type {
 	ParallelOptions,
 	ParallelResult,
 	PermissionsReport,
+	PinchActionOptions,
 	Step,
 	StepExpectation,
 	StepResult,
@@ -84,6 +86,7 @@ export type {
 	WindowInfo,
 } from "@opencua/core";
 export { StopSwitch, ToolFailure, describeQuery, normalizeText } from "@opencua/core/light";
+export type { WindowsDriver, WindowsHostComputerOptions } from "@opencua/core/windows";
 export {
 	AgentIphoneCliBackend,
 	type AgentIphoneCliBackendOptions,
@@ -144,4 +147,4 @@ export {
 	toHidPoint,
 	toPixelPoint,
 	unrotateNormalizedFromHid,
-} from "@opencua/core";
+} from "@opencua/core/light";

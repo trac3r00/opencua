@@ -41,6 +41,12 @@ static NSMutableDictionary<NSNumber *, NSView *> *gMarkerViews = nil;
 static NSMutableDictionary<NSNumber *, NSNumber *> *gMarkerModes = nil;
 static NSMutableDictionary<NSNumber *, NSTimer *> *gMarkerTimers = nil;
 static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerHighlights = nil;
+// The part of the marked window each app's agent reads or is about to act in
+// (`region`): corner brackets inside the window's border that glide from the
+// last part to the next and fade out by themselves. Short-lived by design and
+// taken down with the app's cursor and border (apply_hide).
+static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerRegions = nil;
+static NSMutableDictionary<NSNumber *, NSTimer *> *gMarkerRegionTimers = nil;
 // The window each app's agent is working in: a lasting border with an OpenCUA
 // badge, so the person can tell at a glance which window is being driven.
 static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerFrames = nil;
@@ -221,7 +227,27 @@ static void fill_control_menu(NSMenu *menu);
 }
 - (void)startLasso:(id)sender {
   (void)sender;
-  opencua_start_lasso(@"menu");
+  opencua_send_buddy_command(@"lasso");
+}
+- (void)openBuddyPanel:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"toggle-panel");
+}
+- (void)startBuddyDraw:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"draw");
+}
+- (void)startBuddyVoice:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"voice");
+}
+- (void)openBuddySettings:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"settings");
+}
+- (void)toggleCursorFollow:(id)sender {
+  (void)sender;
+  opencua_set_cursor_follow(!opencua_cursor_follow_enabled());
 }
 - (void)toggleHudHidden:(id)sender {
   (void)sender;
@@ -320,7 +346,14 @@ static void fill_control_menu(NSMenu *menu) {
     add_action(menu, @"Take Control", @selector(takeControl:));
   }
   [menu addItem:[NSMenuItem separatorItem]];
-  add_action(menu, @"Buddy Quick Assistant (Lasso)…", @selector(startLasso:));
+  add_line(menu, @"Buddy Add-on");
+  add_action(menu, @"Open Buddy Panel", @selector(openBuddyPanel:));
+  add_action(menu, @"Lasso…", @selector(startLasso:));
+  add_action(menu, @"Voice Input", @selector(startBuddyVoice:));
+  add_action(menu, @"Companion Cursor", @selector(toggleCursorFollow:)).state =
+      opencua_cursor_follow_enabled() ? NSControlStateValueOn
+                                      : NSControlStateValueOff;
+  add_action(menu, @"Buddy Settings…", @selector(openBuddySettings:));
   [menu addItem:[NSMenuItem separatorItem]];
   NSMenu *settings = [[NSMenu alloc] initWithTitle:@"Settings"];
   settings.autoenablesItems = NO;
@@ -1291,7 +1324,8 @@ static void stack_marker(NSWindow *window, NSNumber *key) {
 // The user can raise, hide or move the target app at any time; re-stack every
 // marker and per-app highlight so each stays just above its own app.
 static void restack_markers(void) {
-  if (gMarkerWindows.count == 0 && gMarkerHighlights.count == 0) {
+  if (gMarkerWindows.count == 0 && gMarkerHighlights.count == 0 &&
+      gMarkerRegions.count == 0) {
     return;
   }
   NSArray<NSDictionary *> *windows = onscreen_windows();
@@ -1300,6 +1334,10 @@ static void restack_markers(void) {
   for (NSNumber *key in gMarkerHighlights.allKeys) {
     if (gMarkerHighlights[key].isVisible)
       stack_marker_window(gMarkerHighlights[key], key, windows);
+  }
+  for (NSNumber *key in gMarkerRegions.allKeys) {
+    if (gMarkerRegions[key].isVisible)
+      stack_marker_window(gMarkerRegions[key], key, windows);
   }
   for (NSNumber *key in gMarkerWindows.allKeys) {
     if (gMarkerWindows[key].isVisible)
@@ -1465,6 +1503,84 @@ static void start_ripple(NSPoint windowOrigin) {
   [outline setLineWidth:5.0];
   [cua_fill(0.9) setStroke];
   [outline stroke];
+}
+@end
+
+// Reading region geometry. The region window is padded on every side so the
+// glow around the brackets is not clipped by its edges.
+static const CGFloat kRegionPad = 6.0;
+static const CGFloat kRegionLine = 1.5;
+// Phases of one region, in seconds from its `region` command: it glides from
+// the last region over kRegionMove, fades in over kRegionFadeIn, starts
+// fading out at kRegionHold and is gone kRegionFadeOut later.
+static const NSTimeInterval kRegionMove = 0.28;
+static const NSTimeInterval kRegionFadeIn = 0.15;
+static const NSTimeInterval kRegionHold = 1.6;
+static const NSTimeInterval kRegionFadeOut = 0.45;
+
+// The bracket outline of a region drawn into `bounds` (the padded window):
+// a faint full outline and wash say "this part", and four corner brackets in
+// the cursor's colour with a soft glow carry the eye. Clearly lighter than the
+// window's 3 pt border.
+static void draw_reading_region(NSRect bounds) {
+  NSRect r = NSInsetRect(bounds, kRegionPad, kRegionPad);
+  CGFloat shorter = fmin(NSWidth(r), NSHeight(r));
+  if (shorter <= 0.0) {
+    return;
+  }
+  CGFloat radius = fmin(8.0, shorter / 4.0);
+  NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:r
+                                                          xRadius:radius
+                                                          yRadius:radius];
+  [cua_fill(0.06) setFill];
+  [outline fill];
+  [outline setLineWidth:1.0];
+  [cua_fill(0.28) setStroke];
+  [outline stroke];
+  CGFloat arm = fmax(radius, fmin(18.0, shorter / 3.0));
+  NSBezierPath *brackets = [NSBezierPath bezierPath];
+  CGFloat minX = NSMinX(r), maxX = NSMaxX(r), minY = NSMinY(r),
+          maxY = NSMaxY(r);
+  [brackets moveToPoint:NSMakePoint(minX, minY + arm)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(minX, minY)
+                                     toPoint:NSMakePoint(minX + arm, minY)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(minX + arm, minY)];
+  [brackets moveToPoint:NSMakePoint(maxX - arm, minY)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(maxX, minY)
+                                     toPoint:NSMakePoint(maxX, minY + arm)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(maxX, minY + arm)];
+  [brackets moveToPoint:NSMakePoint(maxX, maxY - arm)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(maxX, maxY)
+                                     toPoint:NSMakePoint(maxX - arm, maxY)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(maxX - arm, maxY)];
+  [brackets moveToPoint:NSMakePoint(minX + arm, maxY)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(minX, maxY)
+                                     toPoint:NSMakePoint(minX, maxY - arm)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(minX, maxY - arm)];
+  [brackets setLineWidth:kRegionLine];
+  [brackets setLineCapStyle:NSLineCapStyleRound];
+  [NSGraphicsContext saveGraphicsState];
+  NSShadow *glow = [[NSShadow alloc] init];
+  glow.shadowColor = cua_fill(0.7);
+  glow.shadowBlurRadius = 4.0;
+  glow.shadowOffset = NSZeroSize;
+  [glow set];
+  [cua_fill(0.95) setStroke];
+  [brackets stroke];
+  [NSGraphicsContext restoreGraphicsState];
+}
+
+@interface RegionView : NSView
+@end
+
+@implementation RegionView
+- (void)drawRect:(NSRect)dirtyRect {
+  (void)dirtyRect;
+  draw_reading_region(self.bounds);
 }
 @end
 
@@ -1876,6 +1992,95 @@ static void apply_highlight(double x, double y, double w, double h,
     gMarkerHighlightTimers[key] = fade;
 }
 
+static void remove_region(NSNumber *key) {
+  [gMarkerRegionTimers[key] invalidate];
+  [gMarkerRegionTimers removeObjectForKey:key];
+  [gMarkerRegions[key] orderOut:nil];
+  [gMarkerRegions removeObjectForKey:key];
+}
+
+static double ease_out_cubic(double t) {
+  double clamped = fmin(1.0, fmax(0.0, t));
+  return 1.0 - pow(1.0 - clamped, 3.0);
+}
+
+// Outline the part (x, y, w, h in global top-left points) of the window the
+// agent of `key` reads. A region still showing glides from where it is to the
+// new part, so it reads as the eyes moving; a new one fades in in place. Either
+// way it fades out on its own after kRegionHold. Reduced motion skips the
+// glide.
+static void apply_region(double x, double y, double w, double h,
+                         NSNumber *key) {
+  if (key == nil || w <= 0.0 || h <= 0.0) {
+    return;
+  }
+  NSRect target =
+      NSInsetRect(NSMakeRect(x, primary_screen_height() - y - h, w, h),
+                  -kRegionPad, -kRegionPad);
+  NSWindow *window = gMarkerRegions[key];
+  BOOL showing = window != nil && window.isVisible && window.alphaValue > 0.01;
+  if (window == nil) {
+    window = [[NSWindow alloc] initWithContentRect:target
+                                         styleMask:NSWindowStyleMaskBorderless
+                                           backing:NSBackingStoreBuffered
+                                             defer:NO];
+    [window setOpaque:NO];
+    [window setBackgroundColor:[NSColor clearColor]];
+    [window setHasShadow:NO];
+    [window setIgnoresMouseEvents:YES];
+    [window setLevel:NSNormalWindowLevel];
+    [window setCollectionBehavior:gHighlightWindow.collectionBehavior];
+    [window setAnimationBehavior:NSWindowAnimationBehaviorNone];
+    [window setContentView:[[RegionView alloc] initWithFrame:target]];
+    gMarkerRegions[key] = window;
+  }
+  BOOL reduced =
+      [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+  NSRect from = showing && !reduced ? window.frame : target;
+  double startAlpha = showing ? window.alphaValue : 0.0;
+  [window setFrame:from display:YES];
+  [window setAlphaValue:startAlpha];
+  [window.contentView setNeedsDisplay:YES];
+  stack_marker(window, key);
+  [gMarkerRegionTimers[key] invalidate];
+  NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+  NSTimer *timer = [NSTimer
+      timerWithTimeInterval:1.0 / 60.0
+                    repeats:YES
+                      block:^(NSTimer *tick) {
+                        NSTimeInterval t =
+                            [NSDate timeIntervalSinceReferenceDate] - start;
+                        if (t >= kRegionHold + kRegionFadeOut) {
+                          [tick invalidate];
+                          if (gMarkerRegionTimers[key] == tick) {
+                            remove_region(key);
+                          }
+                          return;
+                        }
+                        double moved = ease_out_cubic(t / kRegionMove);
+                        NSRect frame = NSMakeRect(
+                            NSMinX(from) + (NSMinX(target) - NSMinX(from)) * moved,
+                            NSMinY(from) + (NSMinY(target) - NSMinY(from)) * moved,
+                            NSWidth(from) + (NSWidth(target) - NSWidth(from)) * moved,
+                            NSHeight(from) +
+                                (NSHeight(target) - NSHeight(from)) * moved);
+                        if (!NSEqualRects(window.frame, frame)) {
+                          [window setFrame:frame display:YES];
+                          [window.contentView setNeedsDisplay:YES];
+                        }
+                        double alpha =
+                            t < kRegionFadeIn
+                                ? startAlpha +
+                                      (1.0 - startAlpha) * (t / kRegionFadeIn)
+                            : t < kRegionHold
+                                ? 1.0
+                                : 1.0 - (t - kRegionHold) / kRegionFadeOut;
+                        [window setAlphaValue:fmax(0.0, fmin(1.0, alpha))];
+                      }];
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+  gMarkerRegionTimers[key] = timer;
+}
+
 // Mark the window an app's agent works in until that agent's cursor is hidden
 // or the overlay goes idle. `followed` is that window's id; a sender that
 // names none means the app's window at exactly this rect. From here on the
@@ -1933,6 +2138,7 @@ static void apply_hide(NSNumber *markerKey) {
     [gMarkerHighlightTimers removeObjectForKey:markerKey];
     [gMarkerHighlights[markerKey] orderOut:nil];
     [gMarkerHighlights removeObjectForKey:markerKey];
+    remove_region(markerKey);
     [gMarkerFrames[markerKey] orderOut:nil];
     [gMarkerFrames removeObjectForKey:markerKey];
     [gMarkerFrameWindowIds removeObjectForKey:markerKey];
@@ -2386,6 +2592,15 @@ static int dispatch_command_line(const char *line, int replyFd) {
       apply_highlight(x, y, w, h, markerKey);
       reset_idle_timer();
     });
+  } else if (sscanf(command, "region %lf %lf %lf %lf", &x, &y, &w, &h) == 4) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) {
+      return 0;
+    }
+    NSNumber *markerKey = key;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      apply_region(x, y, w, h, markerKey);
+      reset_idle_timer();
+    });
   } else if (strncmp(command, "hide", 4) == 0) {
     NSNumber *markerKey = key;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2581,7 +2796,8 @@ static void *socket_reader(void *arg) {
 
 // --snapshot <file>: draws the cursor (the arrow, or with --mode keyboard the
 // keyboard cue, and the --label pill beside it), a window outline with its
-// badge and the highlight ring in this cursor's colour into a PNG (or BMP for
+// badge with a reading region inside it, and the highlight ring in this
+// cursor's colour into a PNG (or BMP for
 // a .bmp path), offscreen; no window is ever ordered front, so checks leave
 // the screen alone.
 static int write_snapshot(const char *path, const char *labelArgument) {
@@ -2601,6 +2817,11 @@ static int write_snapshot(const char *path, const char *labelArgument) {
   [canvas addSubview:[[FrameView alloc]
                          initWithFrame:NSMakeRect(450, 20, 220,
                                                   170 + kFrameBadgeRise)]];
+  // One pane of that window being read: the right two thirds, below its top.
+  [canvas addSubview:[[RegionView alloc]
+                         initWithFrame:NSInsetRect(
+                                           NSMakeRect(530, 34, 128, 120),
+                                           -kRegionPad, -kRegionPad)]];
   NSString *text = labelArgument == NULL ? nil : label_text(labelArgument);
   if (text != nil) {
     NSSize size = label_size(text);
@@ -2693,6 +2914,8 @@ int main(int argc, const char *argv[]) {
     gMarkerTimers = [NSMutableDictionary dictionary];
     gMarkerHighlights = [NSMutableDictionary dictionary];
     gMarkerHighlightTimers = [NSMutableDictionary dictionary];
+    gMarkerRegions = [NSMutableDictionary dictionary];
+    gMarkerRegionTimers = [NSMutableDictionary dictionary];
     gMarkerFrames = [NSMutableDictionary dictionary];
     gMarkerFrameWindowIds = [NSMutableDictionary dictionary];
     gLabelWindows = [NSMutableDictionary dictionary];

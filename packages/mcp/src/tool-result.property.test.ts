@@ -146,163 +146,160 @@ describe("#given tool results #when built from generated inputs #then their cont
 		expect(run.cases).toBe(200);
 	});
 
-	it.failing(
-		"#given every action result shape #when effect evidence and escalation are emitted #then they are mutually consistent (invariant inv-1613)",
-		() => {
-			const scenarios = [
-				"action",
-				"setFields-v0",
-				"setFields-v2",
-				"setFields-v2-outcome",
-				"hands-none",
-				"hands-ok",
-				"hands-failed",
-				"steps-dispatched",
-				"steps-waited",
-				"steps-stopped",
-				"steps-none",
-			] as const;
-			const statuses = ["changed", "unchanged", "unavailable", "context"] as const;
-			const verifications = ["none", "true", "false"] as const;
-			const event: WindowEvent = { id: 2, ownerPid: 1234, ownerName: "Fixture", title: "New" };
-			const run = exhaustive<
-				[(typeof scenarios)[number], (typeof statuses)[number], boolean, (typeof verifications)[number]]
-			>([scenarios, statuses, [false, true], verifications], (scenario, status, windows, verify) => {
-				const summary: Summary | undefined =
-					status === "changed"
-						? { added: 1, removed: 0, changed: 0 }
-						: status === "unchanged"
-							? { added: 0, removed: 0, changed: 0 }
-							: undefined;
-				const state = withSummary(summary);
-				const unchangedContext = status !== "context";
-				const events: WindowEvent[] = windows ? [event] : [];
-				const verification: Verification | undefined =
-					verify === "none" ? undefined : { verified: verify === "true", checks: [] };
-				const lane = (laneStatus: RunHandsLaneReport["status"], dispatched: boolean): RunHandsLaneReport => ({
-					hand: "left",
-					lane: "keyboard",
-					status: laneStatus,
-					resources: [],
-					steps: [
-						{
-							step: 1,
-							type: "press_keys",
-							input_dispatched: dispatched,
-							status: dispatched ? "dispatched" : "skipped",
-						},
-					],
-					started_ms: null,
-					finished_ms: null,
-					wait_ms: 0,
-					duration_ms: 0,
-				});
-				const hands = (lanes: RunHandsLaneReport[]): RunHandsReport => ({
-					policy: "auto",
-					overlap_ms: 0,
-					sequential_estimate_ms: 0,
-					aborted: false,
-					lanes,
-				});
-				const fields = (verified: number, outcome: boolean): SetFieldsReport => ({
-					requested: 2,
-					inputDispatched: 2,
-					verified,
-					outcomeVerified: outcome,
-					stoppedEarly: false,
-					steps: [],
-				});
-				const steps = (
-					stepStatus: RunStepReport["status"],
-					dispatched: boolean,
-					stopped: boolean,
-				): RunStepsReport => ({
-					requested: 1,
-					completed: 1,
-					stoppedEarly: stopped,
-					steps: [{ step: 1, type: "press_keys", input_dispatched: dispatched, status: stepStatus }],
-				});
-				const result =
-					scenario === "action"
-						? observedActionResult(state, unchangedContext, "t", events)
-						: scenario === "setFields-v0"
-							? observedSetFieldsResult(state, fields(0, false), unchangedContext, "t")
-							: scenario === "setFields-v2"
-								? observedSetFieldsResult(state, fields(1, false), unchangedContext, "t")
-								: scenario === "setFields-v2-outcome"
-									? observedSetFieldsResult(state, fields(2, true), unchangedContext, "t")
-									: scenario === "hands-none"
+	it("#given every action result shape #when effect evidence and escalation are emitted #then they are mutually consistent (invariant inv-1613)", () => {
+		const scenarios = [
+			"action",
+			"setFields-v0",
+			"setFields-v2",
+			"setFields-v2-outcome",
+			"hands-none",
+			"hands-ok",
+			"hands-failed",
+			"steps-dispatched",
+			"steps-waited",
+			"steps-stopped",
+			"steps-none",
+		] as const;
+		const statuses = ["changed", "unchanged", "unavailable", "context"] as const;
+		const verifications = ["none", "true", "false"] as const;
+		const event: WindowEvent = { id: 2, ownerPid: 1234, ownerName: "Fixture", title: "New" };
+		const run = exhaustive<
+			[(typeof scenarios)[number], (typeof statuses)[number], boolean, (typeof verifications)[number]]
+		>([scenarios, statuses, [false, true], verifications], (scenario, status, windows, verify) => {
+			const summary: Summary | undefined =
+				status === "changed"
+					? { added: 1, removed: 0, changed: 0 }
+					: status === "unchanged"
+						? { added: 0, removed: 0, changed: 0 }
+						: undefined;
+			const state = withSummary(summary);
+			const unchangedContext = status !== "context";
+			const events: WindowEvent[] = windows ? [event] : [];
+			const verification: Verification | undefined =
+				verify === "none" ? undefined : { verified: verify === "true", checks: [] };
+			const lane = (laneStatus: RunHandsLaneReport["status"], dispatched: boolean): RunHandsLaneReport => ({
+				hand: "left",
+				lane: "keyboard",
+				status: laneStatus,
+				resources: [],
+				steps: [
+					{
+						step: 1,
+						type: "press_keys",
+						input_dispatched: dispatched,
+						status: dispatched ? "dispatched" : "skipped",
+					},
+				],
+				started_ms: null,
+				finished_ms: null,
+				wait_ms: 0,
+				duration_ms: 0,
+			});
+			const hands = (lanes: RunHandsLaneReport[]): RunHandsReport => ({
+				policy: "auto",
+				overlap_ms: 0,
+				sequential_estimate_ms: 0,
+				aborted: false,
+				lanes,
+			});
+			const fields = (verified: number, outcome: boolean): SetFieldsReport => ({
+				requested: 2,
+				inputDispatched: 2,
+				verified,
+				outcomeVerified: outcome,
+				stoppedEarly: false,
+				steps: [],
+			});
+			const steps = (
+				stepStatus: RunStepReport["status"],
+				dispatched: boolean,
+				stopped: boolean,
+			): RunStepsReport => ({
+				requested: 1,
+				completed: 1,
+				stoppedEarly: stopped,
+				steps: [{ step: 1, type: "press_keys", input_dispatched: dispatched, status: stepStatus }],
+			});
+			const result =
+				scenario === "action"
+					? observedActionResult(state, unchangedContext, "t", events)
+					: scenario === "setFields-v0"
+						? observedSetFieldsResult(state, fields(0, false), unchangedContext, "t")
+						: scenario === "setFields-v2"
+							? observedSetFieldsResult(state, fields(1, false), unchangedContext, "t")
+							: scenario === "setFields-v2-outcome"
+								? observedSetFieldsResult(state, fields(2, true), unchangedContext, "t")
+								: scenario === "hands-none"
+									? observedHandsResult(
+											state,
+											hands([lane("completed", false)]),
+											verification,
+											unchangedContext,
+											"t",
+											events,
+										)
+									: scenario === "hands-ok"
 										? observedHandsResult(
 												state,
-												hands([lane("completed", false)]),
+												hands([lane("completed", true)]),
 												verification,
 												unchangedContext,
 												"t",
 												events,
 											)
-										: scenario === "hands-ok"
+										: scenario === "hands-failed"
 											? observedHandsResult(
 													state,
-													hands([lane("completed", true)]),
+													hands([lane("failed", true)]),
 													verification,
 													unchangedContext,
 													"t",
 													events,
 												)
-											: scenario === "hands-failed"
-												? observedHandsResult(
+											: scenario === "steps-dispatched"
+												? observedRunStepsResult(
 														state,
-														hands([lane("failed", true)]),
+														steps("dispatched", true, false),
 														verification,
 														unchangedContext,
 														"t",
 														events,
 													)
-												: scenario === "steps-dispatched"
+												: scenario === "steps-waited"
 													? observedRunStepsResult(
 															state,
-															steps("dispatched", true, false),
+															steps("satisfied", false, false),
 															verification,
 															unchangedContext,
 															"t",
 															events,
 														)
-													: scenario === "steps-waited"
+													: scenario === "steps-stopped"
 														? observedRunStepsResult(
 																state,
-																steps("satisfied", false, false),
+																steps("dispatched", true, true),
 																verification,
 																unchangedContext,
 																"t",
 																events,
 															)
-														: scenario === "steps-stopped"
-															? observedRunStepsResult(
-																	state,
-																	steps("dispatched", true, true),
-																	verification,
-																	unchangedContext,
-																	"t",
-																	events,
-																)
-															: observedRunStepsResult(
-																	state,
-																	steps("skipped", false, false),
-																	verification,
-																	unchangedContext,
-																	"t",
-																	events,
-																);
-				const payload = payloadOf(result);
-				const effect = payload["effect"];
-				const reason = escalationReason(payload);
-				if (evidenceKinds(payload).includes("value_readback")) expect(effect).toBe("confirmed");
-				expect(reason === "suspected_noop").toBe(effect === "suspected_noop");
-				expect(reason === "effect_unconfirmed").toBe(effect === "unverifiable");
-			});
-			expect(run.cases).toBe(264);
-		},
-	);
+														: observedRunStepsResult(
+																state,
+																steps("skipped", false, false),
+																verification,
+																unchangedContext,
+																"t",
+																events,
+															);
+			const payload = payloadOf(result);
+			const effect = payload["effect"];
+			const reason = escalationReason(payload);
+			if (evidenceKinds(payload).includes("value_readback")) expect(effect).toBe("confirmed");
+			expect(reason === "suspected_noop").toBe(effect === "suspected_noop");
+			expect(reason === "effect_unconfirmed").toBe(effect === "unverifiable");
+		});
+		expect(run.cases).toBe(264);
+	});
 
 	it.failing(
 		"#given any reason string #when refusalResult is built #then the escalation is a valid target and reason pair (invariant inv-1616)",
@@ -340,35 +337,30 @@ describe("#given tool results #when built from generated inputs #then their cont
 		},
 	);
 
-	it.failing(
-		"#given any set_fields report #when observedSetFieldsResult is built #then an unverifiable effect carries no value_readback evidence (invariant inv-1614)",
-		() => {
-			const run = forAll(
-				gen.record<{ requested: number; verified: number; outcomeVerified: boolean; summary: Summary | undefined }>(
-					{
-						requested: gen.int(0, 5),
-						verified: gen.int(0, 5),
-						outcomeVerified: gen.bool(),
-						summary: summaryGen,
-					},
-				),
-				({ requested, verified, outcomeVerified, summary }) => {
-					const report: SetFieldsReport = {
-						requested,
-						inputDispatched: requested,
-						verified,
-						outcomeVerified,
-						stoppedEarly: false,
-						steps: [],
-					};
-					const payload = payloadOf(observedSetFieldsResult(withSummary(summary), report, true, "t"));
-					if (payload["effect"] === "unverifiable") {
-						expect(evidenceKinds(payload)).not.toContain("value_readback");
-					}
-				},
-				{ cases: 200 },
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given any set_fields report #when observedSetFieldsResult is built #then an unverifiable effect carries no value_readback evidence (invariant inv-1614)", () => {
+		const run = forAll(
+			gen.record<{ requested: number; verified: number; outcomeVerified: boolean; summary: Summary | undefined }>({
+				requested: gen.int(0, 5),
+				verified: gen.int(0, 5),
+				outcomeVerified: gen.bool(),
+				summary: summaryGen,
+			}),
+			({ requested, verified, outcomeVerified, summary }) => {
+				const report: SetFieldsReport = {
+					requested,
+					inputDispatched: requested,
+					verified,
+					outcomeVerified,
+					stoppedEarly: false,
+					steps: [],
+				};
+				const payload = payloadOf(observedSetFieldsResult(withSummary(summary), report, true, "t"));
+				if (payload["effect"] === "unverifiable") {
+					expect(evidenceKinds(payload)).not.toContain("value_readback");
+				}
+			},
+			{ cases: 200 },
+		);
+		expect(run.cases).toBe(200);
+	});
 });

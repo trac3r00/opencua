@@ -1,6 +1,12 @@
 import { describe, expect, it } from "bun:test";
 
-import { type ElementMatch, type ElementQuery, matchElements, suggestNearMisses } from "./element-query.js";
+import {
+	type ElementMatch,
+	type ElementQuery,
+	hasElementMatch,
+	matchElements,
+	suggestNearMisses,
+} from "./element-query.js";
 import { INTENT_SYNONYM_GROUPS } from "./intent-match.js";
 import type { AXTreeElement } from "./types.js";
 
@@ -174,7 +180,9 @@ describe("#given seeded generated screens and queries #when matched and near mis
 			};
 			// Limits below and above the bounded selection cutoff, so both selection paths are compared.
 			const limit = pick([0, 1, 3, 5, 40]);
-			expect(matchElements(elements, query)).toEqual(referenceMatch(elements, query));
+			const expected = referenceMatch(elements, query);
+			expect(matchElements(elements, query)).toEqual(expected);
+			expect(hasElementMatch(elements, query)).toBe(expected.length > 0);
 			expect(suggestNearMisses(elements, query, limit)).toEqual(referenceNearMisses(elements, query, limit));
 		}
 	});

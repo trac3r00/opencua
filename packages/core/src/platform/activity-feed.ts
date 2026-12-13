@@ -85,7 +85,10 @@ function clip(text: string | undefined): string | undefined {
 	if (text === undefined) return undefined;
 	const flat = text.replace(/\s+/g, " ").trim();
 	if (flat.length === 0) return undefined;
-	return flat.length > MAX_TEXT ? `${flat.slice(0, MAX_TEXT - 1)}…` : flat;
+	if (flat.length <= MAX_TEXT) return flat;
+	// Reserve one UTF-16 unit for the ellipsis without leaving half a surrogate pair.
+	const prefix = flat.slice(0, MAX_TEXT - 1).replace(/[\uD800-\uDBFF]$/, "");
+	return `${prefix}…`;
 }
 
 function counts(entry: ActivityEntry, now: number, isAlive: (pid: number) => boolean): boolean {

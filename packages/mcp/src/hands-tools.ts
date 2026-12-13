@@ -3,6 +3,7 @@ import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/proto
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import type { ServerNotification, ServerRequest } from "@modelcontextprotocol/sdk/types.js";
 import type { GuardedComputerInterface } from "@opencua/core";
+import { POINTER_STEP_TYPES } from "./guarded-session.js";
 import type {
 	GuardedSession,
 	RunControl,
@@ -20,7 +21,6 @@ import {
 } from "./tool-schemas.js";
 
 const KEYBOARD_STEP_TYPES = new Set<RunStep["type"]>(["type_text", "press_keys"]);
-const POINTER_STEP_TYPES = new Set<RunStep["type"]>(["click", "drag", "scroll"]);
 
 function visionOptions(vision: NonNullable<HandsSpecInput["vision"]>): RunHandsVisionOptions {
 	return {
@@ -51,7 +51,9 @@ function laneSteps(
 			("target" in step && step.target !== undefined) ||
 			("control" in step && step.control !== undefined) ||
 			("find" in step && step.find !== undefined) ||
-			(step.type === "click" && step.element_index === undefined && (step.x === undefined || step.y === undefined))
+			((step.type === "click" || step.type === "hover" || step.type === "pinch") &&
+				step.element_index === undefined &&
+				(step.x === undefined || step.y === undefined))
 		) {
 			throw new McpError(
 				ErrorCode.InvalidParams,
@@ -163,7 +165,7 @@ export function registerHandsTools(
 		"run_hands",
 		{
 			description:
-				"Run keyboard and pointer lanes plus optional vision capture on one observation in one guarded call; not for a worker's app (workers use run_worker), so intent: {keyboard, pointer, vision} labels each hand's cursor and lane report of non-worker calls only. chunks: [{keyboard, pointer, vision, intent, expect}, ...] runs a longer flow: each chunk's lanes overlap, chunks run in order; a failed lane or missed chunk expect skips the rest (hands.stoppedEarly), and later chunks aim by x/y. keyboard: type_text/press_keys; pointer: click/drag/scroll by element_index or x/y; vision captures the window while input runs. overlap=auto (default) overlaps lanes that share no resource and refuses, not serializes, ones that do. outcome=deferred (default for input-only calls) skips the result read; the next token's element ids predate the action. outcome=live reads the fresh state. Background delivery can type and point at once; attended serializes focus-sensitive lanes. Returns per-lane steps, timing, and the next observation_token.",
+				"Run keyboard, pointer and optional vision lanes on one observation; workers use run_worker. intent: {keyboard, pointer, vision} labels each hand's cursor and lane report. chunks: [{keyboard, pointer, vision, intent, expect}, ...] runs a longer flow: each chunk's lanes overlap, chunks run in order; a failed lane or missed chunk expect skips the rest (hands.stoppedEarly), and later chunks aim by x/y. keyboard: type_text/press_keys; pointer: click/hover/pinch by element_index or x/y, drag by points, scroll by id; vision captures the window while input runs. overlap=auto (default) overlaps lanes that share no resource and refuses, not serializes, ones that do. outcome=deferred (default for input-only calls) skips the result read; the next token's element ids predate the action. outcome=live reads the fresh state. Background delivery can type and point at once; attended serializes focus-sensitive lanes. Returns per-lane steps, timing, and the next observation_token.",
 			inputSchema: runHandsSchema,
 			annotations: { readOnlyHint: false, destructiveHint: true },
 		},

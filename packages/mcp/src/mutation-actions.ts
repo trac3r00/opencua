@@ -1,15 +1,19 @@
 import {
 	AX_PRESS_ACTION,
 	type ClipboardUse,
+	InputInterrupted,
 	ToolFailure,
 	clickPoint,
 	clipboardUseOfChord,
+	currentInputScope,
 	isAxMessagingTimeout,
 	normalizeModifiers,
 	parseElementIndex,
 	parseKeyChord,
+	pinchEventPlan,
 	pressElement,
 	pressKeySequence,
+	runInInputScope,
 	scrollElement,
 	setElementValue,
 	typingRhythm,
@@ -18,6 +22,7 @@ import {
 import type {
 	ComputerInterface,
 	ComputerUseMouseButton,
+	GuardedComputerInterface,
 	InputObservation,
 	KeyModifierName,
 	KeySequenceEntry,
@@ -198,6 +203,7 @@ async function assertPointReachesElement(
 	targetPid: number,
 	index: number,
 	point: Point,
+	action = "clicked",
 ): Promise<void> {
 	if (computer.delivery === "attended" || computer.elementHitAt === undefined) return;
 	const reached = await computer.elementHitAt(targetPid, index, point);
@@ -205,7 +211,7 @@ async function assertPointReachesElement(
 	const label = reached.label === undefined ? "" : ` "${reached.label}"`;
 	const within = reached.within === undefined ? "" : ` in an ${reached.within}`;
 	throw new ToolFailure(
-		`element ${index} is covered at (${Math.round(point.x)}, ${Math.round(point.y)}) by ${reached.role}${label}${within}; nothing was clicked`,
+		`element ${index} is covered at (${Math.round(point.x)}, ${Math.round(point.y)}) by ${reached.role}${label}${within}; nothing was ${action}`,
 		{
 			code: "TARGET_COVERED",
 			delivery: "not_sent",
@@ -267,20 +273,17 @@ async function clickScreenPoint(
 ): Promise<ActionDispatch> {
 	// An accessibility press at the point cannot carry modifiers, so a modified click is always a pointer click.
 	// Attended delivery always clicks with the real pointer.
+	let remaining = pressCount;
 	if (allowAccessibilityHitTest && computer.delivery !== "attended" && button === "left" && modifiers.length === 0) {
-		let pressedAll = true;
-		for (let pressIndex = 0; pressIndex < pressCount; pressIndex += 1) {
-			if (!(await computer.pressAtPosition(targetPid, point))) {
-				pressedAll = false;
-				break;
-			}
+		while (remaining > 0 && (await computer.pressAtPosition(targetPid, point))) {
+			remaining -= 1;
 		}
-		if (pressedAll) {
+		if (remaining === 0) {
 			return { route: "synthetic_events", delivery: "background" };
 		}
 	}
 	await withTargetedApp(computer, targetPid, async () => {
-		await clickPoint(computer, point, button, pressCount, modifiers);
+		await clickPoint(computer, point, button, remaining, modifiers);
 	});
 	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
 }
@@ -379,22 +382,7 @@ export async function clickResolvedTarget(
 	if (target.hoverFirst === true) {
 		await computer.move(centreScreen);
 	}
-	if (button === "left" && target.press !== "pointer" && !webElementRoute && !attendedPointer) {
-		let pressedAll = true;
-		for (let pressIndex = 0; pressIndex < pressCount; pressIndex += 1) {
-			if (!(await computer.pressAtPosition(targetPid, centreScreen))) {
-				pressedAll = false;
-				break;
-			}
-		}
-		if (pressedAll) {
-			return { route: "synthetic_events", delivery: "background" };
-		}
-	}
-	await withTargetedApp(computer, targetPid, async () => {
-		await clickPoint(computer, centreScreen, button, pressCount);
-	});
-	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+	return await clickScreenPoint(computer, targetPid, centreScreen, button, pressCount, [], !pointerRoute);
 }
 
 export function validateDrag(input: DragActionInput, observation: InputObservation): void {
@@ -436,15 +424,157 @@ export async function drag(
 const SCROLL_MODIFIERS_REFUSAL =
 	"scroll with modifiers is refused: wheel events with modifier keys do not scroll a background app's view (they are accepted and then ignored), so nothing was sent. Scroll without modifiers (a page-scroll accessibility action), or use `find` on a target to scroll until it is shown.";
 
-/**
- * Scroll an observed element by pages through its page-scroll accessibility action, which works while the
- * app is in the background. Modifier keys cannot ride on an accessibility action, and the wheel route that
- * could carry them does not scroll a background app, so a scroll with modifiers is refused before anything
- * is dispatched.
- */
+/** Move without clicking. Resolve the live element frame; a screenshot point uses the observed viewport. */
+export async function hover(
+	computer: ComputerInterface,
+	targetPid: number,
+	observation: InputObservation,
+	input: Pick<ClickActionInput, "element_index" | "x" | "y">,
+): Promise<ActionDispatch> {
+	requireHover(computer);
+	return await dispatchGesture(computer, targetPid, observation, input, "hover", (point) => {
+		if (point === undefined) throw new Error("hover needs an element or x and y");
+		return computer.move(point);
+	});
+}
+
+export function requireHover(computer: ComputerInterface): void {
+	if (!computer.capabilities.supportsInput || typeof computer.move !== "function") {
+		throw new ToolFailure("hover is not supported by this computer driver.", {
+			code: "UNSUPPORTED_OPERATION",
+			delivery: "not_sent",
+			retry: "safe",
+			hint: "Use a driver that supports targeted pointer movement.",
+		});
+	}
+}
+
+function gestureRefusal(reason: string): ToolFailure {
+	return new ToolFailure(`Gesture refused: ${reason}. Nothing was sent.`, {
+		code: "STALE_TARGET",
+		delivery: "not_sent",
+		retry: "safe",
+		hint: "Observe the target window again before sending the gesture.",
+	});
+}
+
+type GestureComputer = ComputerInterface &
+	Partial<Pick<GuardedComputerInterface, "getInputObservation" | "preflightInput">>;
+
+function sameBounds(a: Rect, b: Rect): boolean {
+	return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+/** A step can resolve an id on a fresh chain read, but never on a different window or viewport. */
+export function gestureObservation(computer: GestureComputer, observed: InputObservation): InputObservation {
+	if (computer.getInputObservation === undefined) return observed;
+	const current = computer.getInputObservation(observed.pid);
+	if (
+		current === undefined ||
+		current.pid !== observed.pid ||
+		current.bundleId !== observed.bundleId ||
+		current.windowId !== observed.windowId ||
+		!sameBounds(current.windowBounds, observed.windowBounds) ||
+		!sameBounds(current.screenshotViewport.bounds, observed.screenshotViewport.bounds) ||
+		current.screenshotViewport.width !== observed.screenshotViewport.width ||
+		current.screenshotViewport.height !== observed.screenshotViewport.height
+	) {
+		throw gestureRefusal("the observed window or viewport changed");
+	}
+	return current;
+}
+
+async function dispatchGesture(
+	computer: GestureComputer,
+	targetPid: number,
+	observation: InputObservation,
+	input: Pick<ClickActionInput, "element_index" | "x" | "y">,
+	gesture: "hover" | "pinch",
+	send: (position: Point | undefined) => Promise<void>,
+): Promise<ActionDispatch> {
+	const outer = currentInputScope();
+	const bound = outer?.target;
+	const { windowId, windowBounds } = observation;
+	if (
+		!Number.isSafeInteger(targetPid) ||
+		targetPid <= 0 ||
+		targetPid !== observation.pid ||
+		!(windowId > 0) ||
+		(bound !== undefined &&
+			(bound.pid !== targetPid || (bound.windowId !== undefined && bound.windowId !== windowId)))
+	) {
+		throw gestureRefusal("the app or window does not match the observation");
+	}
+	const index = input.element_index === undefined ? undefined : parseElementIndex(input.element_index);
+	let position: Point | undefined;
+	if (index !== undefined) {
+		validateElement(observation, index);
+		position = await elementCentre(computer, targetPid, index, gesture);
+	} else if (gesture === "hover" || input.x !== undefined || input.y !== undefined) {
+		position = observedPointToScreen(observation, clickPointInput(input.x, input.y));
+	}
+	if (
+		position !== undefined &&
+		!(
+			position.x >= windowBounds.x &&
+			position.y >= windowBounds.y &&
+			position.x < windowBounds.x + windowBounds.width &&
+			position.y < windowBounds.y + windowBounds.height
+		)
+	) {
+		throw gestureRefusal(`the ${gesture} point lies outside window ${windowId}`);
+	}
+	// Frame resolution awaits the app. Preflight the same observation, then hit-test at the last possible point.
+	if (computer.preflightInput !== undefined) {
+		const result = await computer.preflightInput(observation, { requireSameBounds: true });
+		if (!result.ok) {
+			if (result.failure !== undefined) throw new ToolFailure(result.detail ?? result.reason, result.failure);
+			throw gestureRefusal(result.detail ?? result.reason);
+		}
+	}
+	if (index !== undefined && position !== undefined) {
+		await assertPointReachesElement(computer, targetPid, index, position, "sent");
+	}
+	if (gestureObservation(computer, observation).generation !== observation.generation) {
+		throw gestureRefusal("observation-replaced");
+	}
+	await runInInputScope({ ...outer, target: { pid: targetPid, windowId } }, async () => {
+		const stopped = outer?.interruption?.();
+		if (stopped !== undefined) throw new InputInterrupted(stopped);
+		try {
+			await send(position);
+		} catch (error) {
+			if (error instanceof InputInterrupted) throw error;
+			if (error instanceof ToolFailure && error.delivery === "not_sent") throw error;
+			if (
+				error instanceof ToolFailure &&
+				error.retry !== "safe" &&
+				!error.message.includes("not the observed control")
+			) {
+				throw error;
+			}
+			// A stale-control message would trigger a named step's automatic retry. Only resolution, above,
+			// can safely do that: once a driver starts sending, even a thrown post may have reached the app.
+			throw new ToolFailure(`${gesture} delivery did not complete reliably. Check the app before repeating.`, {
+				code: error instanceof ToolFailure ? error.code : "GESTURE_DELIVERY_FAILED",
+				delivery: error instanceof ToolFailure ? error.delivery : "unknown",
+				retry: error instanceof ToolFailure && error.retry === "never" ? "never" : "unsafe",
+				hint: "Verify the app state before deciding whether to send another gesture.",
+				evidence: { cause: errorMessage(error) },
+			});
+		}
+	});
+	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+}
+
 export function validatePinch(input: PinchActionInput, observation: InputObservation): void {
-	if (!Number.isFinite(input.scale) || input.scale <= 0 || input.scale > 10) {
-		throw new ToolFailure("pinch scale must be a finite number in (0, 10].", {
+	if (
+		!Number.isFinite(input.scale) ||
+		input.scale <= 0 ||
+		input.scale > 10 ||
+		pinchEventPlan(input.scale).length === 0
+	) {
+		throw new ToolFailure("pinch scale must be finite, in (0, 10], and far enough from 1 to magnify.", {
 			code: "INVALID_ARGUMENT",
 			delivery: "not_sent",
 			retry: "safe",
@@ -468,13 +598,8 @@ export function validatePinch(input: PinchActionInput, observation: InputObserva
 	}
 }
 
-export async function pinch(
-	computer: ComputerInterface,
-	targetPid: number,
-	observation: InputObservation,
-	input: PinchActionInput,
-): Promise<ActionDispatch> {
-	if (computer.pinch === undefined) {
+export function requirePinch(computer: ComputerInterface): NonNullable<ComputerInterface["pinch"]> {
+	if (!computer.capabilities.supportsInput || typeof computer.pinch !== "function") {
 		throw new ToolFailure("pinch gesture is not supported by this computer driver.", {
 			code: "UNSUPPORTED_OPERATION",
 			delivery: "not_sent",
@@ -482,25 +607,29 @@ export async function pinch(
 			hint: "Use keyboard zoom shortcuts (cmd++ / cmd+-) on drivers without trackpad pinch support.",
 		});
 	}
+	return computer.pinch;
+}
+
+export async function pinch(
+	computer: ComputerInterface,
+	targetPid: number,
+	observation: InputObservation,
+	input: PinchActionInput,
+): Promise<ActionDispatch> {
+	validatePinch(input, observation);
+	const pinchFn = requirePinch(computer);
 	const modifiers = normalizeModifiers(input.modifiers);
-	let position: Point | undefined;
-	if (input.element_index !== undefined) {
-		position = await elementCentre(computer, targetPid, parseElementIndex(input.element_index), "pinch");
-	} else if (input.x !== undefined && input.y !== undefined) {
-		position = observedPointToScreen(observation, { x: input.x, y: input.y });
-	}
-	const pinchFn = computer.pinch.bind(computer);
-	await withTargetedApp(computer, targetPid, async () => {
-		await pinchFn({
+	return await dispatchGesture(computer, targetPid, observation, input, "pinch", (position) =>
+		pinchFn.call(computer, {
 			scale: input.scale,
 			...(position === undefined ? {} : { position }),
 			...(input.duration_ms === undefined ? {} : { duration: input.duration_ms }),
 			...(modifiers.length === 0 ? {} : { modifiers }),
-		});
-	});
-	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+		}),
+	);
 }
 
+/** Background page-scroll uses accessibility, which cannot deliver wheel modifiers. */
 export async function scroll(
 	computer: ComputerInterface,
 	targetPid: number,

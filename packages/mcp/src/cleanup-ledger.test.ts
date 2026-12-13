@@ -138,6 +138,24 @@ describe("#given apps OpenCUA launched and windows it moved #when it cleans up #
 		expect(quit).toEqual([CHROME.pid]);
 	});
 
+	it("keeps and restores a launched app that comes to the front during another restore", async () => {
+		const ledger = new CleanupLedger();
+		const { deps, frames, quit } = host();
+		ledger.noteLaunched(CHROME);
+		ledger.noteFrameChange({ pid: CHROME.pid, windowId: 9, original: ORIGINAL });
+		ledger.noteFrameChange({ pid: FINDER_PID, windowId: 7, original: ORIGINAL });
+		deps.frontmostPid = () => (frames.length === 0 ? FINDER_PID : CHROME.pid);
+
+		await ledger.cleanUp(deps);
+		await ledger.cleanUp(deps);
+
+		expect(quit).toEqual([]);
+		expect(frames).toEqual([
+			{ pid: FINDER_PID, windowId: 7, frame: ORIGINAL },
+			{ pid: CHROME.pid, windowId: 9, frame: ORIGINAL },
+		]);
+	});
+
 	it("keeps the app the person has in front and any app named in keep, and can close the one in front later", async () => {
 		const ledger = new CleanupLedger();
 		const { deps, quit } = host(CHROME.pid);

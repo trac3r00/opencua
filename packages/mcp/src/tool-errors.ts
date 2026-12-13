@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { type FailureDelivery, type FailureRetry, ToolFailure, type ToolFailureFields } from "@opencua/core";
+import { type FailureDelivery, type FailureRetry, ToolFailure, type ToolFailureFields } from "@opencua/core/light";
 
 type Retry = FailureRetry;
 
@@ -89,7 +89,10 @@ function errorMetadata(payload: Record<string, unknown>, message: string, readOn
 				: "Ask the user to resolve the refusal. Do not retry input automatically.",
 		};
 	}
+	const typed = typedFailure(payload);
 	if (dispatched) {
+		// Keep a partial post's event count and original stop code. Never let a nested error make input replayable.
+		if (typed?.delivery === "sent" && typed.retry !== "safe") return typed;
 		return {
 			code: "POST_ACTION_ERROR",
 			retry: "unsafe",
@@ -97,7 +100,6 @@ function errorMetadata(payload: Record<string, unknown>, message: string, readOn
 			suggestion: "Input may already have been delivered. Observe and verify the outcome before sending more input.",
 		};
 	}
-	const typed = typedFailure(payload);
 	if (typed !== undefined) return typed;
 	if (
 		reason === "stale-observation-token" ||
@@ -129,7 +131,7 @@ function errorMetadata(payload: Record<string, unknown>, message: string, readOn
 			suggestion: "Read the tool schema and correct the arguments before calling again.",
 		};
 	}
-	if (typeof reason === "string") {
+	if (typeof reason === "string" && reason.trim().length > 0) {
 		return {
 			code: reason.toUpperCase().replaceAll("-", "_"),
 			retry: notDispatched ? "safe" : "unsafe",
@@ -157,7 +159,11 @@ function errorMetadata(payload: Record<string, unknown>, message: string, readOn
 }
 
 /** Add machine-readable failure fields without replacing legacy error, reason, or evidence fields. */
-export function normalizeToolError(result: CallToolResult, readOnly = false): CallToolResult {
+export function normalizeToolError(
+	result: CallToolResult,
+	readOnly = false,
+	parse: ReplyParser = JSON.parse,
+): CallToolResult {
 	let payload: Record<string, unknown> = {};
 	let payloadIndex = -1;
 	let message = "Tool failed without error details.";
@@ -169,7 +175,7 @@ export function normalizeToolError(result: CallToolResult, readOnly = false): Ca
 		const text = item.text.trim();
 		let parsed: unknown;
 		try {
-			parsed = JSON.parse(item.text);
+			parsed = parse(item.text);
 		} catch {
 			// SDK validation errors are plain text rather than JSON.
 			if (payloadIndex === -1) message = text || message;
@@ -179,7 +185,7 @@ export function normalizeToolError(result: CallToolResult, readOnly = false): Ca
 			if (payloadIndex === -1) message = text || message;
 			continue;
 		}
-		const candidate = Object.fromEntries(Object.entries(parsed));
+		const candidate = parsed as Record<string, unknown>;
 		const detail = candidate["error"] ?? candidate["message"];
 		found =
 			typeof detail === "string" ||
@@ -197,6 +203,7 @@ export function normalizeToolError(result: CallToolResult, readOnly = false): Ca
 	const { failure: _transported, ...legacy } = payload;
 	const content = [...result.content];
 	const text = {
+		...content[payloadIndex],
 		type: "text" as const,
 		text: JSON.stringify({
 			...legacy,
@@ -213,8 +220,29 @@ export function normalizeToolError(result: CallToolResult, readOnly = false): Ca
 	return { ...result, isError: true, content };
 }
 
+type ReplyParser = (text: string) => unknown;
+type FinishReply = (
+	call: { name: string; args: Record<string, unknown> },
+	result: CallToolResult,
+	parse: ReplyParser,
+) => Promise<CallToolResult>;
+
+// The three reply stages usually inspect the same large text. Never share it across requests,
+// and parse anew if a stage rewrote it or selected a different content block.
+function replyParser(): ReplyParser {
+	let last: string | undefined;
+	let value: unknown;
+	return (text) => {
+		if (last !== text) {
+			value = JSON.parse(text);
+			last = text;
+		}
+		return value;
+	};
+}
+
 /** Wrap the protocol boundary, including SDK argument validation and unknown-tool errors. */
-export function installToolErrorEnvelope(server: McpServer): void {
+export function installToolErrorEnvelope(server: McpServer, finish?: FinishReply): void {
 	// Tools registered as read-only cannot have sent input, so their generic failures are safe to retry.
 	const readOnlyTools = new Set<string>();
 	const register = server.registerTool.bind(server);
@@ -228,7 +256,16 @@ export function installToolErrorEnvelope(server: McpServer): void {
 			const result = await handler(request, extra);
 			if (request.method !== "tools/call") return result;
 			const parsed = CallToolResultSchema.safeParse(result);
-			const readOnly = readOnlyTools.has(String(request.params["name"]));
-			return parsed.success ? { ...result, ...normalizeToolError(parsed.data, readOnly) } : result;
+			if (!parsed.success) return result;
+			const name = String(request.params["name"]);
+			const parse = finish === undefined ? JSON.parse : replyParser();
+			const normalized = normalizeToolError(parsed.data, readOnlyTools.has(name), parse);
+			if (finish === undefined) return { ...result, ...normalized };
+			const input = request.params["arguments"];
+			const args =
+				typeof input === "object" && input !== null && !Array.isArray(input)
+					? (input as Record<string, unknown>)
+					: {};
+			return { ...result, ...(await finish({ name, args }, normalized, parse)) };
 		});
 }

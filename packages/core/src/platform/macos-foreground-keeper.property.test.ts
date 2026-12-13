@@ -10,7 +10,7 @@ interface FakeWindow {
 }
 
 interface KeeperOptions {
-	readonly restore: (pid: number, unopposed?: () => boolean) => Promise<boolean>;
+	readonly restore: (pid: number, unopposed: () => boolean, thief: number) => Promise<boolean>;
 }
 
 const state: {
@@ -38,7 +38,10 @@ mock.module("./macos-ffi/window-list.js", () => ({
 mock.module("./macos-ffi/workspace.js", () => ({
 	getRunningApplications: () => [],
 }));
+mock.module("./macos-ffi/event-flags.js", () => ({ readHidKeyDown: () => false }));
 mock.module("./macos-physical-intent.js", () => ({
+	secondsSinceKeyDown: () => 10,
+	TYPING_PAUSE_SECONDS: 0.8,
 	hidPhysicalInputProbe: {
 		mouseButtonDown: () => false,
 		switchKeyDown: () => false,
@@ -78,7 +81,7 @@ it("#given a thief that takes the front back after the first hand-back #when som
 	globalThis.setTimeout = fake as unknown as typeof setTimeout;
 	let result: boolean;
 	try {
-		result = await restore(42, () => false);
+		result = await restore(42, () => state.events.length === 0, 43);
 	} finally {
 		globalThis.setTimeout = original;
 	}
@@ -117,7 +120,7 @@ it("#given a launching app that takes the front back after each of k re-asserts 
 			globalThis.setTimeout = fake as unknown as typeof setTimeout;
 			let result: boolean;
 			try {
-				result = await restore(pid);
+				result = await restore(pid, () => true, other);
 			} finally {
 				globalThis.setTimeout = original;
 			}

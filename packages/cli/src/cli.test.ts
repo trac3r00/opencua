@@ -37,6 +37,22 @@ function runCliAllowingFailure(args: string[]) {
 setDefaultTimeout(30_000);
 
 describe.concurrent("opencua CLI", () => {
+	it("loads both app command modules from source and rejects empty queries before opening the desktop", async () => {
+		const env = { ...process.env, OPENCUA_CLI_IN_HELPER: "1", FORCE_COLOR: "0" };
+		const run = (...args: string[]) =>
+			execa(nodeExecutable(), ["--experimental-strip-types", cliPath, "apps", ...args], {
+				cwd: workspaceRoot,
+				env,
+				reject: false,
+			});
+		const help = await run("--help");
+		expect(help.exitCode).toBe(0);
+		for (const name of ["find", "wait-for", "menu", "pinch"]) expect(help.stdout).toContain(`${name} `);
+		const invalid = await run("find", "NotAnApp", "--text", "  ");
+		expect(invalid.exitCode).not.toBe(0);
+		expect(invalid.stderr).toContain("Supply non-empty filters");
+	});
+
 	it("#given default app access #when config registers a client #then its environment omits the app restriction", async () => {
 		const home = mkdtempSync(join(tmpdir(), "opencua-default-registration-"));
 		try {

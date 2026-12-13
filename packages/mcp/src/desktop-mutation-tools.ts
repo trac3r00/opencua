@@ -14,6 +14,7 @@ import {
 	performSecondaryAction,
 	pinch,
 	pressKeys,
+	requirePinch,
 	scroll,
 	selectText,
 	setValue,
@@ -37,9 +38,9 @@ import {
 	clickTargetSchema,
 	dragSchema,
 	keySequenceEntries,
+	macosPinchSchema,
 	parseRunSteps,
 	performSecondaryActionSchema,
-	pinchSchema,
 	pressKeysSchema,
 	runStepsSchema,
 	scrollSchema,
@@ -311,7 +312,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Run up to 20 ordered steps in one call: a known flow costs one turn. A step names its element by element_index (rechecked) or target (resolved right before it, so UI an earlier step opened is reached); wait_for pauses until a target or window_title shows. All steps validate before dispatch; stops at the first failure, no match or timeout with that step's status and reason. Cancellable between steps; progress needs progressToken. expect verifies the outcome; pace=fast uses cheap guards between actions.",
+				"Run up to 20 ordered steps in one call. Name an element by element_index (rechecked) or target (resolved right before the step); wait_for pauses until a target or window_title shows. All steps validate before dispatch; stops at the first failure, no match or timeout with that step's status and reason. Cancellable between steps; progress needs progressToken. Hover and pinch dispatch does not prove the app responded; use expect to verify the outcome. pace=fast uses cheap guards between actions.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -412,20 +413,23 @@ export function registerDesktopMutationTools(
 		"pinch",
 		{
 			description: mutationDescription(
-				"Pinch-to-zoom (trackpad magnify gesture) at an observed element, screenshot coordinates x,y, or window centre. scale > 1 zooms in, 0 < scale < 1 zooms out.",
+				"Send a trackpad magnify gesture at an observed element, screenshot coordinates x,y, or window centre. Use scale > 1 for zoom in or 0 < scale < 1 for zoom out. Driver support does not prove the app zoomed; verify the zoom level or inspect the resulting screenshot.",
 			),
-			inputSchema: pinchSchema,
+			inputSchema: macosPinchSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
 		async (input) =>
 			await session.mutate(
 				input.observation_token,
 				input.app,
-				(observation) => validatePinch(input, observation),
+				(observation) => {
+					validatePinch(input, observation);
+					requirePinch(resolvedComputer);
+				},
 				async (targetPid, observation) => await pinch(resolvedComputer, targetPid, observation, input),
 				{
 					...outcomeOptions(input),
-					screenPoints: input.x !== undefined && input.y !== undefined && input.element_index === undefined,
+					screenPoints: true,
 				},
 			),
 	);

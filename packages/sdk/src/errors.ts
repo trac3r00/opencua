@@ -7,6 +7,7 @@ export type SdkErrorCode =
 	| "ABORTED"
 	| "EXPECTATION_FAILED"
 	| "STEP_FAILED"
+	| "PLATFORM_UNSUPPORTED"
 	| "MCP_TIMEOUT"
 	| "MCP_SERVER_EXITED"
 	| "MCP_ERROR";

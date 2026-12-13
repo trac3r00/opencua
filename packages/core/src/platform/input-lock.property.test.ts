@@ -28,24 +28,21 @@ function freshDir(create: boolean): string {
 	return dir;
 }
 
-it.failing(
-	"#given a custom stateDir that does not exist yet #when acquire runs #then the lock record is written to this.path (invariant inv-490)",
-	async () => {
-		const run = await forAllAsync(
-			gen.string({ chars: "abc_-é한XYZ019", min: 1, max: 8 }),
-			async (name) => {
-				const dir = join(freshDir(false), name);
-				const lock = new InputLock(dir);
-				const taken = await lock.acquire(0);
-				const written = taken && existsSync(lock.path);
-				lock.release();
-				expect(written).toBe(true);
-			},
-			{ cases: 30 },
-		);
-		expect(run.cases).toBe(30);
-	},
-);
+it("#given a custom stateDir that does not exist yet #when acquire runs #then the lock record is written to this.path (invariant inv-490)", async () => {
+	const run = await forAllAsync(
+		gen.string({ chars: "abc_-é한XYZ019", min: 1, max: 8 }),
+		async (name) => {
+			const dir = join(freshDir(false), name);
+			const lock = new InputLock(dir);
+			const taken = await lock.acquire(0);
+			const written = taken && existsSync(lock.path);
+			lock.release();
+			expect(written).toBe(true);
+		},
+		{ cases: 30 },
+	);
+	expect(run.cases).toBe(30);
+});
 
 type Outcome = { readonly done: true; readonly result: boolean } | { readonly done: false };
 

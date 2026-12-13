@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ToolFailureFields } from "./tool-failure.js";
 
 /**
  * The app one dispatch is aimed at and, when the dispatch was validated against an observation, the window that
@@ -27,9 +28,17 @@ export interface InputScope {
 
 /** Raised when a scope's interruption stops input part-way; what was held has been released. */
 export class InputInterrupted extends Error {
-	constructor(reason: string) {
+	readonly delivery: ToolFailureFields["delivery"] | undefined;
+	readonly retry: ToolFailureFields["retry"] | undefined;
+
+	constructor(
+		reason: string,
+		readonly failure?: ToolFailureFields,
+	) {
 		super(reason);
 		this.name = "InputInterrupted";
+		this.delivery = failure?.delivery;
+		this.retry = failure?.retry;
 	}
 }
 

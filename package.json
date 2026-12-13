@@ -27,7 +27,7 @@
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.4",
 		"@types/bun": "1.4.4",
-		"@types/node": "^22.20.7",
+		"@types/node": "^22.20.8",
 		"@typescript/native-preview": "^7.0.0-dev.20260707.2",
 		"typescript": "^5.9.3"
 	},

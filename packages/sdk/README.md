@@ -1,13 +1,13 @@
 # @opencua/sdk
 
-High-level TypeScript SDK for native macOS computer-use automation with OpenCUA.
+High-level TypeScript SDK for native macOS and Windows computer-use automation with OpenCUA.
 
 ## Features
 
-- **Lazy native loading:** importing `@opencua/sdk` does not load macOS FFI bindings (`koffi`) until a live `MacOSHostComputer` is requested. Inject a custom `ComputerInterface` for fast, desktop-free tests.
-- **Scoped app sessions:** `client.app("Notes")` resolves by name, bundle ID, `.app` filename, partial name, or PID and runs every mutating action inside `withTargetedApp` with observation-currency checks.
+- **Cross-platform lazy loading:** importing `@opencua/sdk` never loads macOS FFI bindings (`koffi`, `node-mac-permissions`) on Windows. On `darwin` it dispatches to `@opencua/core`; on `win32` it dispatches to `@opencua/core/windows` (Windows UI Automation + Win32 persistent `-STA` PowerShell worker with `windowsHide: true`). Inject a custom `ComputerInterface` for fast, desktop-free tests.
+- **Scoped app sessions:** `client.app("Notes")` / `client.app("notepad.exe")` resolves by name, bundle ID, `.app` or `.exe` filename, partial name, or PID and runs every mutating action inside `withTargetedApp` with observation-currency checks.
 - **Indexed observations:** `Observation` builds a lazy `ObservationIndex` (O(1) `byId`/`byRole`/exact-label lookups + packed 24-bit ASCII trigram inverted indices) matching `@opencua/core`'s `matchElements` semantics bit-for-bit.
-- **Stop-switch safety:** pass a `StopSwitch` (or custom `StopStatusSource`) so every mutating action throws `SdkError("USER_STOPPED")` while reads keep working.
+- **Stop-switch safety:** Windows checks the shared `StopSwitch` by default. A custom `StopStatusSource` can also stop input. On other platforms pass a switch explicitly. While stopped, new SDK mutations throw `SdkError("USER_STOPPED")` and reads remain available. See [Windows takeover and resume](../../docs/windows.md#take-control-and-give-it-back).
 - **Reactive waits, batches, and parallel lanes:** `session.waitFor()`, `session.run(steps)` with `expect` checks, and `client.parallel(lanes)` backed by `HandsCoordinator` + `withCursorIdentity`.
 
 ## Quickstart
@@ -37,6 +37,26 @@ try {
 	await cua.close();
 }
 ```
+
+### Window gestures
+
+Use `await session.hover(target)` to move without clicking and `await session.pinch(1.5, { target, duration: 120 })`
+to zoom in. Omit `target` for the window centre. A target is an observed element id, a query or an
+`{x,y}` point in screenshot pixels. Pinch requires driver support, a finite scale in (0, 10] and,
+if supplied, a duration between 0 and 30,000 milliseconds. Both actions also work in `session.run`:
+
+```ts
+const viewer = await cua.app("Preview", { windowId });
+await viewer.observe();
+await viewer.run([
+	{ kind: "hover", target: { label: "Zoom In" } },
+	{ kind: "pinch", scale: 1.5 },
+]);
+```
+
+Use a different session to change a pinned window. Batch expectations re-read the observed
+window; `absent` fails if the window tree is incomplete. An input completing does not prove
+that the app changed its zoom level.
 
 ## Agents and AI models (through the OpenCUA server)
 
@@ -81,8 +101,7 @@ For OpenAI, pass `toOpenAITools(cua.tools)` as `tools`, run each `tool_calls` en
   that exited all come back as `{ isError: true, text }` the model can act on.
 - Each request is bounded by `timeoutMs` (default 120 s); a server that exits rejects what is pending at once.
 - The tool list reloads by itself when the server announces a change (it restarts after an update).
-- `defaultServerCommand()` picks `OPENCUA_MCP_COMMAND`, else the installed helper in `~/.opencua/app`, else
-  `opencua-mcp` on `PATH`; pass `command` and `args` to start another build.
+- `defaultServerCommand()` picks `OPENCUA_MCP_COMMAND`, else the installed helper in `~/.opencua/app` (`.app` bundle on macOS; `opencua-mcp.exe` or `server.js` via `process.execPath` under `%USERPROFILE%\.opencua\app` on Windows), else `opencua-mcp` on `PATH`; pass `command` and `args` to start another build. On Windows, `connectOpenCUA` hides child console windows (`windowsHide: true`) and handles `.cmd`/`.bat` shims safely.
 - `get_app_state` with `app: "screen"` reads the whole display under the person's pointer (`"screen:<display_id>"`
   for another display): the windows drawn on it front to back, and its image when asked. `click` and `scroll` with
   x and y on a screen reach the app window frontmost there, through that app's own checks.
@@ -113,6 +132,29 @@ const result = await cua.parallel([
 	},
 ]);
 ```
+
+## Windows setup and testing
+
+Prerequisites: Node.js >= 20, pnpm 10, Bun 1.4.4, and Windows PowerShell 5.1 (`powershell.exe`). `--ignore-scripts` skips macOS-only native build scripts (`node-mac-permissions`); no Windows native build step is required.
+
+```powershell
+pnpm install --frozen-lockfile --ignore-scripts
+pnpm --filter @opencua/core build:ts
+pnpm --filter @opencua/sdk build
+pnpm --filter @opencua/mcp build
+pnpm --filter @opencua/sdk test
+node scripts/verify-windows-helpers.mjs
+```
+
+In an interactive Windows session, check two nonactivating, offscreen test windows in the same process. The check uses the built MCP server and SDK, verifies concurrent worker edits and Korean text, window-specific mouse messages, and invalid-handle refusals. It does not use Notepad or change the clipboard. It monitors fixture activation and samples the foreground HWND and OS pointer every 50 ms. External desktop changes make that check inconclusive. It checks the cursor paint request, not the visible overlay.
+
+```powershell
+node scripts/verify-windows-sdk.mjs
+```
+
+The fixture counts native menu commands delivered by the SDK, MCP and `run_script` independently of their replies. See [native menu commands](../../docs/windows.md#native-menu-commands-without-opening-the-menu) for `observe({appOnly:true})`, `menu()` and the limits of the menu-only mode. The fixture also verifies that `record_window` produces a new video-only MOV without an external encoder. See [Recording one window](../../docs/windows.md#recording-one-window) for the optional independent decoder check.
+
+`packages/mcp/dist/server.js` selects the Windows UI Automation server on `win32`. Start with `get_capabilities`: the exposed tools and native limits differ by platform. See [Windows agent workflows](../../docs/windows.md).
 
 ## Testing without touching the desktop
 

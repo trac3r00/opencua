@@ -26,18 +26,19 @@ type ToolSnapshot = {
 	calls: number;
 	errors: number;
 	p50_ms: number;
+	p95_ms: number;
 	max_ms: number;
 	bytes: number;
 };
 
-function quantile(samples: readonly number[], percentile: number): number {
-	if (samples.length === 0) return 0;
-	const sorted = [...samples].sort((left, right) => left - right);
-	return sorted[Math.ceil(percentile * sorted.length) - 1] ?? 0;
+function emptyStats(): ToolStats {
+	return { calls: 0, errors: 0, bytes: 0, samples: [], sampleIndex: 0 };
 }
 
-function addSample(stats: ToolStats, durationMs: number): void {
-	const duration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+function addSample(stats: ToolStats, duration: number, isError: boolean, bytes: number): void {
+	stats.calls++;
+	stats.errors += Number(isError);
+	stats.bytes += bytes;
 	if (stats.samples.length < MAX_SAMPLES) {
 		stats.samples.push(duration);
 		return;
@@ -47,11 +48,13 @@ function addSample(stats: ToolStats, durationMs: number): void {
 }
 
 function snapshotTool(stats: ToolStats): ToolSnapshot {
+	const sorted = [...stats.samples].sort((left, right) => left - right);
 	return {
 		calls: stats.calls,
 		errors: stats.errors,
-		p50_ms: quantile(stats.samples, 0.5),
-		max_ms: stats.samples.length === 0 ? 0 : Math.max(...stats.samples),
+		p50_ms: sorted[Math.ceil(0.5 * sorted.length) - 1] ?? 0,
+		p95_ms: sorted[Math.ceil(0.95 * sorted.length) - 1] ?? 0,
+		max_ms: sorted.at(-1) ?? 0,
 		bytes: stats.bytes,
 	};
 }
@@ -59,11 +62,7 @@ function snapshotTool(stats: ToolStats): ToolSnapshot {
 export class ToolUsageRegistry {
 	private readonly startedAt: number;
 	private readonly tools = new Map<string, ToolStats>();
-	private calls = 0;
-	private errors = 0;
-	private totalBytes = 0;
-	private readonly samples: number[] = [];
-	private sampleIndex = 0;
+	private readonly overall = emptyStats();
 
 	constructor(now: () => number = Date.now) {
 		this.startedAt = now();
@@ -71,31 +70,14 @@ export class ToolUsageRegistry {
 
 	record(name: string, durationMs: number, isError: boolean, bytes: number): void {
 		const duration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
-		const byteCount = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
-		const stats = this.tools.get(name) ?? {
-			calls: 0,
-			errors: 0,
-			bytes: 0,
-			samples: [],
-			sampleIndex: 0,
-		};
-		stats.calls++;
-		stats.errors += Number(isError);
-		stats.bytes += byteCount;
-		this.tools.set(name, stats);
-		this.calls++;
-		this.errors += Number(isError);
-		this.totalBytes += byteCount;
-		addSample(stats, duration);
-		const overall: ToolStats = {
-			calls: this.calls,
-			errors: this.errors,
-			bytes: this.totalBytes,
-			samples: this.samples,
-			sampleIndex: this.sampleIndex,
-		};
-		addSample(overall, duration);
-		this.sampleIndex = overall.sampleIndex;
+		const byteCount = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0;
+		let stats = this.tools.get(name);
+		if (stats === undefined) {
+			stats = emptyStats();
+			this.tools.set(name, stats);
+		}
+		addSample(stats, duration, isError, byteCount);
+		addSample(this.overall, duration, isError, byteCount);
 	}
 
 	snapshot(): {
@@ -110,17 +92,12 @@ export class ToolUsageRegistry {
 		by_tool: Record<string, ToolSnapshot>;
 	} {
 		const byTool = Object.fromEntries([...this.tools].map(([name, stats]) => [name, snapshotTool(stats)]));
-		const samples = [...this.samples];
-		const max = samples.length === 0 ? 0 : Math.max(...samples);
+		const { bytes, ...overall } = snapshotTool(this.overall);
 		return {
 			since: this.startedAt,
-			calls: this.calls,
-			errors: this.errors,
-			total_bytes: this.totalBytes,
-			p50_ms: quantile(samples, 0.5),
-			p95_ms: quantile(samples, 0.95),
-			max_ms: max,
-			slowest_ms: max,
+			...overall,
+			total_bytes: bytes,
+			slowest_ms: overall.max_ms,
 			by_tool: byTool,
 		};
 	}
@@ -154,10 +131,6 @@ function withTiming(payload: Record<string, unknown>, timing: Timing): Record<st
 	};
 }
 
-function resultOf(content: ToolContent[], isError: boolean | undefined): ToolResult {
-	return { content, ...(isError === undefined ? {} : { isError }) };
-}
-
 /** A result with no JSON object gets timing as its own text, ahead of the original last text item when there is one. */
 function withTimingText(result: ToolResult, timing: Timing): ToolResult {
 	const timingText = { type: "text" as const, text: JSON.stringify({ timing_ms: timing }) };
@@ -165,15 +138,19 @@ function withTimingText(result: ToolResult, timing: Timing): ToolResult {
 	const content = result.content.some((item) => item.type === "text")
 		? [timingText, ...result.content]
 		: [...result.content, timingText];
-	return resultOf(content, result.isError);
+	return { ...result, content };
 }
 
 export function mergeTiming(result: ToolResult, timing: Timing): ToolResult {
 	const found = timedPayload(result.content);
 	if (found === undefined) return withTimingText(result, timing);
 	const content = [...result.content];
-	content[found.index] = { type: "text", text: JSON.stringify(withTiming(found.payload, timing)) };
-	return resultOf(content, result.isError);
+	content[found.index] = {
+		...content[found.index],
+		type: "text",
+		text: JSON.stringify(withTiming(found.payload, timing)),
+	};
+	return { ...result, content };
 }
 
 /**
@@ -186,10 +163,10 @@ export function finishToolResult(result: ToolResult, timing: Timing): ToolResult
 	const content = result.content.map(
 		(item, index): ToolContent =>
 			index === found.index
-				? { type: "text", text: JSON.stringify(withSnapshotRefFormat(withTiming(found.payload, timing))) }
+				? { ...item, type: "text", text: JSON.stringify(withSnapshotRefFormat(withTiming(found.payload, timing))) }
 				: withSnapshotRefText(item),
 	);
-	return resultOf(content, result.isError);
+	return { ...result, content };
 }
 
 export type HeartbeatTimer = { readonly unref?: () => unknown };
@@ -233,18 +210,21 @@ export class TimingHeartbeat {
 		if (this.progressToken === undefined || this.timer !== undefined || this.stopped) return;
 		const progressToken = this.progressToken;
 		const startedAt = this.now();
-		this.timer = this.schedule(() => {
+		this.timer = this.schedule(async () => {
 			if (this.stopped || this.sending) return;
 			this.sending = true;
-			this.progress = Math.max(this.progress + 1, Math.floor((this.now() - startedAt) / 1000));
-			void Promise.resolve(
-				this.send({
+			const elapsed = Math.floor((this.now() - startedAt) / 1000);
+			this.progress = Math.max(this.progress + 1, Number.isFinite(elapsed) ? elapsed : 0);
+			try {
+				await this.send({
 					method: "notifications/progress",
 					params: { progressToken, progress: this.progress },
-				}),
-			).finally(() => {
+				});
+			} catch {
+				// Progress is advisory. A disconnected listener must not stop later ticks.
+			} finally {
 				this.sending = false;
-			});
+			}
 		}, 1000);
 		this.timer.unref?.();
 	}
@@ -288,22 +268,17 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 			const input = hasInputSchema ? invocation[0] : undefined;
 			const extra = (hasInputSchema ? invocation[1] : invocation[0]) as ToolInvocationExtra;
 			const token = progressTokenFrom(extra);
-			const heartbeat = new TimingHeartbeat({
-				progressToken: token,
-				send: async (notification) => {
-					if (extra === undefined) return;
-					try {
-						await extra.sendNotification(notification);
-					} catch (error: unknown) {
-						const details = error instanceof Error ? error.message : String(error);
-						process.stderr.write(`Failed to send ${name} heartbeat: ${details}\n`);
-					}
-				},
-			});
-			heartbeat.start();
+			const heartbeat =
+				token === undefined || extra === undefined
+					? undefined
+					: new TimingHeartbeat({
+							progressToken: token,
+							send: (notification) => extra.sendNotification(notification),
+						});
+			heartbeat?.start();
 			const startedAt = performance.now();
 			try {
-				const callbackArgs = hasInputSchema ? [resolveSnapshotRefs(input), extra] : [extra];
+				const callbackArgs = hasInputSchema ? [resolveSnapshotRefs(input, name), extra] : [extra];
 				const result = (await Reflect.apply(callback, undefined, callbackArgs)) as CallToolResult;
 				const durationMs = performance.now() - startedAt;
 				const bytes = resultBytes(result);
@@ -339,7 +314,7 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 					{ total: Math.round(durationMs * 10) / 10, handler: Math.round(durationMs * 10) / 10, bytes: 0 },
 				);
 			} finally {
-				heartbeat.stop();
+				heartbeat?.stop();
 			}
 		}) as typeof callback;
 		return original(name, config, wrapped);

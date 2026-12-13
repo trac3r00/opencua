@@ -2,10 +2,12 @@ import { writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ComputerInterface, MacOSHostComputerOptions, ScreenshotOptions } from "@opencua/core";
 import type { Command } from "commander";
+import type { AppsQueryOptions } from "./apps-query.js";
+import { appActions, hostWindows } from "./windows-routing.js";
 
 export type CommandResult = { readonly stdout: string; readonly stderr?: string; readonly exitCode: number };
 
-/** `apps state` read no elements because this process lacks macOS Accessibility permission. */
+/** This process lacks macOS Accessibility permission for the requested app read. */
 export const AX_PERMISSION_EXIT_CODE = 3;
 
 export type GlobalOptions = {
@@ -22,6 +24,7 @@ export type HostOptions = Pick<MacOSHostComputerOptions, "display">;
 export interface ReadCommandHost {
 	/** Directory relative output paths resolve against: the client's cwd. */
 	readonly cwd: string;
+	readonly signal?: AbortSignal;
 	json(): boolean;
 	withComputer<T>(action: (computer: ComputerInterface) => Promise<T>, hostOptions?: HostOptions): Promise<T>;
 	emit(result: CommandResult): void;
@@ -68,7 +71,7 @@ export function registerScreenshotCommand(program: Command, host: ReadCommandHos
 		.description("Take a screenshot")
 		.option("-o, --output <path>", "output file path", "./screenshot.png")
 		.option("-r, --region <x,y,w,h>", "screenshot region in global screen points")
-		.option("--display <id>", "capture this display id instead of the main display", parsePositiveInteger)
+		.option("--display <id>", "capture this display id", parseDisplayId)
 		.option("-f, --format <format>", "image format: png or jpeg", parseScreenshotFormat, "png")
 		.option("-q, --quality <n>", "JPEG quality from 1 to 100", parseQuality, 95)
 		.action(async (options: ScreenshotCommandOptions) => host.emit(await screenshotCommand(host, options)));
@@ -85,13 +88,15 @@ export function registerCursorCommand(program: Command, host: ReadCommandHost): 
 }
 
 export function registerScreenCommand(program: Command, host: ReadCommandHost): void {
-	program
-		.command("screen")
-		.description("Get screen size")
-		.action(async () => {
-			const size = await host.withComputer((computer) => computer.getScreenSize());
-			host.emit(output(host, size, `${size.width}x${size.height}`));
-		});
+	const command = program.command("screen").description("Get screen size");
+	if (process.platform === "win32") command.option("--display <id>", "inspect a Windows display", parseDisplayId);
+	command.action(async ({ display }: { display?: number }) => {
+		const size = await host.withComputer(
+			(computer) => computer.getScreenSize(),
+			display === undefined ? {} : { display },
+		);
+		host.emit(output(host, size, `${size.width}x${size.height}`));
+	});
 }
 
 export function registerWindowsListCommand(windows: Command, host: ReadCommandHost): void {
@@ -99,8 +104,7 @@ export function registerWindowsListCommand(windows: Command, host: ReadCommandHo
 		.command("list")
 		.description("Print all windows")
 		.action(async () => {
-			const { MacOSWindows } = await import("@opencua/core");
-			const windowList = await new MacOSWindows().list();
+			const windowList = await (await hostWindows()).list();
 			host.emit(output(host, windowList, formatUnknown(windowList)));
 		});
 }
@@ -116,13 +120,40 @@ export function registerAppsListCommand(apps: Command, host: ReadCommandHost): v
 }
 
 export function registerAppsStateCommand(apps: Command, host: ReadCommandHost): void {
+	const query = (command: Command) =>
+		command
+			.option(
+				"--window-id <id>",
+				"WindowServer window id (required when several windows are available)",
+				parsePositiveInteger,
+			)
+			.option("--role <role>", "Match an accessibility role, e.g. button or AXButton")
+			.option("--label <label>", "Match the full label, ignoring case and whitespace differences")
+			.option("--label-contains <text>", "Match part of the label")
+			.option("--value-contains <text>", "Match part of the value")
+			.option("--text <text>", "Match text in either the label or the value")
+			.addHelpText(
+				"after",
+				"\nSupply at least one filter. All filters must match. Use an app name, bundle id or pid.",
+			)
+			.action(async (app: string, options: AppsQueryOptions) => {
+				const { appsQueryCommand } = await import("./apps-query.js");
+				host.emit(await appsQueryCommand(host, app, options));
+			});
+	query(apps.command("find <app>").description("Find matching accessibility elements and print their ids"));
+	query(apps.command("wait-for <app>").description("Wait for a matching accessibility element"))
+		.option("--timeout-ms <ms>", "Wait at most 1–60000 milliseconds", parseWaitTimeout, 5000)
+		.option("--gone", "Wait until a complete window read shows no matching element");
+
 	apps
 		.command("state <app>")
 		.description("Print an app's accessibility (AX) element tree")
 		.option("--screenshot", "Include the base64 screenshot payload (large; omitted by default)")
-		.option("--max-elements <count>", "Cap the accessibility elements walked", (value) => Number.parseInt(value, 10))
-		.option("--window-id <id>", "Observe this WindowServer window id instead of the focused window", (value) =>
-			Number.parseInt(value, 10),
+		.option("--max-elements <count>", "Cap the accessibility elements walked", parsePositiveInteger)
+		.option(
+			"--window-id <id>",
+			"Observe this WindowServer window id instead of the focused window",
+			parsePositiveInteger,
 		)
 		.option("--menu-bar", "Include the application menu bar")
 		.addHelpText(
@@ -134,11 +165,17 @@ export function registerAppsStateCommand(apps: Command, host: ReadCommandHost): 
 		);
 }
 
+function parseWaitTimeout(value: string): number {
+	const ms = parseInteger(value, "--timeout-ms");
+	if (ms < 1 || ms > 60_000) throw new Error("--timeout-ms must be between 1 and 60000");
+	return ms;
+}
+
 export function registerReadCommands(program: Command, host: ReadCommandHost): void {
 	registerScreenshotCommand(program, host);
 	registerCursorCommand(program, host);
 	registerScreenCommand(program, host);
-	registerWindowsListCommand(program.command("windows").description("Inspect macOS windows"), host);
+	registerWindowsListCommand(program.command("windows").description("Inspect windows"), host);
 	const apps = program.command("apps").description("Inspect running apps and their accessibility state");
 	registerAppsListCommand(apps, host);
 	registerAppsStateCommand(apps, host);
@@ -180,7 +217,7 @@ async function appsStateCommand(
 	app: string,
 	options: AppStateCommandOptions,
 ): Promise<CommandResult> {
-	const { axUnavailableNote, getAppStateForApp } = await import("@opencua/core");
+	const { getAppStateForApp } = await appActions();
 	const state = await host.withComputer((computer) =>
 		getAppStateForApp(computer, app, {
 			...(options.maxElements === undefined ? {} : { maxElements: options.maxElements }),
@@ -190,8 +227,11 @@ async function appsStateCommand(
 	);
 	// The base64 screenshot dwarfs the AX tree and makes the JSON unusable for
 	// programmatic consumers, so it is dropped unless explicitly requested.
+	// Only the macOS host reports a missing accessibility grant, so only it loads the full core entry for the note.
 	const axNote =
-		state.axUnavailable === undefined ? undefined : axUnavailableNote(state.axUnavailable, process.execPath);
+		state.axUnavailable === undefined
+			? undefined
+			: (await import("@opencua/core")).axUnavailableNote(state.axUnavailable, process.execPath);
 	const payload = {
 		...(options.screenshot === true ? state : { ...state, screenshotBase64: "" }),
 		...(axNote === undefined ? {} : { axNote }),
@@ -220,7 +260,7 @@ async function appsStateCommand(
 	return { ...result, stderr: `opencua: warning: ${axNote}\n`, exitCode: AX_PERMISSION_EXIT_CODE };
 }
 
-function output(host: ReadCommandHost, jsonValue: unknown, humanValue: string): CommandResult {
+export function output(host: ReadCommandHost, jsonValue: unknown, humanValue: string): CommandResult {
 	return { stdout: host.json() ? `${toJson(jsonValue)}\n` : `${humanValue}\n`, exitCode: 0 };
 }
 
@@ -261,8 +301,13 @@ export function formatUnknown(value: unknown): string {
 	return toJson(value, 2);
 }
 
+/**
+ * A whole decimal integer, optionally signed and surrounded by spaces. Anything else ("12abc", "1.9", "1e3", "0x10")
+ * is refused rather than truncated, so a mistyped option never silently becomes a different coordinate, pid or size.
+ */
 export function parseInteger(value: string, name: string): number {
-	const number = Number.parseInt(value, 10);
+	const text = value.trim();
+	const number = /^[+-]?\d+$/.test(text) ? Number(text) : Number.NaN;
 	if (!Number.isSafeInteger(number)) {
 		throw new Error(`${name} must be an integer`);
 	}
@@ -277,6 +322,11 @@ export function parsePositiveInteger(value: string): number {
 	return number;
 }
 
+function parseDisplayId(value: string): number {
+	if (process.platform === "win32" && !/^\d+$/.test(value)) throw new Error("--display must be a positive integer");
+	return parsePositiveInteger(value);
+}
+
 function parseQuality(value: string): number {
 	const quality = parsePositiveInteger(value);
 	if (quality > 100) {
@@ -286,9 +336,25 @@ function parseQuality(value: string): number {
 }
 
 function parseRegion(value: string): NonNullable<ScreenshotOptions["region"]> {
-	const parts = value.split(",").map((part) => parseInteger(part.trim(), "region value"));
+	if (process.platform === "win32" && value.split(",").some((part) => !/^-?\d+$/.test(part.trim())))
+		throw new Error("region must be x,y,width,height in integer screen pixels");
+	const parts = value.split(",").map((part) => {
+		try {
+			return parseInteger(part, "region value");
+		} catch {
+			return undefined;
+		}
+	});
 	const [x, y, width, height] = parts;
-	if (parts.length !== 4 || x === undefined || y === undefined || width === undefined || height === undefined) {
+	if (
+		parts.length !== 4 ||
+		x === undefined ||
+		y === undefined ||
+		width === undefined ||
+		height === undefined ||
+		width <= 0 ||
+		height <= 0
+	) {
 		throw new Error("region must be x,y,width,height");
 	}
 	return { x, y, width, height };

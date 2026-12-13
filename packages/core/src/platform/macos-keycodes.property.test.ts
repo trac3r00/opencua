@@ -155,25 +155,23 @@ function codeOrThrow(key: string): number | "threw" {
 }
 
 describe("macos-keycodes properties", () => {
-	it.failing(
-		"#given every key of the virtual key table #when virtualKeyCodeFor is called with that key #then it returns the mapped code (invariant inv-878)",
-		() => {
-			const run = exhaustive([TABLE], (entry) => {
-				expect(virtualKeyCodeFor(entry[0])).toBe(entry[1]);
-			});
-			expect(run.cases).toBe(103);
-		},
-	);
+	it("#given every key of the virtual key table #when virtualKeyCodeFor is called with that key #then it returns the mapped code (invariant inv-878)", () => {
+		const run = exhaustive([TABLE], (entry) => {
+			expect(virtualKeyCodeFor(entry[0])).toBe(entry[1]);
+		});
+		expect(run.cases).toBe(103);
+	});
 
-	it.failing(
-		"#given a supported key with case changes or whitespace padding #when virtualKeyCodeFor is called #then it equals the code of the plain key (invariant inv-879)",
-		() => {
-			const run = exhaustive([TABLE_KEYS, TRANSFORMS], (key, transform) => {
-				expect(virtualKeyCodeFor(transform(key))).toBe(virtualKeyCodeFor(key));
-			});
-			expect(run.cases).toBe(102 * 6);
-		},
-	);
+	it("#given a supported key with case changes or whitespace padding #when virtualKeyCodeFor is called #then it equals the code of the plain key (invariant inv-879)", () => {
+		const run = exhaustive([TABLE_KEYS.filter((key) => key !== " "), TRANSFORMS], (key, transform) => {
+			expect(virtualKeyCodeFor(transform(key))).toBe(virtualKeyCodeFor(key));
+		});
+		expect(run.cases).toBe(102 * 6);
+		const spaces = exhaustive([TRANSFORMS], (transform) => {
+			expect(virtualKeyCodeFor(transform(" "))).toBe(virtualKeyCodeFor(" "));
+		});
+		expect(spaces.cases).toBe(6);
+	});
 
 	it("#given a multi character key with an inner separator #when virtualKeyCodeFor is called #then spaces are ignored and other whitespace is rejected (invariant inv-880)", () => {
 		const run = forAll(
@@ -206,30 +204,27 @@ describe("macos-keycodes properties", () => {
 		expect(run.cases).toBe(95);
 	});
 
-	it.failing(
-		"#given each documented alias pair #when both names are resolved with virtualKeyCodeFor #then they yield identical codes (invariant inv-883)",
-		() => {
-			const pairs: readonly (readonly [string, string])[] = [
-				["return", "enter"],
-				["space", " "],
-				["grave", "`"],
-				["delete", "backspace"],
-				["escape", "esc"],
-				["command", "cmd"],
-				["command", "meta"],
-				["option", "alt"],
-				["control", "ctrl"],
-				["rightoption", "rightalt"],
-				["rightcontrol", "rightctrl"],
-				["left", "arrowleft"],
-				["right", "arrowright"],
-				["up", "arrowup"],
-				["down", "arrowdown"],
-			];
-			const run = exhaustive([pairs], (pair) => {
-				expect(virtualKeyCodeFor(pair[0])).toBe(virtualKeyCodeFor(pair[1]));
-			});
-			expect(run.cases).toBe(15);
-		},
-	);
+	it("#given each documented alias pair #when both names are resolved with virtualKeyCodeFor #then they yield identical codes (invariant inv-883)", () => {
+		const pairs: readonly (readonly [string, string])[] = [
+			["return", "enter"],
+			["space", " "],
+			["grave", "`"],
+			["delete", "backspace"],
+			["escape", "esc"],
+			["command", "cmd"],
+			["command", "meta"],
+			["option", "alt"],
+			["control", "ctrl"],
+			["rightoption", "rightalt"],
+			["rightcontrol", "rightctrl"],
+			["left", "arrowleft"],
+			["right", "arrowright"],
+			["up", "arrowup"],
+			["down", "arrowdown"],
+		];
+		const run = exhaustive([pairs], (pair) => {
+			expect(virtualKeyCodeFor(pair[0])).toBe(virtualKeyCodeFor(pair[1]));
+		});
+		expect(run.cases).toBe(15);
+	});
 });

@@ -9,6 +9,8 @@ export {
 	type ElementMatch,
 	type ElementQuery,
 	describeQuery,
+	hasElementMatch,
+	incompleteWindowTree,
 	matchElements,
 	normalizeText,
 	suggestNearMisses,
@@ -237,6 +239,7 @@ export {
 	automationPermission,
 	automationStatusFromCode,
 	requestAccessibility,
+	requestMicrophone,
 	requestScreenRecording,
 	tccDecision,
 	tccDecisionFromCode,
@@ -260,6 +263,7 @@ export { waitForTypingPause } from "./platform/macos-physical-intent.js";
 export { DEFAULT_TASK_HOLD_MILLISECONDS, taskHoldMilliseconds } from "./computer/task-hold.js";
 export { UrlBlockedError } from "./platform/macos-open-url.js";
 export { setWindowFrame } from "./platform/macos-window-frame.js";
+export type { WindowAction, WindowStateResult } from "./platform/macos-window-state.js";
 export { type ScreenFrames, visibleScreenFrames } from "./platform/macos-ffi/screen-frames.js";
 export {
 	type DockAction,

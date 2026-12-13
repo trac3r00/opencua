@@ -161,6 +161,11 @@ export interface ComputerInterface {
 	elementHitAt?(targetPid: number, elementIndex: number, point: Point): Promise<ElementHit>;
 	/** Start the drawn cursor toward a click point ahead of the click; sends nothing to the app. */
 	aimPointer?(targetPid: number, point: Point): void;
+	/**
+	 * Outline the part of the app's marked window the agent reads or is about to act in (global logical points): a
+	 * short-lived cue inside the window's border; sends nothing to the app.
+	 */
+	showReadingRegion?(targetPid: number, frame: Rect): void;
 	/** Give the web page holding an observed control keyboard focus before a pointer click; true when moved. */
 	focusWebPage?(targetPid: number, elementIndex: number): Promise<boolean>;
 	/**

@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import type { KoffiFunc } from "koffi";
 import { whileUserAway } from "../computer/host-interaction-policy.js";
 import type { InputDelivery, Point } from "../types/index.js";
 import {
@@ -15,6 +16,7 @@ import {
 import { isAxMessagingTimeout } from "./macos-ffi/ax-timeout.js";
 import { cfRelease, fromCFBoolean, isCFBoolean } from "./macos-ffi/corefoundation.js";
 import { getCurrentCursorPosition, postMouseEvent, warpCursorPosition } from "./macos-ffi/coregraphics.js";
+import { koffi } from "./macos-ffi/koffi.js";
 import { findRunningApplication, getRunningApplications, systemProcess } from "./macos-ffi/workspace.js";
 import { frontmostPid } from "./macos-frontmost.js";
 import {
@@ -87,6 +89,9 @@ function factsOf(element: AXUIElementRef): SystemUiFacts {
 	};
 }
 
+type AXEqual = (left: AXUIElementRef, right: AXUIElementRef) => boolean;
+let equalAX: KoffiFunc<AXEqual> | undefined;
+
 const nativeAccess: SystemUiAccess<AXUIElementRef> = {
 	process: (bundleId) => {
 		const process = systemProcess(bundleId);
@@ -112,6 +117,12 @@ const nativeAccess: SystemUiAccess<AXUIElementRef> = {
 	},
 	facts: factsOf,
 	children: copyElementChildren,
+	equal: (left, right) => {
+		equalAX ??= koffi
+			.load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+			.func("bool CFEqual(void *left, void *right)") as KoffiFunc<AXEqual>;
+		return equalAX(left, right);
+	},
 	perform: performAction,
 	release: releaseAXElement,
 	now: () => Date.now(),

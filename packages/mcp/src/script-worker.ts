@@ -164,8 +164,43 @@ function targetWithFind(target: unknown, options: unknown): Record<string, unkno
 	return { ...fields, ...find };
 }
 
+function gestureFields(target: unknown, options: unknown): StepObject {
+	const point = pointFields(target);
+	if (point !== undefined) {
+		if (!isRecord(target) || Object.keys(target).some((key) => key !== "x" && key !== "y")) {
+			throw invalid("a gesture point takes only x and y, not an element selector");
+		}
+		return point;
+	}
+	if (isRecord(target)) {
+		for (const [key, value] of Object.entries(target)) {
+			if (key === "index") {
+				if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+					throw invalid("target index must be a non-negative integer");
+				}
+			} else if (typeof value !== "string" || !value.trim()) {
+				throw invalid(`target ${key} must be a non-empty string`);
+			}
+		}
+	}
+	return targetWithFind(target, options);
+}
+
 /** Build run_steps step objects from the same arguments the app methods take, for `app.batch([...])`. */
 const stepBuilders = Object.freeze({
+	hover: (target: unknown, options?: unknown): StepObject => ({
+		type: "hover",
+		...gestureFields(target, options),
+	}),
+	pinch: (scale: unknown, target?: unknown, options?: unknown): StepObject => ({
+		type: "pinch",
+		scale,
+		...(target === undefined ? {} : gestureFields(target, options)),
+		...defined({
+			duration_ms: pick(options, "durationMs") ?? pick(options, "duration_ms"),
+			modifiers: pick(options, "modifiers"),
+		}),
+	}),
 	click: (target: unknown, options?: unknown): StepObject => ({
 		type: "click",
 		...(isRecord(target) && Object.keys(queryFields(target)).length === 0 && pointFields(target) !== undefined
@@ -458,11 +493,15 @@ async function arrange(handles: unknown, options?: unknown): Promise<unknown> {
 		throw invalid("apple.arrange could not read the screen layout (or options.screen names no screen)");
 	}
 	const width = Math.floor((area.width - gap * (apps.length - 1)) / apps.length);
+	const height = Math.floor(area.height);
+	if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
+		throw invalid("apple.arrange cannot fit the windows and requested gap in the screen's usable area");
+	}
 	const frames = apps.map((_app, index) => ({
 		x: Math.round(area.x + index * (width + gap)),
 		y: Math.round(area.y),
 		width,
-		height: Math.floor(area.height),
+		height,
 	}));
 	await Promise.all(apps.map((app, index) => app.step({ type: "set_window_frame", ...frames[index] })));
 	return apps.map((app, index) => ({ app: app.name, frame: frames[index] }));
@@ -498,6 +537,9 @@ function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> 
 		observe: (options?: unknown) => call("observe", target, [options]),
 		getAppState: (options?: unknown) => call("observe", target, [options]),
 		find: (query: unknown, options?: unknown) => call("find", target, [query, options]),
+		windowState: (action: unknown) => act({ type: "window_state", action }),
+		hover: (element: unknown, options?: unknown) => act(stepBuilders.hover(element, options)),
+		pinch: (scale: unknown, element?: unknown, options?: unknown) => act(stepBuilders.pinch(scale, element, options)),
 		click: (element: unknown, options?: unknown) => act(stepBuilders.click(element, options)),
 		drag: (from: unknown, to: unknown, options?: unknown) => act(stepBuilders.drag(from, to, options)),
 		setValue: (element: unknown, value: unknown, options?: unknown) =>
@@ -974,7 +1016,13 @@ function serializeValue(text: string | undefined): { readonly value: unknown; re
 
 function failure(error: unknown): ScriptOutcome {
 	if (error instanceof ScriptActionError) {
-		return { ok: false, kind: "action-failed", error: error.message, payload: error.payload };
+		return {
+			ok: false,
+			kind: "action-failed",
+			error: error.message,
+			...(error.refused === undefined ? {} : { refused: error.refused }),
+			payload: error.payload,
+		};
 	}
 	return { ok: false, kind: "script-error", error: errorMessage(error) };
 }

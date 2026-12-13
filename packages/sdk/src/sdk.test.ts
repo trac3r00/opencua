@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type {
 	AXTreeElement,
 	AppInfo,
@@ -7,14 +10,23 @@ import type {
 	ComputerInterface,
 	DragOptions,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	ScreenshotResult,
+	ScreenshotViewport,
 	ScrollOptions,
 	SelectTextOptions,
 	StopStatus,
 } from "@opencua/core";
-import { ToolFailure, currentCursorIdentity, currentInputScope } from "@opencua/core/light";
+import {
+	InputInterrupted,
+	StopSwitch,
+	ToolFailure,
+	currentCursorIdentity,
+	currentInputScope,
+	runInInputScope,
+} from "@opencua/core/light";
 import { AppSession, OpenCUA, SdkError, createOpenCUA } from "./index.js";
 
 interface RecordedCall {
@@ -72,6 +84,10 @@ class FakeComputer implements ComputerInterface {
 
 	async move(position: Point): Promise<void> {
 		this.record("move", position);
+	}
+
+	async pinch(options: PinchOptions): Promise<void> {
+		this.record("pinch", options);
 	}
 
 	async click(position: Point, options?: PointerOptions): Promise<void> {
@@ -135,7 +151,7 @@ class FakeComputer implements ComputerInterface {
 		}
 	}
 
-	async getScreenshotViewport(): Promise<undefined> {
+	async getScreenshotViewport(): Promise<ScreenshotViewport | undefined> {
 		return undefined;
 	}
 
@@ -324,6 +340,138 @@ describe("OpenCUA SDK", () => {
 		await expect(notes.click(1)).rejects.toThrow(/Stale observationKey k1/);
 	});
 
+	it("maps hover and pinch in the bound window without pressing, clicking or using global input", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS)]);
+		const notes = await createOpenCUA({ computer: fake }).app(101, { windowId: 1010, cursorLabel: "zoom" });
+		fake.getScreenshotViewport = async () => {
+			expect(currentInputScope()?.target).toEqual({ pid: 101, windowId: 1010 });
+			return {
+				windowBounds: { x: -500, y: 20, width: 500, height: 350 },
+				screenshotWidth: 1000,
+				screenshotHeight: 700,
+			};
+		};
+		fake.calls.length = 0;
+		await notes.hover({ label: "Save" });
+		await notes.pinch(1.5, { target: 2, duration: 0, modifiers: ["shift"] });
+		await notes.pinch(0.5);
+		const batch = await notes.run([
+			{ kind: "hover", target: { x: 20, y: 40 }, expect: { exists: { label: "Save" } } },
+			{ kind: "pinch", scale: 10, options: { target: { x: 40, y: 60 }, duration: 30_000 } },
+		]);
+		expect(batch.ok).toBe(true);
+		expect(fake.calls.map((c) => c.method)).toEqual([
+			"getAppState",
+			"move",
+			"pinch",
+			"pinch",
+			"move",
+			"getAppState",
+			"pinch",
+		]);
+		const inputs = fake.calls.filter((c) => c.method !== "getAppState");
+		for (const call of inputs) {
+			expect(call).toMatchObject({ scopedPid: 101, scopedWindowId: 1010, cursorIdentity: "zoom" });
+		}
+		expect(inputs.map((c) => c.args[0])).toEqual([
+			{ x: -430, y: 53 },
+			{ scale: 1.5, position: { x: -375, y: 87 }, duration: 0, modifiers: ["shift"] },
+			{ scale: 0.5 },
+			{ x: -490, y: 40 },
+			{ scale: 10, position: { x: -480, y: 50 }, duration: 30_000 },
+		]);
+	});
+
+	it("cannot replace a pinned observation with another document or accept a substituted window", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const other = { ...makeAppState(101, BASE_ELEMENTS), windowId: 90 };
+		fake.setStates(101, [other]);
+		const notes = await createOpenCUA({ computer: fake }).app(101, { windowId: 1010 });
+		await expect(notes.observe({ windowId: 90 })).rejects.toMatchObject({ code: "INVALID_TARGET" });
+		expect(fake.calls.some((c) => c.method === "getAppState")).toBe(false);
+		await expect(notes.observe()).rejects.toThrow(/window/i);
+		expect(notes.state).toBeUndefined();
+	});
+
+	it("uses a per-read window for the action and the next expectation, not the focused document", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const document = { ...makeAppState(101, BASE_ELEMENTS), windowId: 90 };
+		fake.setStates(101, [document]);
+		const notes = await createOpenCUA({ computer: fake }).app(101);
+		const result = await notes.run([
+			{ kind: "observe", options: { windowId: 90 } },
+			{ kind: "pinch", scale: 1.2, expect: { exists: { label: "Save" } } },
+		]);
+		expect(result.ok).toBe(true);
+		expect(fake.calls.find((c) => c.method === "pinch")?.scopedWindowId).toBe(90);
+		const reads = fake.calls.filter((c) => c.method === "getAppState");
+		expect(reads).toHaveLength(2);
+		expect(reads[1]?.args[1]).toMatchObject({ windowId: 90 });
+		await notes.waitFor({ label: "Save" }, { timeoutMs: 500 });
+		expect(fake.calls.at(-1)?.args[1]).toMatchObject({ windowId: 90 });
+	});
+
+	it("rejects unobserved IDs, stale elements and invalid gestures before sending input", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS)]);
+		const notes = await createOpenCUA({ computer: fake }).app(101);
+		await expect(notes.hover(1)).rejects.toMatchObject({ code: "OBSERVATION_REQUIRED" });
+		await expect(notes.pinch(2, { target: 1 })).rejects.toMatchObject({ code: "OBSERVATION_REQUIRED" });
+		await notes.observe();
+		fake.calls.length = 0;
+		for (const scale of [0, -1, 10.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+			await expect(notes.pinch(scale)).rejects.toMatchObject({ code: "INVALID_TARGET" });
+		}
+		for (const duration of [-1, 30_001, Number.NaN, Number.POSITIVE_INFINITY]) {
+			await expect(notes.pinch(2, { duration })).rejects.toMatchObject({ code: "INVALID_TARGET" });
+		}
+		for (const target of [
+			{ x: Number.NaN, y: 1 },
+			{ x: 2, y: Number.POSITIVE_INFINITY },
+			{ x: -1, y: 1 },
+			{ x: 0, y: 700 },
+		]) {
+			await expect(notes.hover(target)).rejects.toMatchObject({ code: "INVALID_TARGET" });
+			await expect(notes.pinch(2, { target })).rejects.toMatchObject({ code: "INVALID_TARGET" });
+		}
+		fake.currentKeyByPid.set(101, "new");
+		await expect(notes.hover(1)).rejects.toThrow(/Stale observationKey/);
+		await expect(notes.pinch(2, { target: { label: "Save" } })).rejects.toThrow(/Stale observationKey/);
+		const batch = await notes.run([
+			{ kind: "pinch", scale: 0 },
+			{ kind: "hover", target: { x: 5, y: 6 } },
+		]);
+		expect(batch.ok).toBe(false);
+		expect(batch.steps).toHaveLength(1);
+		expect(batch.steps[0]?.error).toMatch(/scale/);
+		expect(fake.calls).toEqual([]);
+	});
+
+	it("preserves cancellation through viewport lookup and propagates driver failure without fallback", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const notes = await createOpenCUA({ computer: fake }).app(101, { windowId: 1010 });
+		let cancelled = false;
+		const interruption = () => (cancelled ? "cancelled" : undefined);
+		fake.getScreenshotViewport = async () => {
+			expect(currentInputScope()?.interruption).toBe(interruption);
+			cancelled = true;
+			return undefined;
+		};
+		fake.calls.length = 0;
+		await runInInputScope({ interruption }, async () => {
+			await expect(notes.hover({ x: 1, y: 2 })).rejects.toThrow(InputInterrupted);
+			cancelled = false;
+			await expect(notes.pinch(2, { target: { x: 1, y: 2 } })).rejects.toThrow(InputInterrupted);
+		});
+		const failure = new Error("driver refused gesture");
+		fake.pinch = async () => {
+			throw failure;
+		};
+		await expect(notes.pinch(2)).rejects.toBe(failure);
+		expect(fake.calls).toEqual([]);
+	});
+
 	it("handles type, setValue with date-picker fallback, press, pressSequence, scroll, drag, selectText, menu", async () => {
 		const fake = new FakeComputer(SAMPLE_APPS);
 		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "k1")]);
@@ -380,6 +528,35 @@ describe("OpenCUA SDK", () => {
 		await expect(notes.menu([])).rejects.toThrow(SdkError);
 	});
 
+	it("honors Windows takeover by default, including with a permissive application switch", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "opencua-sdk-stop-"));
+		const original = process.env["OPENCUA_STATE_DIR"];
+		try {
+			const stop = new StopSwitch(dir);
+			const fake = new FakeComputer(SAMPLE_APPS);
+			const clients = [undefined, { status: () => ({ stopped: false }) as const }].map((extra) => {
+				process.env["OPENCUA_STATE_DIR"] = dir;
+				try {
+					return createOpenCUA({ platform: "win32", computer: fake, ...(extra && { stopSwitch: extra }) });
+				} finally {
+					if (original === undefined) Reflect.deleteProperty(process.env, "OPENCUA_STATE_DIR");
+					else process.env["OPENCUA_STATE_DIR"] = original;
+				}
+			});
+			stop.stop("fixture takeover", "cli");
+			for (const client of clients) {
+				expect(client.isStopped()).toBe(true);
+				expect(await client.apps()).toHaveLength(2);
+				const session = await client.app(101);
+				await expect(session.type("blocked")).rejects.toMatchObject({ code: "USER_STOPPED" });
+			}
+			stop.resume();
+			for (const client of clients) expect(client.isStopped()).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("enforces StopSwitch on mutating actions while allowing reads", async () => {
 		const fake = new FakeComputer(SAMPLE_APPS);
 		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "k1")]);
@@ -430,6 +607,8 @@ describe("OpenCUA SDK", () => {
 		await assertStopped(() => notes.setValue(2, "x"));
 		await assertStopped(() => notes.press("return"));
 		await assertStopped(() => notes.scroll({ direction: "down", amount: 1 }));
+		await assertStopped(() => notes.hover(1));
+		await assertStopped(() => notes.pinch(1.5));
 		await assertStopped(() => notes.drag({ x: 1, y: 1 }, { x: 2, y: 2 }));
 		await assertStopped(() => notes.selectText(2, { selection: "text", text: "Draft" }));
 		await assertStopped(() => notes.menu(["File", "New"]));
@@ -496,6 +675,47 @@ describe("OpenCUA SDK", () => {
 		expect(failBatch.ok).toBe(false);
 		expect(failBatch.steps).toHaveLength(1);
 		expect(failBatch.steps[0]?.ok).toBe(false);
+	});
+
+	it("does not infer absence from partial, unavailable or menu-only trees", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const notes = await createOpenCUA({ computer: fake }).app(101);
+		const absent = { absent: { label: "ErrorBanner" } };
+		const incomplete: Partial<AppState>[] = [
+			{ elementsTruncated: true },
+			{ treeOmitted: true },
+			{ treeSkipped: true },
+			{ axAvailable: false },
+			{ readTimedOut: true },
+			{ windowless: true },
+			{ windowContentUnavailable: true },
+			{ unboundWindow: { windowId: 1010, title: "Personal" } },
+			{ appOnly: true },
+		];
+		for (const flags of incomplete) {
+			fake.setStates(101, [{ ...makeAppState(101, []), ...flags }]);
+			const result = await notes.run([{ kind: "observe", expect: absent }], { observeForExpect: false });
+			expect(result.ok).toBe(false);
+			expect(result.steps[0]?.error).toMatch(/cannot verify absence.*ErrorBanner/i);
+		}
+		const partial = { ...makeAppState(101, BASE_ELEMENTS), elementsTruncated: true };
+		const full = { ...makeAppState(101, BASE_ELEMENTS), windowOffscreen: "hidden" as const };
+		fake.setStates(101, [full, partial, full]);
+		const result = await notes.run(
+			[
+				{ kind: "observe", expect: absent },
+				{ kind: "observe", expect: absent },
+			],
+			{ stopOnError: false },
+		);
+		expect(result.steps.map((step) => step.ok)).toEqual([false, true]);
+		fake.setStates(101, [partial]);
+		const present = await notes.run([
+			{ kind: "observe", expect: { exists: { label: "Save" } } },
+			{ kind: "observe", expect: { absent: { label: "Save" } } },
+		]);
+		expect(present.steps[0]?.ok).toBe(true);
+		expect(present.steps[1]?.error).toMatch(/Expected element to be absent/);
 	});
 
 	it("runs concurrent multi-app lanes via parallel() with isolated cursor identities and overlap", async () => {
@@ -599,5 +819,155 @@ describe("OpenCUA SDK", () => {
 		expect(aborted.aborted).toBe(true);
 		expect(aborted.lanes.map((l) => l.id)).toEqual(["lane-a", "lane-b"]);
 		expect(aborted.lanes.every((l) => l.aborted && !l.ok)).toBe(true);
+	});
+});
+
+describe("OpenCUA Windows platform dispatch #given platform win32 #when SDK runs #then it matches macOS parity without loading macOS FFI", () => {
+	it("drives apps, sessions, observations, menus, clipboard, windows, and permissions via @opencua/core/windows", async () => {
+		let clip = "win-init";
+		const winDriver: import("@opencua/core/windows").WindowsDriver = {
+			async listApps() {
+				return [
+					{
+						name: "Notepad",
+						bundleId: "notepad",
+						pid: 8801,
+						isRunning: true,
+						isFrontmost: true,
+						path: "C:\\Windows\\System32\\notepad.exe",
+					},
+				];
+			},
+			async listWindows() {
+				return [
+					{
+						id: 5001,
+						title: "Notes.txt - Notepad",
+						bundleId: "notepad",
+						processId: 8801,
+						bounds: { x: 40, y: 40, width: 900, height: 700 },
+					},
+				];
+			},
+			async activeWindow() {
+				return null;
+			},
+			async activateWindow() {},
+			async getScreenSize() {
+				return { width: 1920, height: 1080 };
+			},
+			async getCursorPosition() {
+				return { x: 100, y: 100 };
+			},
+			async screenshot() {
+				return { data: Buffer.from("win-png"), mimeType: "image/png", width: 900, height: 700 };
+			},
+			async getAppState(pid) {
+				return {
+					appName: "Notepad",
+					bundleId: "notepad",
+					pid,
+					windowId: 5001,
+					windowTitle: "Notes.txt - Notepad",
+					windowBounds: { x: 40, y: 40, width: 900, height: 700 },
+					elements: [
+						{
+							id: 1,
+							role: "button",
+							label: "Save",
+							value: null,
+							frame: { x: 80, y: 80, width: 80, height: 30 },
+							actions: ["AXPress"],
+							children: [],
+						},
+					],
+				};
+			},
+			async move() {},
+			async click() {},
+			async type() {},
+			async key() {},
+			async scroll() {},
+			async drag() {},
+			async setValue() {},
+			async selectText() {
+				return { verified: true };
+			},
+			async performAction() {},
+			async pressAtPosition() {
+				return true;
+			},
+			async elementFrame() {
+				return { x: 80, y: 80, width: 80, height: 30 };
+			},
+			async elementHitAt() {
+				return { hit: "target" };
+			},
+			async scrollElementIntoView() {
+				return { x: 80, y: 80, width: 80, height: 30 };
+			},
+			async typeIntoFocused() {
+				return true;
+			},
+			async readClipboard() {
+				return { types: ["text/plain"], text: clip, fileUrls: [], paths: [] };
+			},
+			async writeClipboard(input) {
+				if (input.type === "text") clip = input.text;
+				return { overwritten: true, writtenType: input.type, types: ["text/plain"] };
+			},
+			async openApplication() {},
+			async invokeMenu(_pid, path) {
+				return { resolvedPath: [...path], action: "AXPress" };
+			},
+			async close() {},
+		};
+
+		const client = createOpenCUA({
+			platform: "win32",
+			delivery: "background",
+			windowsHostOptions: { driver: winDriver },
+		});
+
+		try {
+			expect(await client.permissions()).toEqual({
+				accessibility: "authorized",
+				screen: "authorized",
+				appleEvents: "authorized",
+			});
+			expect((await client.windows())[0]?.title).toBe("Notes.txt - Notepad");
+			expect((await client.apps())[0]?.name).toBe("Notepad");
+			expect((await client.openApp("notepad.exe")).pid).toBe(8801);
+
+			const notepad = await client.app("notepad.exe");
+			const obs = await notepad.observe();
+			expect(obs.find({ role: "button", label: "Save" })?.element.id).toBe(1);
+			await expect(notepad.pinch(2)).rejects.toMatchObject({ code: "PLATFORM_UNSUPPORTED" });
+			await notepad.click(1);
+			await notepad.type("hello windows");
+			await notepad.press("ctrl+s");
+			expect(await notepad.menu(["File", "Save"])).toEqual({
+				resolvedPath: ["File", "Save"],
+				action: "AXPress",
+			});
+
+			await client.clipboard.write({ type: "text", text: "from-sdk-win" });
+			expect((await client.clipboard.read()).text).toBe("from-sdk-win");
+		} finally {
+			await client.close();
+		}
+	});
+
+	it("rejects unsupported platforms with SdkError PLATFORM_UNSUPPORTED", async () => {
+		const linuxClient = createOpenCUA({ platform: "linux" });
+		await expect(linuxClient.apps()).rejects.toMatchObject({ code: "PLATFORM_UNSUPPORTED" });
+		await expect(linuxClient.permissions()).rejects.toMatchObject({ code: "PLATFORM_UNSUPPORTED" });
+		await expect(linuxClient.windows()).rejects.toMatchObject({ code: "PLATFORM_UNSUPPORTED" });
+		await expect(linuxClient.clipboard.read()).rejects.toMatchObject({ code: "PLATFORM_UNSUPPORTED" });
+		await expect(linuxClient.clipboard.write({ type: "text", text: "x" })).rejects.toMatchObject({
+			code: "PLATFORM_UNSUPPORTED",
+		});
+		await expect(linuxClient.openApp("gedit")).rejects.toMatchObject({ code: "PLATFORM_UNSUPPORTED" });
+		await linuxClient.close();
 	});
 });

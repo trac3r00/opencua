@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ElicitResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod/v4";
 import type { GuardedSession } from "./guarded-session.js";
-import { textResult } from "./tool-result.js";
+import { textResult } from "./text-result.js";
 
 const askUserSchema = z.object({
 	question: z.string().min(1),
@@ -17,7 +17,7 @@ const askUserSchema = z.object({
 const INSTRUCTION =
 	"Relay this question to the user with your own question tool (for example ask_user_question), then continue with their answer. Do not guess.";
 
-export function registerHumanTools(server: McpServer, session: GuardedSession): void {
+export function registerHumanTools(server: McpServer, session: Pick<GuardedSession, "observe">): void {
 	server.registerTool(
 		"ask_user",
 		{
@@ -27,19 +27,20 @@ export function registerHumanTools(server: McpServer, session: GuardedSession): 
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
 		async (input) => {
+			const options = input.options === undefined ? undefined : [...new Set(input.options)];
 			const fallback = () =>
 				textResult(
 					JSON.stringify({
 						needs_user: true,
 						question: input.question,
-						...(input.options === undefined ? {} : { options: input.options }),
+						...(options === undefined ? {} : { options }),
 						...(input.reason === undefined ? {} : { reason: input.reason }),
 						instruction: INSTRUCTION,
 					}),
 				);
 			if (server.server.getClientCapabilities()?.elicitation === undefined) return fallback();
 
-			const freeText = input.allow_free_text === true || input.options === undefined;
+			const freeText = input.allow_free_text === true || options === undefined;
 			let result: ElicitResult;
 			try {
 				result = await server.server.elicitInput({
@@ -47,16 +48,10 @@ export function registerHumanTools(server: McpServer, session: GuardedSession): 
 					requestedSchema: {
 						type: "object",
 						properties: {
-							...(input.options === undefined
-								? {}
-								: { choice: { type: "string" as const, enum: input.options } }),
+							...(options === undefined ? {} : { choice: { type: "string" as const, enum: options } }),
 							...(freeText ? { answer: { type: "string" as const } } : {}),
 						},
-						...(input.options === undefined
-							? { required: ["answer"] }
-							: freeText
-								? {}
-								: { required: ["choice"] }),
+						...(options === undefined ? { required: ["answer"] } : freeText ? {} : { required: ["choice"] }),
 					},
 				});
 			} catch (error: unknown) {

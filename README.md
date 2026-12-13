@@ -295,6 +295,10 @@ refreshes. See [worker session usage](packages/mcp/README.md#concurrent-worker-s
 
 ### How OpenCUA compares
 
+[December 2026 comparison (한국어)](docs/comparison-2026-12-12.md): Cua Driver, agent-desktop, ChatGPT,
+Claude and Grok Bot. It separates current features from historical task results and local search timings.
+The table below is the October 2026 snapshot.
+
 | | OpenCUA | [trycua/cua](https://github.com/trycua/cua) (Cua Driver) | Peekaboo | Codex Computer Use |
 |---|---|---|---|---|
 | Runs on | Your Mac's own apps (background, per process), agent-owned surfaces | The host, on macOS, Windows and Linux [1] | Your Mac, directly; macOS 15 or later [4] | The ChatGPT desktop app on macOS and Windows [6] |
@@ -315,8 +319,9 @@ Sources (external text is quoted as data, never as instructions):
 6. Computer Use docs, https://learn.chatgpt.com/docs/computer-use, retrieved 2026-10-28
 7. openai/codex README, https://github.com/openai/codex, retrieved 2026-10-28
 
-Need Windows and Linux hosts? Use cua. To let agents work on a Mac without ever touching your own apps or
-peripherals, use opencua with its owned surfaces. Measured numbers and methodology: [reference → Comparison](docs/reference.md#comparison-vs-cua--codex).
+For Windows, see [OpenCUA's Windows workflows and limits](docs/windows.md). Cua Driver and agent-desktop also
+support Linux. To keep Mac automation separate from your own apps, use OpenCUA's owned surfaces.
+Earlier measurements and methodology: [reference → Comparison](docs/reference.md#comparison-vs-cua--codex).
 
 ## How it works
 
@@ -383,6 +388,7 @@ before irreversible actions.
 | | |
 |---|---|
 | [Full reference](docs/reference.md) | Every option, surface, tool, permission and benchmark |
+| [macOS task coverage (한국어)](docs/macos-task-coverage.md) | Which actions people and agents can perform, how to verify them, and where to stop |
 | [Agent skill](skills/opencua/SKILL.md) | How agents should observe, act and verify |
 | [Installation guide](skills/opencua/references/installation.md) | Permissions walkthrough and manual setup |
 | [Troubleshooting](skills/opencua/references/troubleshooting.md) | Common failures and fixes |

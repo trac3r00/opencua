@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>ai.opencua.voice-input</string>
+	<key>CFBundleName</key>
+	<string>OpenCUA Voice</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>OpenCUA Buddy uses the microphone to transcribe your voice instructions.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>OpenCUA Buddy uses speech recognition to send your spoken instructions to Buddy.</string>
+</dict>
+</plist>

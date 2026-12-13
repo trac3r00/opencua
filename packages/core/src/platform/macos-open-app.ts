@@ -60,7 +60,8 @@ export interface OpenApplicationResult {
 
 const DEFAULT_TIMEOUT_MILLISECONDS = 10_000;
 const DEFAULT_POLL_INTERVAL_MILLISECONDS = 200;
-const BUNDLE_ID_SHAPE = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$/;
+// A single dot is common in app names (Paint.NET, Safari.app). Require a reverse-DNS prefix and an app component.
+const BUNDLE_ID_SHAPE = /^[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){2,}$/;
 
 const CHROMIUM_BROWSERS = new Set([
 	"google chrome",

@@ -82,39 +82,36 @@ describe("#given macos windows properties", () => {
 		return Promise.all(pending);
 	});
 
-	it.failing(
-		"#given get-windows calls that never settle #when active or list is called #then each call settles in bounded time (invariant inv-1237)",
-		async () => {
-			activeImpl = () => new Promise<unknown>(() => {});
-			openImpl = () => new Promise<readonly unknown[]>(() => {});
-			const spy = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
-				queueMicrotask(callback);
-				return 0;
-			}) as unknown as typeof setTimeout);
-			try {
-				const windows = new MacOSWindows();
-				const run = await forAllAsync(
-					gen.pick(["list", "active"] as const),
-					async (method) => {
-						let settled = false;
-						const call = method === "list" ? windows.list() : windows.active();
-						call.then(
-							() => {
-								settled = true;
-							},
-							() => {
-								settled = true;
-							},
-						);
-						await flush(() => settled);
-						expect(settled).toBe(true);
-					},
-					{ cases: 6 },
-				);
-				expect(run.cases).toBe(6);
-			} finally {
-				spy.mockRestore();
-			}
-		},
-	);
+	it("#given get-windows calls that never settle #when active or list is called #then each call settles in bounded time (invariant inv-1237)", async () => {
+		activeImpl = () => new Promise<unknown>(() => {});
+		openImpl = () => new Promise<readonly unknown[]>(() => {});
+		const spy = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void) => {
+			queueMicrotask(callback);
+			return 0;
+		}) as unknown as typeof setTimeout);
+		try {
+			const windows = new MacOSWindows();
+			const run = await forAllAsync(
+				gen.pick(["list", "active"] as const),
+				async (method) => {
+					let settled = false;
+					const call = method === "list" ? windows.list() : windows.active();
+					call.then(
+						() => {
+							settled = true;
+						},
+						() => {
+							settled = true;
+						},
+					);
+					await flush(() => settled);
+					expect(settled).toBe(true);
+				},
+				{ cases: 6 },
+			);
+			expect(run.cases).toBe(6);
+		} finally {
+			spy.mockRestore();
+		}
+	});
 });

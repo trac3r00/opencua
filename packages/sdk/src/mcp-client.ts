@@ -51,17 +51,41 @@ const SDK_VERSION = "0.5.0";
  * process started through it can drive apps without asking for permission itself. OPENCUA_MCP_COMMAND overrides it;
  * without an installed copy, the `opencua-mcp` command on PATH is used.
  */
-export function defaultServerCommand(environment: Readonly<Record<string, string | undefined>> = process.env): {
+export function defaultServerCommand(
+	environment: Readonly<Record<string, string | undefined>> = process.env,
+	platform: NodeJS.Platform = process.platform,
+): {
 	readonly command: string;
 	readonly args: readonly string[];
 } {
 	const override = environment["OPENCUA_MCP_COMMAND"]?.trim();
 	if (override !== undefined && override !== "") return { command: override, args: [] };
-	const app = join(environment["HOME"] ?? homedir(), ".opencua", "app", "packages", "mcp", "dist");
+	const home =
+		platform === "win32"
+			? (environment["USERPROFILE"] ?? environment["HOME"] ?? homedir())
+			: (environment["HOME"] ?? homedir());
+	const app = join(home, ".opencua", "app", "packages", "mcp", "dist");
+	if (platform === "win32") {
+		const exe = join(app, "opencua-mcp.exe");
+		if (existsSync(exe)) return { command: exe, args: [] };
+		const serverJs = join(app, "server.js");
+		if (existsSync(serverJs)) return { command: process.execPath, args: [serverJs] };
+		return { command: "opencua-mcp", args: [] };
+	}
 	const helper = join(app, "opencua-mcp.app", "Contents", "MacOS", "opencua-mcp");
 	return existsSync(helper)
 		? { command: helper, args: [join(app, "server.js")] }
 		: { command: "opencua-mcp", args: [] };
+}
+
+export function resolveServerSpawn(
+	command: string,
+	args: readonly string[],
+	platform: NodeJS.Platform = process.platform,
+): { readonly command: string; readonly args: readonly string[]; readonly shell: boolean } {
+	const isBatch = platform === "win32" && /\.(?:cmd|bat)$/i.test(command);
+	const isBareCommand = platform === "win32" && !/[\\/]/.test(command) && !/\.(?:exe|com)$/i.test(command);
+	return { command, args: [...args], shell: isBatch || isBareCommand };
 }
 
 interface Pending {
@@ -124,9 +148,15 @@ export class OpenCUAMcpClient {
 			options.command === undefined
 				? defaultServerCommand()
 				: { command: options.command, args: options.args ?? [] };
-		const child = spawn(server.command, [...(options.command === undefined ? server.args : (options.args ?? []))], {
+		const launch = resolveServerSpawn(
+			server.command,
+			options.command === undefined ? server.args : (options.args ?? []),
+		);
+		const child = spawn(launch.command, [...launch.args], {
 			env: { ...process.env, ...options.env },
 			stdio: ["pipe", "pipe", "ignore"],
+			shell: launch.shell,
+			windowsHide: true,
 		});
 		const client = new OpenCUAMcpClient(child, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
 		try {

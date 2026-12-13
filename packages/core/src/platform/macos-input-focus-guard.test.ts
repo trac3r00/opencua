@@ -19,6 +19,12 @@ const skyLightMock = vi.hoisted(() => {
 	};
 });
 
+vi.mock("./macos-ffi/event-flags.js", () => ({ readHidKeyDown: () => false }));
+vi.mock("./macos-physical-intent.js", () => ({
+	hidPhysicalInputProbe: {},
+	secondsSinceKeyDown: () => 10,
+	TYPING_PAUSE_SECONDS: 0.8,
+}));
 vi.mock("./macos-ffi/skylight.js", () => ({
 	focusGuardFor: skyLightMock.focusGuardFor,
 	frontProcessSerialNumber: skyLightMock.frontProcessSerialNumber,

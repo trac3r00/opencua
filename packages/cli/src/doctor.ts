@@ -114,6 +114,7 @@ export interface SelfCheckReport {
 	readonly permissions: {
 		readonly accessibility: boolean;
 		readonly screenRecording: boolean;
+		readonly microphone?: boolean | undefined;
 		/** Why a permission reads false because its check threw in the helper, not because it was denied. */
 		readonly errors?: PermissionErrors | undefined;
 	};
@@ -872,6 +873,7 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckReport | undefine
 		permissions: {
 			accessibility: permissions["accessibility"],
 			screenRecording: permissions["screenRecording"],
+			...(typeof permissions["microphone"] === "boolean" ? { microphone: permissions["microphone"] } : {}),
 			errors: Object.keys(errors).length > 0 ? errors : undefined,
 		},
 		sessionMode: typeof session?.["mode"] === "string" ? session["mode"] : undefined,

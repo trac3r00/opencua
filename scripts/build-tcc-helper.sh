@@ -118,6 +118,8 @@ info_plist() {
 	<string>$minimum_macos</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>opencua drives the apps you approve.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>opencua Buddy uses your microphone so you can talk to it.</string>
 </dict>
 </plist>
 PLIST
