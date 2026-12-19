@@ -17,6 +17,7 @@
 #import "opencua-control.h"
 #import "buddy-memory.h"
 #import "buddy-watch.h"
+#import "buddy-writing-controller.h"
 
 static const CGFloat kStatusBottomGap = 22;
 static const NSTimeInterval kHoverExpandDwell = 0.28;
@@ -470,6 +471,8 @@ static void buddy_speak_text(NSString *text, void (^changed)(NSString *note)) {
 @property(nonatomic) BOOL expanded;
 @property(nonatomic) BOOL bottomMode;
 @property(nonatomic) BOOL useMenuBarItem;
+// The expanded height updateFrameAnimated: last sized the panel for.
+@property(nonatomic) CGFloat appliedHeight;
 @property(nonatomic) BOOL pinnedForInput;
 @property(nonatomic) BOOL cachedFollowEnabled;
 @property(nonatomic, copy) NSString *cachedFollowSide;
@@ -485,9 +488,12 @@ static void buddy_speak_text(NSString *text, void (^changed)(NSString *note)) {
 @property(nonatomic) BOOL hotkeyCancelledByOtherKey;
 @property(nonatomic) NSTimeInterval hotkeyPressedAt;
 @property(nonatomic, strong) NSTask *activeVoiceTask;
+@property(nonatomic, strong) BuddyVoiceTurn *voiceTurn;
 @property(nonatomic, strong) NSTask *activeDrawTask;
 @property(nonatomic, strong) id globalClickMonitor;
 @property(nonatomic) BOOL voiceListening;
+- (void)endVoiceTalk;
+- (void)cancelVoiceTalk;
 @property(nonatomic) NSTimeInterval hoverEnterAt;
 @property(nonatomic) NSTimeInterval hoverLeaveAt;
 @property(nonatomic) NSTimeInterval statusResetAt;
@@ -1556,15 +1562,6 @@ static void opencua_dispatch_prompt_to_agent(
   }
   working(autoScreen && !pending ? buddy_t(@"Looking at your screen…") : buddy_t(@"Preparing…"));
   if (!advancing) buddy_end_guide();
-  if (buddy_teaching(trimmed)) {
-    if (!advancing) guideTargets = buddy_guide_targets(trimmed, frontBundleId);
-    guideGoal = trimmed;
-    guideApp = frontBundleId;
-    guideReady = NO;
-    guideWindow = buddy_front_window();
-  }
-  BOOL guiding = guideGoal != nil;
-  NSUInteger revision = guideRevision;
   NSString *backend = opencua_string(harness, @"backend") ?: agentId;
   NSArray *enabled = opencua_detect_installed_agents();
   if (opencua_true(harness, @"autoRoute") || !harness.count)
@@ -1574,6 +1571,7 @@ static void opencua_dispatch_prompt_to_agent(
   responder = backend.length ? backend : agentId;
   NSString *bin = backend && [enabled containsObject:backend] ? opencua_find_agent_binary(backend) : nil;
   if (bin == nil) {
+    buddy_end_guide();
     if (onFailure) onFailure(BuddyFailureAgent);
     NSDictionary *remedy = buddy_current_remedy(BuddyFailureAgent);
     NSString *title = remedy[@"text"], *detail = remedy[@"detail"];
@@ -1586,6 +1584,15 @@ static void opencua_dispatch_prompt_to_agent(
       onStatus(@"error", title, detail);
     return;
   }
+  if (buddy_teaching(trimmed)) {
+    if (!advancing) guideTargets = buddy_guide_targets(trimmed, frontBundleId);
+    guideGoal = trimmed;
+    guideApp = frontBundleId;
+    guideReady = NO;
+    guideWindow = buddy_front_window();
+  }
+  BOOL guiding = guideGoal != nil;
+  NSUInteger revision = guideRevision;
   NSString *model = buddy_harness_resolve_model(harness, backend);
   NSString *effort = opencua_string(harness, @"effort") ?: @"low";
   NSString *locale = opencua_string(harness, @"locale") ?: @"auto";
@@ -1657,6 +1664,7 @@ static void opencua_dispatch_prompt_to_agent(
   void (^fail)(NSString *, NSString *) = ^(NSString *title, NSString *detail) {
     dispatch_async(dispatch_get_main_queue(), ^{
       if (!retire()) return;
+      if (guiding) buddy_end_guide();
       opencua_write_json(opencua_state_path(@"hud/current.json"),
                           @{@"state":@"error", @"text":title, @"detail":detail});
       onStatus(@"error", title, detail);
@@ -1766,6 +1774,7 @@ static void opencua_dispatch_prompt_to_agent(
           if (!retire()) return;
           opencua_write_json(opencua_state_path(@"hud/current.json"), outcome);
           if (task.terminationStatus != 0 || !clean.length || timedOut) {
+            if (guiding) buddy_end_guide();
             onStatus(@"error", outcome[@"text"] ?: buddy_t(@"Buddy error"), outcome[@"detail"] ?: @"");
             return;
           }
@@ -1837,14 +1846,14 @@ static void opencua_stop_voice_listen(NSTask *task) {
 }
 
 static NSTask *opencua_start_voice_listen(
-    NSString *activeAgent, void (^onReply)(NSString *reply),
+    NSString *activeAgent, NSString *mode, BuddyVoiceTurn *turn,
     void (^showStatus)(NSString *state, NSString *title, NSString *body),
     void (^onFailure)(BuddyFailure),
     void (^onFinished)(NSString *heard, NSString *err)) {
   // No prompt exists on capture/transcription failure. Never invent a transcript.
   void (^onStatus)(NSString *, NSString *, NSString *) =
       ^(NSString *state, NSString *title, NSString *body) {
-        if ([state isEqual:@"error"]) buddy_history_error(activeAgent, @"", title, body);
+        if ([state isEqual:@"error"] && ![mode isEqual:@"dictate"]) buddy_history_error(activeAgent, @"", title, body);
         if (showStatus) showStatus(state, title, body);
       };
   NSDictionary *harness = buddy_harness_read();
@@ -1909,6 +1918,8 @@ static NSTask *opencua_start_voice_listen(
   NSString *listenTitle =
       [NSString stringWithFormat:buddy_t(@"Listening (%@)…"), engineLabel];
   NSString *listenBody = buddy_t(@"Speak now — release hotkey or click Voice to send");
+  if ([mode isEqual:@"dictate"]) listenBody = buddy_t(@"Dictating · Finish to insert, Esc to cancel");
+  else if (![mode isEqual:@"ask"]) listenBody = buddy_t(@"Speak, then click Finish");
   opencua_write_json(opencua_state_path(@"hud/current.json"), @{
     @"state" : @"listening",
     @"text" : listenTitle,
@@ -1939,7 +1950,7 @@ static NSTask *opencua_start_voice_listen(
     task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
     task.arguments = opencua_hex_listen_args(helper);
   } else if (useGemini || useEleven) {
-    wavPath = opencua_state_path(@"buddy/voice-capture.wav");
+    wavPath = opencua_state_path([NSString stringWithFormat:@"buddy/voice-%@.wav", NSUUID.UUID.UUIDString]);
     [NSFileManager.defaultManager
               createDirectoryAtPath:wavPath.stringByDeletingLastPathComponent
         withIntermediateDirectories:YES
@@ -1975,10 +1986,11 @@ static NSTask *opencua_start_voice_listen(
         NSString *heard = opencua_string(res, @"text");
         NSString *err = opencua_string(res, @"error");
         if (useGemini || useEleven) {
-          if (err.length == 0 && wavPath.length > 0 &&
+          if (!turn.cancelled && !opencua_stop_engaged() && err.length == 0 && wavPath.length > 0 &&
               [NSFileManager.defaultManager fileExistsAtPath:wavPath]) {
             if (onStatus != nil) {
               dispatch_async(dispatch_get_main_queue(), ^{
+                if (turn.cancelled || opencua_stop_engaged()) return;
                 onStatus(@"working",
                          [NSString stringWithFormat:buddy_t(@"Transcribing (%@)…"), engineLabel],
                          buddy_t(@"Converting speech to text…"));
@@ -1986,8 +1998,8 @@ static NSTask *opencua_start_voice_listen(
             }
             NSString *apiErr = nil;
             heard = useGemini
-                        ? buddy_transcribe_gemini_wav(wavPath, locale, &apiErr)
-                        : buddy_transcribe_elevenlabs_wav(wavPath, locale, &apiErr);
+                        ? buddy_transcribe_gemini_wav(wavPath, locale, turn, &apiErr)
+                        : buddy_transcribe_elevenlabs_wav(wavPath, locale, turn, &apiErr);
             if (apiErr.length > 0)
               err = apiErr;
           }
@@ -2012,24 +2024,17 @@ static NSTask *opencua_start_voice_listen(
                         task.terminationStatus, provider,
                         (unsigned long)heard.length, err ?: @"none");
         dispatch_async(dispatch_get_main_queue(), ^{
-          if (onFinished != nil)
-            onFinished(heard, err);
-        });
-        if (heard.length > 0) {
-          dispatch_async(dispatch_get_main_queue(), ^{
-            opencua_dispatch_prompt_to_agent(activeAgent, heard, onReply, showStatus, onFailure);
-          });
-          return;
-        }
-        NSDictionary *outcome = opencua_voice_outcome(heard, err);
-        opencua_write_json(opencua_state_path(@"hud/current.json"), outcome);
-        if (onStatus != nil && outcome != nil) {
-          dispatch_async(dispatch_get_main_queue(), ^{
+          BOOL cancelled = turn.cancelled || opencua_stop_engaged();
+          if (onFinished) onFinished(cancelled ? nil : heard, cancelled ? nil : err);
+          if (cancelled || (heard.length && !err.length)) return;
+          NSDictionary *outcome = opencua_voice_outcome(nil, err);
+          opencua_write_json(opencua_state_path(@"hud/current.json"), outcome);
+          if (onStatus && outcome) {
             if (onFailure && outcome[@"failure"]) onFailure([outcome[@"failure"] integerValue]);
             onStatus(@"error", outcome[@"text"] ?: buddy_t(@"Voice input failed"),
                      outcome[@"detail"] ?: @"");
-          });
-        }
+          }
+        });
       });
   return task;
 }
@@ -2161,6 +2166,15 @@ static HudPanel *buddy_overlay_panel(NSRect frame, NSView *content, BOOL interac
 
 static NSString *buddy_drawings_path(void) {
   return opencua_state_path(@"buddy/drawings.json");
+}
+
+// With Reduce Motion on, the pill and the bubble change size and fade at once
+// and the status dot holds still.
+static BOOL buddy_reduce_motion(void) {
+  return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+}
+static NSTimeInterval buddy_motion(NSTimeInterval duration) {
+  return buddy_reduce_motion() ? 0 : duration;
 }
 
 @implementation StatusController
@@ -2355,6 +2369,10 @@ static NSString *buddy_drawings_path(void) {
       [weakSelf askBuddy:question];
     };
     bv.onStop = ^{
+      if (weakSelf.voiceListening) {
+        [weakSelf endVoiceTalk];
+        return;
+      }
       buddy_interrupt(YES);
       [weakSelf hideBubble];
     };
@@ -2368,6 +2386,7 @@ static NSString *buddy_drawings_path(void) {
                atIndex:button == BuddyBubbleButtonPrevious ? index + 1 : index - 1];
     };
     bv.onDismiss = ^{
+      if (weakSelf.activeVoiceTask) [weakSelf cancelVoiceTalk];
       [weakSelf stopSpeaking];
       [weakSelf hideBubble];
     };
@@ -2431,7 +2450,7 @@ static NSString *buddy_drawings_path(void) {
     self.bubblePanel.alphaValue = 0;
     [self.bubblePanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-      context.duration = 0.14;
+      context.duration = buddy_motion(0.14);
       self.bubblePanel.animator.alphaValue = 1;
     }];
   }
@@ -2444,7 +2463,7 @@ static NSString *buddy_drawings_path(void) {
   self.bubbleExpiresAt = 0;
   [NSAnimationContext
       runAnimationGroup:^(NSAnimationContext *context) {
-        context.duration = 0.15;
+        context.duration = buddy_motion(0.15);
         self.bubblePanel.animator.alphaValue = 0;
       }
       completionHandler:^{
@@ -2459,14 +2478,15 @@ static NSString *buddy_drawings_path(void) {
   BOOL hasNotch = !self.bottomMode && safeTop > 0;
   self.useMenuBarItem = (!self.bottomMode && !hasNotch);
   self.view.hasHardwareNotch = hasNotch;
-  NSSize restSz = status_size_for_state(hasNotch, safeTop, NO, NO);
+  NSSize restSz = status_size_for_state(hasNotch, safeTop, NO, 0);
   self.restingFrame =
       status_frame_for_screen(screen, restSz, self.bottomMode, NO);
+  self.appliedHeight = self.view.expandedHeight;
   NSSize size = status_size_for_state(hasNotch, safeTop, self.expanded,
-                                      self.view.showingSettings);
+                                      self.appliedHeight);
   NSRect target =
       status_frame_for_screen(screen, size, self.bottomMode, self.expanded);
-  if (animated) {
+  if (animated && !buddy_reduce_motion()) {
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
       context.duration = 0.16;
       [self.panel.animator setFrame:target display:YES];
@@ -2673,27 +2693,77 @@ static NSString *buddy_drawings_path(void) {
   [self.followView setNeedsDisplay:YES];
   [self updateFlightAt:self.legStarted];
 }
-- (void)beginVoiceTalk {
-  if (self.voiceListening)
+- (void)launchJob:(NSArray *)args finished:(void (^)(BOOL, NSString *))finished {
+  buddy_cli(args, finished);
+}
+- (void)routeText:(NSString *)text mode:(NSString *)mode agent:(NSString *)agent {
+  NSString *prompt = writing_route(mode, text);
+  if (!prompt.length || opencua_stop_engaged()) return;
+  if (![mode isEqual:@"agent"]) {
+    [self askBuddy:prompt];
     return;
+  }
+  buddy_interrupt(YES);
+  [self stopSpeaking];
+  buddy_end_guide();
+  NSUInteger session = buddySession;
+  NSArray *args = writing_job(agent, prompt, self.view.attachmentLabel.length > 0);
+  [self showBubbleState:@"working" title:buddy_t(@"Buddy jobs") body:prompt followCursor:NO ttl:0];
+  [self launchJob:args finished:^(BOOL ok, NSString *output) {
+    if (session != buddySession) return;
+    buddy_history_append(agent ?: @"auto", prompt, output, !ok);
+    [self showBubbleState:ok ? @"done" : @"error" title:buddy_t(@"Buddy jobs") body:output followCursor:NO ttl:9];
+  }];
+}
+- (void)beginVoiceTalk {
+  [self beginVoiceMode:HudButtonVoice];
+}
+- (void)beginVoiceMode:(HudButton)button {
+  if (self.activeVoiceTask || opencua_stop_engaged()) return;
+  NSString *mode = button == HudButtonDictate ? @"dictate" : button == HudButtonGuide ? @"guide" :
+                   button == HudButtonAgent ? @"agent" : @"ask";
+  NSString *agent = self.view.activeAgent;
+  if (button == HudButtonAgent) {
+    NSDictionary *harness = buddy_harness_read();
+    if (!harness.count || opencua_true(harness, @"autoRoute")) agent = @"auto";
+    if (![@[@"auto", @"omo", @"claude", @"codex"] containsObject:agent ?: @""]) {
+      [self showBubbleState:@"error" title:buddy_t(@"Run agent")
+          body:buddy_t(@"Choose Claude, Codex or OmO for background work.") followCursor:NO ttl:6];
+      return;
+    }
+  }
+  NSString *draft = self.view.promptField.stringValue;
+  if ((button == HudButtonGuide || button == HudButtonAgent) && writing_trim(draft).length) {
+    self.view.promptField.stringValue = @"";
+    [self collapseNow];
+    [self routeText:draft mode:mode agent:agent];
+    return;
+  }
+  NSDictionary *target = nil;
+  if (button == HudButtonDictate) {
+    target = writing_field(opencua_settings(), YES);
+    if (!target) {
+      [self showBubbleState:@"error" title:buddy_t(@"Dictate") body:buddy_t(@"Choose an editable field first.")
+                followCursor:NO ttl:5];
+      return;
+    }
+  }
   buddy_interrupt(YES);
   [self stopSpeaking];
   self.view.replyText = nil;
   self.view.speechDetail = nil;
   self.view.failure = BuddyFailureNone;
   self.voiceListening = YES;
+  self.voiceTurn = [BuddyVoiceTurn new];
+  self.view.recordingButton = button;
   self.followView.listening = YES;
   [self collapseNow];
   __weak StatusController *weakSelf = self;
   self.activeVoiceTask = opencua_start_voice_listen(
-      self.view.activeAgent,
-      ^(NSString *reply) {
-        [weakSelf showAnswer:reply];
-      },
+      agent, mode, self.voiceTurn,
       ^(NSString *state, NSString *title, NSString *body) {
-        BOOL follow = [state isEqualToString:@"listening"] ||
-                      [state isEqualToString:@"working"];
-        NSTimeInterval ttl = follow ? 0 : 9.0;
+        BOOL follow = [state isEqualToString:@"working"];
+        NSTimeInterval ttl = follow || [state isEqual:@"listening"] ? 0 : 9.0;
         [weakSelf showBubbleState:state
                             title:title
                              body:body
@@ -2702,19 +2772,41 @@ static NSString *buddy_drawings_path(void) {
       },
       ^(BuddyFailure failure) { weakSelf.view.failure = failure; },
       ^(NSString *heard, NSString *err) {
-        if (heard.length) weakSelf.view.continuingSubject = nil;
-        (void)err;
         weakSelf.voiceListening = NO;
+        weakSelf.view.recordingButton = HudButtonNone;
+        [weakSelf.view setNeedsDisplay:YES];
         weakSelf.activeVoiceTask = nil;
+        weakSelf.voiceTurn = nil;
         weakSelf.followView.listening = NO;
+        if (!heard.length || err.length) return;
+        opencua_write_json(opencua_state_path(@"hud/current.json"), @{@"state":@"idle"});
+        if (target) {
+          BOOL inserted = writing_insert(target, heard, 0, WritingDictate);
+          [weakSelf showBubbleState:inserted ? @"done" : @"error" title:buddy_t(@"Dictate")
+              body:buddy_t(inserted ? @"Dictation inserted" : @"Not inserted. Check the original field.")
+              followCursor:NO ttl:4];
+          return;
+        }
+        [weakSelf routeText:heard mode:mode agent:agent];
       });
 }
 - (void)endVoiceTalk {
+  if (!self.voiceListening) return;
   opencua_stop_voice_listen(self.activeVoiceTask);
   self.voiceListening = NO;
   self.followView.listening = NO;
 }
+- (void)cancelVoiceTalk {
+  [self.voiceTurn cancel];
+  [self endVoiceTalk];
+  [self hideBubble];
+  opencua_write_json(opencua_state_path(@"hud/current.json"), @{@"state":@"idle"});
+}
 - (void)pollSummonHotkey {
+  if (self.activeVoiceTask && !self.voiceTurn.cancelled &&
+      (opencua_stop_engaged() || CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, 53))) {
+    [self cancelVoiceTalk];
+  }
   if (self.settingsWindow != nil && self.settingsWindow.recordingHotkey)
     return;
   BOOL isModOnly = YES;
@@ -2733,8 +2825,9 @@ static NSString *buddy_drawings_path(void) {
     } else if (isModOnly && !self.hotkeyCancelledByOtherKey) {
       if (opencua_any_common_non_modifier_key_down()) {
         self.hotkeyCancelledByOtherKey = YES;
-        if (self.hotkeyVoiceStarted)
-          [self endVoiceTalk];
+        if (self.hotkeyVoiceStarted) {
+          [self cancelVoiceTalk];
+        }
         return;
       }
       if (!self.hotkeyVoiceStarted &&
@@ -2789,7 +2882,6 @@ static NSString *buddy_drawings_path(void) {
     active = installed.count > 0 ? installed[0] : @"";
   }
   self.view.activeAgent = active;
-  self.view.harnessBadge = opencua_true(harness, @"autoRoute") || !harness.count ? buddy_t(@"Auto") : buddy_harness_badge_string(harness);
   NSDictionary *pending =
       opencua_read_json(opencua_state_path(@"buddy/pending-context.json"));
   self.view.attachmentLabel = opencua_string(pending, @"label") ?: @"";
@@ -2820,7 +2912,7 @@ static NSString *buddy_drawings_path(void) {
     self.panel.alphaValue = 0;
     [self.panel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-      context.duration = 0.14;
+      context.duration = buddy_motion(0.14);
       self.panel.animator.alphaValue = 1;
     }];
   }
@@ -2901,6 +2993,7 @@ static NSString *buddy_drawings_path(void) {
   [self.panel makeFirstResponder:nil];
   self.panel.allowKeyForInput = NO;
   if (self.panel.isKeyWindow) [self.panel resignKeyWindow];
+  [self.view setNeedsDisplay:YES];
 }
 - (void)focusPromptInput {
   if (self.view.showingTour) return;
@@ -2917,9 +3010,14 @@ static NSString *buddy_drawings_path(void) {
   self.panel.allowKeyForInput = YES;
   [self.panel makeKeyWindow];
   [self.panel makeFirstResponder:field];
+  [self.view setNeedsDisplay:YES];
 }
+// An empty prompt sends nothing, so the panel stays open with the caret where
+// it was instead of collapsing as if something had been sent.
 - (void)submitPrompt {
-  NSString *text = self.view.promptField.stringValue ?: @"";
+  if (!self.view.hasPromptText)
+    return;
+  NSString *text = self.view.promptField.stringValue;
   self.view.promptField.stringValue = @"";
   [self releaseInput];
   [self collapseNow];
@@ -2927,6 +3025,7 @@ static NSString *buddy_drawings_path(void) {
 }
 - (void)askBuddy:(NSString *)text {
   if (text.length > 0) {
+    if (self.activeVoiceTask) [self cancelVoiceTalk];
     self.view.continuingSubject = nil;
     self.view.failure = BuddyFailureNone;
     [self stopSpeaking];
@@ -2962,6 +3061,8 @@ static NSString *buddy_drawings_path(void) {
 }
 - (void)controlTextDidChange:(NSNotification *)notification {
   if (notification.object == self.view.searchField) [self.view filterHistory];
+  // Send lights up as soon as there is something to send.
+  else if (notification.object == self.view.promptField) [self.view setNeedsDisplay:YES];
 }
 - (BOOL)control:(NSControl *)control
                textView:(NSTextView *)textView
@@ -3041,7 +3142,7 @@ static NSString *buddy_drawings_path(void) {
   [self trackPointer];
   NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
   if (self.bubbleVisible && self.bubblePanel != nil) {
-    if ([self.bubbleView.state isEqual:@"answering"]) {
+    if ([self.bubbleView.state isEqual:@"answering"] && !buddy_reduce_motion()) {
       self.bubbleView.phase += 0.12;
       [self.bubbleView setNeedsDisplay:YES];
     }
@@ -3099,8 +3200,21 @@ static NSString *buddy_drawings_path(void) {
       }
     }
   }
+  // A banner, an attachment, history or the tour changes what the expanded
+  // panel stacks; its frame follows here, whichever path made the change.
+  if (self.shown && self.expanded && !self.offscreen &&
+      self.view.expandedHeight != self.appliedHeight)
+    [self updateFrameAnimated:YES];
   if (!self.shown || !status_pulses(self.view.displayState))
     return;
+  // Reduce Motion: the dot rests at full strength instead of pulsing.
+  if (buddy_reduce_motion()) {
+    if (self.view.phase != M_PI_2) {
+      self.view.phase = M_PI_2;
+      [self.view setNeedsDisplay:YES];
+    }
+    return;
+  }
   self.view.phase += 0.12;
   [self.view setNeedsDisplay:YES];
 }
@@ -3114,7 +3228,7 @@ static NSString *buddy_drawings_path(void) {
   self.panel.ignoresMouseEvents = YES;
   [NSAnimationContext
       runAnimationGroup:^(NSAnimationContext *context) {
-        context.duration = 0.2;
+        context.duration = buddy_motion(0.2);
         self.panel.animator.alphaValue = 0;
       }
       completionHandler:^{
@@ -3135,20 +3249,14 @@ static NSString *buddy_drawings_path(void) {
     [self hide];
     return;
   }
-  NSString *text = update_string(update, @"text");
-  NSString *detail = update_string(update, @"detail");
-  if (control != OpencuaControlAgent) {
-    BOOL paused = control == OpencuaControlPaused;
-    text = paused ? buddy_t(@"Agents paused") : buddy_t(@"You have control");
-    state = @"paused";
-  }
+  [self.view showState:state
+                  text:update_string(update, @"text")
+               control:control];
+  state = self.view.state;
   if ([state isEqualToString:@"error"]) {
     self.view.replyText = @"";
   }
-  self.view.state = state;
-  self.view.text = text.length > 0 ? text : buddy_t(@"OpenCUA Buddy");
-  self.view.detail = detail;
-  self.view.control = control;
+  self.view.detail = update_string(update, @"detail");
   self.bottomMode = bottomMode;
   self.statusResetAt =
       ([state isEqualToString:@"done"] || [state isEqualToString:@"error"])
@@ -3171,7 +3279,7 @@ static NSString *buddy_drawings_path(void) {
     self.panel.alphaValue = 0;
     [self.panel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *context) {
-      context.duration = 0.15;
+      context.duration = buddy_motion(0.15);
       self.panel.animator.alphaValue = 1;
     }];
   }
@@ -3207,6 +3315,12 @@ static void handle_button(HudButton button, StatusController *controller);
     handle_button(HudButtonVoice, self);
   } else if ([command isEqualToString:@"settings"]) {
     handle_button(HudButtonSettings, self);
+  } else if ([command isEqualToString:@"dictate"]) {
+    handle_button(HudButtonDictate, self);
+  } else if ([command isEqualToString:@"run-agent"]) {
+    handle_button(HudButtonAgent, self);
+  } else if ([command isEqualToString:@"clear-notes"]) {
+    handle_button(HudButtonClearNotes, self);
   } else if ([command isEqualToString:@"dismiss-bubble"]) {
     [self stopSpeaking];
     [self hideBubble];
@@ -3248,6 +3362,9 @@ static void handle_button(HudButton button, StatusController *controller) {
   case HudButtonPause:
     if (control == OpencuaControlAgent)
       opencua_set_control(OpencuaControlPaused, @"paused from Buddy HUD");
+    else if (control == OpencuaControlTakeover)
+      opencua_set_control(OpencuaControlAgent,
+                          @"the person gave control back from Buddy HUD");
     else
       opencua_set_control(OpencuaControlAgent, @"resumed from Buddy HUD");
     break;
@@ -3330,11 +3447,14 @@ static void handle_button(HudButton button, StatusController *controller) {
         });
     break;
   }
+  case HudButtonDictate:
+  case HudButtonGuide:
+  case HudButtonAgent:
   case HudButtonVoice:
     if (controller.voiceListening)
       [controller endVoiceTalk];
     else
-      [controller beginVoiceTalk];
+      [controller beginVoiceMode:button];
     break;
   case HudButtonSpeech:
     if (view.speaking)
@@ -3641,8 +3761,9 @@ static BOOL buddy_history_ui_test(StatusController *controller, NSString *longRe
       !buddy_history_navigate(bubble, BuddyBubbleButtonContinue) ||
       ![buddyTurns isEqual:@[@"User: old\nBuddy: old"]] || view.showingHistory ||
       ![view.promptField.placeholderAttributedString.string containsString:@"old"]) return NO;
-  if (!buddy_history_click(controller, HudButtonLastAnswer) || ![bubble.body isEqual:@"다음 단계"] ||
-      !buddy_history_click(controller, HudButtonHistory) ||
+  // Last answer has no button in the panel; its command path reopens it.
+  [controller handleBuddyCommand:@"show-last"];
+  if (![bubble.body isEqual:@"다음 단계"] || !buddy_history_click(controller, HudButtonHistory) ||
       !buddy_history_click(controller, HudButtonClearHistory) || buddy_history_read().count != 5) return NO;
   view.clearDeadline = NSProcessInfo.processInfo.systemUptime - 1;
   if (!buddy_history_click(controller, HudButtonClearHistory) || buddy_history_read().count != 5 ||
@@ -4310,17 +4431,35 @@ static BOOL buddy_test_layout(StatusView *view) {
   view.installedAgents = @[@"omo"];
   view.attachmentLabel = @"selection";
   view.replyText = @"reply";
-  view.harnessBadge = buddy_t(@"Neon · Low");
+  view.frame = NSMakeRect(0, 0, kExpandedWidth, view.expandedHeight);
   NSMutableArray *seen = [NSMutableArray new];
-  if (!buddy_fits(view.bounds, seen, view.headerRect, buddy_t(@"OpenCUA Buddy"), 13.5, NSFontWeightSemibold, 0) ||
-      !buddy_fits(view.bounds, seen, view.badgeRect, view.harnessBadge, 10.5, NSFontWeightSemibold, 12)) return NO;
+  if (!buddy_fits(view.bounds, seen, view.headerRect, buddy_t(@"OpenCUA Buddy"), kHudTitleSize,
+                  NSFontWeightSemibold, 0)) return NO;
   for (NSNumber *item in @[@(HudButtonSpeech), @(HudButtonPause), @(HudButtonSettings), @(HudButtonLasso),
-                           @(HudButtonClearNotes), @(HudButtonVoice), @(HudButtonHistory), @(HudButtonLastAnswer)]) {
+                           @(HudButtonVoice), @(HudButtonHistory)]) {
     HudButton button = item.integerValue;
-    BOOL speech = button == HudButtonSpeech;
     if (!buddy_fits(view.bounds, seen, [view rectForButton:button], [view actionLabel:button] ?: @"",
-                    speech ? 12.5 : 11.5, NSFontWeightMedium, speech ? 38 : 24)) return NO;
+                    kHudLabelSize, NSFontWeightMedium, [view actionLabel:button] ? kHudPillChrome : 0)) return NO;
   }
+  for (NSNumber *item in @[@(HudButtonClearNotes), @(HudButtonLastAnswer), @(HudButtonDictate),
+                           @(HudButtonGuide), @(HudButtonAgent)])
+    if (!NSIsEmptyRect([view rectForButton:item.integerValue])) return NO;
+  // While agents may not act, the control toggle is the banner's button and
+  // the panel grows by exactly the banner.
+  CGFloat plain = view.expandedHeight;
+  for (NSNumber *mode in @[@(OpencuaControlTakeover), @(OpencuaControlPaused)]) {
+    view.control = mode.integerValue;
+    view.frame = NSMakeRect(0, 0, kExpandedWidth, view.expandedHeight);
+    NSRect banner = view.bannerRect, action = [view rectForButton:HudButtonPause];
+    [seen removeAllObjects];
+    if (view.expandedHeight != plain + kHudBannerHeight + kHudGap || !NSContainsRect(banner, action) ||
+        [view buttonAt:NSMakePoint(NSMidX(action), NSMidY(action))] != HudButtonPause ||
+        !buddy_fits(view.bounds, seen, action, view.bannerActionTitle, kHudLabelSize, NSFontWeightSemibold, 28) ||
+        NSIntersectsRect(banner, [view rectForPromptInput]) || NSIntersectsRect(banner, view.headerRect))
+      return NO;
+  }
+  view.control = OpencuaControlAgent;
+  view.frame = NSMakeRect(0, 0, kExpandedWidth, kExpandedHeight);
   view.showingTour = YES;
   for (NSInteger step = 0; step < kBuddyTourSteps; step++) {
     view.tourStep = step;
@@ -4379,10 +4518,11 @@ static int run_self_test(NSString *feed) {
   view.showingSettings = NO;
   [view syncPromptFieldLayout];
 
-  HudButton mainBtns[] = {HudButtonPause, HudButtonSettings,
-                          HudButtonSendPrompt, HudButtonLasso, HudButtonVoice};
+  HudButton mainBtns[] = {HudButtonPause, HudButtonSettings, HudButtonSendPrompt,
+                          HudButtonLasso, HudButtonVoice, HudButtonHistory};
+  const NSInteger mainCount = sizeof(mainBtns) / sizeof(*mainBtns);
   NSInteger mainHits = 0;
-  for (int i = 0; i < 5; i++) {
+  for (NSInteger i = 0; i < mainCount; i++) {
     NSRect r = [view rectForButton:mainBtns[i]];
     if ([view buttonAt:NSMakePoint(NSMidX(r), NSMidY(r))] == mainBtns[i])
       mainHits += 1;
@@ -4399,9 +4539,12 @@ static int run_self_test(NSString *feed) {
   view.pressed = ^(HudButton button) {
     windowPressed = button;
   };
-  HudButton inputBtns[] = {HudButtonLasso, HudButtonVoice};
+  // The pill row the person sees; Dictate, Guide me and Run agent have no
+  // button and are reached through their commands.
+  HudButton inputBtns[] = {HudButtonLasso, HudButtonVoice, HudButtonHistory};
+  const NSInteger windowCount = sizeof(inputBtns) / sizeof(*inputBtns);
   NSInteger windowClicks = 0;
-  for (int i = 0; i < 2; i++) {
+  for (NSInteger i = 0; i < windowCount; i++) {
     windowPressed = HudButtonNone;
     NSRect r = [view rectForButton:inputBtns[i]];
     NSPoint inWindow =
@@ -4481,7 +4624,9 @@ static int run_self_test(NSString *feed) {
                               sw.harnessEffortSeg != nil &&
                               sw.harnessInstructionsView != nil &&
                               sw.harnessResolvedLabel != nil &&
-                              sw.sidebarButtons.count == 6);
+                              sw.sidebarButtons.count == 7);
+  [sw buildRootViewWithInstalledPaths:fakePaths tab:BuddySettingsTabWriting];
+  settingsWindowBuilt = settingsWindowBuilt && sw.writingApps && sw.writingSites && sw.writingWords;
   [sw buildRootViewWithInstalledPaths:fakePaths tab:BuddySettingsTabPermissions];
   BOOL permTabOk = (sw.micBadge != nil && sw.speechBadge != nil &&
                     sw.axBadge != nil && sw.screenBadge != nil);
@@ -4750,9 +4895,20 @@ static int run_self_test(NSString *feed) {
   BOOL marksFollowOk = buddy_test_tracking();
   BOOL notesFileOk = NO;
   BOOL notesPersistOk = buddy_test_notes(&notesFileOk);
-  NSRect clearNotes = [view rectForButton:HudButtonClearNotes];
+  // Clear notes has no button in the panel; its command path empties the
+  // notes file.
+  NSString *notesFixture = opencua_state_path(NSUUID.UUID.UUIDString);
+  opencua_use_state_dir(notesFixture);
+  StatusController *notesReader = [StatusController new];
+  notesReader.offscreen = YES;
+  notesReader.view = [[StatusView alloc] initWithFrame:NSMakeRect(0, 0, kExpandedWidth, kExpandedHeight)];
   notesPersistOk = notesPersistOk &&
-      [view buttonAt:NSMakePoint(NSMidX(clearNotes), NSMidY(clearNotes))] == HudButtonClearNotes;
+      buddy_add_notes(buddy_drawings_path(), buddy_parse_callouts(@"[NOTE 4,6 확인하세요]")) &&
+      buddy_read_notes(buddy_drawings_path()).count == 1;
+  [notesReader handleBuddyCommand:@"clear-notes"];
+  notesPersistOk = notesPersistOk && !buddy_read_notes(buddy_drawings_path()).count;
+  opencua_use_state_dir(originalState);
+  [NSFileManager.defaultManager removeItemAtPath:notesFixture error:nil];
   BOOL stringsOk = buddy_test_strings(), tourOk = YES, errorActionsOk = YES, layoutLangOk = YES;
   for (NSString *language in @[@"en", @"ko"]) {
     NSString *fixture = opencua_state_path(NSUUID.UUID.UUIDString);
@@ -4775,7 +4931,7 @@ static int run_self_test(NSString *feed) {
                 calloutScreensOk && cursorFlightOk && marksFollowOk && notesPersistOk && notesFileOk &&
                 history.write && history.read && history.context && history.ui && history.empty &&
                 streamDecodeOk && streamPartialOk && streamProcessOk && streamBubbleOk && nextChipsOk && interruptOk &&
-                sequenceOk && transferOk && memoryOk && watchOk && actionOk && contextOk && (mainHits == 5) && (windowClicks == 2) && outcomesOk && replyOk &&
+                sequenceOk && transferOk && memoryOk && watchOk && actionOk && contextOk && (mainHits == mainCount) && (windowClicks == windowCount) && outcomesOk && replyOk &&
                 (agentHits == (NSInteger)installed.count) &&
                 promptRectValid && antiFlickerOk && settingsWindowBuilt &&
                 permTabOk && voiceTabOk && apiVaultOk && bubbleOk && intelOk &&
@@ -4889,6 +5045,12 @@ static int run_status(NSString *feed, NSString *placementOverride) {
   controller.view = view;
   controller.placementOverride = placementOverride;
   __weak StatusController *owner = controller;
+  BuddyWriting *writing = [BuddyWriting new];
+  writing.busy = ^BOOL{
+    return !owner || owner.expanded || owner.voiceListening || owner.activeVoiceTask ||
+           owner.activeDrawTask.isRunning || owner.settingsWindow.window.visible ||
+           owner.hotkeyWasDown || buddyActiveRun || guideGoal || [owner.view.state isEqual:@"working"];
+  };
   view.openRemedy = ^(NSString *target) {
     if ([target isEqual:kBuddySetupCommand]) {
       NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
@@ -4989,6 +5151,7 @@ static int run_status(NSString *feed, NSString *placementOverride) {
       return;
     lastData = data;
     if (![cfgData isEqualToData:lastConfigData]) {
+      [writing cancel];
       buddy_set_language(opencua_string(opencua_settings(), @"buddyUiLanguage"));
       [controller.bubbleView setNeedsDisplay:YES];
     }
@@ -4999,6 +5162,7 @@ static int run_status(NSString *feed, NSString *placementOverride) {
     lastHidden = hidden;
     lastBottomMode = bottomMode;
     [controller apply:update control:control hidden:hidden];
+    if (hidden || control != OpencuaControlAgent || writing.busy()) [writing cancel];
   };
   controller.globalClickMonitor = [NSEvent
       addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown |
@@ -5076,12 +5240,14 @@ static int run_status(NSString *feed, NSString *placementOverride) {
     dispatch_resume(changes);
   }
   reload();
+  [writing update];
   [controller reloadNotes];
   [NSTimer scheduledTimerWithTimeInterval:1.0
                                   repeats:YES
                                     block:^(NSTimer *timer) {
                                       (void)timer;
                                       reload();
+                                      [writing update];
                                       [controller reloadNotes];
                                       if (demoDeadline && demoDeadline.timeIntervalSinceNow <= 0) {
                                         demoSnapshot = nil;
@@ -5130,6 +5296,7 @@ static int run_status(NSString *feed, NSString *placementOverride) {
       [NSEvent removeMonitor:controller.globalClickMonitor];
     if (controller.activeDrawTask != nil && controller.activeDrawTask.isRunning)
       [controller.activeDrawTask terminate];
+    [controller.voiceTurn cancel];
     if (controller.activeVoiceTask != nil && controller.activeVoiceTask.isRunning)
       [controller.activeVoiceTask terminate];
     if (speechTask || speechPending) buddy_stop_speaking();
@@ -5193,9 +5360,11 @@ static void print_usage(void) {
   fprintf(stderr,
           "usage: buddy-hud --status --feed <dir> [--placement bottom|notch]\n"
           "       buddy-hud --status [--placement bottom|notch] [--expanded] "
-          "[--settings] [--notch-sim] [--lang en|ko] [--tour-step 0..3] --snapshot <png>\n"
+          "[--settings --settings-tab 0..6] [--notch-sim] [--lang en|ko] [--tour-step 0..3]\n"
+          "           [--control agent|paused|user-takeover] [--state idle|working|done|awaiting_verification|error]\n"
+          "           [--text <title>] [--detail <text>] [--attach-snap] [--speaking] --snapshot <png>\n"
           "       buddy-hud --status [--history-snap|--history-empty-snap|--history-answer-snap] --snapshot <png>\n"
-          "       buddy-hud --status [--stream-snap|--chips-snap|--callouts-snap] --snapshot <png>\n"
+          "       buddy-hud --status [--stream-snap|--chips-snap|--callouts-snap|--writing-snap] --snapshot <png>\n"
           "       buddy-hud --lasso [--snapshot <png>]\n"
           "       buddy-hud --draw\n"
           "       buddy-hud --draw-snapshot <png> [--drawings <json>]\n"
@@ -5208,11 +5377,13 @@ int main(int argc, char **argv) {
     BOOL lasso = NO;
     BOOL liveDraw = NO;
     BOOL selfTest = NO;
-    BOOL takenOver = NO;
+    OpencuaControl snapshotControl = OpencuaControlAgent;
+    BOOL attachSnap = NO;
     BOOL expandedSnap = NO;
     BOOL settingsSnap = NO;
     BOOL cursorSnap = NO;
     BOOL calloutsSnap = NO;
+  BOOL writingSnap = NO;
     BOOL bubbleSnap = NO;
     BOOL streamSnap = NO, chipsSnap = NO;
     BOOL historySnap = NO, historyEmptySnap = NO, historyAnswerSnap = NO;
@@ -5252,6 +5423,8 @@ int main(int argc, char **argv) {
         bubbleSnap = YES;
       else if ([argument isEqualToString:@"--stream-snap"])
         streamSnap = YES;
+      else if ([argument isEqualToString:@"--writing-snap"])
+        writingSnap = YES;
       else if ([argument isEqualToString:@"--chips-snap"])
         chipsSnap = YES;
       else if ([argument isEqualToString:@"--history-snap"])
@@ -5269,12 +5442,23 @@ int main(int argc, char **argv) {
         NSString *step = @(argv[++index]);
         tourStep = step.integerValue;
         if (tourStep < 0 || tourStep >= kBuddyTourSteps || ![step isEqual:@(tourStep).stringValue]) usage = YES;
-      } else if ([argument isEqualToString:@"--settings-tab"] && index + 1 < argc)
-        settingsTab = atoi(argv[++index]);
-      else if ([argument isEqualToString:@"--notch-sim"])
+      } else if ([argument isEqualToString:@"--settings-tab"] && index + 1 < argc) {
+        NSString *tab = @(argv[++index]);
+        settingsTab = tab.integerValue;
+        if (settingsTab < 0 || settingsTab > BuddySettingsTabWriting || ![tab isEqual:@(settingsTab).stringValue])
+          usage = YES;
+      } else if ([argument isEqualToString:@"--notch-sim"])
         notchSim = YES;
       else if ([argument isEqualToString:@"--taken-over"])
-        takenOver = YES;
+        snapshotControl = OpencuaControlTakeover;
+      else if ([argument isEqualToString:@"--control"] && index + 1 < argc) {
+        NSString *mode = @(argv[++index]);
+        if ([mode isEqual:@"agent"]) snapshotControl = OpencuaControlAgent;
+        else if ([mode isEqual:@"paused"]) snapshotControl = OpencuaControlPaused;
+        else if ([mode isEqual:@"user-takeover"]) snapshotControl = OpencuaControlTakeover;
+        else usage = YES;
+      } else if ([argument isEqualToString:@"--attach-snap"])
+        attachSnap = YES;
       else if ([argument isEqualToString:@"--snapshot"] && index + 1 < argc)
         snapshot = @(argv[++index]);
       else if ([argument isEqualToString:@"--draw-snapshot"] &&
@@ -5298,10 +5482,10 @@ int main(int argc, char **argv) {
     if (speakingSnap && !snapshot) usage = YES;
     if ((snapshotLanguage || tourStep >= 0) && (!snapshot.length || liveDraw || drawSnapshot || selfTest)) usage = YES;
     if (tourStep >= 0 && (!status || settingsSnap || cursorSnap || bubbleSnap || historySnap || historyEmptySnap ||
-                          historyAnswerSnap || streamSnap || chipsSnap || calloutsSnap)) usage = YES;
-    if ((historySnap || historyEmptySnap || historyAnswerSnap || streamSnap || chipsSnap || calloutsSnap) &&
+                            historyAnswerSnap || streamSnap || chipsSnap || calloutsSnap || writingSnap)) usage = YES;
+    if ((historySnap || historyEmptySnap || historyAnswerSnap || streamSnap || chipsSnap || calloutsSnap || writingSnap) &&
         (!snapshot || !status || liveDraw || drawSnapshot || selfTest ||
-         historySnap + historyEmptySnap + historyAnswerSnap + streamSnap + chipsSnap + calloutsSnap != 1)) usage = YES;
+         historySnap + historyEmptySnap + historyAnswerSnap + streamSnap + chipsSnap + calloutsSnap + writingSnap != 1)) usage = YES;
     if (placement != nil && ![placement isEqualToString:@"bottom"] &&
         ![placement isEqualToString:@"notch"]) {
       usage = YES;
@@ -5352,6 +5536,10 @@ int main(int argc, char **argv) {
       if (feed) opencua_use_state_dir(feed.stringByDeletingLastPathComponent);
       buddy_set_language(snapshotLanguage ?: opencua_string(opencua_settings(), @"buddyUiLanguage"));
       if (calloutsSnap) return buddy_callout_snapshot(snapshot);
+      if (writingSnap) {
+        NSTextField *label = writing_preview(statusText ?: @"feeling", statusText ? statusDetail : @"feling");
+        return write_view_png(writing_box(label), snapshot, @"writing");
+      }
       if (streamSnap || chipsSnap) {
         StatusController *reader = [StatusController new];
         reader.offscreen = YES;
@@ -5424,10 +5612,8 @@ int main(int argc, char **argv) {
       }
       StatusView *view = [StatusView new];
       view.speaking = speakingSnap;
-      view.state = statusState ?: @"idle";
-      view.text = statusText ?: buddy_t(@"OpenCUA Buddy");
+      [view showState:statusState ?: @"idle" text:statusText control:snapshotControl];
       view.detail = statusDetail ?: @"";
-      view.control = takenOver ? OpencuaControlTakeover : OpencuaControlAgent;
       view.hovered = HudButtonNone;
       view.showingTour = tourStep >= 0;
       view.tourStep = MAX(0, tourStep);
@@ -5437,20 +5623,20 @@ int main(int argc, char **argv) {
       view.installedAgents = opencua_detect_installed_agents();
       view.activeAgent =
           view.installedAgents.count > 0 ? view.installedAgents[0] : @"claude";
-      view.harnessBadge = buddy_t(@"Neon · Low");
-      view.attachmentLabel = buddy_t(@"Drawing (3 strokes)");
-      view.replyText = [statusState isEqualToString:@"error"]
-                           ? @""
-                           : @"I see the blue arrow you circled — click Save in the top-right to apply your changes.";
+      view.attachmentLabel = attachSnap ? buddy_t(@"Drawing (3 strokes)") : @"";
+      // Only an answer offers Speak; a resting panel has none.
+      view.replyText = speakingSnap || [statusState isEqualToString:@"done"]
+                           ? @"I see the blue arrow you circled — click Save in the top-right to apply your changes."
+                           : @"";
       view.cursorFollowEnabled = YES;
       view.speakAnswersEnabled = NO;
       view.hotkeyLabel = opencua_string(opencua_settings(), @"buddyShortcut") ?: @"ctrl+opt";
       view.phase = M_PI / 2;
-      NSSize size = status_size_for_state(notchSim, 32, view.expanded,
-                                          view.showingSettings);
-      view.frame = NSMakeRect(0, 0, size.width, size.height);
       if (historySnap || historyEmptySnap)
         [view showHistory:historyEmptySnap ? @[] : buddy_history_snapshot_rows()];
+      NSSize size = status_size_for_state(notchSim, 32, view.expanded,
+                                          view.expandedHeight);
+      view.frame = NSMakeRect(0, 0, size.width, size.height);
       [view syncPromptFieldLayout];
       return write_view_png(view, snapshot, placement ?: @"auto");
     }

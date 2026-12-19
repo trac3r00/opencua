@@ -14,23 +14,34 @@ static void print_menu(NSMenu *menu, const char *indent) {
       printf("%s---\n", indent);
       continue;
     }
-    printf("%s%s|%s%s\n", indent, item.title.UTF8String,
+    printf("%s%s|%s%s%s\n", indent, item.title.UTF8String,
            item.enabled ? "on" : "off",
-           item.state == NSControlStateValueOn ? "|checked" : "");
+           item.state == NSControlStateValueOn ? "|checked" : "",
+           item.submenu != nil ? "|submenu" : "");
     if (item.submenu != nil) {
       print_menu(item.submenu, "  ");
     }
   }
 }
 
-static NSMenu *fire(NSMenu *menu, NSString *title) {
-  NSInteger index = [menu indexOfItemWithTitle:title];
-  if (index >= 0) {
-    [menu performActionForItemAtIndex:index];
-  } else {
-    NSMenu *settings = [menu itemWithTitle:@"Settings"].submenu;
-    [settings performActionForItemAtIndex:[settings indexOfItemWithTitle:title]];
+// Items are found by their action, not their title, so the same steps run in
+// every menu language; the step names the title the person saw.
+static NSMenu *fire(NSMenu *menu, SEL action) {
+  NSMenu *owner = menu;
+  NSInteger index = [menu indexOfItemWithTarget:control_target()
+                                      andAction:action];
+  for (NSMenuItem *item in menu.itemArray) {
+    if (index < 0 && item.submenu != nil) {
+      owner = item.submenu;
+      index = [owner indexOfItemWithTarget:control_target() andAction:action];
+    }
   }
+  if (index < 0) {
+    fprintf(stderr, "no item for %s\n", sel_getName(action));
+    exit(1);
+  }
+  NSString *title = [owner itemAtIndex:index].title;
+  [owner performActionForItemAtIndex:index];
   fill_control_menu(menu);
   printf("== after %s (stop %s, control %s, hudHidden %s)\n", title.UTF8String,
          opencua_stop_engaged() ? "engaged" : "clear",
@@ -60,12 +71,15 @@ int main(int argc, const char *argv[]) {
     fill_control_menu(menu);
     printf("== initial\n");
     print_menu(menu, "");
-    fire(menu, @"Pause Agents");
-    fire(menu, @"Resume Agents");
-    fire(menu, @"Take Control");
-    fire(menu, @"Give Control Back");
-    fire(menu, @"Hide Bottom HUD");
-    fire(menu, @"Hide Bottom HUD");
+    fire(menu, @selector(pauseAgents:));
+    fire(menu, @selector(resumeAgents:));
+    fire(menu, @selector(takeControl:));
+    fire(menu, @selector(giveControlBack:));
+    fire(menu, @selector(pauseAgents:));
+    fire(menu, @selector(takeControl:));
+    fire(menu, @selector(giveControlBack:));
+    fire(menu, @selector(toggleHudHidden:));
+    fire(menu, @selector(toggleHudHidden:));
   }
   return 0;
 }

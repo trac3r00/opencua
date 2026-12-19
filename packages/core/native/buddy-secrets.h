@@ -107,7 +107,38 @@ static void buddy_remove_api_key(NSString *provider) {
   buddy_save_api_key_record(provider, @"", NO, nil);
 }
 
+@protocol BuddyVoiceUpload
+- (void)resume;
+- (void)cancel;
+@end
+
+@interface BuddyVoiceTurn : NSObject
+@property(atomic) BOOL cancelled;
+@property(nonatomic, strong) id<BuddyVoiceUpload> upload;
+- (void)cancel;
+- (BOOL)start:(id<BuddyVoiceUpload>)task;
+@end
+
+@implementation BuddyVoiceTurn
+- (void)cancel {
+  @synchronized (self) {
+    self.cancelled = YES;
+    [self.upload cancel];
+    self.upload = nil;
+  }
+}
+- (BOOL)start:(id<BuddyVoiceUpload>)task {
+  @synchronized (self) {
+    if (self.cancelled || opencua_stop_engaged()) return NO;
+    self.upload = task;
+    [task resume];
+    return YES;
+  }
+}
+@end
+
 static NSData *buddy_http_request_sync(NSURLRequest *request,
+                                       BuddyVoiceTurn *turn,
                                        NSInteger *statusOut,
                                        NSString **errorOut) {
   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -128,7 +159,12 @@ static NSData *buddy_http_request_sync(NSURLRequest *request,
           reqErr = err;
           dispatch_semaphore_signal(sem);
         }];
-  [task resume];
+  if (turn) {
+    if (![turn start:(id<BuddyVoiceUpload>)task]) {
+      [session invalidateAndCancel];
+      return nil;
+    }
+  } else [task resume];
   dispatch_semaphore_wait(
       sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(32 * NSEC_PER_SEC)));
   [session finishTasksAndInvalidate];
@@ -169,7 +205,7 @@ static BOOL buddy_verify_api_key_live(NSString *provider, NSString *rawKey,
   }
   NSInteger code = 0;
   NSString *netErr = nil;
-  buddy_http_request_sync(req, &code, &netErr);
+  buddy_http_request_sync(req, nil, &code, &netErr);
   if (netErr != nil) {
     if (errorOut != NULL)
       *errorOut = netErr;
@@ -189,6 +225,7 @@ static BOOL buddy_verify_api_key_live(NSString *provider, NSString *rawKey,
 }
 
 static NSString *buddy_transcribe_gemini_wav(NSString *wavPath, NSString *locale,
+                                             BuddyVoiceTurn *turn,
                                              NSString **errorOut) {
   NSString *key = buddy_get_api_key(@"gemini");
   if (key.length == 0) {
@@ -238,7 +275,7 @@ static NSString *buddy_transcribe_gemini_wav(NSString *wavPath, NSString *locale
 
   NSInteger code = 0;
   NSString *netErr = nil;
-  NSData *resp = buddy_http_request_sync(req, &code, &netErr);
+  NSData *resp = buddy_http_request_sync(req, turn, &code, &netErr);
   if (netErr != nil) {
     if (errorOut != NULL) *errorOut = netErr;
     return nil;
@@ -283,6 +320,7 @@ static NSString *buddy_elevenlabs_lang_code(NSString *locale) {
 
 static NSString *buddy_transcribe_elevenlabs_wav(NSString *wavPath,
                                                  NSString *locale,
+                                                 BuddyVoiceTurn *turn,
                                                  NSString **errorOut) {
   NSString *key = buddy_get_api_key(@"elevenlabs");
   if (key.length == 0) {
@@ -330,7 +368,7 @@ static NSString *buddy_transcribe_elevenlabs_wav(NSString *wavPath,
 
   NSInteger code = 0;
   NSString *netErr = nil;
-  NSData *resp = buddy_http_request_sync(req, &code, &netErr);
+  NSData *resp = buddy_http_request_sync(req, turn, &code, &netErr);
   if (netErr != nil) {
     if (errorOut != NULL) *errorOut = netErr;
     return nil;
@@ -380,6 +418,6 @@ static NSData *buddy_elevenlabs_audio(NSString *text) {
                  options:0
                    error:nil];
   NSInteger code = 0;
-  NSData *mp3 = buddy_http_request_sync(req, &code, nil);
+  NSData *mp3 = buddy_http_request_sync(req, nil, &code, nil);
   return code >= 200 && code < 300 && mp3.length ? mp3 : nil;
 }

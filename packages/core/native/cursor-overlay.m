@@ -241,6 +241,18 @@ static void fill_control_menu(NSMenu *menu);
   (void)sender;
   opencua_send_buddy_command(@"voice");
 }
+- (void)startBuddyDictate:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"dictate");
+}
+- (void)startBuddyRunAgent:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"run-agent");
+}
+- (void)clearBuddyNotes:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"clear-notes");
+}
 - (void)openBuddySettings:(id)sender {
   (void)sender;
   opencua_send_buddy_command(@"settings");
@@ -272,26 +284,117 @@ static ControlMenuTarget *control_target(void) {
   return gControlTarget;
 }
 
+// The menu speaks the person's language: OPENCUA_UI_LANG ("en" or "ko")
+// first, then Buddy's buddyUiLanguage in config.json, then the system's
+// preferred languages, the order buddy_resolve_language uses for the pill.
+// Read once per menu fill or status refresh, not once per string.
+static BOOL gMenuKorean = NO;
+
+static void refresh_menu_language(void) {
+  NSString *setting =
+      NSProcessInfo.processInfo.environment[@"OPENCUA_UI_LANG"];
+  if (![setting isEqualToString:@"en"] && ![setting isEqualToString:@"ko"]) {
+    setting = opencua_string(opencua_settings(), @"buddyUiLanguage");
+  }
+  if ([setting isEqualToString:@"ko"] || [setting isEqualToString:@"en"]) {
+    gMenuKorean = [setting isEqualToString:@"ko"];
+    return;
+  }
+  gMenuKorean = NO;
+  for (NSString *language in NSLocale.preferredLanguages) {
+    NSString *code = language.lowercaseString;
+    if ([code hasPrefix:@"ko"] || [code hasPrefix:@"en"]) {
+      gMenuKorean = [code hasPrefix:@"ko"];
+      return;
+    }
+  }
+}
+
+// English titles double as keys, as in buddy-strings.h.
+static NSString *menu_t(NSString *english) {
+  static NSDictionary<NSString *, NSString *> *korean;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    korean = @{
+      @"Agents may act" : @"에이전트 작동 가능",
+      @"%@ has control" : @"%@ 제어 중",
+      @"Agents paused" : @"에이전트 일시정지",
+      @"Your turn · agents stopped" : @"내 차례 · 에이전트 멈춤",
+      @"Awaiting verification" : @"확인 대기",
+      @"No agent is working" : @"작업 중인 에이전트 없음",
+      @"Agent" : @"에이전트",
+      @"working" : @"작업 중",
+      @"Pause Agents" : @"에이전트 일시정지",
+      @"Resume Agents" : @"에이전트 재개",
+      @"Take Control" : @"제어권 가져오기",
+      @"Give Control Back" : @"제어권 돌려주기",
+      @"Buddy Add-on" : @"Buddy 애드온",
+      @"Open Buddy Panel" : @"Buddy 패널 열기",
+      @"Lasso…" : @"올가미…",
+      @"Voice Input" : @"음성 입력",
+      @"More Buddy Tools" : @"더 많은 Buddy 도구",
+      @"Dictate" : @"받아쓰기",
+      @"Run Agent" : @"작업 맡기기",
+      @"Clear Notes" : @"메모 지우기",
+      @"Companion Cursor" : @"Buddy 포인터",
+      @"Buddy Settings…" : @"Buddy 설정…",
+      @"Settings" : @"설정",
+      @"Hide Bottom HUD" : @"하단 HUD 숨기기",
+      @"Show Agent Name in Menu Bar" : @"메뉴 막대에 에이전트 이름 표시",
+      @"Keyboard stop: Control+Option+Command" :
+          @"키보드로 멈추기: Control+Option+Command",
+      @"Paused" : @"일시정지",
+      @"You" : @"나",
+    };
+  });
+  return gMenuKorean ? korean[english] ?: english : english;
+}
+
+// The status line uses Buddy HUD's words for who has control.
 static NSString *control_line(OpencuaControl control, NSString *harness) {
   switch (control) {
   case OpencuaControlAgent:
     return harness == nil
-               ? @"Agents may act"
-               : [harness stringByAppendingString:@" has control"];
+               ? menu_t(@"Agents may act")
+               : [NSString stringWithFormat:menu_t(@"%@ has control"),
+                                            harness];
   case OpencuaControlPaused:
-    return @"Agents are paused";
+    return menu_t(@"Agents paused");
   case OpencuaControlTakeover:
-    return @"You have control; agents are stopped";
+    return menu_t(@"Your turn · agents stopped");
   }
-  return @"Agents may act";
+  return menu_t(@"Agents may act");
 }
 
-static void add_line(NSMenu *menu, NSString *title) {
+// One template symbol per owner beside the plain title, so the first menu
+// line answers "who has control" at a glance without emoji in the text.
+static NSImage *control_symbol(OpencuaControl control) {
+  NSString *name = control == OpencuaControlPaused     ? @"pause.circle.fill"
+                   : control == OpencuaControlTakeover ? @"hand.raised.fill"
+                                                       : @"circle.fill";
+  NSImageSymbolConfiguration *size =
+      [NSImageSymbolConfiguration configurationWithPointSize:13
+                                                      weight:NSFontWeightRegular];
+  NSImage *image = [[NSImage imageWithSystemSymbolName:name
+                              accessibilityDescription:nil]
+      imageWithSymbolConfiguration:size];
+  image.template = YES;
+  return image;
+}
+
+// An agent that finished but has not been verified is never shown as done.
+static BOOL awaiting_verification(NSDictionary *entry) {
+  return [opencua_string(entry, @"state")
+      isEqualToString:@"awaiting_verification"];
+}
+
+static NSMenuItem *add_line(NSMenu *menu, NSString *title) {
   NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
                                                 action:NULL
                                          keyEquivalent:@""];
   item.enabled = NO;
   [menu addItem:item];
+  return item;
 }
 
 static NSMenuItem *add_action(NSMenu *menu, NSString *title, SEL action) {
@@ -314,14 +417,27 @@ static void add_agent_lines(NSMenu *menu, NSDictionary *current) {
     if (![agent isKindOfClass:NSDictionary.class]) {
       continue;
     }
-    NSString *name = opencua_string(agent, @"agent") ?: @"Agent";
-    NSString *doing = opencua_string(agent, @"text")
-                          ?: opencua_string(agent, @"state") ?: @"working";
-    add_line(menu, [NSString stringWithFormat:@"%@ · %@", name, doing]);
+    NSString *name = opencua_string(agent, @"agent") ?: menu_t(@"Agent");
+    NSString *doing =
+        awaiting_verification(agent)
+            ? menu_t(@"Awaiting verification")
+            : opencua_string(agent, @"text")
+                  ?: opencua_string(agent, @"state") ?: menu_t(@"working");
+    add_line(menu, [NSString stringWithFormat:@"   %@ · %@", name, doing]);
+    shown++;
+  }
+  if (shown == 0 && awaiting_verification(current)) {
+    NSString *text = opencua_string(current, @"text");
+    add_line(menu, text == nil
+                       ? [@"   " stringByAppendingString:
+                                 menu_t(@"Awaiting verification")]
+                       : [NSString stringWithFormat:@"   %@ · %@",
+                                                    menu_t(@"Awaiting verification"),
+                                                    text]);
     shown++;
   }
   if (shown == 0) {
-    add_line(menu, @"No agent is working");
+    add_line(menu, [@"   " stringByAppendingString:menu_t(@"No agent is working")]);
   }
 }
 
@@ -330,45 +446,67 @@ static void add_agent_lines(NSMenu *menu, NSDictionary *current) {
 static void fill_control_menu(NSMenu *menu) {
   [menu removeAllItems];
   menu.autoenablesItems = NO;
+  refresh_menu_language();
   OpencuaControl control = opencua_control_mode();
   NSDictionary *current = opencua_current_activity();
-  add_line(menu, control_line(control, opencua_active_harness(current)));
+  add_line(menu, control_line(control, opencua_active_harness(current)))
+      .image = control_symbol(control);
   add_agent_lines(menu, current);
   [menu addItem:[NSMenuItem separatorItem]];
-  if (control == OpencuaControlAgent) {
-    add_action(menu, @"Pause Agents", @selector(pauseAgents:));
-  } else {
-    add_action(menu, @"Resume Agents", @selector(resumeAgents:));
-  }
-  if (control == OpencuaControlTakeover) {
-    add_action(menu, @"Give Control Back", @selector(giveControlBack:));
-  } else {
-    add_action(menu, @"Take Control", @selector(takeControl:));
+  // A takeover is ended by giving control back, never by a plain resume, so
+  // it offers that one action.
+  switch (control) {
+  case OpencuaControlAgent:
+    add_action(menu, menu_t(@"Pause Agents"), @selector(pauseAgents:));
+    add_action(menu, menu_t(@"Take Control"), @selector(takeControl:));
+    break;
+  case OpencuaControlPaused:
+    add_action(menu, menu_t(@"Resume Agents"), @selector(resumeAgents:));
+    add_action(menu, menu_t(@"Take Control"), @selector(takeControl:));
+    break;
+  case OpencuaControlTakeover:
+    add_action(menu, menu_t(@"Give Control Back"),
+               @selector(giveControlBack:));
+    break;
   }
   [menu addItem:[NSMenuItem separatorItem]];
-  add_line(menu, @"Buddy Add-on");
-  add_action(menu, @"Open Buddy Panel", @selector(openBuddyPanel:));
-  add_action(menu, @"Lasso…", @selector(startLasso:));
-  add_action(menu, @"Voice Input", @selector(startBuddyVoice:));
-  add_action(menu, @"Companion Cursor", @selector(toggleCursorFollow:)).state =
-      opencua_cursor_follow_enabled() ? NSControlStateValueOn
-                                      : NSControlStateValueOff;
-  add_action(menu, @"Buddy Settings…", @selector(openBuddySettings:));
+  add_line(menu, menu_t(@"Buddy Add-on"));
+  add_action(menu, menu_t(@"Open Buddy Panel"), @selector(openBuddyPanel:));
+  add_action(menu, menu_t(@"Lasso…"), @selector(startLasso:));
+  add_action(menu, menu_t(@"Voice Input"), @selector(startBuddyVoice:));
+  NSMenu *moreBuddy = [[NSMenu alloc] initWithTitle:menu_t(@"More Buddy Tools")];
+  moreBuddy.autoenablesItems = NO;
+  add_action(moreBuddy, menu_t(@"Dictate"), @selector(startBuddyDictate:));
+  add_action(moreBuddy, menu_t(@"Run Agent"), @selector(startBuddyRunAgent:));
+  add_action(moreBuddy, menu_t(@"Clear Notes"), @selector(clearBuddyNotes:));
+  NSMenuItem *moreBuddyItem =
+      [[NSMenuItem alloc] initWithTitle:menu_t(@"More Buddy Tools")
+                                 action:NULL
+                          keyEquivalent:@""];
+  moreBuddyItem.submenu = moreBuddy;
+  [menu addItem:moreBuddyItem];
+  add_action(menu, menu_t(@"Companion Cursor"), @selector(toggleCursorFollow:))
+      .state = opencua_cursor_follow_enabled() ? NSControlStateValueOn
+                                               : NSControlStateValueOff;
+  add_action(menu, menu_t(@"Buddy Settings…"), @selector(openBuddySettings:));
   [menu addItem:[NSMenuItem separatorItem]];
-  NSMenu *settings = [[NSMenu alloc] initWithTitle:@"Settings"];
+  NSMenu *settings = [[NSMenu alloc] initWithTitle:menu_t(@"Settings")];
   settings.autoenablesItems = NO;
-  add_action(settings, @"Hide Bottom HUD", @selector(toggleHudHidden:)).state =
+  add_action(settings, menu_t(@"Hide Bottom HUD"), @selector(toggleHudHidden:))
+      .state =
       opencua_hud_hidden() ? NSControlStateValueOn : NSControlStateValueOff;
-  add_action(settings, @"Show Agent Name in Menu Bar",
+  add_action(settings, menu_t(@"Show Agent Name in Menu Bar"),
              @selector(toggleShowHarness:))
       .state =
       opencua_show_harness() ? NSControlStateValueOn : NSControlStateValueOff;
-  NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings"
-                                                        action:NULL
-                                                 keyEquivalent:@""];
+  NSMenuItem *settingsItem =
+      [[NSMenuItem alloc] initWithTitle:menu_t(@"Settings")
+                                 action:NULL
+                          keyEquivalent:@""];
   settingsItem.submenu = settings;
   [menu addItem:settingsItem];
-  add_line(menu, @"Keyboard stop: Control+Option+Command");
+  [menu addItem:[NSMenuItem separatorItem]];
+  add_line(menu, menu_t(@"Keyboard stop: Control+Option+Command"));
 }
 
 // --status-only: opencua's one menu bar item, with no cursor. No other helper
@@ -478,6 +616,7 @@ static void update_status_item(void) {
   if (gStatusItem == nil) {
     return;
   }
+  refresh_menu_language();
   OpencuaControl control = opencua_control_mode();
   NSString *harness = opencua_active_harness(opencua_current_activity());
   NSString *symbol = @"cursorarrow";
@@ -489,11 +628,11 @@ static void update_status_item(void) {
     break;
   case OpencuaControlPaused:
     symbol = @"pause.circle.fill";
-    title = @"Paused";
+    title = menu_t(@"Paused");
     break;
   case OpencuaControlTakeover:
-    symbol = @"person.fill";
-    title = @"You";
+    symbol = @"hand.raised.fill";
+    title = menu_t(@"You");
     break;
   }
   NSString *state =

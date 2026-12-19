@@ -165,7 +165,7 @@ static NSRect buddy_bubble_frame_near_point(NSPoint cursorPoint, NSSize size,
   if (button == BuddyBubbleButtonClose) {
     return NSMakeRect(NSMaxX(b) - 28, 9, 20, 20);
   }
-  if (button == BuddyBubbleButtonStop && [self.state isEqual:@"answering"])
+  if (button == BuddyBubbleButtonStop && ([self.state isEqual:@"answering"] || [self.state isEqual:@"listening"]))
     return NSMakeRect(NSMaxX(b) - 78, 9, 46, 20);
   if (self.question) {
     if (button == BuddyBubbleButtonPrevious && self.hasPrevious)
@@ -273,6 +273,7 @@ static NSRect buddy_bubble_frame_near_point(NSPoint cursorPoint, NSSize size,
     case BuddyBubbleButtonNext: return buddy_t(@"Next ›");
     case BuddyBubbleButtonContinue: return buddy_t(@"Continue");
     case BuddyBubbleButtonClose: return @"×";
+    case BuddyBubbleButtonStop: return buddy_t([self.state isEqual:@"listening"] ? @"Finish" : @"Stop");
     default: return self.speaking || button == BuddyBubbleButtonStop ? buddy_t(@"Stop") : buddy_t(@"Speak");
   }
 }

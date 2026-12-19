@@ -5,6 +5,7 @@
 
 #import "buddy-secrets.h"
 #import "opencua-control.h"
+#import "buddy-writing-store.h"
 
 static BOOL buddy_stream_answers(NSDictionary *settings) {
   return settings[@"buddyStreamAnswers"] != (__bridge id)kCFBooleanFalse;
@@ -17,6 +18,7 @@ typedef NS_ENUM(NSInteger, BuddySettingsTab) {
   BuddySettingsTabShortcuts = 3,
   BuddySettingsTabApiKeys = 4,
   BuddySettingsTabAgents = 5,
+  BuddySettingsTabWriting = 6,
 };
 
 @interface BuddySettingsWindowController : NSObject <NSWindowDelegate>
@@ -25,6 +27,9 @@ typedef NS_ENUM(NSInteger, BuddySettingsTab) {
 @property(nonatomic, strong) NSDictionary<NSString *, NSString *> *installedPaths;
 @property(nonatomic) BuddySettingsTab selectedTab;
 @property(nonatomic, strong) NSMutableArray<NSButton *> *sidebarButtons;
+@property(nonatomic, strong) NSTextField *writingApps;
+@property(nonatomic, strong) NSTextField *writingSites;
+@property(nonatomic, strong) NSPopUpButton *writingWords;
 @property(nonatomic, strong) NSSegmentedControl *harnessModelSeg;
 @property(nonatomic, strong) NSTextField *harnessCustomModelField;
 @property(nonatomic, strong) NSSegmentedControl *harnessEffortSeg;
@@ -1640,6 +1645,124 @@ static NSArray<NSDictionary *> *buddy_installed_voices(void) {
   return pane;
 }
 
+- (void)onWritingSwitch:(NSSwitch *)sender {
+  [self saveValue:sender.identifier value:@(sender.state == NSControlStateValueOn)];
+  if ([sender.identifier isEqual:@"buddyWriting"]) [self renderActiveTab];
+}
+
+- (void)onWritingModel:(NSSegmentedControl *)sender {
+  [self saveValue:@"buddyWritingModel" value:sender.selectedSegment == 1 ? @"apple" : @"local"];
+}
+
+- (void)onSaveWritingBlocks:(id)sender {
+  NSString *apps = self.writingApps.stringValue;
+  NSString *sites = self.writingSites.stringValue;
+  [self saveValue:@"buddyWritingBlockedApps" value:apps];
+  [self saveValue:@"buddyWritingBlockedSites" value:sites];
+}
+
+- (void)refreshWritingWords:(NSButton *)forget {
+  NSArray<NSString *> *words = writing_learned();
+  [self.writingWords removeAllItems];
+  [self.writingWords addItemsWithTitles:words.count ? words : @[ buddy_t(@"No learned words") ]];
+  self.writingWords.enabled = forget.enabled = words.count > 0;
+}
+
+- (void)onForgetWritingWord:(NSButton *)sender {
+  NSString *word = self.writingWords.titleOfSelectedItem;
+  if (self.writingWords.enabled && word.length)
+    writing_forget(word);
+  [self refreshWritingWords:sender];
+}
+
+- (NSView *)buildWritingTab {
+  NSView *pane = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 487, 468)];
+  NSDictionary *s = opencua_settings();
+  NSColor *hint = [NSColor colorWithWhite:0.75 alpha:1];
+  void (^toggle)(NSView *, NSString *, NSString *, CGFloat) =
+      ^(NSView *view, NSString *key, NSString *title, CGFloat y) {
+        [view addSubview:bs_label(buddy_t(title), 13, NSFontWeightMedium, NSColor.whiteColor,
+                                  NSMakeRect(14, y + 2, 354, 20))];
+        NSSwitch *sw = [[NSSwitch alloc] initWithFrame:NSMakeRect(382, y, 42, 24)];
+        sw.identifier = key;
+        sw.state = opencua_true(s, key) ? NSControlStateValueOn : NSControlStateValueOff;
+        sw.target = self;
+        sw.action = @selector(onWritingSwitch:);
+        [view addSubview:sw];
+      };
+  [pane addSubview:bs_label(buddy_t(@"Writing"), 20, NSFontWeightBold, NSColor.whiteColor,
+                            NSMakeRect(24, 426, 439, 26))];
+  [pane addSubview:bs_label(buddy_t(@"Tab: accept word    `: accept line    Esc: dismiss"),
+                            12, NSFontWeightRegular, hint, NSMakeRect(24, 405, 439, 18))];
+
+  NSView *options = bs_card(NSMakeRect(24, 239, 439, 158));
+  [pane addSubview:options];
+  toggle(options, @"buddyWriting", @"Inline suggestions · Switch off to pause", 125);
+  [options addSubview:bs_label(buddy_t(@"Model"), 13, NSFontWeightMedium, NSColor.whiteColor,
+                               NSMakeRect(14, 96, 160, 20))];
+  NSSegmentedControl *model =
+      [NSSegmentedControl segmentedControlWithLabels:@[ buddy_t(@"Local"), @"Apple" ]
+                                        trackingMode:NSSegmentSwitchTrackingSelectOne
+                                              target:self action:@selector(onWritingModel:)];
+  model.frame = NSMakeRect(233, 93, 192, 26);
+  model.selectedSegment = [s[@"buddyWritingModel"] isEqual:@"local"] ? 0 : 1;
+  [options addSubview:model];
+  NSString *status = writing_model_available()
+      ? buddy_t(@"Apple available · Both models run on this Mac.")
+      : buddy_t(@"Apple unavailable · Local will be used instead.");
+  if (opencua_true(s, @"buddyWriting") && (!AXIsProcessTrusted() || !CGPreflightListenEventAccess()))
+    status = buddy_t(@"Writing needs Accessibility and Input Monitoring.");
+  [options addSubview:bs_label(status, 12, NSFontWeightRegular, hint, NSMakeRect(14, 72, 411, 18))];
+  toggle(options, @"buddyWritingContext", @"Use window titles and visible text for context", 40);
+  toggle(options, @"buddyWritingLearn", @"Remember names on this Mac after two uses", 9);
+
+  NSView *blocks = bs_card(NSMakeRect(24, 126, 439, 105));
+  [pane addSubview:blocks];
+  [blocks addSubview:bs_label(buddy_t(@"Exclude from suggestions · Separate with commas"),
+                              12, NSFontWeightSemibold, NSColor.whiteColor,
+                              NSMakeRect(14, 76, 329, 19))];
+  NSButton *save = [NSButton buttonWithTitle:buddy_t(@"Save") target:self
+                                      action:@selector(onSaveWritingBlocks:)];
+  save.frame = NSMakeRect(345, 71, 82, 30);
+  [blocks addSubview:save];
+  for (NSInteger i = 0; i < 2; i++) {
+    CGFloat y = i ? 10 : 42;
+    [blocks addSubview:bs_label(i ? buddy_t(@"Sites") : buddy_t(@"Apps"), 13,
+                                NSFontWeightMedium, NSColor.whiteColor, NSMakeRect(14, y + 2, 54, 20))];
+    NSString *key = i ? @"buddyWritingBlockedSites" : @"buddyWritingBlockedApps";
+    NSTextField *field = [NSTextField textFieldWithString:opencua_string(s, key) ?: @""];
+    field.frame = NSMakeRect(72, y, 352, 24);
+    field.usesSingleLineMode = YES;
+    field.placeholderString = i ? buddy_t(@"Bare domains, e.g. example.com")
+                                : buddy_t(@"App names or bundle IDs");
+    field.toolTip = field.placeholderString;
+    [blocks addSubview:field];
+    if (i) self.writingSites = field;
+    else self.writingApps = field;
+  }
+
+  NSView *stats = bs_card(NSMakeRect(24, 14, 439, 104));
+  [pane addSubview:stats];
+  NSTextField *summary = bs_label(writing_summary(), 12, NSFontWeightMedium, NSColor.whiteColor,
+                                  NSMakeRect(14, 64, 411, 33));
+  summary.toolTip = summary.stringValue;
+  [stats addSubview:summary];
+  NSString *activity = [NSString stringWithFormat:buddy_t(@"Last 7 days: %@"), writing_activity()];
+  [stats addSubview:bs_label(activity, 12, NSFontWeightRegular, hint, NSMakeRect(14, 44, 411, 18))];
+  [stats addSubview:bs_label(buddy_t(@"Learned words"), 13, NSFontWeightMedium,
+                             NSColor.whiteColor, NSMakeRect(14, 13, 115, 20))];
+  NSPopUpButton *words = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(131, 9, 201, 28)
+                                                   pullsDown:NO];
+  [stats addSubview:words];
+  self.writingWords = words;
+  NSButton *forget = [NSButton buttonWithTitle:buddy_t(@"Forget") target:self
+                                        action:@selector(onForgetWritingWord:)];
+  forget.frame = NSMakeRect(337, 8, 90, 30);
+  [stats addSubview:forget];
+  [self refreshWritingWords:forget];
+  return pane;
+}
+
 - (void)renderActiveTab {
   for (NSView *v in [self.detailContainer.subviews copy])
     [v removeFromSuperview];
@@ -1662,6 +1785,9 @@ static NSArray<NSDictionary *> *buddy_installed_voices(void) {
     break;
   case BuddySettingsTabAgents:
     tabView = [self buildAgentsTab];
+    break;
+  case BuddySettingsTabWriting:
+    tabView = [self buildWritingTab];
     break;
   }
   if (tabView != nil)
@@ -1700,6 +1826,7 @@ static NSArray<NSDictionary *> *buddy_installed_voices(void) {
     @[ buddy_t(@"Shortcuts & Voice"), @"command" ],
     @[ buddy_t(@"API Keys"), @"key.fill" ],
     @[ buddy_t(@"Agents & Bots"), @"cpu" ],
+    @[ buddy_t(@"Writing"), @"pencil" ],
   ];
   for (NSUInteger i = 0; i < nav.count; i++) {
     NSButton *btn = [[NSButton alloc]
