@@ -85,6 +85,8 @@ Static symbol and resource inspection of `Contents/MacOS/HeyClicky` revealed **2
 
 ## 4. Detailed Feature-by-Feature Comparison: HeyClicky vs OpenCUA Buddy
 
+The table below is a historical implementation inventory, not evidence of equivalent behavior across applications. In particular, a microphone and transcription provider alone did not implement dictation into the original editor. The current Mac drawer separates **Voice**, **Dictate**, **Guide me** and **Run agent**. See [Buddy on Mac](reference.md#buddy-on-mac-ask-dictate-guide-or-delegate) for the controls, on-device writing suggestions and unsupported editor cases. Compare the public [HeyClicky](https://www.heyclicky.com/) and [Coauthor](https://coauthor.so/) workflows separately from any claims about product parity.
+
 | Category | Feature | HeyClicky (`/Applications/HeyClicky.app`) | OpenCUA Buddy (Current Implementation) | Status & Gap Notes |
 | --- | --- | --- | --- | --- |
 | **Permissions** | Microphone-first onboarding | Native Microphone prompt first -> fallback to `Privacy_Microphone` | `NSMicrophoneUsageDescription` in `opencua-mcp.app` + `kTCCServiceMicrophone` / `requestMicrophone()` + `grantPermissions({ includeMicrophone: true })` + `opencua buddy setup` | **Matched** (live macOS dialog untested due to non-intrusive rule) |

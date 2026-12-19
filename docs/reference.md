@@ -317,6 +317,23 @@ Pressed: command+shift+cmd
 2560x1600
 ```
 
+### Buddy on Mac: ask, dictate, guide or delegate
+
+Expand Buddy without leaving your editor. Choose **Voice** to ask a question. For **Guide me** or **Run agent**, type in the drawer first, or leave it empty to speak. Guide me starts a step-by-step walkthrough using the current screen or attached region according to your Assistant settings. Run agent submits one detached job, including a pending attachment if shown. Use Auto, Claude, Codex or OmO for background jobs. The receipt contains a job ID. Use `opencua buddy job status <id>` or `opencua buddy job stop <id>` to check or stop it.
+
+For **Dictate**, put the caret in an editable field, then click Dictate in the drawer. Click **Finish** in the listening bubble to insert the transcript, or cancel with **Esc** or the close button. Buddy uses the configured voice provider, which may process audio remotely. It does not send dictation to the chat agent or save it as a chat turn. If the field, selection or surrounding text changes, Buddy declines the insertion. It never falls back to pasting or typing into a different app.
+
+### Writing suggestions on Mac
+
+In **Settings > Writing**, turn on **Inline suggestions**. The switch starts off. Buddy needs Accessibility and Input Monitoring for suggestions. It checks for existing access without requesting it. If the system blocks access, check Privacy & Security for the running helper. Turn the switch off to pause. Pausing Buddy also stops suggestions.
+
+Pause while typing. A suggestion appears beside the caret or below the line when there is text to its right. **Tab** accepts one word or the displayed spelling correction. The **backtick** key above Tab accepts the full suggestion. **Esc** dismisses it. Typing something else dismisses it and leaves the key with the editor.
+
+- **Apple** uses the on-device model on supported Apple silicon Macs with macOS 26 or later when available. **Local** uses the Buddy dictionary (`opencua buddy dict add OpenCUA`) and macOS spelling and word completion. Those local tools also work without Apple Intelligence. They do not generate new sentences.
+- Optional context uses the window title and nearby visible accessibility labels, not screenshots. Suggestions stay local and do not go into agent history. The separate voice and chat features have their own provider and screen settings.
+- Enter comma-separated app names or bundle IDs and bare domains, then click **Save**. Subdomains also match. Exclusions apply to Dictate too. Buddy skips known terminals, password managers, detected password, verification and payment fields, and browsers where the site cannot be resolved. Editors that hide their accessibility data, caret bounds or insertion support may not work. Exclude sensitive apps explicitly if they use custom fields.
+- Optional learning remembers repeated name-like words after two observations in a session. Review them in **Learned words** and choose **Forget** to remove one. Unlike the shared dictionary, learned words stay separate from agent prompts. `<state dir>/buddy/writing.json` holds learned words and usage counts by day, hour and app, not drafts. The seven-day row runs from oldest to today.
+
 ### Buddy voice and history
 
 Buddy reads answers aloud using macOS `say` (or ElevenLabs when an API key is configured, and Windows `System.Speech` on Windows). Reply voice selection follows the language of the answer text: Hangul selects `ko-KR`, Kana selects `ja-JP`, Han selects `zh-CN`, and other text uses `en-US` (or the fallback locale). When no voice is pinned, Buddy picks an installed matching voice (`Yuna` for Korean, `Kyoko` for Japanese, `Tingting` for Chinese, or the first installed voice for that locale) and uses the system default for English.
@@ -924,6 +941,9 @@ It is drawn, not your real cursor. Background delivery draws it too, on its own 
 target and arrives before the press, sits on the text caret while it types (one key at a time at a
 typist's pace, faster for long text; `OPENCUA_TYPE_RHYTHM=constant` types back to back), and the window
 being driven keeps a blue frame with an OpenCUA badge until the agent's cursor goes away.
+The frame and the cursor go 10 seconds after the agent's last call (`OPENCUA_MARK_HOLD_MS`, 1000 to
+3600000), and come back at once with its next call; the app, the display and the window claims stay held
+for the longer task hold (`OPENCUA_TASK_HOLD_MS`, default 120 s) or until `apple.cleanUp()` or the client leaves.
 `OPENCUA_CURSOR_BACKGROUND_CUES=off` keeps background work undrawn; `OPENCUA_CURSOR=off` hides the cursor everywhere. Verified on a live session against Cua Driver 0.28.2: a background
 click landed with the frontmost app and the real cursor untouched, and the action answer cost
 1.4 KB instead of 121 KB because the post-action image is now opt-in (`include_screenshot: true`).
