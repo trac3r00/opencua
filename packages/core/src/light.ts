@@ -55,10 +55,12 @@ export {
 export {
 	type ControlMode,
 	type ControlState,
+	type ControlStateSource,
 	type Harness,
 	type HarnessId,
 	type HudSettings,
 	detectHarnessName,
+	fileControlStateSource,
 	readControlState,
 	readHudSettings,
 	resolveControlMode,

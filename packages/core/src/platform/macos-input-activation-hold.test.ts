@@ -190,6 +190,87 @@ describe("#given a task driving a background app #when the agent thinks between 
 	});
 });
 
+describe("#given the border and cursor a task draws on the window it drives #when the agent stops calling #then they go after the mark hold, long before the task's hold", () => {
+	function markedController(sleep = { acquire: vi.fn(), release: vi.fn() }) {
+		const overlay = {
+			set: vi.fn(),
+			highlight: vi.fn(),
+			setMode: vi.fn(),
+			frame: vi.fn(),
+			hide: vi.fn(),
+			close: vi.fn(),
+		};
+		const controller = new input.MacOSInputController(1234, overlay, () => false, sleep, "background", true);
+		return { controller, overlay, sleep };
+	}
+
+	it("#when no call follows for the mark hold #then the window's marks are hidden while the display stays held", async () => {
+		const { controller, overlay, sleep } = markedController();
+		try {
+			await controller.click({ x: 50, y: 70 });
+			expect(overlay.frame).toHaveBeenCalled();
+			expect(input.MARK_IDLE_MILLISECONDS).toBeLessThan(input.BACKGROUND_ACTIVATION_IDLE_MILLISECONDS);
+
+			vi.advanceTimersByTime(input.MARK_IDLE_MILLISECONDS - 1);
+			expect(overlay.hide).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+
+			expect(overlay.hide).toHaveBeenCalledWith(1234);
+			expect(controller.holdsMark(1234)).toBe(false);
+			expect(sleep.release).not.toHaveBeenCalled();
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when calls keep coming inside the mark hold #then the marks stay up, with no blink between calls", async () => {
+		const { controller, overlay } = markedController();
+		try {
+			await controller.click({ x: 50, y: 70 });
+			vi.advanceTimersByTime(input.MARK_IDLE_MILLISECONDS - 1_000);
+			await controller.click({ x: 60, y: 80 });
+			vi.advanceTimersByTime(input.MARK_IDLE_MILLISECONDS - 1_000);
+
+			expect(overlay.hide).not.toHaveBeenCalled();
+			expect(controller.holdsMark(1234)).toBe(true);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when the agent only observes between actions #then each observation keeps the marks up", async () => {
+		const { controller, overlay } = markedController();
+		try {
+			await controller.click({ x: 50, y: 70 });
+			vi.advanceTimersByTime(input.MARK_IDLE_MILLISECONDS - 1_000);
+			controller.touchTask();
+			vi.advanceTimersByTime(input.MARK_IDLE_MILLISECONDS - 1_000);
+
+			expect(overlay.hide).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1_000);
+			expect(overlay.hide).toHaveBeenCalledWith(1234);
+		} finally {
+			controller.close();
+		}
+	});
+
+	it("#when the next call comes after the marks went #then the window is marked again", async () => {
+		const { controller, overlay } = markedController();
+		try {
+			await controller.click({ x: 50, y: 70 });
+			vi.advanceTimersByTime(input.MARK_IDLE_MILLISECONDS);
+			const framedBefore = overlay.frame.mock.calls.length;
+
+			await controller.click({ x: 60, y: 80 });
+
+			expect(overlay.frame.mock.calls.length).toBeGreaterThan(framedBefore);
+			expect(controller.holdsMark(1234)).toBe(true);
+		} finally {
+			controller.close();
+		}
+	});
+});
+
 describe("#given the session locked", () => {
 	it("#when background input would go to the target app #then it is refused: macOS drops it behind the lock screen", async () => {
 		const controller = backgroundController(true);

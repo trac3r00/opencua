@@ -2683,8 +2683,18 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 			this.observedAxPids.clear();
 		}
+		// Closing the input queued a hide for every cursor and border of every identity; a server exits right after this
+		// close, which would drop the hides still in flight and leave them drawn on the person's screen.
+		await this.overlay.flush?.(OVERLAY_FLUSH_MILLISECONDS);
 	}
 }
+
+/**
+ * How long closing waits for the overlay to take its last hides. A hide reaches a running daemon over a local socket in
+ * milliseconds, and one with no daemon gives up after two 150 ms retries; the bound keeps a wedged daemon from holding
+ * the exit, well inside the server's shutdown grace.
+ */
+const OVERLAY_FLUSH_MILLISECONDS = 1_000;
 
 /** The app's own titles for its windows; an app that cannot answer leaves them untitled. */
 function appWindowTitles(pid: number): ReadonlyMap<number, string> {
@@ -3187,14 +3197,16 @@ async function resolveObservedApp(targetPid: number | undefined): Promise<Runnin
 		releaseSnapshotsForExitedPids(apps.map((runningApp) => runningApp.pid));
 		return resolveTargetApp(apps, targetPid);
 	}
+	const snapshots = accessibilitySnapshotPids();
 	const stillRunning: number[] = [];
-	for (const pid of accessibilitySnapshotPids()) {
-		if ((await findRunningApp(pid)) !== undefined) {
+	for (const pid of snapshots) {
+		if (pid !== targetPid && (await findRunningApp(pid)) !== undefined) {
 			stillRunning.push(pid);
 		}
 	}
-	releaseSnapshotsForExitedPids(stillRunning);
 	const app = await findRunningApp(targetPid);
+	if (app !== undefined && snapshots.includes(targetPid)) stillRunning.push(targetPid);
+	releaseSnapshotsForExitedPids(stillRunning);
 	if (app === undefined) {
 		throw appNotRunning(`No running app matched pid ${targetPid}`);
 	}

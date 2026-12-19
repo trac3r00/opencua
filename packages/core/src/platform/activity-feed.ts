@@ -19,7 +19,16 @@ export { activityFeedDir } from "./hud-settings.js";
 // OmO...). Each writer keeps one entry file in the feed folder and then rewrites
 // current.json, the composed state that the single `buddy-hud --status --feed <dir>` process draws.
 
-export type ActivityState = "idle" | "listening" | "hearing" | "thinking" | "working" | "speaking" | "done" | "error";
+export type ActivityState =
+	| "idle"
+	| "listening"
+	| "hearing"
+	| "thinking"
+	| "working"
+	| "speaking"
+	| "awaiting_verification"
+	| "done"
+	| "error";
 
 export interface ActivityEntry {
 	/** Who wrote it, unique per writer: "mcp-1234", "agent-claude-code". */

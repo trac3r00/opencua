@@ -50,6 +50,11 @@ export interface ControlState {
 	readonly reason?: string;
 }
 
+/** Read side of `<stateDir>/hud/control.json`, so sessions can observe pause/takeover/handback transitions. */
+export interface ControlStateSource {
+	read(): ControlState;
+}
+
 export type HarnessId = "claude" | "codex" | "omo" | "hermes" | "openclaw" | "grok" | "bop" | "custom";
 
 export interface Harness {
@@ -204,6 +209,11 @@ export function readControlState(stateDir: string): ControlState {
 export function writeControlState(stateDir: string, state: ControlState): ControlState {
 	writeJson(controlPath(stateDir), state);
 	return state;
+}
+
+/** File-backed control-state reader bound to `stateDir`. */
+export function fileControlStateSource(stateDir: string): ControlStateSource {
+	return { read: () => readControlState(stateDir) };
 }
 
 /**

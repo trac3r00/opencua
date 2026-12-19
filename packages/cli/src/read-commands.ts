@@ -114,7 +114,11 @@ export function registerAppsListCommand(apps: Command, host: ReadCommandHost): v
 		.command("list")
 		.description("Print running apps (name, bundleId, pid)")
 		.action(async () => {
-			const list = await host.withComputer((computer) => computer.listApps());
+			const list = await host.withComputer((computer) =>
+				!host.json() && computer.listAppIdentities !== undefined
+					? computer.listAppIdentities()
+					: computer.listApps(),
+			);
 			host.emit(output(host, list, list.map((app) => `${app.pid}\t${app.bundleId}\t${app.name}`).join("\n")));
 		});
 }

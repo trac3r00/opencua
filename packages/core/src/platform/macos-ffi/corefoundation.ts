@@ -80,32 +80,28 @@ const CFArrayGetValueAtIndex = coreFoundation.func("CFArrayGetValueAtIndex", "vo
 	(reference: CFArrayRef, index: number) => CFTypeRef | null
 >;
 
-const CFStringGetTypeID = coreFoundation.func("CFStringGetTypeID", "ulong", []) as KoffiFunc<() => number>;
+/** The type identifier is process-wide. The type of each borrowed value is still checked individually. */
+function typeIdentifier(symbol: string): () => number {
+	let id: number | undefined;
+	return () => {
+		if (id === undefined) {
+			const get = coreFoundation.func(symbol, "ulong", []) as KoffiFunc<() => number>;
+			id = get();
+		}
+		return id;
+	};
+}
 
-const CFNumberGetTypeID = coreFoundation.func("CFNumberGetTypeID", "ulong", []) as KoffiFunc<() => number>;
+const CFStringGetTypeID = typeIdentifier("CFStringGetTypeID");
+const CFNumberGetTypeID = typeIdentifier("CFNumberGetTypeID");
+const CFArrayGetTypeID = typeIdentifier("CFArrayGetTypeID");
+const CFBooleanGetTypeID = typeIdentifier("CFBooleanGetTypeID");
+const CFNullGetTypeID = typeIdentifier("CFNullGetTypeID");
+const cfDictionaryGetTypeId = typeIdentifier("CFDictionaryGetTypeID");
 
 const CFNumberGetValue = coreFoundation.func("CFNumberGetValue", "bool", ["void *", "int32_t", "void *"]) as KoffiFunc<
 	(reference: CFNumberRef, type: number, valuePointer: Buffer) => boolean
 >;
-
-const CFArrayGetTypeID = coreFoundation.func("CFArrayGetTypeID", "ulong", []) as KoffiFunc<() => number>;
-
-const CFBooleanGetTypeID = coreFoundation.func("CFBooleanGetTypeID", "ulong", []) as KoffiFunc<() => number>;
-
-const CFNullGetTypeID = coreFoundation.func("CFNullGetTypeID", "ulong", []) as KoffiFunc<() => number>;
-
-let cfDictionaryGetTypeIdBinding: KoffiFunc<() => number> | undefined;
-
-// Bound on first use rather than at module load: a harness that mocks this module should not have
-// to know about a function only the window listing needs.
-function cfDictionaryGetTypeId(): number {
-	if (cfDictionaryGetTypeIdBinding === undefined) {
-		cfDictionaryGetTypeIdBinding = coreFoundation.func("CFDictionaryGetTypeID", "ulong", []) as KoffiFunc<
-			() => number
-		>;
-	}
-	return cfDictionaryGetTypeIdBinding();
-}
 
 const CFBooleanGetValue = coreFoundation.func("CFBooleanGetValue", "bool", ["void *"]) as KoffiFunc<
 	(reference: CFBooleanRef) => boolean

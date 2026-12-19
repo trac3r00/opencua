@@ -7,7 +7,7 @@ import {
 	currentInputScope,
 } from "../computer/input-scope.js";
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
-import { taskHoldMilliseconds } from "../computer/task-hold.js";
+import { markHoldMilliseconds, taskHoldMilliseconds } from "../computer/task-hold.js";
 import { ToolFailure } from "../computer/tool-failure.js";
 import { type VirtualPointer, VirtualPointerSet } from "../computer/virtual-pointer.js";
 import {
@@ -903,11 +903,14 @@ class GestureDelivery {
 }
 
 /**
- * The task's hold (see task-hold.ts): how long the task's marks and idle-sleep hold last without another call, and
- * the bound on an app kept told it is active for a menu the session opened (see MacOSInputController.menuHolds). No
- * other call leaves an app told it is active once it has ended.
+ * The task's hold (see task-hold.ts): how long the task's idle-sleep hold lasts without another call, and the bound on
+ * an app kept told it is active for a menu the session opened (see MacOSInputController.menuHolds). No other call
+ * leaves an app told it is active once it has ended.
  */
 export const BACKGROUND_ACTIVATION_IDLE_MILLISECONDS = taskHoldMilliseconds();
+
+/** How long the border and drawn cursor stay on a driven window after the last call (see task-hold.ts). */
+export const MARK_IDLE_MILLISECONDS = markHoldMilliseconds();
 
 /**
  * What a window command shows over the person's front app while its app is told it is active (see withWindowCommand):
@@ -983,8 +986,10 @@ export class MacOSInputController {
 	private readonly activationReleaseTimers = new Map<number, NodeJS.Timeout>();
 	/** Ends the task once no call has touched it for the task's hold: the idle-sleep hold and marked windows go. */
 	private taskIdleTimer: NodeJS.Timeout | undefined;
-	/** Apps whose window this controller marked while driving it, cleared when the task ends. */
+	/** Apps whose window this controller marked while driving it, cleared when the task ends or the marks go idle. */
 	private readonly markedPids = new Set<number>();
+	/** Takes the marks down once no call has come for MARK_IDLE_MILLISECONDS; the task's other holds stay. */
+	private markIdleTimer: NodeJS.Timeout | undefined;
 	/**
 	 * Registered on process exit while any app is held: a process that ends (a server turns termination
 	 * signals into an exit) still tells every app it told it is active otherwise, synchronously on the way out.
@@ -1067,6 +1072,7 @@ export class MacOSInputController {
 	 */
 	touchTask(): void {
 		if (this.closed) return;
+		if (this.markedPids.size > 0) this.armMarkIdle();
 		this.displaySleep.acquire();
 		// With nothing held (no sleep hold, no app told active) the task's end has nothing to let go of.
 		if (this.displaySleep !== NOOP_DISPLAY_SLEEP || this.activations.size > 0) this.armTaskIdle();
@@ -1100,11 +1106,30 @@ export class MacOSInputController {
 			if (this.activationHolders.has(pid)) continue;
 			this.releaseActivationOf(pid);
 		}
+		this.hideMarks();
+		this.displaySleep.release();
+	}
+
+	/** The mark hold starts over; once it runs out with no call in flight, the marks go and nothing else is released. */
+	private armMarkIdle(): void {
+		if (this.markIdleTimer !== undefined) clearTimeout(this.markIdleTimer);
+		this.markIdleTimer = setTimeout(() => {
+			this.markIdleTimer = undefined;
+			// A call still in flight keeps the marks; when it ends, dropActivationHold starts the hold again.
+			if (this.closed || this.activationHolders.size > 0) return;
+			this.hideMarks();
+		}, MARK_IDLE_MILLISECONDS);
+		this.markIdleTimer.unref?.();
+	}
+
+	/** The border and drawn cursor of every window this controller marked go off the person's screen. */
+	private hideMarks(): void {
+		if (this.markIdleTimer !== undefined) clearTimeout(this.markIdleTimer);
+		this.markIdleTimer = undefined;
 		for (const pid of this.markedPids) {
 			this.overlay.hide(pid);
 		}
 		this.markedPids.clear();
-		this.displaySleep.release();
 	}
 
 	private get isBackground(): boolean {
@@ -1402,6 +1427,8 @@ export class MacOSInputController {
 		}
 		this.activationHolders.delete(pid);
 		if (!this.closed && this.taskIdleTimer !== undefined) this.armTaskIdle();
+		// A long call (typing a page) counts as activity to its last key: the marks' hold starts when it ends.
+		if (!this.closed && this.markedPids.size > 0) this.armMarkIdle();
 		const kept =
 			(this.menuHolds.delete(pid) && this.activations.has(pid)) ||
 			(this.editorHolds.has(pid) && this.activations.has(pid) && nameEditorOpen(pid));
@@ -2614,6 +2641,8 @@ export class MacOSInputController {
 		this.closed = true;
 		if (this.taskIdleTimer !== undefined) clearTimeout(this.taskIdleTimer);
 		this.taskIdleTimer = undefined;
+		if (this.markIdleTimer !== undefined) clearTimeout(this.markIdleTimer);
+		this.markIdleTimer = undefined;
 		for (const timer of this.activationReleaseTimers.values()) {
 			clearTimeout(timer);
 		}
@@ -2657,18 +2686,15 @@ export class MacOSInputController {
 		}
 	}
 
-	/**
-	 * Keep the window being driven marked while input goes to it. The overlay is told which window it is, so the mark
-	 * follows that window when it moves, resizes or is raised after this.
-	 */
-	/** Whether input of this task marked the app's window: that border is held for the task, not for one read. */
 	holdsMark(pid: number): boolean {
 		return this.markedPids.has(pid);
 	}
 
 	private frameWindow(pid: number | undefined, window: SkyLightTargetWindow | undefined): void {
+		if (this.closed || this.overlay === NOOP_POINTER_OVERLAY) return;
 		if (pid === undefined || window === undefined || (this.isBackground && !this.backgroundCues)) return;
 		this.markedPids.add(pid);
+		this.armMarkIdle();
 		this.overlay.frame?.(window.bounds, pid, window.id);
 	}
 

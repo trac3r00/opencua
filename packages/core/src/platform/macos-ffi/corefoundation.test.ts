@@ -51,6 +51,14 @@ const koffiMock = vi.hoisted(() => {
 vi.mock("koffi", () => koffiMock.module);
 
 describe("#given CoreFoundation koffi bindings", () => {
+	it("reuses the process type identifier but checks the type of every borrowed value", async () => {
+		const { isCFNull } = await import("./corefoundation.js");
+		const native = koffiMock.nativeFunctions;
+		native.CFGetTypeID.mockReturnValueOnce(7).mockReturnValueOnce(1).mockReturnValueOnce(7);
+		expect([isCFNull({}), isCFNull({}), isCFNull({})]).toEqual([true, false, true]);
+		expect(native.CFNullGetTypeID).toHaveBeenCalledTimes(1);
+	});
+
 	describe("#when converting JavaScript strings and arrays to CFRefs", () => {
 		it("#then creates and releases owned CoreFoundation references", async () => {
 			const {

@@ -224,6 +224,28 @@ describe("read-commands properties", () => {
 		expect(run.cases).toBe(values.length);
 	});
 
+	it("lists identities without retrieving usage for text, preserving usage in JSON", async () => {
+		const app = { pid: 321, bundleId: "test.app", name: "Example" };
+		let usageReads = 0;
+		const computer = {
+			listAppIdentities: async () => [app],
+			listApps: async () => {
+				usageReads++;
+				return [{ ...app, useCount: 13 }];
+			},
+		};
+		for (const json of [false, true]) {
+			const sink: CommandResult[] = [];
+			const apps = quiet(new Command("apps"));
+			registerAppsListCommand(apps, makeHost(json, computer, sink));
+			await apps.parseAsync(["list"], { from: "user" });
+			const stdout = sink[0]?.stdout ?? "";
+			if (json) expect(JSON.parse(stdout)).toEqual([{ ...app, useCount: 13 }]);
+			else expect(stdout).toBe("321\ttest.app\tExample\n");
+			expect(usageReads).toBe(Number(json));
+		}
+	});
+
 	it.failing(
 		"#given apps with names and bundle ids containing tabs or newlines #when apps list prints human output #then each app is one line of 3 tab fields (invariant inv-206)",
 		async () => {

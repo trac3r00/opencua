@@ -201,6 +201,26 @@ beforeEach(() => {
 });
 
 describe("#given one observation #when the driver resolves its target window and its inventory #then it enumerates the window list once", () => {
+	it("resolves an already observed target once and still detects its exit on the next read", async () => {
+		accessibilityMock.accessibilitySnapshotPids.mockReturnValue([TARGET_PID]);
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		const options = { settleMs: 0, includeScreenshot: false, probe: true };
+		try {
+			childProcessMock.execFile.mockReset().mockImplementationOnce((_file, _args, _options, callback) => {
+				const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+				callback(null, JSON.stringify([app]), "");
+			});
+			childProcessMock.execFile.mockImplementation((_file, _args, _options, callback) => callback(null, "[]", ""));
+			expect((await computer.getAppState(TARGET_PID, options)).pid).toBe(TARGET_PID);
+			expect(childProcessMock.execFile).toHaveBeenCalledTimes(1);
+			await expect(computer.getAppState(TARGET_PID, options)).rejects.toMatchObject({ code: "APP_NOT_RUNNING" });
+			expect(accessibilityMock.releaseSnapshotsForExitedPids).toHaveBeenLastCalledWith([]);
+		} finally {
+			accessibilityMock.accessibilitySnapshotPids.mockReturnValue([]);
+			await computer.close();
+		}
+	});
+
 	it.each([
 		{ allowed: true, fallback: false },
 		{ allowed: false, fallback: true },

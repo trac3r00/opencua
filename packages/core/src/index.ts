@@ -260,7 +260,12 @@ export {
 	spawnOpenLauncher,
 } from "./platform/macos-open-app.js";
 export { waitForTypingPause } from "./platform/macos-physical-intent.js";
-export { DEFAULT_TASK_HOLD_MILLISECONDS, taskHoldMilliseconds } from "./computer/task-hold.js";
+export {
+	DEFAULT_MARK_HOLD_MILLISECONDS,
+	DEFAULT_TASK_HOLD_MILLISECONDS,
+	markHoldMilliseconds,
+	taskHoldMilliseconds,
+} from "./computer/task-hold.js";
 export { UrlBlockedError } from "./platform/macos-open-url.js";
 export { setWindowFrame } from "./platform/macos-window-frame.js";
 export type { WindowAction, WindowStateResult } from "./platform/macos-window-state.js";
@@ -486,10 +491,12 @@ export {
 export {
 	type ControlMode,
 	type ControlState,
+	type ControlStateSource,
 	type Harness,
 	type HarnessId,
 	type HudSettings,
 	detectHarnessName,
+	fileControlStateSource,
 	readControlState,
 	readHudSettings,
 	resolveControlMode,

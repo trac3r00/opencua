@@ -857,6 +857,44 @@ describe("#given an app-level read of an app with a window", () => {
 	});
 });
 
+describe("#given Finder with no window open, whose desktop is an app-level scroll area beside a long menu bar", () => {
+	it("#when it is read with no window under a small element budget #then the desktop and its items come before the menu bar", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		type Element = typeof koffiMock.windowElement;
+		const menuItems: Element[] = Array.from({ length: 40 }, (_, index) => ({
+			type: "ax",
+			attributes: { AXRole: "AXMenuBarItem", AXTitle: `Menu ${index}` },
+			children: [],
+		}));
+		const menuBar: Element = { type: "ax", attributes: { AXRole: "AXMenuBar" }, children: menuItems };
+		const icons: Element[] = ["Documents", "Screenshots"].map((title) => ({
+			type: "ax",
+			attributes: { AXRole: "AXImage", AXTitle: title },
+			actions: ["AXPress"],
+			children: [],
+		}));
+		const desktop: Element = {
+			type: "ax",
+			attributes: { AXRole: "AXScrollArea", AXDescription: "desktop" },
+			children: [{ type: "ax", attributes: { AXRole: "AXGroup" }, children: icons }],
+		};
+		const saved = { ...koffiMock.applicationElement };
+		koffiMock.applicationElement.children = [menuBar, desktop];
+		koffiMock.applicationElement.windows = [];
+		try {
+			const read = extractAccessibilityTree(process.pid, { includeMenuBar: true, maxElements: 12 });
+
+			const titles = read.elements.map((element) => element.label ?? "");
+			expect(read.elements.map((element) => element.role)).toContain("AXScrollArea");
+			expect(titles).toContain("Documents");
+			expect(titles).toContain("Screenshots");
+			expect(read.elements.map((element) => element.role)).toContain("AXMenuBar");
+		} finally {
+			Object.assign(koffiMock.applicationElement, saved);
+		}
+	});
+});
+
 describe("#given Go to Folder open on a Save sheet, taking the sheet's input as it takes a person's", () => {
 	function saveSheetUnderGoToFolder() {
 		type Element = typeof koffiMock.windowElement;
@@ -2091,5 +2129,63 @@ describe("#given a login form with a password field beside a name field", () => 
 			["Account", undefined],
 			["Passphrase", true],
 		]);
+	});
+});
+
+describe("#given an app with two windows and a menu bar at its top level", () => {
+	it("#when one window is walked #then each top-level element is asked its window id once, and the next walk asks again", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		const getWindow = koffiMock.accessibilityFunctions._AXUIElementGetWindow;
+		const { windowElement, hiddenWindowElement, menuBarElement } = koffiMock;
+		const topLevel = [windowElement, hiddenWindowElement, menuBarElement];
+		koffiMock.applicationElement.children = topLevel;
+		koffiMock.applicationElement.windows = [windowElement, hiddenWindowElement];
+		const setWindowId = (element: typeof windowElement, id: string): void => {
+			if (element.attributes !== undefined) element.attributes["AXWindowId"] = id;
+		};
+		const askedPerElement = (): number[] =>
+			topLevel.map((element) => getWindow.mock.calls.filter(([candidate]) => candidate === element).length);
+		try {
+			getWindow.mockClear();
+			const first = extractAccessibilityTree(process.pid, { windowId: 42 });
+
+			expect(first.windowTitle).toBe("Fixture");
+			expect(askedPerElement()).toEqual([1, 1, 1]);
+
+			// The ids change hands between walks; the next walk reads them again instead of remembering the last answers.
+			setWindowId(windowElement, "43");
+			setWindowId(hiddenWindowElement, "42");
+			getWindow.mockClear();
+			const second = extractAccessibilityTree(process.pid, { windowId: 42 });
+
+			expect(second.elements.map((element) => element.label)).toEqual([
+				"Hidden Fixture",
+				"Hidden Editable",
+				"Hidden Target Button",
+			]);
+			expect(askedPerElement()).toEqual([1, 1, 1]);
+		} finally {
+			setWindowId(windowElement, "42");
+			setWindowId(hiddenWindowElement, "17182");
+		}
+	});
+});
+
+describe("#given a window walked twice", () => {
+	it("#when the second walk reads it #then every batched read takes one kept attribute list and still answers what each element says now", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		const batched = koffiMock.accessibilityFunctions.AXUIElementCopyMultipleAttributeValues;
+		const { CFArrayCreate } = koffiMock.coreFoundationFunctions;
+		extractAccessibilityTree(process.pid, { windowId: 42 });
+		batched.mockClear();
+		CFArrayCreate.mockClear();
+		if (koffiMock.targetButton.attributes !== undefined) koffiMock.targetButton.attributes["AXTitle"] = "Renamed";
+
+		const tree = extractAccessibilityTree(process.pid, { windowId: 42 });
+
+		expect(tree.elements.map((element) => element.label)).toEqual(["Fixture", "Editable", "Renamed"]);
+		expect(batched).toHaveBeenCalledTimes(3);
+		expect(new Set(batched.mock.calls.map(([, attributes]) => attributes)).size).toBe(1);
+		expect(CFArrayCreate).not.toHaveBeenCalled();
 	});
 });
