@@ -73,6 +73,33 @@ describe("#given an app with no window #when it is observed #then the answer is 
 		expect(payload["observation_token"]).toEqual(expect.any(String));
 	});
 
+	it("#when Finder's menu bar was read #then the note names its own New Finder Window command and the background folder route", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.windowless = true;
+		const frame = { x: 0, y: 0, width: 10, height: 10 };
+		computer.stateExtras = {
+			elements: [
+				{ id: 1, role: "AXMenuBar", label: null, value: null, frame, actions: [], children: [2] },
+				{ id: 2, role: "AXMenuBarItem", label: "File", value: null, frame, actions: [], children: [3] },
+				{ id: 3, role: "AXMenu", label: null, value: null, frame, actions: [], children: [4, 5] },
+				{ id: 4, role: "AXMenuItem", label: "New Finder Window", value: null, frame, actions: [], children: [] },
+				{ id: 5, role: "AXMenuItem", label: "New Folder", value: null, frame, actions: [], children: [] },
+			],
+		};
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+
+		const payload = jsonPayload(
+			await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder" } }),
+		);
+
+		expect(payload["windowlessNote"]).toContain("File > New Finder Window opens one.");
+		expect(payload["windowlessNote"]).toContain('open_app with name "Finder" and file set to the folder');
+		// The arguments the note names are the ones open_app takes.
+		const schema = (await harness.client.listTools()).tools.find((tool) => tool.name === "open_app")?.inputSchema;
+		expect(Object.keys(schema?.properties ?? {})).toEqual(expect.arrayContaining(["name", "file"]));
+	});
+
 	it("lets invoke_menu use the windowless token as app-level input", async () => {
 		const harness = await windowlessHarness();
 		const token = await observe(harness);

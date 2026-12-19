@@ -30,6 +30,18 @@ const APP_TOOLS: ReadonlySet<string> = new Set([
 const OBSERVED_AGAIN =
 	"Observed again for you: observation is the app now and observation_token is live. Go on from them; no get_app_state is needed first.";
 
+/** The sentences of a refusal message that tell the caller to observe again, which a fresh observation answers. */
+const OBSERVE_AGAIN_SENTENCES = [
+	/\s*Nothing was dispatched; observe the app again before retrying\./g,
+	/;?\s*observe the app again for a fresh token\.?/g,
+	/,?\s*then observe again\.?/g,
+];
+
+function withoutObserveAgain(message: string): string {
+	const trimmed = OBSERVE_AGAIN_SENTENCES.reduce((text, sentence) => text.replace(sentence, ""), message).trim();
+	return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 /** Observes `app` again: `windowId` when given, else the window its reads are bound to (see GuardedSession). */
 export type ObserveAgain = (app: string, windowId: number | undefined) => Promise<CallToolResult>;
 
@@ -62,6 +74,9 @@ function answerOf(
  */
 function wantsObservation(name: string, failed: boolean, payload: Payload): boolean {
 	if (typeof payload["observation_token"] === "string") {
+		return false;
+	}
+	if (payload["control_handoff"] === true || payload["reason"] === "control-handoff") {
 		return false;
 	}
 	if (name === "open_app") {
@@ -109,8 +124,12 @@ export async function withFreshObservation(
 	}
 	const { observation_token, timing_ms: _timing, element_ref_format: _refs, ...state } = observation;
 	const { needsExplicitObservation: _needs, paused: _paused, ...kept } = answer.payload;
+	const message = kept["message"];
 	const merged = {
 		...kept,
+		// The answer now carries the observation its message asked for: telling the caller to observe again would
+		// contradict the suggestion below and cost it a turn.
+		...(typeof message === "string" ? { message: withoutObserveAgain(message) } : {}),
 		...(result.isError === true ? { suggestion: OBSERVED_AGAIN } : {}),
 		observation_token,
 		observation: state,

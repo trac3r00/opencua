@@ -86,8 +86,12 @@ const observationOptionsSchema = z
 		subtreeOf: z.number().int().nonnegative().optional(),
 		visibleOnly: z.boolean().optional(),
 		elementFormat: z.enum(["json", "table"]).optional(),
+		frame: z.boolean().optional(),
 	})
 	.strict();
+
+/** Frames one run keeps for a video-input model (see ScriptRun.frames); the reply carries them in order. */
+const MAX_SCRIPT_FRAMES = 8;
 
 /** snake_case spellings agents write for the observe options, and hints that have no effect here. */
 const OBSERVE_OPTION_ALIASES: Readonly<Record<string, string>> = {
@@ -133,7 +137,7 @@ const RUN_SCRIPT_DESCRIPTION = `Run trusted async JavaScript with guarded action
 const app=apple.app("Finder",{window:"unique title or id"}); await apple.apps(); await apple.windows("App").
 app.observe(options); app.find(query); app.click(target,options); app.hover(target); app.pinch(scale,target?,options?); app.setValue(target,value); app.type(text); app.press(keys); app.selectText(target,text,options); app.secondaryAction(target,action); app.menu(path); app.scroll(target,direction,pages); app.drag(from,to,options).
 Targets: id, unique query {role,label,label_contains,value_contains,text,index}, or {x,y} for click/hover/pinch. Observe/find before ids or points. Queries, keyboard and menu auto-observe. No scroll modifiers.
-app.waitFor(target|{window_title},options); app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast); app.reveal(query,findOptions) scrolls only. app.windowState("minimize"|"maximize"|"restore") when away.
+app.waitFor(target|{window_title},options); app.watch({timeoutMs,intervalMs,until(e),frames}): timed added/removed/changed events; app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast); app.reveal(query,findOptions) scrolls only. app.windowState("minimize"|"maximize"|"restore") when away.
 app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{},intent:{keyboard,pointer,vision},expect}...]},{expect}): serial chunks, parallel lanes. Pointer needs observed ids or x/y. intent labels cursors. Failed expect stops later chunks (hands.stoppedEarly).
 Find options: scrollWithin,maxPages,vision,direction. OCR needs Screen Recording; finds click targets only.
 const dock=apple.dock(); await dock.observe(); dock.click/showMenu/cancel(target). Dock/menubar actions show on screen: attended, or person away.
@@ -407,6 +411,7 @@ interface AppTarget {
 
 /** What an action's answer means for the run's tokens. */
 interface ExecScope {
+	readonly frame?: boolean;
 	/** The window the action's observation was bound to; undefined when it followed the app's focused window. */
 	readonly windowId?: number | undefined;
 	/** A listing that observes nothing leaves the app's live token alone. */
@@ -454,6 +459,8 @@ class ScriptRun {
 	readonly logLines: string[] = [];
 	logDropped = 0;
 	lastImage: ToolContent | undefined;
+	/** Window images an observe with `frame: true` kept, oldest first: a short clip of the app for a video model. */
+	readonly frames: ToolContent[] = [];
 	lastFailure: ActionRecord | undefined;
 	/** False while every call of the run only read or was refused before sending: a failure then sent nothing. */
 	mayHaveSent = false;
@@ -955,6 +962,13 @@ class ScriptRun {
 			});
 		}
 		record(firstString(pick(payload, "effect")) ?? "ok");
+		if (scope.frame && this.options.includeScreenshot && image !== undefined && isRecord(payload)) {
+			const previous = this.frames.length - 1;
+			if (sameImage(this.frames[previous], image)) return { ...payload, frame_index: previous };
+			if (this.frames.length >= MAX_SCRIPT_FRAMES) return { ...payload, frame_dropped: "frame limit reached" };
+			this.frames.push(image);
+			return { ...payload, frame_index: this.frames.length - 1 };
+		}
 		return payload;
 	}
 
@@ -1052,7 +1066,7 @@ class ScriptRun {
 		return new ScriptActionError(message, { kind: "refused", refused });
 	}
 
-	observe(target: AppTarget, options: unknown): Promise<unknown> {
+	observe(target: AppTarget, options: unknown, sampling = false): Promise<unknown> {
 		const parsed = observationOptionsSchema.safeParse(observeOptions(options));
 		if (!parsed.success) {
 			const valid = Object.keys(observationOptionsSchema.shape).join(", ");
@@ -1066,7 +1080,7 @@ class ScriptRun {
 					.join("; ")}; valid keys: ${valid}`,
 			);
 		}
-		const { diffOnly, maxElements, includeScreenshot, includeMenuBar, subtreeOf, visibleOnly, elementFormat } =
+		const { diffOnly, maxElements, includeScreenshot, includeMenuBar, subtreeOf, visibleOnly, elementFormat, frame } =
 			parsed.data;
 		return this.queue(target.app, async () => {
 			const windowId = await this.windowIdFor(target);
@@ -1077,6 +1091,7 @@ class ScriptRun {
 					this.session.observe({
 						app: target.app,
 						diffOnly: diffOnly === true,
+						...(sampling ? { settleMs: 0 } : {}),
 						includeScreenshot: this.options.includeScreenshot && includeScreenshot !== false,
 						...(typeof maxElements === "number" ? { maxElements } : {}),
 						...(includeMenuBar === undefined ? {} : { includeMenuBar }),
@@ -1085,7 +1100,7 @@ class ScriptRun {
 						...(elementFormat === undefined ? {} : { elementFormat }),
 						...windowOption(windowId),
 					}),
-				{ windowId },
+				{ windowId, frame: frame === true },
 			);
 		});
 	}
@@ -1371,7 +1386,7 @@ async function perform(
 		case "windows":
 			return await run.windows(first);
 		case "observe":
-			return await run.observe(handle(call.target), first);
+			return await run.observe(handle(call.target), first, second === "watch");
 		case "find":
 			return await run.find(handle(call.target), first, second);
 		case "step":
@@ -1496,9 +1511,27 @@ function pickFailure(payload: Record<string, unknown>): { readonly failure?: unk
 	return failure === undefined ? {} : { failure };
 }
 
-function jsonResult(body: Record<string, unknown>, isError: boolean, image: ToolContent | undefined): ToolResult {
-	const content: ToolContent[] = [{ type: "text", text: JSON.stringify(body) }];
-	if (image !== undefined) {
+function sameImage(left: ToolContent | undefined, right: ToolContent): boolean {
+	return (
+		left !== undefined &&
+		left.type === "image" &&
+		right.type === "image" &&
+		left.data === right.data &&
+		left.mimeType === right.mimeType
+	);
+}
+
+function jsonResult(
+	body: Record<string, unknown>,
+	isError: boolean,
+	image: ToolContent | undefined,
+	frames: readonly ToolContent[] = [],
+): ToolResult {
+	const content: ToolContent[] = [
+		{ type: "text", text: JSON.stringify(frames.length === 0 ? body : { ...body, frames: frames.length }) },
+	];
+	content.push(...frames);
+	if (image !== undefined && frames.length === 0) {
 		content.push(image);
 	}
 	return isError ? { isError: true, content } : { content };
@@ -1569,6 +1602,7 @@ export function registerScriptTools(
 						},
 						false,
 						image,
+						run.frames,
 					);
 				}
 				// A run that only read (or was refused before sending) sent nothing, whatever ended it: retrying it is safe, and
@@ -1589,6 +1623,7 @@ export function registerScriptTools(
 					},
 					true,
 					image,
+					run.frames,
 				);
 			} finally {
 				clearTimeout(timer);

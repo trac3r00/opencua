@@ -7,6 +7,7 @@ import {
 	TimingHeartbeat,
 	ToolUsageRegistry,
 	finishToolResult,
+	installToolTiming,
 	mergeTiming,
 } from "./tool-timing.js";
 
@@ -248,5 +249,92 @@ describe("#given a progress token #when a heartbeat runs #then progress increase
 		heartbeat.start();
 
 		expect(schedules).toBe(0);
+	});
+});
+
+describe("#given installToolTiming #when tools run #then replies carry trace_id, separated timing phases, and metadata-only traces", () => {
+	it("records trace_id, handler/format/total timings, per-app stats and wrong-window failures without screen content", async () => {
+		const registered = new Map<string, (...args: unknown[]) => Promise<ToolResult>>();
+		const fakeServer = {
+			registerTool: (name: string, _config: unknown, callback: (...args: unknown[]) => Promise<ToolResult>) => {
+				registered.set(name, callback);
+			},
+		};
+		const usage = new ToolUsageRegistry(() => 500);
+		installToolTiming(fakeServer as never, usage);
+
+		fakeServer.registerTool("click", { inputSchema: {} }, async () => ({
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({
+						actionDispatched: true,
+						effect: "confirmed",
+						ocrText: "secret-screen-payload",
+					}),
+				},
+			],
+		}));
+		fakeServer.registerTool("type_text", { inputSchema: {} }, async () => ({
+			isError: true,
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({
+						actionDispatched: false,
+						effect: "refused",
+						reason: "window-changed",
+					}),
+				},
+			],
+		}));
+
+		const okRes = await registered.get("click")?.({ app: "System Settings" }, { _meta: { traceId: "tr_custom_1" } });
+		const okBody = JSON.parse(okRes?.content[0]?.type === "text" ? okRes.content[0].text : "{}") as Record<
+			string,
+			unknown
+		>;
+		expect(okBody["trace_id"]).toBe("tr_custom_1");
+		expect(okBody["timing_ms"]).toMatchObject({
+			handler: expect.any(Number),
+			format: expect.any(Number),
+			total: expect.any(Number),
+			bytes: expect.any(Number),
+		});
+
+		const errRes = await registered.get("type_text")?.({ app: "System Settings" }, {});
+		const errBody = JSON.parse(errRes?.content[0]?.type === "text" ? errRes.content[0].text : "{}") as Record<
+			string,
+			unknown
+		>;
+		expect(errBody["trace_id"]).toEqual(expect.stringMatching(/^tr_[0-9a-f]{12}$/));
+
+		const baseSnap = usage.snapshot();
+		expect(baseSnap.by_app).toBeUndefined();
+		expect(baseSnap.recent_traces).toBeUndefined();
+
+		const tracedSnap = usage.snapshot({ includeTraces: true });
+		expect(tracedSnap.by_app?.["System Settings"]).toMatchObject({
+			calls: 2,
+			errors: 1,
+			wrong_window: 1,
+		});
+		expect(tracedSnap.recent_traces).toHaveLength(2);
+		expect(tracedSnap.recent_traces?.[0]).toMatchObject({
+			trace_id: "tr_custom_1",
+			tool: "click",
+			app: "System Settings",
+			ok: true,
+			effect: "confirmed",
+			verified: true,
+		});
+		expect(tracedSnap.recent_traces?.[1]).toMatchObject({
+			tool: "type_text",
+			app: "System Settings",
+			ok: false,
+			reason: "window-changed",
+			wrong_window: true,
+		});
+		expect(JSON.stringify(tracedSnap.recent_traces)).not.toContain("secret-screen-payload");
 	});
 });

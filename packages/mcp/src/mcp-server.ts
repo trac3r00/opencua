@@ -7,6 +7,7 @@ import {
 	OWNED_SURFACE_BUNDLE_ID,
 	StopSwitch,
 	currentSystemPrompts,
+	fileControlStateSource,
 	getRunningApplications,
 	listWindows,
 	onlineDisplaysWithSpaces,
@@ -212,6 +213,8 @@ export function createMcpServer(
 				true,
 		});
 	}
+	const controlState =
+		options?.controlState ?? (computer === undefined ? fileControlStateSource(resolveStateDir()) : undefined);
 	const session = new GuardedSession(
 		resolvedComputer,
 		windowProbe ?? (computer === undefined ? createNativeWindowProbe() : undefined),
@@ -219,6 +222,7 @@ export function createMcpServer(
 		systemPromptProbe ?? (computer === undefined ? currentSystemPrompts : undefined),
 		stopGate,
 		options?.hotFramesSource,
+		controlState,
 	);
 	const loadRules =
 		options?.rulesProfile ?? (computer === undefined ? rulesProfileLoader(rulesProfilePath()) : undefined);
@@ -335,7 +339,12 @@ export function createMcpServer(
 	if (computer === undefined && !activityHudDisabled(process.env)) {
 		const reporter = activityReporter(defaultActivityFeed(resolveStateDir()), () => agentLabel(host()));
 		installToolActivity(server, reporter);
-		process.once("exit", reporter.clear);
+		const previousOnClose = server.server.onclose;
+		server.server.onclose = () => {
+			(reporter.disconnect ?? reporter.clear)();
+			previousOnClose?.();
+		};
+		process.once("exit", reporter.disconnect ?? reporter.clear);
 	}
 	installToolsetFilter(server, toolNamesFor(toolset));
 	// Each server process is one agent or subagent connection: every cursor it draws is labeled with its harness.
@@ -556,13 +565,13 @@ export function createMcpServer(
 	);
 	registerCapabilityTools(server, {
 		delivery: resolvedComputer.delivery,
-		probeHost: probeHostCapabilities,
+		probeHost: options?.capabilityHostProbe ?? probeHostCapabilities,
 		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 		stop: stopGate,
 		toolset,
 		toolNames: toolNamesFor(toolset),
 		host,
-		toolUsage: () => toolUsage.snapshot(),
+		toolUsage: (opts) => toolUsage.snapshot(opts),
 		presence: readUserPresence,
 		desktop: async () => {
 			const spaces = await session.spacesLayout();

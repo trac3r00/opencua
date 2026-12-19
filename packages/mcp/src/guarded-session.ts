@@ -47,6 +47,7 @@ import type {
 	AppKnowledge,
 	AppOpenLauncher,
 	AppState,
+	ControlStateSource,
 	DetectedVm,
 	DisplaySpaces,
 	ElementMatch,
@@ -829,6 +830,22 @@ export class GuardedSession {
 	private knowledge: AppKnowledge | undefined;
 	/** Each observed app as knowledge names it, by pid. */
 	private readonly knownApps = new Map<number, KnowledgeApp>();
+	/** Last seen stop-switch timestamp, to detect pause/takeover and resume transitions. */
+	private lastStopStamp: string | undefined;
+	/** Last seen control.json mode@updatedAt stamp, to catch pause/takeover/handback even between MCP calls. */
+	private lastControlStamp: string | undefined;
+	/** Tokens invalidated specifically by a user pause or takeover handoff (bounded to MAX_REMEMBERED_TOKENS). */
+	private readonly handoffInvalidatedTokens = new Set<string>();
+	/** Pre-handoff window target per lane, compared on the first post-handback observation. */
+	private readonly preHandoffWindows = new Map<
+		LaneKey,
+		{
+			readonly pid: number;
+			readonly windowId: number;
+			readonly windowTitle: string | undefined;
+			readonly bundleId: string;
+		}
+	>();
 
 	constructor(
 		private readonly computer: GuardedComputerInterface,
@@ -837,6 +854,7 @@ export class GuardedSession {
 		private readonly systemPromptProbe?: () => readonly SystemPrompt[],
 		private readonly stopSwitch?: StopStatusSource,
 		private readonly hotFrames: HotFrameSource = new HotFrameSource(),
+		private readonly controlState?: ControlStateSource,
 	) {}
 
 	/**
@@ -1075,6 +1093,7 @@ export class GuardedSession {
 			return viaOwner;
 		}
 		return this.enqueue(targetPid, async () => {
+			const { stopped } = this.syncControlEpoch();
 			if (request.includeAccessibilityTree !== false && request.appOnly !== true) {
 				this.refuseHeldWindow(targetPid, request.windowId, request.app);
 			}
@@ -1132,7 +1151,7 @@ export class GuardedSession {
 			) {
 				this.rememberRead(targetPid, observation, state);
 			}
-			return stateResult(
+			const result = stateResult(
 				state,
 				token,
 				request.elementFormat,
@@ -1140,6 +1159,10 @@ export class GuardedSession {
 				request.maxElements === undefined && request.subtreeOf === undefined,
 				this.knowledge?.observe(state, observation),
 			);
+			const handoffChange = stopped ? undefined : this.takeHandoffChange(targetPid, state, observation?.windowId);
+			return handoffChange === undefined
+				? result
+				: withAnswerFields(result, { changed_since_handoff: handoffChange });
 		});
 	}
 
@@ -1374,13 +1397,19 @@ export class GuardedSession {
 					throw error;
 				}
 				try {
-					// Verify against a dedicated read (the same shape verify_state uses) instead of against the
-					// outcome diff, which carries no tree: the answer then keeps the proof and the diff without
-					// shipping the whole accessibility tree back.
-					const verification =
-						request.expect === undefined
-							? undefined
-							: (await this.pollVerification(targetPid, request.expect)).verification;
+					const checked =
+						request.expect === undefined ? undefined : await this.pollVerification(targetPid, request.expect);
+					const verification = checked?.verification;
+					const verifiedRead =
+						checked?.verification.verified &&
+						!includeScreenshot &&
+						checked.state.windowId === observation.windowId &&
+						checked.state.pid === observation.pid &&
+						checked.state.bundleId === observation.bundleId &&
+						checked.state.axChangeSummary !== undefined &&
+						incompleteWindowTree(checked.state) === undefined
+							? checked.state
+							: undefined;
 					// The post-action listing and the AX outcome are independent; overlap them.
 					const windowEventsPromise = this.describeWindowSideEffects(beforeAction, targetPid);
 					const outcome = await this.readOutcome(
@@ -1389,6 +1418,7 @@ export class GuardedSession {
 						{ fullState: request.fullState === true, includeScreenshot },
 						undefined,
 						beforeAction,
+						verifiedRead,
 					);
 					const windowEvents = await windowEventsPromise;
 					this.learnOutcome(
@@ -3701,7 +3731,10 @@ export class GuardedSession {
 		request: VerifyRequest,
 		deadline?: number,
 	): Promise<Verification> {
-		const byId = new Map(state.elements.map((element) => [element.id, element] as const));
+		const byId = new Map<number, AXTreeElement>();
+		if (request.checks?.length) {
+			for (const element of state.elements) byId.set(element.id, element);
+		}
 		const checks: VerificationCheck[] = [];
 		for (const check of request.checks ?? []) {
 			const { subject, element, described } = checkedElement(check, state.elements, byId);
@@ -3751,6 +3784,8 @@ export class GuardedSession {
 							? "window list not queried: deadline expired"
 							: `observed window title ${JSON.stringify(state.windowTitle)}`,
 				});
+			} else if (state.windowTitle === request.windowTitle) {
+				checks.push({ check, verified: true, actual: state.windowTitle });
 			} else {
 				const titles = (await this.windowsForPid(pid)).map((window) => window.title);
 				if (state.windowTitle !== undefined && !titles.includes(state.windowTitle)) {
@@ -3804,6 +3839,9 @@ export class GuardedSession {
 		try {
 			active = this.consume(token);
 		} catch (error: unknown) {
+			if (error instanceof InputRefusal) {
+				throw error;
+			}
 			throw new InputRefusal("stale-observation-token", error instanceof Error ? error.message : undefined);
 		}
 		const targetPid = await this.resolvePidForToken(app, active.observation.pid);
@@ -4054,8 +4092,113 @@ export class GuardedSession {
 		};
 	}
 
+	/**
+	 * Synchronizes pause/takeover/handback state from both stopSwitch and controlState.
+	 * Any transition into or out of a pause/takeover invalidates every live observation token and
+	 * reusable read so pre-handoff context can never drive input after control returns.
+	 */
+	private syncControlEpoch(): { readonly stopped: boolean } {
+		const status = this.stopSwitch?.status();
+		const stopped = status?.stopped === true;
+		const stopStamp = stopped ? status.stoppedAt : undefined;
+		const control = this.controlState?.read();
+		const controlStamp = control === undefined ? undefined : `${control.mode}@${control.updatedAt}`;
+
+		const stopTransitioned = stopStamp !== this.lastStopStamp;
+		const controlTransitioned =
+			controlStamp !== undefined && this.lastControlStamp !== undefined && controlStamp !== this.lastControlStamp;
+
+		if (stopTransitioned || controlTransitioned) {
+			this.invalidateForControlHandoff();
+		}
+		this.lastStopStamp = stopStamp;
+		if (controlStamp !== undefined) {
+			this.lastControlStamp = controlStamp;
+		}
+		return { stopped };
+	}
+
+	private invalidateForControlHandoff(): void {
+		for (const [token, live] of this.tokens) {
+			if (!this.preHandoffWindows.has(live.key)) {
+				this.preHandoffWindows.set(live.key, {
+					pid: live.observation.pid,
+					windowId: live.observation.windowId,
+					windowTitle: live.read?.state.windowTitle,
+					bundleId: live.observation.bundleId,
+				});
+			}
+			this.handoffInvalidatedTokens.add(token);
+			if (this.handoffInvalidatedTokens.size > MAX_REMEMBERED_TOKENS) {
+				for (const oldest of this.handoffInvalidatedTokens) {
+					this.handoffInvalidatedTokens.delete(oldest);
+					break;
+				}
+			}
+		}
+		this.tokens.clear();
+		this.tokenByPid.clear();
+		this.reusableReads.clear();
+		this.boundWindows.clear();
+	}
+
+	private takeHandoffChange(
+		pid: number,
+		state: OutcomeState,
+		observedWindowId?: number,
+	):
+		| {
+				readonly reasons: readonly string[];
+				readonly previous_window_id: number;
+				readonly previous_window_title?: string;
+				readonly current_window_id?: number;
+				readonly current_window_title?: string;
+				readonly advice: string;
+		  }
+		| undefined {
+		const key = this.laneKey(pid);
+		const prior = this.preHandoffWindows.get(key);
+		if (prior === undefined) return undefined;
+		this.preHandoffWindows.delete(key);
+		const currentWindowId = state.windowId ?? observedWindowId;
+		const reasons: string[] = [];
+		if (prior.windowId > 0 && (state.windowless === true || currentWindowId === undefined || currentWindowId <= 0)) {
+			reasons.push("window_closed");
+		} else if (prior.windowId > 0 && currentWindowId !== undefined && currentWindowId !== prior.windowId) {
+			reasons.push("window_changed");
+		}
+		if (
+			prior.windowTitle !== undefined &&
+			state.windowTitle !== undefined &&
+			state.windowTitle !== prior.windowTitle
+		) {
+			reasons.push("title_changed");
+		}
+		if (
+			state.focusedDialog !== undefined ||
+			state.followed_window !== undefined ||
+			(state.overlays?.some((overlay) => /sheet|dialog/i.test(overlay.role ?? "")) ?? false)
+		) {
+			reasons.push("sheet_appeared");
+		}
+		if ((state.systemPrompts?.length ?? 0) > 0) {
+			reasons.push("system_prompt_appeared");
+		}
+		if (reasons.length === 0) return undefined;
+		return {
+			reasons,
+			previous_window_id: prior.windowId,
+			...(prior.windowTitle === undefined ? {} : { previous_window_title: prior.windowTitle }),
+			...(currentWindowId === undefined ? {} : { current_window_id: currentWindowId }),
+			...(state.windowTitle === undefined ? {} : { current_window_title: state.windowTitle }),
+			advice:
+				"The target window, document, or sheet changed during user control; stop and confirm with the user before acting.",
+		};
+	}
+
 	/** The refusal to raise while the user's stop switch is on, or nothing while computer use is allowed. */
 	private userStopped(): InputRefusal | undefined {
+		this.syncControlEpoch();
 		const status = this.stopSwitch?.status();
 		return status?.stopped === true ? new InputRefusal("user-stopped", describeUserStop(status)) : undefined;
 	}
@@ -4070,6 +4213,7 @@ export class GuardedSession {
 		options: MutationOptions,
 		observedElements?: ObservedElementIdentity,
 		beforeAction?: readonly number[],
+		verifiedRead?: AppState,
 	): Promise<{
 		readonly state: OutcomeState;
 		/** The whole tree the outcome read walked, also where the answer itself is only a diff. */
@@ -4128,7 +4272,11 @@ export class GuardedSession {
 		let read: AppState | undefined;
 		let readError: unknown;
 		try {
-			read = await readWindow(windowId, false);
+			// Preserve the diff and the token of the very read that proved the action, including transient changes.
+			read =
+				verifiedRead !== undefined && (windowId === undefined || verifiedRead.windowId === windowId)
+					? verifiedRead
+					: await readWindow(windowId, false);
 		} catch (error: unknown) {
 			readError = error;
 		}
@@ -4177,7 +4325,10 @@ export class GuardedSession {
 		}
 		const moved = follow?.moved === true;
 		const state: OutcomeState = {
-			...(retain && !moved && outcome.axChangeSummary !== undefined && outcome.treeSkipped !== true
+			...((retain || (outcome === verifiedRead && !options.fullState)) &&
+			!moved &&
+			outcome.axChangeSummary !== undefined &&
+			outcome.treeSkipped !== true
 				? { ...outcome, elements: [], treeOmitted: true }
 				: outcome),
 			...(follow?.followed === undefined ? {} : { followed_window: follow.followed }),
@@ -4684,6 +4835,7 @@ export class GuardedSession {
 		/** The whole read the token is for, kept without its image (see LiveToken.read). */
 		read?: AppState,
 	): string {
+		this.syncControlEpoch();
 		const token = randomUUID();
 		const key = this.laneKey(observation.pid);
 		const previous = this.tokenByPid.get(key);
@@ -5399,9 +5551,22 @@ export class GuardedSession {
 	}
 
 	private consume(requested: string): LiveToken {
+		this.syncControlEpoch();
 		const token = asIssued(requested);
 		const live = this.tokens.get(token);
 		if (live === undefined) {
+			if (this.handoffInvalidatedTokens.has(token)) {
+				throw new InputRefusal(
+					"control-handoff",
+					"Control was paused or handed back by the user since this observation was taken.",
+					{
+						code: "STALE_REF",
+						delivery: "not_sent",
+						retry: "safe",
+						hint: "Observe the app again after control handback and verify the target window has not changed before acting.",
+					},
+				);
+			}
 			// A token this process never issued came from a server process before it: the supervisor starts a new one when
 			// the build changes or the old one crashed, and every token went with the old one.
 			throw staleRef(

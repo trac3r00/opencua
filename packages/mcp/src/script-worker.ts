@@ -529,6 +529,122 @@ function handleSpec(
 	);
 }
 
+const WATCH_DEFAULT_MS = 5_000;
+const WATCH_MAX_MS = 60_000;
+const WATCH_DEFAULT_INTERVAL_MS = 250;
+const WATCH_MIN_INTERVAL_MS = 50;
+const WATCH_LISTED_PER_KIND = 20;
+
+interface WatchedElement {
+	readonly id: number;
+	readonly role: string;
+	readonly label: string | null;
+	readonly value: string | null;
+}
+
+function watchedElements(state: unknown): Map<number, WatchedElement> {
+	const elements = pick(state, "elements");
+	const byId = new Map<number, WatchedElement>();
+	if (!Array.isArray(elements)) return byId;
+	for (const element of elements) {
+		const id = pick(element, "id");
+		if (typeof id !== "number") continue;
+		const text = (key: string) => {
+			const value = pick(element, key);
+			return typeof value === "string" ? value : null;
+		};
+		byId.set(id, { id, role: text("role") ?? "", label: text("label"), value: text("value") });
+	}
+	return byId;
+}
+
+function boundedMs(value: unknown, fallback: number, min: number, max: number): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, min), max) : fallback;
+}
+
+/** Compare each sample directly: a second read after a diff can miss a transient button or sheet. */
+async function watchApp(target: WorkerTarget, options: unknown): Promise<unknown> {
+	if (options !== undefined && !isRecord(options)) {
+		throw invalid("watch takes {timeoutMs, intervalMs, until(event)}");
+	}
+	const until = pick(options, "until");
+	if (until !== undefined && typeof until !== "function") {
+		throw invalid("watch's until is a function that gets each event and returns true to stop");
+	}
+	const timeoutMs = boundedMs(
+		pick(options, "timeoutMs") ?? pick(options, "timeout_ms"),
+		WATCH_DEFAULT_MS,
+		1,
+		WATCH_MAX_MS,
+	);
+	const intervalMs = boundedMs(
+		pick(options, "intervalMs") ?? pick(options, "interval_ms"),
+		WATCH_DEFAULT_INTERVAL_MS,
+		WATCH_MIN_INTERVAL_MS,
+		WATCH_MAX_MS,
+	);
+	// With frames, every whole read also keeps the window's image (run_script include_screenshot), so a video model
+	// gets the clip in the reply and each event names its picture by frame_index.
+	const frames = pick(options, "frames") === true;
+	const wholeRead = frames ? { diffOnly: false, frame: true } : { diffOnly: false, includeScreenshot: false };
+	const started = Date.now();
+	let last = await call("observe", target, [wholeRead, "watch"]);
+	const windowId = pick(last, "windowId");
+	const bound =
+		target.window === undefined && typeof windowId === "number" && windowId > 0
+			? { id: nextHandle++, app: target.app, window: windowId }
+			: target;
+	const firstFrame = pick(last, "frame_index");
+	let previous = watchedElements(last);
+	let title = pick(last, "windowTitle");
+	const events: Record<string, unknown>[] = [];
+	let stoppedBy: "timeout" | "until" = "timeout";
+	while (Date.now() - started < timeoutMs) {
+		await sleep(Math.min(intervalMs, timeoutMs - (Date.now() - started)));
+		const priorFrame = pick(last, "frame_index");
+		last = await call("observe", bound, [wholeRead, "watch"]);
+		const frameIndex = pick(last, "frame_index");
+		const pixelsChanged = typeof frameIndex === "number" && frameIndex !== priorFrame;
+		const current = watchedElements(last);
+		const added = [...current.values()].filter((element) => !previous.has(element.id));
+		const removed = [...previous.values()].filter((element) => !current.has(element.id));
+		const changed = [...current.values()].flatMap((element) => {
+			const before = previous.get(element.id);
+			return before === undefined || (before.value === element.value && before.label === element.label)
+				? []
+				: [{ ...element, from: { label: before.label, value: before.value } }];
+		});
+		const nextTitle = pick(last, "windowTitle");
+		if (!pixelsChanged && added.length + removed.length + changed.length === 0 && nextTitle === title) {
+			previous = current;
+			continue;
+		}
+		const event: Record<string, unknown> = {
+			at_ms: Date.now() - started,
+			...(nextTitle === title ? {} : { window_title: { from: title ?? null, to: nextTitle ?? null } }),
+			added: added.slice(0, WATCH_LISTED_PER_KIND),
+			removed: removed.slice(0, WATCH_LISTED_PER_KIND),
+			changed: changed.slice(0, WATCH_LISTED_PER_KIND),
+			counts: { added: added.length, removed: removed.length, changed: changed.length },
+			...(typeof frameIndex === "number" ? { frame_index: frameIndex } : {}),
+		};
+		events.push(event);
+		previous = current;
+		title = nextTitle;
+		if (until !== undefined && (await (until as (event: unknown) => unknown)(event)) === true) {
+			stoppedBy = "until";
+			break;
+		}
+	}
+	return {
+		events,
+		stopped_by: stoppedBy,
+		elapsed_ms: Date.now() - started,
+		...(typeof firstFrame === "number" ? { first_frame_index: firstFrame } : {}),
+		observation: last,
+	};
+}
+
 function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> {
 	const act = (raw: StepObject, options?: unknown): Promise<unknown> => call("step", target, [raw, options]);
 	return Object.freeze({
@@ -555,6 +671,7 @@ function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> 
 		secondaryAction: (element: unknown, action: unknown, options?: unknown) =>
 			act(stepBuilders.secondaryAction(element, action, options)),
 		waitFor: (element: unknown, options?: unknown) => act(stepBuilders.waitFor(element, options)),
+		watch: (options?: unknown) => watchApp(target, options),
 		step: (raw: unknown, options?: unknown) => {
 			if (!isRecord(raw)) {
 				throw invalid("step needs a step object such as {type:'click', element_index:'9'}");

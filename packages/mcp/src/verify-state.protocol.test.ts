@@ -180,6 +180,28 @@ describe("#given an app state worth checking #when verify_state runs #then it an
 		await secondHarness.close();
 	});
 
+	it("uses the freshly read title even when the window inventory is unavailable", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.stateExtras = { windowTitle: "Documents" };
+		let inventories = 0;
+		const harness = await createHarness(computer, async () => {
+			inventories++;
+			return [];
+		});
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		inventories = 0;
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "verify_state",
+				arguments: { app: "Finder", observation_token: token, window_title: "Documents" },
+			}),
+		);
+		expect(payload).toMatchObject({ verified: true, observation_token: expect.any(String) });
+		expect(payload["observation_token"]).not.toBe(token);
+		expect(inventories).toBe(0);
+	});
+
 	it("checks a window title through the window probe", async () => {
 		const harness = await createHarness(new FakeGuardedComputer(), async () => [window("Documents")]);
 		closeHarness = harness.close;

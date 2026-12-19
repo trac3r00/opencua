@@ -31,7 +31,16 @@ async function showing(
 	showFixture(computer, fixture);
 	const harness = await createHarness(computer, undefined, more.appLauncher, {
 		...(more.stopSwitch === undefined ? {} : { stopSwitch: more.stopSwitch }),
-		serverOptions: { toolset: "standard", replies },
+		serverOptions: {
+			toolset: "standard",
+			replies,
+			// get_capabilities reports this fixed Mac, not the real one: a locked screen must not decide what it says.
+			capabilityHostProbe: () => ({
+				permissions: { accessibility: true, screenRecording: true },
+				session: { screenLocked: false, onConsole: true },
+				mainDisplay: { logical: { width: 1512, height: 982 }, pixels: { width: 3024, height: 1964 } },
+			}),
+		},
 	});
 	closeHarness = harness.close;
 	return harness;

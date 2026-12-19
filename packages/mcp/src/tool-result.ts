@@ -472,6 +472,7 @@ const REFUSAL_ESCALATIONS: Readonly<Record<string, ActionEscalation>> = {
 	"url-blocked": { target: "human", reason: "needs_user" },
 	"screen-locked": { target: "human", reason: "screen_locked" },
 	"user-stopped": { target: "human", reason: "user_stopped" },
+	"control-handoff": { target: "session", reason: "stale_observation" },
 	"url-unavailable": { target: "session", reason: "route_unavailable" },
 	"shell-refused": { target: "session", reason: "route_unavailable" },
 	"raw-event-refused": { target: "session", reason: "route_unavailable" },
@@ -494,6 +495,15 @@ export function lockRefusalResult(error: unknown): ToolResult | undefined {
 		: undefined;
 }
 
+const GENERIC_NEXT_STEP = "Nothing was dispatched; observe the app again before retrying.";
+
+/** The detail as full sentences, then the next step, unless the detail already says nothing went out and what to do. */
+function refusalMessage(detail: string, nextStep: string): string {
+	const sentence = /[.!?]$/.test(detail.trim()) ? detail.trim() : `${detail.trim()}.`;
+	const saysItself = /Nothing was (sent|dispatched)/.test(sentence);
+	return saysItself && nextStep === GENERIC_NEXT_STEP ? sentence : `${sentence} ${nextStep}`;
+}
+
 /** `failure` carries a refusal's own code, retry rule, hint and evidence to the error envelope (see typedFailure). */
 export function refusalResult(reason: string, detail?: string, failure?: ToolFailureFields): ToolResult {
 	const escalation = REFUSAL_ESCALATIONS[reason] ?? { target: "session", reason: "route_unavailable" };
@@ -503,11 +513,13 @@ export function refusalResult(reason: string, detail?: string, failure?: ToolFai
 			? "Nothing was dispatched; call ask_user to ask the user to unlock the Mac before observing again."
 			: reason === "user-stopped"
 				? "Nothing was dispatched. Do not retry; tell the user."
-				: reason === "window-leased"
-					? "Nothing was dispatched; work in a window of your own, or retry once that session has let this one go."
-					: escalation.target === "human"
-						? "Nothing was dispatched; call ask_user to request human help. Host policy must still authorize the app or URL before retrying."
-						: "Nothing was dispatched; observe the app again before retrying.";
+				: reason === "control-handoff"
+					? "Nothing was dispatched; observe the app again and verify the target window has not changed before acting."
+					: reason === "window-leased"
+						? "Nothing was dispatched; work in a window of your own, or retry once that session has let this one go."
+						: escalation.target === "human"
+							? "Nothing was dispatched; call ask_user to request human help. Host policy must still authorize the app or URL before retrying."
+							: GENERIC_NEXT_STEP;
 	return {
 		isError: true,
 		content: [
@@ -522,9 +534,10 @@ export function refusalResult(reason: string, detail?: string, failure?: ToolFai
 						evidence: [],
 						reason,
 						escalation,
+						...(reason === "control-handoff" ? { control_handoff: true } : {}),
 						paused: true,
 						needsExplicitObservation: true,
-						message: `${message} ${nextStep}`,
+						message: refusalMessage(message, nextStep),
 						...(failure === undefined ? {} : { failure }),
 					},
 					null,
@@ -726,7 +739,7 @@ function rowText(element: AXTreeElement): { readonly before: string; readonly ac
 	const value = tableCell(element.value ?? (element.selected === true ? "selected" : null));
 	return {
 		before: `${withoutAxPrefix(element.role)}\t${tableCell(element.label)}\t${value}`,
-		actions: element.actions.map(withoutAxPrefix).join(","),
+		actions: element.actions.length === 0 ? "" : element.actions.map(withoutAxPrefix).join(","),
 	};
 }
 
@@ -781,14 +794,22 @@ function readingRows(
 	elements: readonly AXTreeElement[],
 	pinned: ReadonlySet<number>,
 ): { readonly rows: string[]; readonly merged: boolean } {
-	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const byId = new Map<number, AXTreeElement>();
+	for (const element of elements) byId.set(element.id, element);
 	const parentOf = new Map<number, AXTreeElement>();
+	const childrenById = new Map<number, number[]>();
 	for (const element of elements) {
+		if (element.children.length === 0) continue;
+		const children: number[] = [];
 		for (const child of element.children) {
-			if (byId.has(child) && !parentOf.has(child)) parentOf.set(child, element);
+			if (!byId.has(child)) continue;
+			children.push(child);
+			if (!parentOf.has(child)) parentOf.set(child, element);
 		}
+		childrenById.set(element.id, children);
 	}
-	const heldBy = (element: AXTreeElement): number[] => element.children.filter((child) => byId.has(child));
+	const empty: readonly number[] = [];
+	const heldBy = (element: AXTreeElement) => childrenById.get(element.id) ?? empty;
 
 	// Parents come before what they hold, so a wrapper knows whether the one around it stays.
 	const leftOut = new Set<number>();
@@ -860,13 +881,20 @@ function readingRows(
 	}
 
 	const listed = kept.filter((element) => !repeats.has(element.id));
-	const heldOf = (element: AXTreeElement): number[] =>
-		(holds.get(element.id) ?? []).filter((child) => !repeats.has(child));
+	if (repeats.size > 0) {
+		for (const [id, children] of holds) {
+			const visible = children.filter((child) => !repeats.has(child));
+			holds.set(id, visible);
+		}
+	}
+	const heldOf = (element: AXTreeElement) => holds.get(element.id) ?? empty;
 	const alike = new Map<string, AXTreeElement[]>();
-	for (const element of listed) {
+	const texts = listed.map(rowText);
+	for (const [index, element] of listed.entries()) {
 		const says = (element.label ?? "") !== "" || (element.value ?? "") !== "";
 		if (!says || pinned.has(element.id) || heldOf(element).length > 0) continue;
-		const text = rowText(element);
+		const text = texts[index];
+		if (text === undefined) continue;
 		const key = `${text.before}\t${text.actions}`;
 		const group = alike.get(key);
 		if (group === undefined) {
@@ -888,8 +916,9 @@ function readingRows(
 	}
 
 	const rows: string[] = [];
-	for (const element of listed) {
-		const text = rowText(element);
+	for (const [index, element] of listed.entries()) {
+		const text = texts[index];
+		if (text === undefined) continue;
 		const rest = restOf.get(element.id);
 		if (rest !== undefined) {
 			rows.push(`${idList(rest)}\t${text.before}\t\t${text.actions}\t`);
@@ -1336,8 +1365,28 @@ const OFFSCREEN_WINDOW_NOTES: Readonly<Record<NonNullable<AppState["windowOffscr
 const SCREEN_LOCKED_SCREENSHOT_NOTE =
 	"no image: the Mac is locked, and a capture behind the lock screen is blank. Elements and ids are complete; input waits until it is unlocked.";
 
-const WINDOWLESS_NOTE =
-	"this app has no window, so this is its menu bar with no image. Menu commands (invoke_menu, a script's menu()) work with this token; other input is refused until a window is open and observed. A command such as File > New Window opens one.";
+const FINDER_WINDOWLESS_NOTE =
+	' The desktop and its items above are for reading. To work in a folder without bringing Finder forward, call open_app with name "Finder" and file set to the folder\'s absolute path (the Desktop included), then observe the window it opens.';
+
+/**
+ * What an agent can do with an app that has no window, naming the app's own command that opens one (Finder's is
+ * File > New Finder Window, not File > New Window) when its menu bar was read.
+ */
+function windowlessNote(menus: unknown, bundleId: string | undefined): string {
+	const opener = newWindowCommand(menus) ?? "A command such as File > New Window";
+	return `this app has no window, so this is its menu bar with no image. Menu commands (invoke_menu, a script's menu()) work with this token; other input is refused until a window is open and observed. ${opener} opens one.${bundleId === "com.apple.finder" ? FINDER_WINDOWLESS_NOTE : ""}`;
+}
+
+/** The first top-level menu item titled "New ... Window", as a path ("File > New Finder Window"). */
+function newWindowCommand(menus: unknown): string | undefined {
+	if (typeof menus !== "object" || menus === null) return undefined;
+	for (const [menu, items] of Object.entries(menus)) {
+		if (!Array.isArray(items)) continue;
+		const item = items.find((entry): entry is string => typeof entry === "string" && /^New\b.*\bWindow$/.test(entry));
+		if (item !== undefined) return `${menu} > ${item}`;
+	}
+	return undefined;
+}
 
 const APP_ONLY_NOTE =
 	"this is an app-level read (app_only): the app's menu bar, bound to none of its windows, with no image; the app does have windows (list_windows names them). Menu commands (invoke_menu, a script's menu()) work with this token; observe a window with window_id for any other input.";
@@ -1535,7 +1584,7 @@ function stateToolResult(
 		payload["windowOffscreenNote"] = OFFSCREEN_WINDOW_NOTES[state.windowOffscreen];
 	}
 	if (state.windowless === true) {
-		payload["windowlessNote"] = WINDOWLESS_NOTE;
+		payload["windowlessNote"] = windowlessNote(payload["menu_bar"], state.bundleId);
 	}
 	if (state.appOnly === true) {
 		payload["appOnlyNote"] = APP_ONLY_NOTE;

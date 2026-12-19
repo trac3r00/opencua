@@ -18,9 +18,27 @@ const HOST_LABELS: Record<HostInfo["name"], string> = {
 
 /** Seconds an agent's line stays up after its last call. */
 export const ACTIVITY_TTL_S = 20;
+const VERIFIED_TTL_S = 6;
+const AWAITING_VERIFICATION_TTL_S = 15;
 
 /** Bookkeeping calls say nothing about work on screen. */
-const QUIET_TOOLS = new Set(["get_capabilities", "tool_usage", "ask_user"]);
+const QUIET_TOOLS = new Set(["get_capabilities", "get_tool_usage", "tool_usage", "ask_user"]);
+
+const MUTATION_ACTIVITY_TOOLS = new Set([
+	"click",
+	"click_target",
+	"perform_secondary_action",
+	"set_value",
+	"set_fields",
+	"run_steps",
+	"select_text",
+	"drag",
+	"scroll",
+	"pinch",
+	"type_text",
+	"press_keys",
+	"invoke_menu",
+]);
 
 export function agentLabel(host: HostInfo): string {
 	if (host.name === "unknown" && host.clientName !== undefined && host.clientName.trim().length > 0) {
@@ -75,26 +93,148 @@ export function describeToolCall(name: string, input: unknown): string | undefin
 	return app === undefined ? words : `${words} · ${app}`;
 }
 
+function payloadFromToolResult(
+	result: unknown,
+): { readonly isError: boolean; readonly payload: Record<string, unknown> } | undefined {
+	if (typeof result !== "object" || result === null || !("content" in result)) return undefined;
+	const rec = result as { readonly isError?: unknown; readonly content?: unknown };
+	if (!Array.isArray(rec.content)) return undefined;
+	for (let i = rec.content.length - 1; i >= 0; i -= 1) {
+		const item = rec.content[i];
+		if (
+			typeof item === "object" &&
+			item !== null &&
+			"type" in item &&
+			item.type === "text" &&
+			"text" in item &&
+			typeof item.text === "string"
+		) {
+			try {
+				const parsed: unknown = JSON.parse(item.text);
+				if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+					return { isError: rec.isError === true, payload: parsed as Record<string, unknown> };
+				}
+			} catch {
+				return undefined;
+			}
+		}
+	}
+	return undefined;
+}
+
+function isVerifiedPayload(payload: Record<string, unknown>): boolean {
+	if (payload["effect"] === "confirmed" || payload["verified"] === true) return true;
+	const verification = payload["verification"];
+	if (
+		typeof verification === "object" &&
+		verification !== null &&
+		(verification as Record<string, unknown>)["verified"] === true
+	) {
+		return true;
+	}
+	const runSteps = payload["runSteps"];
+	if (typeof runSteps === "object" && runSteps !== null) {
+		const expectBlock = (runSteps as Record<string, unknown>)["expect"];
+		if (
+			typeof expectBlock === "object" &&
+			expectBlock !== null &&
+			(expectBlock as Record<string, unknown>)["verified"] === true
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
 export interface ActivityReporter {
 	readonly report: (name: string, input: unknown) => void;
+	readonly reportOutcome?: (name: string, input: unknown, result: unknown) => void;
+	readonly disconnect?: () => void;
+	readonly complete?: () => void;
 	readonly clear: () => void;
+}
+
+function tryHud(run: () => void): void {
+	try {
+		run();
+	} catch (error: unknown) {
+		if (process.env["OPENCUA_DEBUG_HUD"] === "1") {
+			const detail = error instanceof Error ? error.message : String(error);
+			process.stderr.write(`[opencua-hud] ${detail}\n`);
+		}
+	}
 }
 
 export function activityReporter(feed: ActivityFeed, agent: () => string, pid: number = process.pid): ActivityReporter {
 	const source = `mcp-${pid}`;
+	const clear = () => {
+		tryHud(() => feed.clear(source));
+	};
 	return {
 		report: (name, input) => {
 			const text = describeToolCall(name, input);
 			if (text === undefined) return;
-			try {
-				feed.write({ source, agent: agent(), state: "working", text, ttl: ACTIVITY_TTL_S, pid });
-			} catch {}
+			tryHud(() => feed.write({ source, agent: agent(), state: "working", text, ttl: ACTIVITY_TTL_S, pid }));
 		},
-		clear: () => {
-			try {
-				feed.clear(source);
-			} catch {}
+		reportOutcome: (name, input, result) => {
+			if (QUIET_TOOLS.has(name)) return;
+			const parsed = payloadFromToolResult(result);
+			if (parsed === undefined) return;
+			const app = appOf(input);
+			const suffix = app === undefined ? "" : ` · ${app}`;
+			const { isError, payload } = parsed;
+			const effect = typeof payload["effect"] === "string" ? payload["effect"] : undefined;
+			const reason = typeof payload["reason"] === "string" ? payload["reason"] : undefined;
+
+			if (isError || effect === "refused") {
+				if (reason === "user-stopped") {
+					clear();
+					return;
+				}
+				tryHud(() =>
+					feed.write({
+						source,
+						agent: agent(),
+						state: "error",
+						text: `stopped${suffix}`,
+						ttl: VERIFIED_TTL_S,
+						pid,
+					}),
+				);
+				return;
+			}
+
+			if (name === "verify_state") {
+				const verified = payload["verified"] === true;
+				tryHud(() =>
+					feed.write({
+						source,
+						agent: agent(),
+						state: verified ? "done" : "awaiting_verification",
+						text: verified ? `verified${suffix}` : `awaiting verification${suffix}`,
+						ttl: verified ? VERIFIED_TTL_S : AWAITING_VERIFICATION_TTL_S,
+						pid,
+					}),
+				);
+				return;
+			}
+
+			if (!MUTATION_ACTIVITY_TOOLS.has(name)) return;
+			const verified = isVerifiedPayload(payload);
+			tryHud(() =>
+				feed.write({
+					source,
+					agent: agent(),
+					state: verified ? "done" : "awaiting_verification",
+					text: verified ? `verified${suffix}` : `awaiting verification${suffix}`,
+					ttl: verified ? VERIFIED_TTL_S : AWAITING_VERIFICATION_TTL_S,
+					pid,
+				}),
+			);
 		},
+		disconnect: clear,
+		complete: clear,
+		clear,
 	};
 }
 
@@ -102,12 +242,22 @@ export function installToolActivity(server: McpServer, reporter: ActivityReporte
 	const original = server.registerTool.bind(server);
 	server.registerTool = ((name, config, callback) => {
 		const wrapped = ((...invocation: unknown[]) => {
-			try {
-				reporter.report(name, config.inputSchema === undefined ? undefined : invocation[0]);
-			} catch {
-				// An unavailable activity display must never suppress the tool itself.
+			const input = config.inputSchema === undefined ? undefined : invocation[0];
+			tryHud(() => reporter.report(name, input));
+			const outcome = Reflect.apply(callback, undefined, invocation) as unknown;
+			if (
+				typeof outcome === "object" &&
+				outcome !== null &&
+				"then" in outcome &&
+				typeof (outcome as PromiseLike<unknown>).then === "function"
+			) {
+				return (outcome as Promise<unknown>).then((resolved) => {
+					tryHud(() => reporter.reportOutcome?.(name, input, resolved));
+					return resolved;
+				});
 			}
-			return Reflect.apply(callback, undefined, invocation);
+			tryHud(() => reporter.reportOutcome?.(name, input, outcome));
+			return outcome;
 		}) as typeof callback;
 		return original(name, config, wrapped);
 	}) as McpServer["registerTool"];

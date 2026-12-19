@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -13,6 +14,33 @@ import { failurePayload } from "./tool-errors.js";
 import type { ToolContent, ToolResult } from "./tool-result.js";
 
 const MAX_SAMPLES = 512;
+const MAX_TRACES = 128;
+
+export interface ToolTraceEntry {
+	readonly trace_id: string;
+	readonly tool: string;
+	readonly app?: string;
+	readonly started_at: string;
+	readonly handler_ms: number;
+	readonly format_ms: number;
+	readonly total_ms: number;
+	readonly bytes: number;
+	readonly ok: boolean;
+	readonly effect?: string;
+	readonly verified?: boolean;
+	readonly reason?: string;
+	readonly interrupted?: boolean;
+	readonly wrong_window?: boolean;
+}
+
+export interface AppUsageSnapshot {
+	readonly calls: number;
+	readonly errors: number;
+	readonly wrong_window: number;
+	readonly p50_ms: number;
+	readonly p95_ms: number;
+	readonly max_ms: number;
+}
 
 type ToolStats = {
 	calls: number;
@@ -59,9 +87,13 @@ function snapshotTool(stats: ToolStats): ToolSnapshot {
 	};
 }
 
+type AppStats = ToolStats & { wrongWindow: number };
+
 export class ToolUsageRegistry {
 	private readonly startedAt: number;
 	private readonly tools = new Map<string, ToolStats>();
+	private readonly apps = new Map<string, AppStats>();
+	private readonly traceRing: ToolTraceEntry[] = [];
 	private readonly overall = emptyStats();
 
 	constructor(now: () => number = Date.now) {
@@ -80,7 +112,29 @@ export class ToolUsageRegistry {
 		addSample(this.overall, duration, isError, byteCount);
 	}
 
-	snapshot(): {
+	recordTrace(entry: ToolTraceEntry): void {
+		if (this.traceRing.length >= MAX_TRACES) {
+			this.traceRing.shift();
+		}
+		this.traceRing.push(entry);
+		if (entry.app !== undefined && entry.app.length > 0) {
+			let appStats = this.apps.get(entry.app);
+			if (appStats === undefined) {
+				appStats = { ...emptyStats(), wrongWindow: 0 };
+				this.apps.set(entry.app, appStats);
+			}
+			addSample(appStats, entry.total_ms, !entry.ok, entry.bytes);
+			if (entry.wrong_window === true) {
+				appStats.wrongWindow += 1;
+			}
+		}
+	}
+
+	traces(): readonly ToolTraceEntry[] {
+		return [...this.traceRing];
+	}
+
+	snapshot(options?: { readonly includeTraces?: boolean }): {
 		since: number;
 		calls: number;
 		errors: number;
@@ -90,15 +144,41 @@ export class ToolUsageRegistry {
 		max_ms: number;
 		slowest_ms: number;
 		by_tool: Record<string, ToolSnapshot>;
+		by_app?: Record<string, AppUsageSnapshot>;
+		recent_traces?: readonly ToolTraceEntry[];
 	} {
 		const byTool = Object.fromEntries([...this.tools].map(([name, stats]) => [name, snapshotTool(stats)]));
 		const { bytes, ...overall } = snapshotTool(this.overall);
-		return {
+		const base = {
 			since: this.startedAt,
 			...overall,
 			total_bytes: bytes,
 			slowest_ms: overall.max_ms,
 			by_tool: byTool,
+		};
+		if (options?.includeTraces !== true) {
+			return base;
+		}
+		const byApp = Object.fromEntries(
+			[...this.apps].map(([app, stats]) => {
+				const snap = snapshotTool(stats);
+				return [
+					app,
+					{
+						calls: snap.calls,
+						errors: snap.errors,
+						wrong_window: stats.wrongWindow,
+						p50_ms: snap.p50_ms,
+						p95_ms: snap.p95_ms,
+						max_ms: snap.max_ms,
+					},
+				];
+			}),
+		);
+		return {
+			...base,
+			by_app: byApp,
+			recent_traces: [...this.traceRing],
 		};
 	}
 }
@@ -157,13 +237,15 @@ export function mergeTiming(result: ToolResult, timing: Timing): ToolResult {
  * What a wrapped tool answers: `withSnapshotRefs(mergeTiming(result, timing))`, byte for byte, with the payload parsed
  * and serialized once instead of twice. An observation's payload is most of its cost to answer.
  */
-export function finishToolResult(result: ToolResult, timing: Timing): ToolResult {
+export function finishToolResult(result: ToolResult, timing: Timing, traceId?: string): ToolResult {
 	const found = timedPayload(result.content);
 	if (found === undefined) return withSnapshotRefs(withTimingText(result, timing));
+	const withMeta = withTiming(found.payload, timing);
+	const enriched = traceId === undefined ? withMeta : { ...withMeta, trace_id: traceId };
 	const content = result.content.map(
 		(item, index): ToolContent =>
 			index === found.index
-				? { ...item, type: "text", text: JSON.stringify(withSnapshotRefFormat(withTiming(found.payload, timing))) }
+				? { ...item, type: "text", text: JSON.stringify(withSnapshotRefFormat(enriched)) }
 				: withSnapshotRefText(item),
 	);
 	return { ...result, content };
@@ -254,6 +336,74 @@ function resultBytes(result: CallToolResult): number {
 	}, 0);
 }
 
+function traceIdFrom(extra: ToolInvocationExtra): string {
+	const meta = extra?._meta as Record<string, unknown> | undefined;
+	const supplied = meta?.["traceId"] ?? meta?.["trace_id"];
+	if (typeof supplied === "string" && supplied.trim().length > 0) {
+		return supplied.trim();
+	}
+	return `tr_${randomBytes(6).toString("hex")}`;
+}
+
+function appNameFromInput(input: unknown): string | undefined {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+	const rec = input as Record<string, unknown>;
+	const app = rec["app"] ?? rec["name"];
+	return typeof app === "string" && app.trim().length > 0 ? app.trim() : undefined;
+}
+
+const WRONG_WINDOW_REASONS = new Set([
+	"window-missing",
+	"window-changed",
+	"window-bounds-changed",
+	"token-observation-mismatch",
+	"control-handoff",
+]);
+
+function roundTenth(ms: number): number {
+	return Math.round(Math.max(0, ms) * 10) / 10;
+}
+
+function extractTraceOutcome(result: ToolResult): {
+	readonly effect?: string;
+	readonly verified?: boolean;
+	readonly reason?: string;
+	readonly interrupted?: boolean;
+	readonly wrong_window?: boolean;
+} {
+	const found = timedPayload(result.content);
+	if (found === undefined) return {};
+	const payload = found.payload;
+	const effect = typeof payload["effect"] === "string" ? payload["effect"] : undefined;
+	const reason =
+		typeof payload["reason"] === "string"
+			? payload["reason"]
+			: typeof payload["refused"] === "string"
+				? payload["refused"]
+				: undefined;
+	const verification =
+		typeof payload["verification"] === "object" && payload["verification"] !== null
+			? (payload["verification"] as Record<string, unknown>)
+			: undefined;
+	const verified =
+		typeof payload["verified"] === "boolean"
+			? payload["verified"]
+			: typeof verification?.["verified"] === "boolean"
+				? verification["verified"]
+				: effect === "confirmed"
+					? true
+					: undefined;
+	const interrupted = reason === "user-stopped" || reason === "interrupted" || undefined;
+	const wrong_window = (reason !== undefined && WRONG_WINDOW_REASONS.has(reason)) || undefined;
+	return {
+		...(effect === undefined ? {} : { effect }),
+		...(verified === undefined ? {} : { verified }),
+		...(reason === undefined ? {} : { reason }),
+		...(interrupted === undefined ? {} : { interrupted }),
+		...(wrong_window === undefined ? {} : { wrong_window }),
+	};
+}
+
 /**
  * Install always-on timing and a progress heartbeat on every tool this server registers. The wrapper
  * measures the handler, records bounded usage, merges `timing_ms` into the model-visible JSON, and
@@ -267,6 +417,9 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 			const hasInputSchema = config.inputSchema !== undefined;
 			const input = hasInputSchema ? invocation[0] : undefined;
 			const extra = (hasInputSchema ? invocation[1] : invocation[0]) as ToolInvocationExtra;
+			const traceId = traceIdFrom(extra);
+			const app = appNameFromInput(input);
+			const startedIso = new Date().toISOString();
 			const token = progressTokenFrom(extra);
 			const heartbeat =
 				token === undefined || extra === undefined
@@ -280,17 +433,65 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 			try {
 				const callbackArgs = hasInputSchema ? [resolveSnapshotRefs(input, name), extra] : [extra];
 				const result = (await Reflect.apply(callback, undefined, callbackArgs)) as CallToolResult;
-				const durationMs = performance.now() - startedAt;
+				const handlerEnd = performance.now();
+				const handlerMs = handlerEnd - startedAt;
 				const bytes = resultBytes(result);
-				usage.record(name, durationMs, result.isError === true, bytes);
-				return finishToolResult(result as ToolResult, {
-					total: Math.round(durationMs * 10) / 10,
-					handler: Math.round(durationMs * 10) / 10,
+				const outcome = extractTraceOutcome(result as ToolResult);
+				const formatStart = performance.now();
+				const formatted = finishToolResult(
+					result as ToolResult,
+					{
+						handler: roundTenth(handlerMs),
+						format: 0,
+						total: roundTenth(handlerMs),
+						bytes,
+					},
+					traceId,
+				);
+				const formatMs = performance.now() - formatStart;
+				const totalMs = handlerMs + formatMs;
+				const finalResult =
+					roundTenth(formatMs) > 0
+						? finishToolResult(
+								result as ToolResult,
+								{
+									handler: roundTenth(handlerMs),
+									format: roundTenth(formatMs),
+									total: roundTenth(totalMs),
+									bytes,
+								},
+								traceId,
+							)
+						: formatted;
+				usage.record(name, totalMs, result.isError === true, bytes);
+				usage.recordTrace({
+					trace_id: traceId,
+					tool: name,
+					...(app === undefined ? {} : { app }),
+					started_at: startedIso,
+					handler_ms: roundTenth(handlerMs),
+					format_ms: roundTenth(formatMs),
+					total_ms: roundTenth(totalMs),
 					bytes,
+					ok: result.isError !== true,
+					...outcome,
 				});
+				return finalResult;
 			} catch (error: unknown) {
-				const durationMs = performance.now() - startedAt;
-				usage.record(name, durationMs, true, 0);
+				const handlerMs = performance.now() - startedAt;
+				usage.record(name, handlerMs, true, 0);
+				usage.recordTrace({
+					trace_id: traceId,
+					tool: name,
+					...(app === undefined ? {} : { app }),
+					started_at: startedIso,
+					handler_ms: roundTenth(handlerMs),
+					format_ms: 0,
+					total_ms: roundTenth(handlerMs),
+					bytes: 0,
+					ok: false,
+					reason: error instanceof McpError ? "mcp-error" : "handler-error",
+				});
 				if (error instanceof McpError) {
 					throw error;
 				}
@@ -306,12 +507,18 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 										message.trim().length === 0
 											? "tool failed without error details; observe the app before retrying"
 											: message,
+									trace_id: traceId,
 									...failurePayload(error),
 								}),
 							},
 						],
 					},
-					{ total: Math.round(durationMs * 10) / 10, handler: Math.round(durationMs * 10) / 10, bytes: 0 },
+					{
+						total: roundTenth(handlerMs),
+						handler: roundTenth(handlerMs),
+						format: 0,
+						bytes: 0,
+					},
 				);
 			} finally {
 				heartbeat?.stop();

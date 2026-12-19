@@ -230,6 +230,59 @@ describe("#given several elements that match #when index selects the second #the
 });
 
 describe("#given an expect block #when click_target acts #then the outcome is verified in the same answer", () => {
+	it.each(["partial", "different-window", "image"])("reads the final state for %s", async (kind) => {
+		const computer = new FakeGuardedComputer();
+		computer.onStateCall = (n) => {
+			computer.elementsTruncated = n === 2 && kind === "partial";
+			computer.stateExtras = {
+				windowId: n === 2 && kind === "different-window" ? 123 : computer.windowId,
+				windowTitle: n === 3 ? "Final" : "First",
+			};
+		};
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const result = await harness.client.callTool({
+			name: "click_target",
+			arguments: {
+				app: "Finder",
+				query: { label: "Open" },
+				include_screenshot: kind === "image",
+				expect: { checks: [{ element_index: "9", label: "Open" }] },
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({
+			windowTitle: "Final",
+			windowId: computer.windowId,
+			observation_token: expect.any(String),
+		});
+		expect((result.content as { type: string }[]).some((item) => item.type === "image")).toBe(kind === "image");
+	});
+
+	it("returns the change and live token of the verified window without walking it again", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.stateExtras = { windowId: computer.windowId };
+		computer.onStateCall = (n) => {
+			if (n === 2) computer.elementLabelOverrides.set(9, "Opened");
+			if (n === 3) computer.elementLabelOverrides.set(9, "Changed again");
+		};
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const result = await harness.client.callTool({
+			name: "click_target",
+			arguments: {
+				app: "Finder",
+				query: { label: "Open" },
+				expect: { checks: [{ element_index: "9", label: "Opened" }] },
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({
+			verification: { verified: true },
+			observation_token: expect.any(String),
+			effect: "observed_change",
+		});
+		expect(computer.stateCalls).toBe(2);
+	});
+
 	it("reports the verification alongside the target", async () => {
 		const harness = await createHarness();
 		closeHarness = harness.close;

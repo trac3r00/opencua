@@ -128,7 +128,7 @@ function errorMetadata(payload: Record<string, unknown>, message: string, readOn
 			code: "INVALID_ARGUMENT",
 			retry: "never",
 			delivery: "not_sent",
-			suggestion: "Read the tool schema and correct the arguments before calling again.",
+			suggestion: argumentFix(message) ?? "Read the tool schema and correct the arguments before calling again.",
 		};
 	}
 	if (typeof reason === "string" && reason.trim().length > 0) {
@@ -239,6 +239,34 @@ function replyParser(): ReplyParser {
 		}
 		return value;
 	};
+}
+
+/**
+ * What to change, read from the validation issues the MCP SDK puts in its message (a JSON list after the tool name):
+ * "name: required string, got nothing" tells a model which argument to fix, where "read the schema" costs it a turn.
+ */
+export function argumentFix(message: string): string | undefined {
+	const start = message.indexOf("[");
+	const end = message.lastIndexOf("]");
+	if (start < 0 || end <= start) return undefined;
+	let issues: unknown;
+	try {
+		issues = JSON.parse(message.slice(start, end + 1));
+	} catch {
+		return undefined;
+	}
+	if (!Array.isArray(issues)) return undefined;
+	const fixes = issues.flatMap((issue: unknown) => {
+		if (typeof issue !== "object" || issue === null) return [];
+		const { path, expected, message: text, keys } = issue as Record<string, unknown>;
+		const where = Array.isArray(path) && path.length > 0 ? path.join(".") : "arguments";
+		if (Array.isArray(keys) && keys.length > 0) return [`remove unknown ${keys.map(String).join(", ")}`];
+		if (typeof text === "string" && text.endsWith("received undefined") && typeof expected === "string") {
+			return [`${where}: required ${expected}, missing`];
+		}
+		return typeof text === "string" ? [`${where}: ${text}`] : [];
+	});
+	return fixes.length === 0 ? undefined : `Fix the arguments and call again: ${fixes.join("; ")}.`;
 }
 
 /** Wrap the protocol boundary, including SDK argument validation and unknown-tool errors. */

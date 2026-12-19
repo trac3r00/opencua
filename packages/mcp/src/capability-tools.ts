@@ -39,8 +39,8 @@ export interface CapabilitySources {
 	readonly toolNames?: readonly string[] | undefined;
 	/** Which agent harness is connected, from the client's initialize clientInfo or its environment. */
 	readonly host?: (() => HostInfo) | undefined;
-	/** This server session's tool-call counts, bytes, and latency quantiles. */
-	readonly toolUsage?: (() => ToolUsageSnapshot) | undefined;
+	/** This server session's tool-call counts, bytes, latency quantiles, and optional metadata-only traces. */
+	readonly toolUsage?: ((options?: { readonly includeTraces?: boolean }) => ToolUsageSnapshot) | undefined;
 	/** Whether the person is at the Mac now (see readUserPresence). */
 	readonly presence?: (() => UserPresence) | undefined;
 	/** What the screen and the processes tell when asked: the Spaces of each display, the virtual machines running. */
@@ -205,11 +205,20 @@ export function registerCapabilityTools(server: McpServer, sources: CapabilitySo
 		"get_tool_usage",
 		{
 			description:
-				"Read-only session usage: tool calls, errors, bytes, p50/p95/max latency, and per-tool counts. The current call is counted after this answer is built. No observation token is needed.",
-			inputSchema: z.object({}),
+				"Session tool counts, errors, bytes, and p50/p95/max latency; include_traces=true adds per-app stats and metadata-only traces. No token needed.",
+			inputSchema: z.object({
+				include_traces: z.boolean().optional(),
+			}),
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
-		async () => textResult(JSON.stringify(sources.toolUsage?.() ?? EMPTY_USAGE)),
+		async (input = {}) => {
+			const includeTraces = input?.include_traces === true;
+			const snapshot = sources.toolUsage?.({ includeTraces });
+			if (snapshot !== undefined) return textResult(JSON.stringify(snapshot));
+			return textResult(
+				JSON.stringify(includeTraces ? { ...EMPTY_USAGE, by_app: {}, recent_traces: [] } : EMPTY_USAGE),
+			);
+		},
 	);
 
 	server.registerTool(
