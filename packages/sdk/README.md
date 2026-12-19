@@ -58,6 +58,44 @@ Use a different session to change a pinned window. Batch expectations re-read th
 window; `absent` fails if the window tree is incomplete. An input completing does not prove
 that the app changed its zoom level.
 
+## Live window stream
+
+`session.live(options)` is an opt-in, local, bounded stream of one window. Nothing is read until you iterate it, and
+frames stay in your process. Each frame is a guarded `observe()` of the bound window (the session's window, else the
+latest observed window, else the first frame's): it carries the image, the accessibility diff from the previous frame
+(`changes`), `capturedAt`/`elapsedMs`/`captureMs`/`skippedTicks`, and the window id and title.
+
+```ts
+const preview = await cua.app("Preview", { windowId });
+const stream = preview.live({ intervalMs: 1000, maxDurationMs: 30_000, signal });
+for await (const frame of stream) {
+	if (frame.changes?.summary.changed) console.log(frame.elapsedMs, frame.changes.summary);
+}
+console.log(stream.endReason); // "frames" | "duration" | "stopped" | "aborted" | "user-stopped" | "error"
+```
+
+- Pull-based backpressure: the next frame is read only when you ask for it. A newer observation or action can
+  invalidate the previous frame's element ids. Ticks a slow consumer missed are counted in `skippedTicks`,
+  never queued. Overlapping `next()` calls are serialized.
+- Bounded: `maxDurationMs` defaults to 60 s, capped at one hour; `maxFrames` is optional. A read that returns after
+  the deadline, or after `stop()` or an abort, is dropped. `stop()`, `break`, the `signal` and the stop switch end it.
+- Guarded: a read of another pid, app or window, or one not bound to a window, ends the stream with
+  `SdkError("OBSERVATION_REQUIRED")`. One stream runs per session at a time (`STREAM_ACTIVE`).
+
+To hand frames to a video model, pass a session you created to `forwardLiveVideo`. It sends each frame's captured
+image unchanged as `sendRealtimeInput({ video: { data: base64, mimeType } })`, which is the Gemini Live realtime
+input shape, and awaits each send before reading the next frame. Nothing is sent unless you call it. Only forward
+a window whose contents may be shared with the provider. Check the session's supported image formats and
+[frame rate](https://ai.google.dev/gemini-api/docs/live-api). The caller owns the connection.
+
+```ts
+import { forwardLiveVideo, type AppSession, type RealtimeVideoSession } from "@opencua/sdk";
+
+async function shareWindow(app: AppSession, live: RealtimeVideoSession, signal: AbortSignal) {
+	return forwardLiveVideo(app.live({ intervalMs: 1000, maxDurationMs: 60_000, signal }), live);
+}
+```
+
 ## Agents and AI models (through the OpenCUA server)
 
 An agent that is not an MCP host can still use OpenCUA: `connectOpenCUA` starts the installed OpenCUA server over

@@ -95,12 +95,16 @@ export class OpenCUA {
 	}
 
 	async app(target: AppTarget, options?: AppSessionOptions): Promise<AppSession> {
+		return this.bindApp(target, options);
+	}
+
+	private async bindApp(target: AppTarget, options?: AppSessionOptions, inventory?: () => Promise<AppInfo[]>) {
 		const normalized = typeof target === "number" ? String(target) : target.trim();
 		if (normalized.length === 0 || (typeof target === "number" && (!Number.isSafeInteger(target) || target <= 0))) {
 			throw new SdkError(`Invalid app target: ${JSON.stringify(target)}`, { code: "INVALID_TARGET" });
 		}
 		const computer = await this.ensureComputer();
-		const pid = await resolveAppPid(computer, normalized);
+		const pid = await resolveAppPid(inventory === undefined ? computer : { listApps: inventory }, normalized);
 		return new AppSession({
 			computer,
 			pid,
@@ -122,12 +126,22 @@ export class OpenCUA {
 			return { ok: true, aborted: false, overlapMs: 0, lanes: [] };
 		}
 
+		// A single batch must not bind its lanes against different generations of the running app list.
+		let listing: Promise<AppInfo[]> | undefined;
+		const inventory = () => {
+			listing ??= this.apps().then((apps) => [...apps]);
+			return listing;
+		};
 		const bound = await Promise.all(
 			lanes.map(async (lane, index) => {
-				const session = await this.app(lane.app, {
-					...(lane.windowId === undefined ? {} : { windowId: lane.windowId }),
-					cursorLabel: lane.cursorLabel ?? lane.id,
-				});
+				const session = await this.bindApp(
+					lane.app,
+					{
+						...(lane.windowId === undefined ? {} : { windowId: lane.windowId }),
+						cursorLabel: lane.cursorLabel ?? lane.id,
+					},
+					inventory,
+				);
 				const hand: HandName = lane.hand ?? DEFAULT_HANDS[index % DEFAULT_HANDS.length] ?? "left";
 				const resources = lane.resources ?? DEFAULT_LANE_RESOURCES;
 				return { lane, session, hand, resources };

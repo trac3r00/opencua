@@ -30,6 +30,7 @@ import {
 	withTargetedApp,
 } from "@opencua/core/light";
 import { SdkError } from "./errors.js";
+import { LiveStream, type LiveStreamOptions } from "./live.js";
 import { Observation } from "./observation.js";
 import type {
 	ActionTarget,
@@ -119,6 +120,7 @@ export class AppSession {
 	private readonly invokeMenuFn: AppSessionDeps["invokeMenu"];
 	private readonly defaultObserveOptions: AppStateOptions | undefined;
 	private latestObservation: Observation | undefined;
+	private liveRunning = false;
 
 	constructor(deps: AppSessionDeps) {
 		this.computer = deps.computer;
@@ -158,6 +160,38 @@ export class AppSession {
 		const observation = new Observation(appState);
 		this.latestObservation = observation;
 		return observation;
+	}
+
+	/**
+	 * A bounded live stream of this session's window: each frame is a guarded {@link observe} bound to the session's
+	 * window, else the latest observed window, else the first frame's. Nothing is read until it is iterated, and frames
+	 * stay in this process unless the caller forwards them.
+	 */
+	live(options?: LiveStreamOptions): LiveStream {
+		const latest = this.latestObservation;
+		const latestWindow =
+			latest !== undefined && !latest.state.appOnly && !latest.state.windowless && (latest.windowId ?? 0) > 0
+				? latest.windowId
+				: undefined;
+		const windowId = this.windowId ?? latestWindow;
+		return new LiveStream(
+			{
+				observe: (observeOptions) => this.observe(observeOptions),
+				assertNotStopped: () => this.assertNotStopped(),
+				pid: this.pid,
+				...(windowId === undefined ? {} : { windowId }),
+				claim: () => {
+					if (this.liveRunning) {
+						throw new SdkError("This session already has a running live stream", { code: "STREAM_ACTIVE" });
+					}
+					this.liveRunning = true;
+				},
+				release: () => {
+					this.liveRunning = false;
+				},
+			},
+			options,
+		);
 	}
 
 	async click(target: ActionTarget, options?: ClickOptions): Promise<Observation | undefined> {

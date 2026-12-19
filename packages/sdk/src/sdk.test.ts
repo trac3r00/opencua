@@ -718,6 +718,25 @@ describe("OpenCUA SDK", () => {
 		expect(present.steps[1]?.error).toMatch(/Expected element to be absent/);
 	});
 
+	it("resolves a parallel group from one inventory and picks up relaunched apps in the next group", async () => {
+		let generation = 0;
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.listAppIdentities = async () => {
+			const offset = generation++ * 1000;
+			return SAMPLE_APPS.map((app) => ({ ...app, pid: app.pid + offset }));
+		};
+		const client = createOpenCUA({ computer: fake });
+		const run = async () => {
+			const result = await client.parallel([
+				{ id: "first", app: "Notes", run: async (session) => session.pid },
+				{ id: "second", app: "Safari", run: async (session) => session.pid },
+			]);
+			return result.lanes.map((lane) => lane.value);
+		};
+		expect(await run()).toEqual([101, 202]);
+		expect(await run()).toEqual([1101, 1202]);
+	});
+
 	it("runs concurrent multi-app lanes via parallel() with isolated cursor identities and overlap", async () => {
 		const fake = new FakeComputer(SAMPLE_APPS);
 		fake.setStates(101, [makeAppState(101, BASE_ELEMENTS, "n1")]);

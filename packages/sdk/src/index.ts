@@ -21,6 +21,24 @@ export {
 	toOpenAITools,
 } from "./agent-tools.js";
 export { SdkError, type SdkErrorCode, type SdkErrorOptions } from "./errors.js";
+export {
+	LIVE_MAX_DURATION_MS,
+	type LiveClock,
+	type LiveEndReason,
+	type LiveFrame,
+	type LiveHandoffReason,
+	LiveStream,
+	type LiveStreamDeps,
+	type LiveStreamOptions,
+} from "./live.js";
+export {
+	type ForwardLiveVideoOptions,
+	type LiveVideoForwardResult,
+	type RealtimeVideoInput,
+	type RealtimeVideoSession,
+	forwardLiveVideo,
+	toRealtimeVideoInput,
+} from "./live-video.js";
 export { Observation, type ObservationDiff } from "./observation.js";
 export { ObservationIndex } from "./observation-index.js";
 export { AppSession, type AppSessionDeps } from "./session.js";
