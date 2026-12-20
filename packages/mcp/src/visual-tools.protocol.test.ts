@@ -99,7 +99,7 @@ describe("fast screenshot orientation", () => {
 		const payload = jsonPayload(result);
 		expect(samples).toBe(0);
 		expect(payload).not.toHaveProperty("elements");
-		expect(payload["screen_map"]).toMatchObject({
+		expect(copyForMatch(payload["screen_map"])).toMatchObject({
 			regions: {
 				"top-left": expect.arrayContaining([
 					expect.objectContaining({ id: 9, role: "AXButton", label: "Open", box: [10, 20, 30, 40] }),

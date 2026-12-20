@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { rejects } from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { runInInputScope } from "../../computer/input-scope.js";
@@ -68,9 +69,10 @@ test("navigation checks canonical URLs, exact ownership, interrupted input and t
 		await expect(runInInputScope({ target: { pid, windowId: 456 } }, navigate)).rejects.toThrow(/target/);
 		await expect(runInInputScope({ target, interruption: () => "cancelled" }, navigate)).rejects.toThrow(/cancelled/);
 		await runInInputScope({ target }, navigate);
-		await expect(
+		await rejects(
 			runInInputScope({ target }, surfaces.prepareNavigation(pid, windowId, "https://example.invalid/error")),
-		).rejects.toThrow(/did not confirm/);
+			/did not confirm/,
+		);
 		await surfaces.close(pid);
 		await expect(runInInputScope({ target }, navigate)).rejects.toThrow(/target/);
 	} finally {
