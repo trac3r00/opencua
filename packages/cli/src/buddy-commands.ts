@@ -782,9 +782,7 @@ export function registerBuddyCommands(program: Command, deps: BuddyCommandDeps):
 
 	buddy
 		.command("setup")
-		.description(
-			"Run HeyClicky-style Buddy onboarding: Microphone first, then System Settings drag-and-drop permissions",
-		)
+		.description("Run Buddy onboarding: Microphone first, then System Settings drag-and-drop permissions")
 		.option("--no-open", "do not open System Settings panes automatically")
 		.option("--no-wait", "do not wait for toggles after asking macOS to list the helper")
 		.action(async (options: { readonly open: boolean; readonly wait: boolean }) => {

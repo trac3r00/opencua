@@ -277,7 +277,7 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		return { granted, missing, optionalMissing, notAsked };
 	}
 
-	// HeyClicky-style Buddy onboarding: ask Microphone first via macOS's native dialog before opening System Settings
+	// Buddy onboarding: ask Microphone first via macOS's native dialog before opening System Settings
 	// for Accessibility & Screen Recording drag-and-drop. Already-granted Microphone is skipped cleanly.
 	if (options.includeMicrophone === true) {
 		if (state.microphone === true) {

@@ -881,7 +881,7 @@ function runGrant(
 	);
 }
 
-/** Runs HeyClicky-style Buddy permission onboarding: Microphone first, then Accessibility & Screen Recording drag-and-drop. */
+/** Runs Buddy permission onboarding: Microphone first, then Accessibility & Screen Recording drag-and-drop. */
 export async function runBuddyPermissionsGrant(
 	options: { readonly open: boolean; readonly wait: boolean },
 	json: boolean,
