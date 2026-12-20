@@ -51,9 +51,6 @@ importers:
       koffi:
         specifier: 2.16.2
         version: 2.16.2
-      node-mac-permissions:
-        specifier: 2.5.0
-        version: 2.5.0
     devDependencies:
       '@types/node':
         specifier: ^20.0.0
@@ -61,6 +58,10 @@ importers:
       typescript:
         specifier: ^5.7.0
         version: 5.9.3
+    optionalDependencies:
+      node-mac-permissions:
+        specifier: 2.5.0
+        version: 2.5.0
 
   packages/mcp:
     dependencies:
@@ -1341,6 +1342,7 @@ snapshots:
   bindings@1.5.0:
     dependencies:
       file-uri-to-path: 1.0.0
+    optional: true
 
   body-parser@2.2.2:
     dependencies:
@@ -1570,7 +1572,8 @@ snapshots:
     dependencies:
       is-unicode-supported: 2.1.0
 
-  file-uri-to-path@1.0.0: {}
+  file-uri-to-path@1.0.0:
+    optional: true
 
   finalhandler@2.1.1:
     dependencies:
@@ -1891,7 +1894,8 @@ snapshots:
 
   negotiator@1.0.0: {}
 
-  node-addon-api@7.1.1: {}
+  node-addon-api@7.1.1:
+    optional: true
 
   node-addon-api@8.7.0:
     optional: true
@@ -1923,6 +1927,7 @@ snapshots:
     dependencies:
       bindings: 1.5.0
       node-addon-api: 7.1.1
+    optional: true
 
   nopt@5.0.0:
     dependencies:
