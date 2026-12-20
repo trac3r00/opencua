@@ -31,7 +31,8 @@ function setup(blocklist: readonly string[] = []) {
 	const dirs: string[] = [];
 	const surfaces = new WindowsSurfaces((profile) => {
 		dirs.push(profile);
-		return spawn(process.execPath, ["-e", helper], {
+		const runtime = process.platform === "win32" ? "node.exe" : process.execPath;
+		return spawn(runtime, ["--input-type=module", "-e", helper], {
 			stdio: ["pipe", "pipe", "ignore"],
 			windowsHide: true,
 			env: process.env,
