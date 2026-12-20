@@ -558,6 +558,32 @@ function watchedElements(state: unknown): Map<number, WatchedElement> {
 	return byId;
 }
 
+/** Count the full diff without allocating entries beyond what the caller can see. */
+function watchChanges(previous: Map<number, WatchedElement>, current: Map<number, WatchedElement>) {
+	const counts = { added: 0, removed: 0, changed: 0 };
+	const added: WatchedElement[] = [];
+	const removed: WatchedElement[] = [];
+	const changed: (WatchedElement & { from: Omit<WatchedElement, "id"> })[] = [];
+	for (const element of current.values()) {
+		const before = previous.get(element.id);
+		if (before === undefined) {
+			counts.added++;
+			if (added.length < WATCH_LISTED_PER_KIND) added.push(element);
+		} else if (before.role !== element.role || before.value !== element.value || before.label !== element.label) {
+			counts.changed++;
+			if (changed.length < WATCH_LISTED_PER_KIND) {
+				changed.push({ ...element, from: { role: before.role, label: before.label, value: before.value } });
+			}
+		}
+	}
+	for (const element of previous.values()) {
+		if (current.has(element.id)) continue;
+		counts.removed++;
+		if (removed.length < WATCH_LISTED_PER_KIND) removed.push(element);
+	}
+	return { counts, added, removed, changed };
+}
+
 function boundedMs(value: unknown, fallback: number, min: number, max: number): number {
 	return typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, min), max) : fallback;
 }
@@ -587,7 +613,8 @@ async function watchApp(target: WorkerTarget, options: unknown): Promise<unknown
 	// gets the clip in the reply and each event names its picture by frame_index.
 	const frames = pick(options, "frames") === true;
 	const wholeRead = frames ? { diffOnly: false, frame: true } : { diffOnly: false, includeScreenshot: false };
-	const started = Date.now();
+	const started = performance.now();
+	const deadline = started + timeoutMs;
 	let last = await call("observe", target, [wholeRead, "watch"]);
 	const windowId = pick(last, "windowId");
 	const bound =
@@ -599,33 +626,29 @@ async function watchApp(target: WorkerTarget, options: unknown): Promise<unknown
 	let title = pick(last, "windowTitle");
 	const events: Record<string, unknown>[] = [];
 	let stoppedBy: "timeout" | "until" = "timeout";
-	while (Date.now() - started < timeoutMs) {
-		await sleep(Math.min(intervalMs, timeoutMs - (Date.now() - started)));
+	while (performance.now() < deadline) {
+		// The script sleep helper caps waits at 10 s, but watch intervals may be up to 60 s.
+		const next = performance.now() + intervalMs;
+		const delay = Math.ceil(Math.min(next, deadline) - performance.now());
+		await new Promise<void>((resolve) => setTimeout(resolve, delay));
+		if (next >= deadline || performance.now() >= deadline) break;
 		const priorFrame = pick(last, "frame_index");
 		last = await call("observe", bound, [wholeRead, "watch"]);
+		if (performance.now() >= deadline) break;
 		const frameIndex = pick(last, "frame_index");
 		const pixelsChanged = typeof frameIndex === "number" && frameIndex !== priorFrame;
 		const current = watchedElements(last);
-		const added = [...current.values()].filter((element) => !previous.has(element.id));
-		const removed = [...previous.values()].filter((element) => !current.has(element.id));
-		const changed = [...current.values()].flatMap((element) => {
-			const before = previous.get(element.id);
-			return before === undefined || (before.value === element.value && before.label === element.label)
-				? []
-				: [{ ...element, from: { label: before.label, value: before.value } }];
-		});
+		const changes = watchChanges(previous, current);
+		const { added, removed, changed } = changes.counts;
 		const nextTitle = pick(last, "windowTitle");
-		if (!pixelsChanged && added.length + removed.length + changed.length === 0 && nextTitle === title) {
+		if (!pixelsChanged && added + removed + changed === 0 && nextTitle === title) {
 			previous = current;
 			continue;
 		}
 		const event: Record<string, unknown> = {
-			at_ms: Date.now() - started,
+			at_ms: Math.round(performance.now() - started),
 			...(nextTitle === title ? {} : { window_title: { from: title ?? null, to: nextTitle ?? null } }),
-			added: added.slice(0, WATCH_LISTED_PER_KIND),
-			removed: removed.slice(0, WATCH_LISTED_PER_KIND),
-			changed: changed.slice(0, WATCH_LISTED_PER_KIND),
-			counts: { added: added.length, removed: removed.length, changed: changed.length },
+			...changes,
 			...(typeof frameIndex === "number" ? { frame_index: frameIndex } : {}),
 		};
 		events.push(event);
@@ -639,7 +662,7 @@ async function watchApp(target: WorkerTarget, options: unknown): Promise<unknown
 	return {
 		events,
 		stopped_by: stoppedBy,
-		elapsed_ms: Date.now() - started,
+		elapsed_ms: Math.round(performance.now() - started),
 		...(typeof firstFrame === "number" ? { first_frame_index: firstFrame } : {}),
 		observation: last,
 	};

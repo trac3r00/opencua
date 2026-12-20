@@ -1,6 +1,6 @@
 import type { AXTreeElement, AppState, AppStateOptions } from "@opencua/core";
 import { SdkError } from "./errors.js";
-import type { Observation, ObservationDiff } from "./observation.js";
+import { Observation, type ObservationDiff } from "./observation.js";
 import type { ObservationScreenshot } from "./types.js";
 
 export const LIVE_MAX_DURATION_MS = 3_600_000;
@@ -14,7 +14,14 @@ export type LiveEndReason = "frames" | "duration" | "stopped" | "aborted" | "use
 export type LiveHandoffReason = "system_prompt" | "nested_sheet";
 
 export interface LiveStreamOptions {
-	/** Time between capture ticks; default 1000 (1 FPS). 0 captures each time the consumer asks for a frame. */
+	/**
+	 * "pull" (default) reads on demand. "latest" keeps probing while the consumer works, retaining only the newest
+	 * frame, except that a handoff waits for delivery. maxFrames counts deliveries, not probes.
+	 * Probes update session.state. Treat it and the keyless frames as read-only: use a separate session for actions,
+	 * or exit the loop (await iterator.return()) and observe again before resolving element ids.
+	 */
+	readonly delivery?: "pull" | "latest";
+	/** Time between capture ticks; default 1000 (1 FPS). 0 reads on demand or once per event-loop turn in latest mode. */
 	readonly intervalMs?: number;
 	/** The stream ends this long after its first frame was asked for; default 60000, at most one hour. */
 	readonly maxDurationMs?: number;
@@ -23,7 +30,7 @@ export interface LiveStreamOptions {
 	readonly images?: boolean;
 	/**
 	 * Yield a frame only when it differs from the last yielded one: its accessibility tree changed (an element added,
-	 * removed or changed), its image bytes changed, or its handoff state changed. Unchanged reads stay in this process
+	 * removed or changed), its title, image bytes or handoff state changed. Unchanged reads stay in this process
 	 * and the stream waits for the next tick. Default false: every read is yielded.
 	 */
 	readonly onlyOnChange?: boolean;
@@ -50,7 +57,7 @@ export interface LiveFrame {
 	readonly skippedTicks: number;
 	readonly windowId: number;
 	readonly windowTitle: string | undefined;
-	/** The read itself; it is also the session's current observation until the next frame is asked for. */
+	/** In pull mode the session's current read until the next pull. In latest mode a snapshot, never an input token. */
 	readonly observation: Observation;
 	readonly image: ObservationScreenshot | undefined;
 	readonly imageUnavailable: AppState["screenshotUnavailable"];
@@ -151,21 +158,16 @@ function liveHandoffReason(state: AppState): LiveHandoffReason | undefined {
 	return undefined;
 }
 
-/** Whether a read differs from the last yielded one in its tree, its image or its handoff state. */
-function frameChanged(
-	previous: Observation,
-	observation: Observation,
-	changes: ObservationDiff | undefined,
-	handoff: LiveHandoffReason | undefined,
-): boolean {
+/** Compare against the last delivered frame, not a read that was dropped. */
+function frameChanged(previous: Observation, observation: Observation, changes: ObservationDiff | undefined): boolean {
+	if (previous.windowTitle !== observation.windowTitle) return true;
 	if (changes !== undefined) {
 		const { added, removed, changed } = changes.summary;
 		if (added + removed + changed > 0) return true;
 	} else if (hasTree(previous) !== hasTree(observation)) {
 		return true;
 	}
-	if (previous.state.screenshotBase64 !== observation.state.screenshotBase64) return true;
-	return liveHandoffReason(previous.state) !== handoff;
+	return previous.state.screenshotBase64 !== observation.state.screenshotBase64;
 }
 
 function done(): IteratorReturnResult<undefined> {
@@ -173,13 +175,13 @@ function done(): IteratorReturnResult<undefined> {
 }
 
 /**
- * A bounded series of guarded reads of one window. Frames are read only when the consumer asks for the next one, so a
- * slow consumer slows capture instead of queueing frames, and the frame in hand is always the session's current
- * observation. Nothing is captured before iteration starts and nothing leaves the process.
+ * A bounded series of guarded reads of one window. Nothing is captured before iteration starts and nothing leaves
+ * the process. A slow consumer slows capture by default, or coalesces frames with delivery: "latest".
  */
 export class LiveStream implements AsyncIterable<LiveFrame> {
 	private readonly deps: LiveStreamDeps;
 	private readonly clock: LiveClock;
+	private readonly latest: boolean;
 	private readonly intervalMs: number;
 	private readonly maxDurationMs: number;
 	private readonly maxFrames: number | undefined;
@@ -192,7 +194,11 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 	private readonly onAbort = () => this.finish("aborted");
 	private iterated = false;
 	private started = false;
-	private pulling = false;
+	private reading = false;
+	private producer: Promise<void> | undefined;
+	private waiting = false;
+	private pending: Omit<LiveFrame, "image" | "sequence"> | undefined;
+	private failure: { error: unknown } | undefined;
 	private released = false;
 	private tail: Promise<unknown> = Promise.resolve();
 	private ended: LiveEndReason | undefined;
@@ -202,8 +208,12 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 	private windowId: number | undefined;
 	private bundleId: string | undefined;
 	private previous: Observation | undefined;
+	private previousHandoff: LiveHandoffReason | undefined;
 
 	constructor(deps: LiveStreamDeps, options: LiveStreamOptions = {}) {
+		if (options.delivery !== undefined && options.delivery !== "pull" && options.delivery !== "latest") {
+			throw invalid("Live delivery must be pull or latest");
+		}
 		const intervalMs = options.intervalMs ?? 1000;
 		if (!Number.isFinite(intervalMs) || intervalMs < 0) {
 			throw invalid("Live intervalMs must be a finite number of milliseconds, 0 or more");
@@ -217,6 +227,7 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 		}
 		this.deps = deps;
 		this.clock = deps.clock ?? systemClock;
+		this.latest = options.delivery === "latest";
 		this.intervalMs = intervalMs;
 		this.maxDurationMs = maxDurationMs;
 		this.maxFrames = options.maxFrames;
@@ -237,6 +248,19 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 		this.finish("stopped");
 	}
 
+	/**
+	 * Recheck cancellation and the user stop switch immediately before a custom send.
+	 * Returns false if the stream has ended or this check ends it. A true result is not
+	 * consent to share the frame. Call again after any await before sending.
+	 */
+	canForward(): boolean {
+		if (this.ended !== undefined) return false;
+		const reason = this.halt();
+		if (reason === undefined) return true;
+		this.finish(reason);
+		return false;
+	}
+
 	[Symbol.asyncIterator](): AsyncIterator<LiveFrame, undefined> {
 		if (this.iterated) {
 			throw invalid("A live stream can be iterated once; start a new one with session.live()");
@@ -248,51 +272,112 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 				this.tail = result.catch(() => undefined);
 				return result;
 			},
-			return: async () => this.finish("stopped"),
+			return: async () => {
+				this.stop();
+				await this.producer;
+				return done();
+			},
 		};
 	}
 
 	private async pull(): Promise<IteratorResult<LiveFrame, undefined>> {
-		if (this.ended !== undefined) return done();
-		this.pulling = true;
 		try {
-			const halt = this.halt();
-			if (halt !== undefined) return this.finish(halt);
+			this.checkFailure();
+			if (!this.canForward()) return done();
 			if (!this.started) {
 				this.deps.claim();
 				this.started = true;
 				this.startedAt = this.clock.now();
 				this.signal?.addEventListener("abort", this.onAbort, { once: true });
 			}
-			if (this.maxFrames !== undefined && this.sequence >= this.maxFrames) return this.finish("frames");
+			if (this.sequence === this.maxFrames) {
+				this.finish("frames");
+				return done();
+			}
+			if (!this.pending) {
+				this.waiting = true;
+				await this.produce();
+				this.waiting = false;
+				this.checkFailure();
+			} else if (this.pending.needsHandoff) {
+				// The paused reader may still be unwinding. Let it clear before resuming after delivery.
+				await this.producer;
+			}
+			if (!this.canForward() || !this.pending) return done();
+			if (this.clock.now() >= this.startedAt + this.maxDurationMs) {
+				this.finish("duration");
+				return done();
+			}
+			const pending = this.pending;
+			this.pending = undefined;
+			this.previous = pending.observation;
+			this.previousHandoff = pending.handoffReason;
+			// Don't decode images or expose a probe's driver key for superseded frames.
+			let observation = pending.observation;
+			if (this.latest) {
+				const { observationKey: _key, ...snapshot } = observation.state;
+				observation = new Observation(snapshot);
+			}
+			const frame = { ...pending, observation, sequence: this.sequence++, image: observation.screenshot() };
+			if (this.stopOnHandoff && frame.needsHandoff) this.finish("handoff");
+			else if (this.latest && this.sequence !== this.maxFrames) this.produce();
+			return { done: false, value: frame };
+		} catch (error) {
+			this.finish("error");
+			throw error;
+		}
+	}
 
+	private checkFailure(): void {
+		if (this.failure) {
+			const { error } = this.failure;
+			this.failure = undefined;
+			throw error;
+		}
+	}
+
+	/** One reader, whether a pull is waiting or not. Background failures belong to the next pull. */
+	private produce(): Promise<void> {
+		this.producer ??= this.capture()
+			.catch((error: unknown) => {
+				if (this.ended !== undefined) return;
+				this.failure = { error };
+				this.finish("error");
+			})
+			.finally(() => {
+				this.producer = undefined;
+			});
+		return this.producer;
+	}
+
+	private async capture(): Promise<void> {
+		try {
 			const deadline = this.startedAt + this.maxDurationMs;
-			// One read per tick; with onlyOnChange a read like the last yielded frame is dropped and the next tick read.
 			for (;;) {
 				const due = this.startedAt + this.nextTick * this.intervalMs;
-				if (due >= deadline) return this.finish("duration");
+				if (!this.latest && due >= deadline) return this.finish("duration");
 				const waitFrom = this.clock.now();
-				if (waitFrom < due) await this.clock.wait(due - waitFrom, this.wake.signal);
-				if (this.ended !== undefined) return done();
-				const woken = this.halt();
-				if (woken !== undefined) return this.finish(woken);
+				if (waitFrom < due || (this.latest && this.nextTick > 0)) {
+					await this.clock.wait(Math.max(0, Math.min(deadline, due) - waitFrom), this.wake.signal);
+				}
+				if (!this.canForward() || this.sequence === this.maxFrames) return;
 				const readAt = this.clock.now();
 				if (readAt >= deadline) return this.finish("duration");
 				const skippedTicks = this.intervalMs > 0 ? Math.floor((readAt - due) / this.intervalMs) : 0;
 				this.nextTick += skippedTicks + 1;
 
+				this.reading = true;
 				const observation = await this.deps.observe({
 					...this.observeOptions,
 					includeScreenshot: this.images,
 					diffOnly: false,
 					appOnly: false,
-					probe: false,
+					probe: this.latest,
 					...(this.windowId === undefined ? {} : { windowId: this.windowId }),
 				});
+				this.reading = false;
 				const readDone = this.clock.now();
-				if (this.ended !== undefined) return done();
-				const late = this.halt();
-				if (late !== undefined) return this.finish(late);
+				if (!this.canForward() || this.sequence === this.maxFrames) return;
 				if (readDone >= deadline) return this.finish("duration");
 				const windowId = this.bind(observation);
 
@@ -305,12 +390,15 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 				if (
 					this.onlyOnChange &&
 					previous !== undefined &&
-					!frameChanged(previous, observation, changes, handoffReason)
+					this.previousHandoff === handoffReason &&
+					!frameChanged(previous, observation, changes)
 				) {
+					// A change can revert to the last delivery while the consumer is still busy.
+					this.pending = undefined;
+					if (!this.latest && this.intervalMs === 0) await this.clock.wait(0, this.wake.signal);
 					continue;
 				}
-				const frame: LiveFrame = {
-					sequence: this.sequence,
+				this.pending = {
 					capturedAt: Date.now(),
 					elapsedMs: readDone - this.startedAt,
 					captureMs: readDone - readAt,
@@ -318,23 +406,16 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 					windowId,
 					windowTitle: observation.windowTitle,
 					observation,
-					image: observation.screenshot(),
 					imageUnavailable: observation.state.screenshotUnavailable,
 					changes,
 					needsHandoff: handoffReason !== undefined,
 					...(handoffReason === undefined ? {} : { handoffReason }),
 				};
-				this.previous = observation;
-				this.sequence += 1;
-				// The handoff frame is delivered; the stream is already over, so no later read starts.
-				if (this.stopOnHandoff && handoffReason !== undefined) this.finish("handoff");
-				return { done: false, value: frame };
+				// Even when the stream itself continues, forwardLiveVideo must see the first handoff.
+				if (this.waiting || handoffReason !== undefined) return;
 			}
-		} catch (error) {
-			this.finish("error");
-			throw error;
 		} finally {
-			this.pulling = false;
+			this.reading = false;
 			this.releaseIfIdle();
 		}
 	}
@@ -371,18 +452,19 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 		return undefined;
 	}
 
-	private finish(reason: LiveEndReason): IteratorReturnResult<undefined> {
+	private finish(reason: LiveEndReason): void {
 		if (this.ended === undefined) {
 			this.ended = reason;
+			this.pending = undefined;
+			this.previous = undefined;
 			this.wake.abort();
 			this.signal?.removeEventListener("abort", this.onAbort);
 		}
 		this.releaseIfIdle();
-		return done();
 	}
 
 	private releaseIfIdle(): void {
-		if (this.ended !== undefined && this.started && !this.pulling && !this.released) {
+		if (this.ended !== undefined && this.started && !this.reading && !this.released) {
 			this.released = true;
 			this.deps.release();
 		}

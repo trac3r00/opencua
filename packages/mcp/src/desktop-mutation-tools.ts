@@ -77,7 +77,10 @@ function outcomeOptions(input: {
 }
 
 /** Cancellation and progress for a long batch, taken from the MCP request that started it. */
-function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotification>): RunControl {
+function runControlFrom(
+	extra: RequestHandlerExtra<ServerRequest, ServerNotification>,
+	notes?: readonly string[],
+): RunControl {
 	const progressToken = extra._meta?.progressToken;
 	if (progressToken === undefined) {
 		return { signal: extra.signal };
@@ -85,8 +88,13 @@ function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotifica
 	return {
 		signal: extra.signal,
 		onProgress: (progress, total, message) => {
+			const note = notes?.[progress - 1];
+			const status = note ? `${message}: ${note.replace(/[\r\n\t]/g, " ")}` : message;
 			extra
-				.sendNotification({ method: "notifications/progress", params: { progressToken, progress, total, message } })
+				.sendNotification({
+					method: "notifications/progress",
+					params: { progressToken, progress, total, message: status },
+				})
 				.catch((error: unknown) => {
 					const details = error instanceof Error ? error.message : String(error);
 					process.stderr.write(`Failed to send run_steps progress: ${details}\n`);
@@ -312,7 +320,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Run up to 20 ordered steps in one call. Name an element by element_index (rechecked) or target (resolved right before the step); wait_for pauses until a target or window_title shows. All steps validate before dispatch; stops at the first failure, no match or timeout with that step's status and reason. Cancellable between steps; progress needs progressToken. Hover and pinch dispatch does not prove the app responded; use expect to verify the outcome. pace=fast uses cheap guards between actions.",
+				"Prevalidate up to 20 steps; stop on failure or timeout. Recheck element_index or resolve target per step. wait_for: target or window_title. Cancel between steps. progressToken streams status with optional step_notes. pace=fast keeps guards. Dispatch isn't success: verify with expect.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -325,7 +333,7 @@ export function registerDesktopMutationTools(
 				expectFromInput(input.expect),
 				createRunStepDriver(resolvedComputer),
 				outcomeOptions(input),
-				{ ...runControlFrom(extra), ...(input.pace === undefined ? {} : { pace: input.pace }) },
+				{ ...runControlFrom(extra, input.step_notes), ...(input.pace === undefined ? {} : { pace: input.pace }) },
 			),
 	);
 

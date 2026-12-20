@@ -417,7 +417,9 @@ export function defaultSocketTransport(
 	// second, so one failure turns daemon spawning off; the overlay then stays a silent no-op.
 	let spawnFailed = false;
 	async function queryState(options?: { readonly deadlineMs?: number }): Promise<CursorState | null> {
-		const deadline = options?.deadlineMs === undefined ? undefined : Date.now() + Math.max(0, options.deadlineMs);
+		const budget = options?.deadlineMs;
+		if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0)) return null;
+		const deadline = budget === undefined ? undefined : Date.now() + budget;
 		for (let attempt = 0; attempt <= 2; attempt += 1) {
 			const remaining = deadline === undefined ? undefined : deadline - Date.now();
 			if (remaining !== undefined && remaining <= 0) return null;
@@ -427,9 +429,10 @@ export function defaultSocketTransport(
 			} catch {
 				if (attempt < 2) {
 					const remainingAfterAttempt = deadline === undefined ? undefined : deadline - Date.now();
-					if (remainingAfterAttempt !== undefined && remainingAfterAttempt <= 0) return null;
-					const retryDelay = remainingAfterAttempt === undefined ? 150 : Math.min(150, remainingAfterAttempt);
-					await delay(retryDelay);
+					// A retry at the deadline cannot start. Don't spend the remaining budget waiting for it.
+					const retryDelay = 150;
+					if (remainingAfterAttempt !== undefined && remainingAfterAttempt <= retryDelay) return null;
+					await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
 				}
 			}
 		}

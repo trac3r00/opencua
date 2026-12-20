@@ -12,6 +12,11 @@ action is not permission to act. If an API, file or the browser skill can do the
 
 1. **Observe**: `get_app_state` with `app` (name, bundle ID or PID; never assume the frontmost app) and
    `profile: "fast"`. If you already know the control, `find_elements` is cheaper.
+   For an unfamiliar browser or app layout use `analyze_screen({app, mode:"fast"})` instead.
+   Read the screenshot directly: locate navigation, the working area, any blocking sheet and
+   the intended control. Match `screen_map.regions` by role, label and image box. The map is
+   selective, not proof of absence. Set `focus_label` to prioritize a known label fragment in fast
+   mode. If ambiguous, narrow with `find_elements` and use its new token.
 2. **Act once**, with the `observation_token` from that answer and element **`id`s** from it (never array
    positions, never guessed coordinates). Prefer one batched call over many small ones:
    - one control: `click_target` / `set_value`
@@ -22,6 +27,11 @@ action is not permission to act. If an API, file or the browser skill can do the
      `apple.arrange([a, b])` (side by side, no raise) and `Promise.all` over both handles
 3. **Verify** with `expect` or `verify_state`. Done means verified, not "input was sent".
 4. If the result has no new token, or says `stale_observation`, observe again. Never replay the old call.
+
+For longer jobs, tell the user what you found and what you'll check next. With a progress token,
+`run_steps` can stream `step_notes` (one short purpose per step, no secrets). Report actual outcomes
+from verification, not the notes. For multiple displays use `observe_apps` with `screen:<id>` and
+app names together. Use distinct app tokens for `run_parallel`, not screen tokens.
 
 ## Rules that prevent most failures
 

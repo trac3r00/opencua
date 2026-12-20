@@ -71,10 +71,10 @@ const stream = preview.live({ intervalMs: 1000, maxDurationMs: 30_000, signal })
 for await (const frame of stream) {
 	if (frame.changes?.summary.changed) console.log(frame.elapsedMs, frame.changes.summary);
 }
-console.log(stream.endReason); // "frames" | "duration" | "stopped" | "aborted" | "user-stopped" | "error"
+console.log(stream.endReason); // "frames" | "duration" | "stopped" | "aborted" | "user-stopped" | "handoff" | "error"
 ```
 
-- Pull-based backpressure: the next frame is read only when you ask for it. A newer observation or action can
+- Default `delivery: "pull"`: the next frame is read only when you ask for it. A newer observation or action can
   invalidate the previous frame's element ids. Ticks a slow consumer missed are counted in `skippedTicks`,
   never queued. Overlapping `next()` calls are serialized.
 - Bounded: `maxDurationMs` defaults to 60 s, capped at one hour; `maxFrames` is optional. A read that returns after
@@ -82,9 +82,32 @@ console.log(stream.endReason); // "frames" | "duration" | "stopped" | "aborted" 
 - Guarded: a read of another pid, app or window, or one not bound to a window, ends the stream with
   `SdkError("OBSERVATION_REQUIRED")`. One stream runs per session at a time (`STREAM_ACTIVE`).
 
+Use `delivery: "latest"` for a slow consumer. The stream keeps probing, replaces pending changes with
+the newest one and preserves handoff frames. `maxFrames` counts deliveries. These snapshots are for
+perception, not input: use a separate action session or end the stream and observe again for fresh IDs.
+
+For a trusted local worker, `forwardSharedFrames` publishes a reusable `SharedArrayBuffer` slot.
+The callback must await the worker's acknowledgement before returning. In the worker, use
+`new SharedFrameReader()` and call `reader.read(frame)` for each descriptor. An expired descriptor
+returns `undefined`. Call `reader.reset()` on shutdown; copy bytes before retaining them across reads.
+
+```ts
+import { forwardSharedFrames } from "@opencua/sdk";
+
+await forwardSharedFrames(
+  preview.live({ delivery: "latest", intervalMs: 100, onlyOnChange: true, signal }),
+  sendAndAwaitWorkerAck,
+  { consent: hasLocalSharingConsent },
+);
+```
+
+Supply the callback and consent check in your application. By default, updates are ranges of encoded
+bytes, not image coordinates. Supply `decodeRgba` for pixel rectangles. Skipped deliveries resync
+from the full slot. This is a local SDK path, not shared memory across MCP processes.
+
 To hand frames to a video model, pass a session you created to `forwardLiveVideo`. It sends each frame's captured
 image unchanged as `sendRealtimeInput({ video: { data: base64, mimeType } })`, which is the Gemini Live realtime
-input shape, and awaits each send before reading the next frame. Nothing is sent unless you call it. Only forward
+input shape, and awaits each send before requesting the next delivery. Nothing is sent unless you call it. Only forward
 a window whose contents may be shared with the provider. Check the session's supported image formats and
 [frame rate](https://ai.google.dev/gemini-api/docs/live-api). The caller owns the connection.
 
@@ -95,6 +118,29 @@ async function shareWindow(app: AppSession, live: RealtimeVideoSession, signal: 
 	return forwardLiveVideo(app.live({ intervalMs: 1000, maxDurationMs: 60_000, signal }), live);
 }
 ```
+
+### Custom forwarding with `stream.canForward()`
+
+`forwardLiveVideo` already calls `canForward()` before each send. If you send frames yourself,
+call this synchronous method after the last `await`, immediately before sending. It returns `false`
+if the stream has ended, or if an abort or the configured stop switch ends it during the check.
+Read `stream.endReason` for the reason. Start a new stream to resume.
+
+`true` is not permission to share a window. Check consent separately and handle frames that need
+human intervention. The check cannot recall a send already in progress.
+
+```ts
+const stream = preview.live({ signal, stopOnHandoff: true });
+for await (const frame of stream) {
+	if (frame.needsHandoff) break;
+	if (!frame.image) continue;
+	if (!(await hasSharingConsent())) break;
+	if (!stream.canForward()) break;
+	await sendImage(frame.image);
+}
+```
+
+Here `hasSharingConsent` and `sendImage` are callbacks supplied by your application.
 
 ## Agents and AI models (through the OpenCUA server)
 

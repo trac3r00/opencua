@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { appNotAnswering, windowNotAccessible } from "@opencua/core";
 import { GuardedSession } from "./guarded-session.js";
 import { createHarness, jsonPayload, observe } from "./protocol-client-harness.js";
 import { type Effect, FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -115,6 +116,90 @@ describe("run_steps #given a step that describes its element #when the batch run
 		});
 
 		expect(result.isError).toBe(true);
+		expect(inputEffects(harness.computer.effects)).toEqual([]);
+	});
+});
+
+describe("run_steps when a wait_for observation fails", () => {
+	it("reads the same window again without replaying the preceding write", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		const { client, computer } = harness;
+		computer.stateExtras = { windowId: 71 };
+		const observed = await client.callTool({ name: "get_app_state", arguments: { app: "Finder", window_id: 71 } });
+		computer.stateError = windowNotAccessible({ app: "Finder", windowId: 71 }, "not-in-ax");
+
+		const result = await client.callTool({
+			name: "run_steps",
+			arguments: {
+				app: "Finder",
+				observation_token: jsonPayload(observed)["observation_token"],
+				steps: [
+					{ type: "type_text", text: "once" },
+					{ type: "wait_for", target: { label: "Note" }, timeout_ms: 1_000 },
+					{ type: "type_text", text: "next" },
+				],
+			},
+		});
+
+		expect(jsonPayload(result)["runSteps"]).toMatchObject({
+			stoppedEarly: false,
+			steps: [{ status: "dispatched" }, { status: "satisfied", input_dispatched: false }, { status: "dispatched" }],
+		});
+		const polls = computer.stateOptions.filter((options) => options?.settleMs === 0);
+		expect(polls.map((options) => options?.windowId)).toEqual([71, 71]);
+		expect(inputEffects(computer.effects)).toEqual([
+			{ kind: "type", text: "once" },
+			{ kind: "type", text: "next" },
+		]);
+	});
+
+	it("reports a busy read at the deadline, never as proof of absence or permission to replay", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		harness.computer.stateError = appNotAnswering(1234, []);
+		const result = await harness.client.callTool({
+			name: "run_steps",
+			arguments: {
+				app: "Finder",
+				observation_token: token,
+				steps: [
+					{ type: "type_text", text: "once" },
+					{ type: "wait_for", target: { label: "Missing" }, gone: true, timeout_ms: 20 },
+					{ type: "type_text", text: "never" },
+				],
+			},
+		});
+
+		expect(jsonPayload(result)).toMatchObject({
+			actionDispatched: true,
+			runSteps: {
+				stoppedEarly: true,
+				steps: [
+					{ status: "dispatched" },
+					{ status: "failed", input_dispatched: false, reason: expect.stringContaining("APP_BUSY") },
+				],
+			},
+		});
+		expect(inputEffects(harness.computer.effects)).toEqual([{ kind: "type", text: "once" }]);
+	});
+
+	it("does not retry a hidden window", async () => {
+		const harness = await createHarness();
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		harness.computer.stateError = windowNotAccessible({ app: "Finder", windowId: 71 }, "app-hidden");
+		const result = await harness.client.callTool({
+			name: "run_steps",
+			arguments: {
+				app: "Finder",
+				observation_token: token,
+				steps: [{ type: "wait_for", target: { label: "Note" }, timeout_ms: 1_000 }],
+			},
+		});
+
+		expect(jsonPayload(result)).toMatchObject({ code: "WINDOW_NOT_ACCESSIBLE", retry: "never" });
 		expect(inputEffects(harness.computer.effects)).toEqual([]);
 	});
 });

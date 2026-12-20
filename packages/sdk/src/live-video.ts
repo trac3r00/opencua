@@ -87,7 +87,7 @@ export async function forwardLiveVideo(
 			continue;
 		}
 		if (typeof consent === "function") await requireConsent(consent, stream, framesSent);
-		if (stream.endReason !== undefined) break;
+		if (!stream.canForward()) break;
 		await session.sendRealtimeInput(input);
 		framesSent += 1;
 	}

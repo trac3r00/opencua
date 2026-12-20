@@ -101,6 +101,7 @@ describe("#given the shared worker registry #when processes claim workers #then 
 	it("#given two coordinators in different processes #when both assign the same window #then the second is refused", async () => {
 		const first = new FakeGuardedComputer();
 		const second = new FakeGuardedComputer();
+		second.windowId = 72;
 		const one = new WorkerCoordinator(
 			new GuardedSession(first),
 			first,
@@ -118,6 +119,8 @@ describe("#given the shared worker registry #when processes claim workers #then 
 			);
 			const [other] = await two.assign([{ worker_id: "two", task: "write", app: "Finder", window_id: 72 }]);
 			expect(other?.window_id).toBe(72);
+			expect(second.stateOptions.at(-1)?.windowId).toBe(72);
+			expect(second.getInputObservation(1234)?.windowId).toBe(72);
 		} finally {
 			await one.close();
 			await two.close();
@@ -411,11 +414,13 @@ describe("#given a window worker another process assigned #when this process act
 		const registry = fileWorkerRegistry(directory, { identify: running });
 		registry.claim([entry({ worker_id: "remote", ownerPid: 1, windowId: 72 })]);
 		const computer = new FakeGuardedComputer();
+		computer.windowId = 72;
 		computer.delivery = "background";
 		const local = new WorkerCoordinator(new GuardedSession(computer), computer, registry);
 		try {
 			await local.observe("remote");
 			expect(computer.stateOptions.at(-1)?.windowId).toBe(72);
+			expect(computer.getInputObservation(1234)?.windowId).toBe(72);
 			expect(local.status().map(({ worker_id, window_id }) => ({ worker_id, window_id }))).toEqual([
 				{ worker_id: "remote", window_id: 72 },
 			]);

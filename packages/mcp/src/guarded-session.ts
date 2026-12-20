@@ -3599,27 +3599,57 @@ export class GuardedSession {
 		const budgeted = wait.timeoutMs > 0;
 		let changed = false;
 		let firstObservation = true;
+		let retryWindowId: number | undefined;
 		let lastUnmet = "wait condition is unmet";
 		for (;;) {
 			this.assertOpen();
+			if (!firstObservation && !signal?.aborted) {
+				const remaining = deadline - Date.now();
+				if (remaining > 0) {
+					await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, remaining));
+					this.assertOpen();
+				}
+			}
+			if (signal?.aborted === true) {
+				const waitedMs = Date.now() - startedAt;
+				return { satisfied: false, changed, waitedMs, reason: "cancelled by the client while waiting" };
+			}
 			if (!firstObservation && deadline - Date.now() <= 0) {
 				const waitedMs = Date.now() - startedAt;
 				return { satisfied: false, changed, waitedMs, reason: `after ${waitedMs} ms: ${lastUnmet}` };
 			}
 			// The bound-window listing is an inventory query like any other: an expired budget must not start it.
-			const windowOption = await this.boundWindowOption(targetPid);
+			const windowOption: { readonly windowId?: number } =
+				retryWindowId === undefined ? await this.boundWindowOption(targetPid) : { windowId: retryWindowId };
 			if (budgeted && deadline - Date.now() <= 0) {
 				const waitedMs = Date.now() - startedAt;
 				return { satisfied: false, changed, waitedMs, reason: `after ${waitedMs} ms: ${lastUnmet}` };
 			}
 			firstObservation = false;
-			const state = await this.computer.getAppState(targetPid, {
-				...STRICT_STATE_OPTIONS,
-				includeScreenshot: false,
-				allowOcrFallback: false,
-				settleMs: 0,
-				...windowOption,
-			});
+			let state: AppState;
+			try {
+				state = await this.computer.getAppState(targetPid, {
+					...STRICT_STATE_OPTIONS,
+					includeScreenshot: false,
+					allowOcrFallback: false,
+					settleMs: 0,
+					...windowOption,
+				});
+			} catch (error: unknown) {
+				// "Safe to retry" belongs to this read, not to earlier steps that already sent input.
+				if (
+					!(error instanceof ToolFailure) ||
+					error.delivery !== "not_sent" ||
+					error.retry !== "safe" ||
+					(error.code !== "APP_BUSY" && error.code !== "WINDOW_NOT_ACCESSIBLE")
+				) {
+					throw error;
+				}
+				retryWindowId = windowOption.windowId;
+				lastUnmet = `could not observe the wait condition (${error.code})`;
+				continue;
+			}
+			retryWindowId = undefined;
 			this.assertOpen();
 			changed = changed || hasAxChange(state);
 			const unmet: string[] = [];
@@ -3646,16 +3676,6 @@ export class GuardedSession {
 				return { satisfied: true, changed, waitedMs, reason: "" };
 			}
 			lastUnmet = unmet.join("; ");
-			if (signal?.aborted === true) {
-				return { satisfied: false, changed, waitedMs, reason: "cancelled by the client while waiting" };
-			}
-			if (Date.now() >= deadline) {
-				return { satisfied: false, changed, waitedMs, reason: `after ${waitedMs} ms: ${unmet.join("; ")}` };
-			}
-			const remaining = deadline - Date.now();
-			if (remaining > 0) {
-				await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, Math.max(0, remaining)));
-			}
 		}
 	}
 
@@ -3754,18 +3774,19 @@ export class GuardedSession {
 				checks.push({ check: `${subject} exists`, verified: false, actual: incomplete ?? "absent" });
 				continue;
 			}
+			// AX null means the attribute was unavailable, not that it was read back as an empty string.
 			if (check.value !== undefined) {
 				checks.push({
 					check: `${subject} value is ${JSON.stringify(check.value)}`,
-					verified: (element.value ?? "") === check.value,
-					actual: found(`value ${JSON.stringify(element.value ?? "")}`),
+					verified: element.value === check.value,
+					actual: found(`value ${JSON.stringify(element.value)}`),
 				});
 			}
 			if (check.label !== undefined) {
 				checks.push({
 					check: `${subject} label is ${JSON.stringify(check.label)}`,
-					verified: (element.label ?? "") === check.label,
-					actual: found(`label ${JSON.stringify(element.label ?? "")}`),
+					verified: element.label === check.label,
+					actual: found(`label ${JSON.stringify(element.label)}`),
 				});
 			}
 			if (check.value === undefined && check.label === undefined) {

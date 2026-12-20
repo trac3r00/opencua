@@ -6,6 +6,7 @@ import { type InputObservation, hasCursorLanes } from "@opencua/core";
 import { CursorKeyedObservations } from "../../core/src/platform/cursor-observations.js";
 import { registerOwnedSurface, setSurfaceBinaryForTesting } from "../../core/src/platform/owned-surfaces.js";
 import { GuardedSession } from "./guarded-session.js";
+import { createHarness, jsonPayload, jsonText } from "./protocol-client-harness.js";
 import { Deferred, FakeGuardedComputer } from "./protocol-test-harness.js";
 import { workerManagementRequestSchema } from "./tool-schemas.js";
 import { WorkerCoordinator } from "./worker-coordinator.js";
@@ -17,6 +18,8 @@ import { WorkerCoordinator } from "./worker-coordinator.js";
 class WindowedComputer extends FakeGuardedComputer {
 	private readonly windowObservations = new CursorKeyedObservations<InputObservation>(hasCursorLanes);
 	private readonly elementWalks = new CursorKeyedObservations<number>(hasCursorLanes);
+	/** Simulate a driver falling back to the key window even though the read named a different one. */
+	readonly redirects = new Map<number, number>();
 	/** Each element-id write, with the window whose tree its id resolved in. */
 	readonly elementWrites: { readonly value: string; readonly windowId: number | undefined }[] = [];
 	private reads = 0;
@@ -26,12 +29,14 @@ class WindowedComputer extends FakeGuardedComputer {
 		const state = await super.getAppState(...args);
 		if (options?.includeAccessibilityTree !== false && options?.probe !== true) {
 			this.reads += 1;
-			this.elementWalks.set(state.pid, options?.windowId ?? this.windowId);
+			const requested = options?.windowId ?? this.windowId;
+			const windowId = this.redirects.get(requested) ?? requested;
+			this.elementWalks.set(state.pid, windowId);
 			this.windowObservations.set(state.pid, {
 				generation: this.reads,
 				pid: state.pid,
 				bundleId: state.bundleId,
-				windowId: options?.windowId ?? this.windowId,
+				windowId,
 				windowBounds: { ...this.windowBounds },
 				screenshotViewport: { width: 500, height: 400, bounds: { ...this.windowBounds } },
 				// A diff-only read omits the tree from the state; the ids it observed are the base fake's.
@@ -110,6 +115,116 @@ describe("#given an assignment without a window #when another worker asks for th
 });
 
 describe("#given two windows of one app #when a worker is assigned to each #then each observes and acts only in its own window", () => {
+	const pair = [
+		{ worker_id: "left", task: "edit left", app: "Finder", window_id: 71 },
+		{ worker_id: "right", task: "edit right", app: "Finder", window_id: 72 },
+	];
+
+	it("rejects manage_workers when the shown window disagrees with the input window", async () => {
+		const computer = new WindowedComputer();
+		computer.delivery = "background";
+		computer.stateExtras = { windowId: 71 };
+		const harness = await createHarness(computer);
+		try {
+			const result = await harness.client.callTool({
+				name: "manage_workers",
+				arguments: { op: "assign", assignments: pair },
+			});
+			expect(result.isError).toBe(true);
+			expect(jsonText(result)).toContain("input window 72 and state window 71");
+			const status = await harness.client.callTool({ name: "manage_workers", arguments: { op: "status" } });
+			expect(JSON.parse(jsonText(status))).toEqual([]);
+		} finally {
+			await harness.close();
+		}
+	});
+
+	it("allows a guarded refresh to follow the assigned document's own dialog", async () => {
+		const { computer, coordinator } = windowed();
+		const dialog = { windowId: 80, title: "Open", role: "AXDialog" };
+		try {
+			computer.stateExtras = { windowId: 71, focusedDialog: { ...dialog, ownerWindowId: 71 } };
+			await coordinator.assign(pair.slice(0, 1));
+			computer.stateExtras = { windowId: 80, focusedDialog: dialog };
+			const refreshed = await coordinator.observe("left");
+			expect(jsonPayload(refreshed.result)["followed_window"]).toMatchObject({ window_id: 80 });
+			const run = await coordinator.run("left", tokenOf(refreshed), [{ type: "click", x: 10, y: 10 }], undefined);
+			expect(run.result.isError).not.toBe(true);
+			expect(computer.targetedInputs.map(({ windowId }) => windowId)).toEqual([80]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("rolls back both assignments when distinct requests resolve to the same input window", async () => {
+		const { computer, coordinator } = windowed();
+		try {
+			computer.redirects.set(72, 71);
+			await expect(coordinator.assign(pair)).rejects.toMatchObject({
+				code: "WORKER_CONFLICT",
+				delivery: "not_sent",
+			});
+			expect(coordinator.status()).toEqual([]);
+			expect(hasCursorLanes(1234)).toBe(false);
+			computer.redirects.clear();
+			expect(await coordinator.assign(pair)).toHaveLength(2);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("refuses a redirected refresh without invalidating the sibling's concurrent observation", async () => {
+		const { computer, coordinator } = windowed();
+		try {
+			await coordinator.assign(pair);
+			computer.redirects.set(71, 72);
+			const [left, right] = await Promise.allSettled([coordinator.observe("left"), coordinator.observe("right")]);
+			expect(left).toMatchObject({ status: "rejected", reason: { code: "WORKER_CONFLICT", delivery: "not_sent" } });
+			expect(coordinator.status()[0]?.observation_token).toBeUndefined();
+			if (right.status === "rejected") throw right.reason;
+			const click = [{ type: "click", x: 20, y: 20 }] as const;
+			const run = await coordinator.run("right", tokenOf(right.value), click, undefined);
+			expect(run.result.isError).not.toBe(true);
+			expect(computer.targetedInputs.map(({ windowId }) => windowId)).toEqual([72]);
+		} finally {
+			await coordinator.close();
+		}
+	});
+
+	it("finishes a sibling run during a blocked outcome read but refuses competing claims and swapped tokens", async () => {
+		const { computer, coordinator } = windowed();
+		const reading = new Deferred<void>();
+		const finish = new Deferred<void>();
+		try {
+			const [left, right] = await coordinator.assign(pair);
+			const click = [{ type: "click", x: 20, y: 20 }] as const;
+			computer.stateGate = finish;
+			computer.onStateCall = () => {
+				computer.onStateCall = undefined;
+				reading.resolve();
+			};
+			const pending = coordinator.run("left", tokenOf(left), click, undefined);
+			await reading.promise;
+			await expect(coordinator.run("right", tokenOf(left), click, undefined)).rejects.toThrow(/not belong/);
+			for (const window_id of [71, undefined]) {
+				await expect(
+					coordinator.assign([{ worker_id: "rival", app: "1234", task: "edit", window_id }], "other"),
+				).rejects.toMatchObject({ code: "WORKER_CONFLICT" });
+			}
+			const done = await coordinator.run("right", tokenOf(right), click, undefined);
+			expect(done.result.isError).not.toBe(true);
+			expect(coordinator.status().map(({ busy }) => busy)).toEqual([true, false]);
+			finish.resolve();
+			const resumed = await pending;
+			expect(resumed.result.isError).not.toBe(true);
+			expect(tokenOf(resumed)).not.toBe(tokenOf(done));
+			expect(computer.targetedInputs.map(({ windowId }) => windowId)).toEqual([71, 72]);
+		} finally {
+			if (coordinator.status()[0]?.busy) finish.resolve();
+			await coordinator.close();
+		}
+	});
+
 	it("#given windows 71 and 72 #when both workers observe and run #then reads, tokens and input stay on each worker's window", async () => {
 		const { computer, coordinator } = windowed();
 		try {

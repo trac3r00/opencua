@@ -18,8 +18,10 @@ import {
 	Observation,
 	type RealtimeVideoInput,
 	SdkError,
+	SharedFrameReader,
 	createOpenCUA,
 	forwardLiveVideo,
+	forwardSharedFrames,
 	toRealtimeVideoInput,
 } from "./index.js";
 
@@ -654,6 +656,31 @@ function heldRead(): { started: Promise<void>; markStarted: () => void; finish: 
 }
 
 describe("LiveStream onlyOnChange #given unchanged reads #then they stay local and changed ones are yielded", () => {
+	it("reports a title-only transition without waiting for another element or pixel change", async () => {
+		const computer = new ScriptedComputer([state(0), state(0, { windowTitle: "Saved" }), state(2)]);
+		const frames = await collect(
+			(await sessionOver(computer)).live({ intervalMs: 0, maxFrames: 2, onlyOnChange: true }),
+		);
+		expect(frames.map((frame) => frame.windowTitle)).toEqual(["Doc 0", "Saved"]);
+		expect(computer.observations).toHaveLength(2);
+	});
+
+	it("lets an abort run between unchanged zero-interval reads and releases the session", async () => {
+		const controller = new AbortController();
+		const computer = new ScriptedComputer([state(0), state(0), state(2)]);
+		const session = await sessionOver(computer);
+		const stream = session.live({ intervalMs: 0, maxFrames: 2, onlyOnChange: true, signal: controller.signal });
+		const timer = setTimeout(() => controller.abort(), 0);
+		try {
+			expect(await collect(stream)).toHaveLength(1);
+			expect(stream.endReason).toBe("aborted");
+			expect(computer.observations).toHaveLength(2);
+			expect(await collect(session.live({ maxFrames: 1 }))).toHaveLength(1);
+		} finally {
+			clearTimeout(timer);
+		}
+	});
+
 	it("yields frame 0, skips an unchanged read, then yields on an AX-only change and an image-only change", async () => {
 		const computer = new ScriptedComputer([
 			state(0),
@@ -830,6 +857,226 @@ function overlay(elementId: number, role: string): NonNullable<AppState["overlay
 	return { elementId, role, title: null, frame: { x: 0, y: 0, width: 10, height: 10 } };
 }
 
+/** Let one capture tick run, then give all continuations of that read a turn. */
+class TickClock implements LiveClock {
+	private time = 0;
+	private resume: (() => void) | undefined;
+
+	now(): number {
+		return this.time;
+	}
+
+	wait(ms: number, signal: AbortSignal): Promise<void> {
+		if (this.resume) throw new Error("overlapping waits");
+		return new Promise((resolve) => {
+			const done = () => {
+				this.resume = undefined;
+				signal.removeEventListener("abort", done);
+				resolve();
+			};
+			this.resume = () => {
+				this.time += ms;
+				done();
+			};
+			signal.addEventListener("abort", done, { once: true });
+		});
+	}
+
+	async tick(): Promise<void> {
+		if (!this.resume) throw new Error("no capture scheduled");
+		this.resume();
+		await new Promise<void>((resolve) => setImmediate(resolve));
+	}
+}
+
+describe("LiveStream latest delivery", () => {
+	function latest(states: AppState[], options: Parameters<AppSession["live"]>[0] = {}) {
+		const clock = new TickClock();
+		const computer = new ScriptedComputer(states);
+		let releases = 0;
+		let stopped = false;
+		const stream = new LiveStream(
+			{
+				clock,
+				pid: PID,
+				observe: async (read) => new Observation(await computer.getAppState(PID, read)),
+				assertNotStopped: () => {
+					if (stopped) throw new SdkError("stopped", { code: "USER_STOPPED" });
+				},
+				claim: () => {},
+				release: () => {
+					releases++;
+				},
+			},
+			{ delivery: "latest", intervalMs: 10, ...options },
+		);
+		return {
+			clock,
+			computer,
+			stream,
+			releases: () => releases,
+			userStop: () => {
+				stopped = true;
+			},
+		};
+	}
+
+	it("reconstructs the latest frame from the last shared delivery after a worker stalls", async () => {
+		const { clock, stream } = latest([state(0), state(1), state(2)], { maxFrames: 2 });
+		const reader = new SharedFrameReader();
+		const sent: string[] = [];
+		try {
+			const result = await forwardSharedFrames(
+				stream,
+				async (frame) => {
+					const image = reader.read(frame);
+					if (!image) throw new Error("Published frame expired before acknowledgement");
+					sent.push(Buffer.from(image.data).toString("base64"));
+					if (frame.sequence === 0) {
+						await clock.tick();
+						await clock.tick();
+					}
+				},
+				{ consent: true },
+			);
+			expect(result.endReason).toBe("frames");
+			expect(sent).toEqual([frameImage(0), frameImage(2)]);
+		} finally {
+			reader.reset();
+		}
+	});
+
+	it("probes while a send is blocked, then sends only the newest change without overlapping sends", async () => {
+		const { clock, computer, stream } = latest([state(0), state(1), state(2), state(3)], {
+			onlyOnChange: true,
+			maxFrames: 2,
+		});
+		const send = heldRead();
+		const sent: string[] = [];
+		expect(computer.log).toEqual([]);
+		const forwarding = forwardLiveVideo(stream, {
+			async sendRealtimeInput({ video }) {
+				sent.push(video.data);
+				send.markStarted();
+				await send.gate;
+			},
+		});
+		await send.started;
+		for (let i = 0; i < 3; i++) await clock.tick();
+		expect(sent).toEqual([frameImage(0)]);
+		expect(computer.observations.map((read) => read?.probe)).toEqual([true, true, true, true]);
+		expect(computer.observations.slice(1).map((read) => read?.windowId)).toEqual([WINDOW, WINDOW, WINDOW]);
+		send.finish();
+		expect(await forwarding).toMatchObject({ endReason: "frames", framesSent: 2 });
+		expect(sent).toEqual([frameImage(0), frameImage(3)]);
+	});
+
+	it("drops a reverted change and diffs the newest snapshot against the last delivery, without a token", async () => {
+		const { clock, stream } = latest([state(0), state(1), state(0), state(3), state(4)], { onlyOnChange: true });
+		const iterator = stream[Symbol.asyncIterator]();
+		const first = await iterator.next();
+		expect(first.value?.observation.observationKey).toBeUndefined();
+		await clock.tick();
+		await clock.tick();
+		const next = iterator.next();
+		await clock.tick();
+		const changed = await next;
+		expect(changed.value?.windowTitle).toBe("Doc 3");
+		expect(changed.value?.sequence).toBe(1);
+		expect(changed.value?.changes?.changes.changed[0]?.before.value).toBe("0");
+		await clock.tick();
+		expect((await iterator.next()).value?.changes?.changes.changed[0]?.before.value).toBe("3");
+		await iterator.return?.();
+	});
+
+	it("holds a transient handoff for the consumer even without stream-level stopOnHandoff", async () => {
+		for (const stopOnHandoff of [false, true]) {
+			const { clock, computer, stream } = latest(
+				[state(0), state(1), state(1, { systemPrompts: SECURITY_PROMPT }), state(3)],
+				{ stopOnHandoff },
+			);
+			const iterator = stream[Symbol.asyncIterator]();
+			await iterator.next();
+			await clock.tick();
+			await clock.tick();
+			expect((await iterator.next()).value?.handoffReason).toBe("system_prompt");
+			expect(computer.observations).toHaveLength(3);
+			if (stopOnHandoff) {
+				expect(stream.endReason).toBe("handoff");
+			} else {
+				await clock.tick();
+				expect((await iterator.next()).value?.windowTitle).toBe("Doc 3");
+				stream.stop();
+			}
+		}
+	});
+
+	it("discards buffered images on stop, abort, user stop or expiry and releases once", async () => {
+		for (const reason of ["stopped", "aborted", "user-stopped", "duration"] as const) {
+			const controller = new AbortController();
+			const { clock, stream, releases, userStop } = latest([state(0), state(1)], {
+				signal: controller.signal,
+				maxDurationMs: 20,
+			});
+			const iterator = stream[Symbol.asyncIterator]();
+			await iterator.next();
+			await clock.tick();
+			if (reason === "stopped") stream.stop();
+			if (reason === "aborted") controller.abort();
+			if (reason === "user-stopped") userStop();
+			if (reason === "duration") await clock.tick();
+			expect((await iterator.next()).done).toBe(true);
+			expect(stream.endReason).toBe(reason);
+			expect(releases()).toBe(1);
+		}
+	});
+
+	it("rejects the next pull once if a background read loses the window", async () => {
+		const { clock, stream, releases } = latest([state(0), state(1), state(2, { windowId: WINDOW + 1 })]);
+		const iterator = stream[Symbol.asyncIterator]();
+		await iterator.next();
+		await clock.tick();
+		await clock.tick();
+		expect(releases()).toBe(1);
+		await expectSdkError(iterator.next(), "OBSERVATION_REQUIRED");
+		expect(stream.endReason).toBe("error");
+		expect((await iterator.next()).done).toBe(true);
+	});
+
+	it("drains a background probe on loop exit before the session can refresh an action token", async () => {
+		const held = heldRead();
+		class SlowComputer extends ScriptedComputer {
+			override async getAppState(pid?: number, options?: AppStateOptions): Promise<AppState> {
+				const read = await super.getAppState(pid, options);
+				if (this.observations.length === 2) {
+					held.markStarted();
+					await held.gate;
+				}
+				return read;
+			}
+		}
+		const computer = new SlowComputer([state(0), state(1), state(2)]);
+		const session = await sessionOver(computer);
+		const stream = session.live({ delivery: "latest", intervalMs: 0 });
+		const iterator = stream[Symbol.asyncIterator]();
+		expect((await iterator.next()).value?.observation.observationKey).toBeUndefined();
+		await held.started;
+		const closing = iterator.return?.();
+		try {
+			await expectSdkError(collect(session.live({ maxFrames: 1 })), "STREAM_ACTIVE");
+		} finally {
+			held.finish();
+		}
+		await closing;
+		expect(stream.endReason).toBe("stopped");
+		expect((await iterator.next()).done).toBe(true);
+		const [fresh] = await collect(session.live({ maxFrames: 1 }));
+		expect(fresh?.observation.observationKey).toBe("k2");
+		expect(session.state).toBe(fresh?.observation);
+		expect(computer.observations.map((read) => read?.probe)).toEqual([true, true, false]);
+	});
+});
+
 describe("LiveFrame handoff #given a system prompt or a nested sheet #then the frame needs the person", () => {
 	const window = (children: number[]): AXTreeElement => ({ ...element(0, "AXWindow", "Doc"), children });
 
@@ -890,6 +1137,23 @@ describe("LiveFrame handoff #given a system prompt or a nested sheet #then the f
 			(await sessionOver(computer)).live({ intervalMs: 0, maxFrames: 2, onlyOnChange: true }),
 		);
 		expect(frames.map((frame) => frame.handoffReason)).toEqual([undefined, "system_prompt"]);
+	});
+
+	it("does not forward a captured frame if the person stops during the consent check", async () => {
+		const computer = new ScriptedComputer([state(0), state(1)]);
+		let stopped = false;
+		const session = await sessionOver(computer, { stopped: () => stopped });
+		const live = new RecordingLiveSession([]);
+		const result = await forwardLiveVideo(session.live({ intervalMs: 0 }), live, {
+			consent: async () => {
+				stopped = computer.observations.length > 0;
+				return true;
+			},
+		});
+		expect(result).toMatchObject({ endReason: "user-stopped", framesSent: 0 });
+		expect(live.sent).toEqual([]);
+		stopped = false;
+		expect(await collect(session.live({ maxFrames: 1 }))).toHaveLength(1);
 	});
 
 	it("forwardLiveVideo halts at the handoff frame without sending it", async () => {

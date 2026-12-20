@@ -50,6 +50,102 @@ async function run(
 	return harness;
 }
 
+describe("fast screenshot orientation", () => {
+	it("surfaces the requested label behind crowded toolbar controls without using field values or offscreen ids", async () => {
+		const harness = await run();
+		for (let id = 100; id <= 110; id++) {
+			harness.computer.extraElements.push({
+				id,
+				label: id >= 109 ? "Search tabs" : "Tab",
+				role: "AXButton",
+				actions: ["AXPress"],
+				value: "not for the map",
+				children: [],
+				frame: { x: id === 110 ? -20 : id, y: 10, width: 12, height: 12 },
+			});
+		}
+		const result = await harness.client.callTool({
+			name: "analyze_screen",
+			arguments: { app: "Finder", mode: "fast", focus_label: "SEARCH" },
+		});
+		const map = jsonPayload(result)["screen_map"] as { regions: Record<string, { id: number }[]> };
+		const ids = map.regions["top-left"]?.map(({ id }) => id);
+		expect(ids?.[0]).toBe(109);
+		expect(ids).toHaveLength(5);
+		expect(ids).not.toContain(110);
+		expect(JSON.stringify(map)).not.toContain("not for the map");
+	});
+
+	it("retains controls across regions without sampling, repeating the tree or inventing visual ids", async () => {
+		let samples = 0;
+		const harness = await run(() => {
+			samples++;
+			return sample(visualResponse);
+		});
+		harness.computer.syntheticRowCount = 180;
+		harness.computer.extraElements.push({
+			id: 401,
+			label: "Next page",
+			role: "AXLink",
+			actions: ["AXPress"],
+			value: null,
+			children: [],
+			frame: { x: 430, y: 350, width: 60, height: 30 },
+		});
+		const result = await harness.client.callTool({
+			name: "analyze_screen",
+			arguments: { app: "Finder", mode: "fast" },
+		});
+		const payload = jsonPayload(result);
+		expect(samples).toBe(0);
+		expect(payload).not.toHaveProperty("elements");
+		expect(payload["screen_map"]).toMatchObject({
+			regions: {
+				"top-left": expect.arrayContaining([
+					expect.objectContaining({ id: 9, role: "AXButton", label: "Open", box: [10, 20, 30, 40] }),
+				]),
+				"bottom-right": [
+					{ id: 401, label: "Next page", role: "AXLink", box: [430, 350, 60, 30], actions: ["AXPress"] },
+				],
+			},
+			omitted: expect.any(Number),
+		});
+		expect((payload["screen_map"] as { omitted: number }).omitted).toBeGreaterThan(100);
+		expect(result.content).toContainEqual(expect.objectContaining({ type: "image" }));
+		const messages: (string | undefined)[] = [];
+		const action = await harness.client.callTool(
+			{
+				name: "run_steps",
+				arguments: {
+					app: "Finder",
+					observation_token: payload["observation_token"],
+					steps: [
+						{ type: "click", element_index: "9" },
+						{ type: "type_text", text: "private text" },
+					],
+					step_notes: ["열기 버튼 선택", "메모 입력"],
+				},
+			},
+			undefined,
+			{ onprogress: ({ message }) => messages.push(message) },
+		);
+		expect(action.isError).not.toBe(true);
+		expect(messages).toEqual([expect.stringContaining("열기 버튼 선택"), expect.stringContaining("메모 입력")]);
+		expect(messages.join(" ")).not.toContain("private text");
+	});
+
+	it("does not manufacture a pixel map when the screenshot is unavailable", async () => {
+		const harness = await run();
+		harness.computer.screenCaptureDenied = true;
+		const result = await harness.client.callTool({
+			name: "analyze_screen",
+			arguments: { app: "Finder", mode: "fast" },
+		});
+		expect(result.isError).toBe(true);
+		expect(jsonPayload(result)).not.toHaveProperty("screen_map");
+	});
+});
+
 describe("#given an approved observed window #when analyze_screen samples it #then pixels and token are preserved", () => {
 	it("delivers the screenshot, reports regions, and leaves the original token usable once", async () => {
 		let request: CreateMessageRequest | undefined;

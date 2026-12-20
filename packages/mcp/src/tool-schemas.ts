@@ -744,6 +744,7 @@ export const runStepsSchema = z.object({
 	app: appSchema,
 	observation_token: observationTokenSchema,
 	steps: compactStepsSchema,
+	step_notes: z.array(z.string().trim().min(1).max(160)).max(MAX_RUN_STEPS).optional(),
 	expect: verifyExpectSchema.optional(),
 	pace: paceSchema,
 	full_state: fullStateSchema,

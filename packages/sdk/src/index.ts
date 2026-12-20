@@ -39,6 +39,13 @@ export {
 	forwardLiveVideo,
 	toRealtimeVideoInput,
 } from "./live-video.js";
+export {
+	type ForwardSharedFramesOptions,
+	type SharedFrame,
+	type SharedFrameChange,
+	SharedFrameReader,
+	forwardSharedFrames,
+} from "./shared-frames.js";
 export { Observation, type ObservationDiff } from "./observation.js";
 export { ObservationIndex } from "./observation-index.js";
 export { AppSession, type AppSessionDeps } from "./session.js";

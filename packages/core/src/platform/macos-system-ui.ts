@@ -141,9 +141,13 @@ export function createNativeSystemUiSource(): SystemUiSource {
 /** How long the pointer stays where it clicked before it is put back: the press has to be taken first. */
 const POINTER_RETURN_MILLISECONDS = 120;
 
+function matchesPostedCoordinate(current: number, posted: number): boolean {
+	return current === posted || current === Math.round(posted);
+}
+
 /**
  * One click of the real pointer at a screen point, the way a person clicks the menu bar or the Dock: the pointer goes
- * there, clicks, and is put back where it was. It is global input, so background delivery sends it only while the
+ * there, clicks, and returns unless the person takes over. It is global input, so background delivery sends it only while the
  * person is away (read here, right before it is sent) and refuses it otherwise with nothing sent; attended delivery
  * always may.
  */
@@ -171,5 +175,9 @@ export async function clickSystemUiPoint(
 		}
 	});
 	await sleep(POINTER_RETURN_MILLISECONDS);
+	// The click already happened. Leave a new pointer owner alone rather than failing and inviting a retry.
+	if (delivery !== "attended" && readUserPresence().present) return;
+	const current = getCurrentCursorPosition();
+	if (!matchesPostedCoordinate(current.x, point.x) || !matchesPostedCoordinate(current.y, point.y)) return;
 	whileUserAway(() => warpCursorPosition(before));
 }

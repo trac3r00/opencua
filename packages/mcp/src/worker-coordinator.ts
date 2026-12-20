@@ -292,19 +292,19 @@ export class WorkerCoordinator {
 			this.workers.set(workerKey(sessionId, assignment.worker_id), worker);
 			return worker;
 		});
+		// Keep every app claimed until all sibling reads finish, even when one fails.
+		const settled = await Promise.allSettled(
+			provisional.map(async (worker) => ({
+				worker,
+				observed: await this.observeState(worker, {
+					// A bounded table, not every worker's full tree: a worker that needs more observes again.
+					maxElements: 250,
+					elementFormat: "table",
+					...options,
+				}),
+			})),
+		);
 		try {
-			const settled = await Promise.allSettled(
-				provisional.map(async (worker) => ({
-					worker,
-					observed: await this.observeState(worker, {
-						// A bounded table, not every worker's full tree: a worker that needs more observes again.
-						maxElements: 250,
-						elementFormat: "table",
-						...options,
-					}),
-				})),
-			);
-			// Keep every app claimed until all sibling reads finish, even when one fails.
 			const observations = settled.map((outcome) => {
 				if (outcome.status === "rejected") {
 					throw outcome.reason;
@@ -341,6 +341,12 @@ export class WorkerCoordinator {
 				};
 			});
 		} catch (error: unknown) {
+			// Even the successful siblings' tokens were never handed out. Retire them before dropping their lanes.
+			for (const outcome of settled) {
+				if (outcome.status === "fulfilled" && outcome.value.observed.observation_token !== undefined) {
+					this.session.revokeToken(outcome.value.observed.observation_token);
+				}
+			}
 			for (const worker of provisional) {
 				this.workers.delete(workerKey(sessionId, worker.assignment.worker_id));
 				this.releaseWindowClaims(worker);
@@ -799,6 +805,34 @@ export class WorkerCoordinator {
 		this.workers.clear();
 	}
 
+	/** Check the window behind the token, not just the requested id or the (sometimes omitted) state windowId. */
+	private checkObservedWindow(worker: WorkerState, fields: Record<string, unknown>): void {
+		const { window_id, cursor_id, worker_id } = worker.assignment;
+		if (window_id === undefined) return;
+		const actual = withCursorIdentity(cursor_id, () => this.computer.getInputObservation(worker.pid)?.windowId);
+		const shown = fields["windowId"];
+		const consistent = actual !== undefined && (shown === undefined || shown === actual);
+		if (consistent && actual === window_id) return;
+		// A guarded read may follow this document's dialog, but never into a sibling's assigned window.
+		const followed = fields["followed_window"];
+		if (
+			consistent &&
+			typeof followed === "object" &&
+			followed !== null &&
+			"window_id" in followed &&
+			followed.window_id === actual &&
+			"reason" in followed &&
+			followed.reason === "dialog_opened" &&
+			!this.localHolders(worker.pid).some((other) => !this.isBranch(other) && other.assignment.window_id === actual)
+		) {
+			return;
+		}
+		throw workerConflict(
+			`worker "${worker_id}" requested window ${window_id} but got input window ${actual ?? "unknown"}` +
+				`${shown === undefined ? "" : ` and state window ${shown}`}; check list_windows and observe again`,
+		);
+	}
+
 	private async observeState(worker: WorkerState, options: WorkerObservationOptions): Promise<WorkerObservation> {
 		if (
 			worker.assignment.observation !== undefined &&
@@ -821,11 +855,18 @@ export class WorkerCoordinator {
 				),
 			worker.assignment.cursor_owner,
 		);
-		const previous = worker.assignment.observation;
-		if (previous !== undefined && payload(previous)["bundleId"] !== payload(result)["bundleId"]) {
-			throw new Error(`worker "${worker.assignment.worker_id}" app identity changed; release and reassign it`);
+		const fields = payload(result);
+		const token = fields["observation_token"];
+		try {
+			const previous = worker.assignment.observation;
+			if (previous !== undefined && payload(previous)["bundleId"] !== fields["bundleId"]) {
+				throw new Error(`worker "${worker.assignment.worker_id}" app identity changed; release and reassign it`);
+			}
+			if (typeof token === "string") this.checkObservedWindow(worker, fields);
+		} catch (error: unknown) {
+			if (typeof token === "string") this.session.revokeToken(token);
+			throw error;
 		}
-		const token = payload(result)["observation_token"];
 		const { worker_id, task, app, cursor_id, cursor_owner } = worker.assignment;
 		return {
 			session_id: worker.session,

@@ -27,6 +27,9 @@ jobs:
             - uses: biomejs/setup-biome@v2
             - name: Biome
               run: biome ci .
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: 1.4.4
             - uses: pnpm/action-setup@v4
             - uses: actions/setup-node@v4
               with:
@@ -35,6 +38,8 @@ jobs:
             # Types only: no install scripts, so no native addon builds on Linux.
             - name: Typecheck
               run: pnpm install --frozen-lockfile --ignore-scripts && pnpm typecheck
+            - name: Check live observation and recovery transitions
+              run: pnpm check:model
             - name: shellcheck
               run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
             - name: actionlint

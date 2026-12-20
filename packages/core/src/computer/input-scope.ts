@@ -57,12 +57,21 @@ export function onInputTarget(listener: InputTargetListener | undefined): void {
 	inputTargetListener = listener;
 }
 
-/** Run `action` with `scope` as the input scope of everything it awaits, and of nothing else. */
+/** Retargeting may add a stop check, never replace the enclosing dispatch's check. */
+function nestedInterruption(inner: InputScope["interruption"]): InputScope["interruption"] {
+	const outer = currentInputScope()?.interruption;
+	if (outer === undefined) return inner;
+	if (inner === undefined || inner === outer) return outer;
+	return () => outer() ?? inner();
+}
+
+/** Run `action` with its own target and all enclosing stop checks in its async flow. */
 export async function runInInputScope<T>(scope: InputScope, action: () => Promise<T>): Promise<T> {
 	const target = scope.target === undefined ? undefined : Object.freeze({ ...scope.target });
+	const interruption = nestedInterruption(scope.interruption);
 	const frozen: InputScope = Object.freeze({
 		...(target === undefined ? {} : { target }),
-		...(scope.interruption === undefined ? {} : { interruption: scope.interruption }),
+		...(interruption === undefined ? {} : { interruption }),
 	});
 	const sent = target === undefined ? undefined : inputTargetListener?.(target.pid);
 	try {

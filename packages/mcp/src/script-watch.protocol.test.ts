@@ -50,6 +50,54 @@ describe("run_script app.watch #given an app whose window changes while the scri
 		expect(harness.computer.effects.filter((effect) => effect.kind !== "close")).toEqual([]);
 	});
 
+	it("does not sample or accept a change when the next tick falls outside the watch budget", async () => {
+		const harness = await start();
+		harness.computer.onStateCall = (call) => {
+			if (call === 2) harness.computer.elementLabelOverrides.set(9, "Late");
+		};
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				read_only: true,
+				code: `const w = await apple.app("Finder").watch({ timeoutMs: 200, intervalMs: 1000, until: () => true });
+					return { stop: w.stopped_by, events: w.events };`,
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({ ok: true, value: { stop: "timeout", events: [] } });
+		expect(harness.computer.stateOptions).toHaveLength(1);
+	});
+
+	it("detects role-only changes and reports full counts with bounded event samples", async () => {
+		const harness = await start();
+		harness.computer.onStateCall = (call) => {
+			harness.computer.stateExtras = {
+				elements: Array.from({ length: 25 }, (_, id) => ({
+					id,
+					role: call === 1 ? "AXStaticText" : "AXButton",
+					label: `Item ${id}`,
+					value: null,
+					frame: { x: 0, y: id * 10, width: 10, height: 10 },
+					actions: [],
+					children: [],
+				})),
+			};
+		};
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				read_only: true,
+				code: `const w = await apple.app("Finder").watch({ timeoutMs: 1000, intervalMs: 50, until: e => e.changed.length > 0 });
+					const e = w.events[0];
+					return e && { count: e.counts.changed, shown: e.changed.length, first: e.changed[0] };`,
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({
+			ok: true,
+			value: { count: 25, shown: 20, first: { id: 0, role: "AXButton", from: { role: "AXStaticText" } } },
+		});
+		expect(harness.computer.stateOptions).toHaveLength(2);
+	});
+
 	it("#when nothing changes before the timeout #then the watch ends empty and sends nothing", async () => {
 		const harness = await start();
 
