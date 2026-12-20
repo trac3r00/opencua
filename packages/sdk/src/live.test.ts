@@ -1043,6 +1043,38 @@ describe("LiveStream latest delivery", () => {
 		expect((await iterator.next()).done).toBe(true);
 	});
 
+	it("waits for a stopped background read before next reports the stream is done", async () => {
+		const held = heldRead();
+		let released = false;
+		let reads = 0;
+		const stream = new LiveStream(
+			{
+				pid: PID,
+				claim() {},
+				release() {
+					released = true;
+				},
+				assertNotStopped() {},
+				async observe() {
+					if (++reads === 2) {
+						held.markStarted();
+						await held.gate;
+					}
+					return new Observation(state(0));
+				},
+			},
+			{ delivery: "latest", intervalMs: 0 },
+		);
+		const iterator = stream[Symbol.asyncIterator]();
+		await iterator.next();
+		await held.started;
+		stream.stop();
+		const closing = iterator.next().then(({ done }) => ({ done, released }));
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		held.finish();
+		expect(await closing).toEqual({ done: true, released: true });
+	});
+
 	it("drains a background probe on loop exit before the session can refresh an action token", async () => {
 		const held = heldRead();
 		class SlowComputer extends ScriptedComputer {

@@ -325,6 +325,8 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 		} catch (error) {
 			this.finish("error");
 			throw error;
+		} finally {
+			if (this.ended !== undefined && this.producer) await this.producer;
 		}
 	}
 
