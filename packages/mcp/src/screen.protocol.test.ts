@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { DisplaySpaceEntry, ListedWindow, Point } from "@opencua/core";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
-import { FakeGuardedComputer } from "./protocol-test-harness.js";
+import { Deferred, FakeGuardedComputer } from "./protocol-test-harness.js";
 import type { ScreenSources } from "./screen-session.js";
 
 // Two displays: the main one at the origin with Retina scale, and one left of and above it (negative origin).
@@ -74,6 +74,178 @@ async function observeScreen(harness: Harness, app: string, extra: Record<string
 function windowsOf(payload: Record<string, unknown>): { app: string; kind: string; window_id: number }[] {
 	return payload["elements"] as { app: string; kind: string; window_id: number }[];
 }
+
+describe("observe_apps across displays", () => {
+	it.each(["handoff", "different AX window", "moved window"])("refuses stale hits after %s", async (change) => {
+		let changed = false;
+		const screen = sources({
+			ownerAt: () => ({ pid: 1234, windowIds: [change === "different AX window" ? 99 : 71] }),
+			drawnWindows: () =>
+				DRAWN.map((window) =>
+					changed && change === "moved window" && window.id === 71
+						? { ...window, bounds: { ...window.bounds, x: 350 } }
+						: window,
+				),
+		});
+		const controlState = {
+			read: () => ({ mode: "agent" as const, updatedAt: changed && change === "handoff" ? "new" : "old" }),
+		};
+		const harness = await createHarness(undefined, undefined, undefined, { serverOptions: { screen, controlState } });
+		close = harness.close;
+		const { payload } = await observeScreen(harness, "screen:1");
+		changed = true;
+		const result = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "screen:1", observation_token: payload["observation_token"], x: 800, y: 550 },
+		});
+		expect(result.isError).toBe(true);
+		expect(harness.computer.targetedInputs).toEqual([]);
+	});
+
+	it("overlaps captures without letting a late frame replace a newer screen token", async () => {
+		const entered = new Deferred<void>();
+		const release = Promise.withResolvers<void>();
+		const started: number[] = [];
+		const harness = await harnessWith(
+			sources({
+				capture: async (display, size) => {
+					started.push(display.id);
+					if (started.length === 2) entered.resolve();
+					if (display.id === 1) await release.promise;
+					return { data: Buffer.from(String(display.id)), ...size };
+				},
+			}),
+		);
+		const pending = harness.client.callTool({
+			name: "observe_apps",
+			arguments: { apps: ["screen:1", "screen:2"], include_screenshot: true },
+		});
+		try {
+			await entered.promise;
+			const { payload } = await observeScreen(harness, "screen:1");
+			release.resolve();
+			expect(jsonPayload(await pending)).toMatchObject({ apps: [{ ok: false }, { ok: true, images: [0] }] });
+			const click = await harness.client.callTool({
+				name: "click",
+				arguments: { app: "screen:1", observation_token: payload["observation_token"], x: 800, y: 550 },
+			});
+			expect(click.isError).not.toBe(true);
+		} finally {
+			release.resolve();
+			await pending;
+		}
+	});
+
+	it("uses both app tokens for parallel work even when a display fails", async () => {
+		const harness = await harnessWith(sources());
+		harness.computer.delivery = "background";
+		const result = await harness.client.callTool({
+			name: "observe_apps",
+			arguments: { apps: ["screen:1", "Finder", "screen:9", "Other", "screen:2"], element_format: "json" },
+		});
+		const rows = jsonPayload(result)["apps"] as { app: string; result: { observation_token: string } }[];
+		expect(rows).toMatchObject([{ ok: true }, { ok: true }, { ok: false }, { ok: true }, { ok: true }]);
+		const batches = rows
+			.filter(({ app }) => app === "Finder" || app === "Other")
+			.map(({ app, result }) => ({
+				app,
+				observation_token: result.observation_token,
+				steps: [{ type: "set_value", element_index: "20", value: app }],
+			}));
+		const executed = await harness.client.callTool({ name: "run_parallel", arguments: { batches } });
+		expect(jsonPayload(executed)).toMatchObject({ batches: [{ ok: true }, { ok: true }] });
+		expect(harness.computer.effects).toHaveLength(2);
+		expect(harness.computer.effects).toContainEqual({ kind: "setValue", pid: 1234, id: 20, value: "Finder" });
+		expect(harness.computer.effects).toContainEqual({ kind: "setValue", pid: 5678, id: 20, value: "Other" });
+	});
+
+	it("does not click a new window that replaced the observed one at the same point", async () => {
+		let replaced = false;
+		const harness = await harnessWith(
+			sources({
+				drawnWindows: () => DRAWN.map((window) => (replaced && window.id === 71 ? { ...window, id: 99 } : window)),
+				ownerAt: () => ({ pid: 1234, windowIds: [99] }),
+			}),
+		);
+		const result = await harness.client.callTool({
+			name: "observe_apps",
+			arguments: { apps: ["screen:1", "screen:2"] },
+		});
+		const rows = jsonPayload(result)["apps"] as { result: { observation_token: string } }[];
+		replaced = true;
+		const click = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "screen:1", observation_token: rows[0]?.result.observation_token, x: 800, y: 550 },
+		});
+		expect(click.isError).toBe(true);
+		expect(jsonPayload(click)["error"]).toContain("window changed");
+		expect(harness.computer.targetedInputs).toEqual([]);
+	});
+
+	it("shares one inventory per call, keeps image order and hands a screen token to a fresh hit test", async () => {
+		let layouts = 0;
+		let lists = 0;
+		const screen = sources({
+			displays: () => {
+				layouts++;
+				return [MAIN, LEFT];
+			},
+			drawnWindows: () => {
+				lists++;
+				return DRAWN;
+			},
+			capture: (display, size) => ({ data: Buffer.from(String(display.id)), ...size }),
+		});
+		const harness = await harnessWith(screen);
+		const read = () =>
+			harness.client.callTool({
+				name: "observe_apps",
+				arguments: { apps: ["screen", "screen:9", "Screen:1"], include_screenshot: true },
+			});
+		const result = await read();
+		const payload = jsonPayload(result);
+		expect(payload).toMatchObject({
+			apps: [
+				{ ok: true, images: [0], result: { surface: "screen:2" } },
+				{ ok: false },
+				{ ok: true, images: [1], result: { surface: "screen:1" } },
+			],
+		});
+		expect((result.content as { data?: string }[]).slice(1).map((image) => image.data)).toEqual(["Mg==", "MQ=="]);
+		expect([layouts, lists]).toEqual([1, 1]);
+		const rows = payload["apps"] as { result: { observation_token: string } }[];
+		const click = () =>
+			harness.client.callTool({
+				name: "click",
+				arguments: { app: "screen:1", observation_token: rows[2]?.result.observation_token, x: 800, y: 550 },
+			});
+		expect((await click()).isError).not.toBe(true);
+		expect((await click()).isError).toBe(true);
+		expect(screen.hits).toEqual([{ x: 800, y: 550 }]);
+		expect(lists).toBe(2);
+		await read();
+		expect([layouts, lists]).toEqual([2, 3]);
+	});
+
+	it("keeps the first token usable when a pointer alias duplicates a display beside an app", async () => {
+		const harness = await harnessWith(sources({ pointer: () => ({ x: 1, y: 1 }) }));
+		const result = await harness.client.callTool({
+			name: "observe_apps",
+			arguments: { apps: ["screen:01", "Finder", "screen"] },
+		});
+		const payload = jsonPayload(result);
+		expect(payload).toMatchObject({
+			apps: [{ ok: true, result: { surface: "screen:1" } }, { ok: true, app: "Finder" }, { ok: false }],
+		});
+		const rows = payload["apps"] as { result: { observation_token: string } }[];
+		const click = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "screen:1", observation_token: rows[0]?.result.observation_token, x: 800, y: 550 },
+		});
+		expect(click.isError).not.toBe(true);
+		expect(harness.computer.targetedInputs.map((input) => input.pid)).toEqual([1234]);
+	});
+});
 
 describe("get_app_state #given app screen #when observed #then the display is read as one surface, multi-display correct", () => {
 	it("reads the display under the person's pointer, here the one left of and above the main display", async () => {

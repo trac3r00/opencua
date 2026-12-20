@@ -298,6 +298,7 @@ export function createMcpServer(
 	});
 	const screen = new ScreenSession(
 		options?.screen ?? (computer === undefined && process.platform === "darwin" ? nativeScreenSources() : NO_SCREEN),
+		controlState,
 	);
 	const workers = new WorkerCoordinator(
 		session,
@@ -541,7 +542,7 @@ export function createMcpServer(
 		);
 		registerHandsTools(server, session, resolvedComputer);
 		registerPowerTools(server, session, resolvedComputer);
-		registerParallelTools(server, session, resolvedComputer);
+		registerParallelTools(server, session, resolvedComputer, screen);
 		registerWorkerTools(server, workers, () => spawnGuidance(host().name, resolvedComputer.delivery ?? "attended"));
 		registerSurfaceTools(server, resolvedComputer);
 		registerRecordingTools(server, session, resolvedComputer);

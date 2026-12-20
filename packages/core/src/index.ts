@@ -138,7 +138,7 @@ export {
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
 export { onlineDisplaysWithSpaces } from "./platform/macos-ffi/display-list.js";
 export { ownerAtScreenPoint } from "./platform/macos-ffi/accessibility.js";
-export { captureDisplayImage, screenCaptureAllowed } from "./platform/macos-ffi/screenshot.js";
+export { captureDisplayImage, captureDisplayJpegAsync, screenCaptureAllowed } from "./platform/macos-ffi/screenshot.js";
 export { type TypingRhythm, humanKeyHoldDelay, typingRhythm } from "./platform/typing-rhythm.js";
 export {
 	type GesturePhase,

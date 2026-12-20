@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { type GuardedComputerInterface, resolveAppPid, systemUiTargetOf, withCursorIdentity } from "@opencua/core";
 import type { GuardedSession } from "./guarded-session.js";
+import { type ScreenSession, screenTargetOf } from "./screen-session.js";
 import { createRunStepDriver, expectFromInput } from "./step-actions.js";
 import type { ToolContent, ToolResult } from "./tool-result.js";
 import { observeAppsSchema, parseRunSteps, runParallelSchema } from "./tool-schemas.js";
@@ -28,6 +29,8 @@ async function resolveTargets<T extends { readonly app: string }>(
 	const targets = await Promise.all(
 		entries.map(async (entry) => {
 			const { app } = entry;
+			const screen = screenTargetOf(app);
+			if (screen !== undefined) return { app, screen };
 			// Like GuardedSession.resolvePid, reject reserved targets before partial matching (Dock vs Docker).
 			if (systemUiTargetOf(app) !== undefined) {
 				return {
@@ -103,6 +106,7 @@ export function registerParallelTools(
 	server: McpServer,
 	session: GuardedSession,
 	computer: GuardedComputerInterface,
+	screen?: ScreenSession,
 ): void {
 	// One cursor identity per app process, kept for the most recent processes only.
 	const cursors = new Map<number, string>();
@@ -122,9 +126,15 @@ export function registerParallelTools(
 		entries: readonly T[],
 		run: (entry: T, app: string) => Promise<ToolResult>,
 		concurrent = true,
+		observeScreen?: ReturnType<ScreenSession["batchObserver"]>,
 	): Promise<AppOutcome[]> {
 		const targets = await resolveTargets(computer, entries);
 		const dispatch = async (target: (typeof targets)[number]): Promise<AppOutcome> => {
+			if (target.screen !== undefined) {
+				const { app, screen } = target;
+				if (!observeScreen) return { app, error: "Use click or scroll with a screen token, not run_parallel." };
+				return settle(app, () => observeScreen(screen));
+			}
 			if (target.pid === undefined) return target;
 			const { entry, pid } = target;
 			return settle(entry.app, () => withCursorIdentity(cursorFor(pid), () => run(entry, String(pid))));
@@ -139,7 +149,7 @@ export function registerParallelTools(
 		"observe_apps",
 		{
 			description:
-				"Observe approved apps concurrently. apps[] contains each get_app_state answer and token. Text-only by default; include_screenshot adds indexed images. Elements are tab-separated unless element_format=json. diff_only and max_elements apply to all. A failed app is reported without failing others.",
+				"Observe distinct apps and displays (screen or screen:<id>) together. Each gets its own token. Use screen tokens with click or scroll, app tokens with run_parallel. Text-only unless include_screenshot adds indexed images. diff_only and element_format apply to apps; max_elements applies to both. Failures are per target.",
 			inputSchema: observeAppsSchema,
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
@@ -156,6 +166,11 @@ export function registerParallelTools(
 							...(input.max_elements === undefined ? {} : { maxElements: input.max_elements }),
 							elementFormat: input.element_format ?? "table",
 						}),
+					true,
+					screen?.batchObserver({
+						includeScreenshot: input.include_screenshot === true,
+						...(input.max_elements === undefined ? {} : { maxElements: input.max_elements }),
+					}),
 				),
 			);
 		},

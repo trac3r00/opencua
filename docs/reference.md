@@ -510,6 +510,15 @@ default lists only what one agent drives apps with:
 
 An installation saved before `standard` existed keeps `full` until `opencua config --toolset standard`.
 
+On macOS with `full`, call `list_displays` for display IDs, then mix up to six distinct targets in
+`observe_apps`, for example `{"apps":["screen:1","Finder","screen:2","Notes"]}`. Use the actual IDs.
+The displays share one layout and window list for that call. `screen` means the display under the
+pointer. A repeated display or a missing target gets its own error; read `apps[]` in request order.
+Set `include_screenshot` for indexed images. Captures are separate, not a synchronized video frame.
+
+Use the app tokens for `run_parallel` on distinct processes in background mode. For a display token,
+use `click` or `scroll` with global screen points, not image pixels. The action checks the window again.
+
 `get_tool_usage` reports `p50_ms`, `p95_ms` and `max_ms` for the latest 512 handler calls overall
 and separately for the latest 512 calls to each tool in `by_tool`. Counts and bytes cover the session,
 not just those samples. The current usage request is counted after its answer. These are handler times,

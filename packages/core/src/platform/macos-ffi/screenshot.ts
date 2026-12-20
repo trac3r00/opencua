@@ -279,7 +279,7 @@ function inProcessCaptureRefused(): boolean {
 	return Date.now() < inProcessCaptureRefusedUntil;
 }
 
-function openDisplayImage(displayId: number): CGImageRef {
+function activeDisplayArea(displayId: number): Rect {
 	if (!Number.isSafeInteger(displayId) || displayId <= 0) {
 		throw new Error(`display id must be a positive integer, got ${displayId}`);
 	}
@@ -287,19 +287,29 @@ function openDisplayImage(displayId: number): CGImageRef {
 	if (area.width <= 0 || area.height <= 0) {
 		throw new Error(`display ${displayId} is not active`);
 	}
+	return area;
+}
+
+function openDisplayImage(displayId: number): CGImageRef {
+	const area = activeDisplayArea(displayId);
 	if (!inProcessCaptureRefused()) {
 		const sourceImage = CGDisplayCreateImage(displayId);
 		if (sourceImage !== null) {
 			return sourceImage;
 		}
-		// The command would raise macOS's permission prompt where the grant is missing, so it only stands in for a refusal.
-		if (!screenCaptureAllowed()) {
-			throw new Error(
-				`CGDisplayCreateImage returned null for display ${displayId}: Screen Recording permission is not granted`,
-			);
-		}
-		inProcessCaptureRefusedUntil = Date.now() + IN_PROCESS_CAPTURE_REFUSED_COOLDOWN_MILLISECONDS;
+		return refusedDisplayImage(displayId, area);
 	}
+	return captureAreaViaScreencapture(area);
+}
+
+function refusedDisplayImage(displayId: number, area: Rect): CGImageRef {
+	// The command would raise macOS's permission prompt where the grant is missing.
+	if (!screenCaptureAllowed()) {
+		throw new Error(
+			`CGDisplayCreateImage returned null for display ${displayId}: Screen Recording permission is not granted`,
+		);
+	}
+	inProcessCaptureRefusedUntil = Date.now() + IN_PROCESS_CAPTURE_REFUSED_COOLDOWN_MILLISECONDS;
 	return captureAreaViaScreencapture(area);
 }
 
@@ -429,6 +439,55 @@ export function captureDisplayImage(
 		}
 		throw error;
 	}
+	return encodeDisplayImage(sourceImage, maxPixelSize, format, quality);
+}
+
+/** Allow different displays to acquire pixels concurrently; never encode a frame across a mask change. */
+export async function captureDisplayJpegAsync(
+	displayId: number,
+	width: number,
+	height: number,
+	quality: number,
+): Promise<CapturedScreenshot> {
+	if (width <= 0 || height <= 0) throw new Error(`Invalid display dimensions ${width}x${height}`);
+	if (inProcessCaptureRefused()) return captureDisplayImage(displayId, width, height, "jpeg", quality);
+	const area = activeDisplayArea(displayId);
+	assertAreaHasNoMaskedWindow(() => area);
+	const image = await new Promise<CGImageRef | null>((resolve, reject) => {
+		CGDisplayCreateImage.async(displayId, (error, result) => {
+			if (error != null) reject(error);
+			else resolve(result);
+		});
+	});
+	try {
+		const current = activeDisplayArea(displayId);
+		if (
+			current.x !== area.x ||
+			current.y !== area.y ||
+			current.width !== area.width ||
+			current.height !== area.height
+		) {
+			throw new Error(`Display ${displayId} moved during capture`);
+		}
+		assertAreaHasNoMaskedWindow(() => current);
+	} catch (error) {
+		if (image !== null) cfRelease(image);
+		throw error;
+	}
+	return encodeDisplayImage(
+		image ?? refusedDisplayImage(displayId, area),
+		Math.max(Math.round(width), Math.round(height)),
+		"jpeg",
+		quality,
+	);
+}
+
+function encodeDisplayImage(
+	sourceImage: CGImageRef,
+	maxPixelSize: number,
+	format: CapturedImageFormat,
+	quality: number,
+): CapturedScreenshot {
 	try {
 		const sourceWidth = CGImageGetWidth(sourceImage);
 		const sourceHeight = CGImageGetHeight(sourceImage);

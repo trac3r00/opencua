@@ -8,6 +8,9 @@ const fake = {
 	calls: [] as string[],
 	screencaptureArgs: [] as (readonly string[])[],
 	sckCaptures: 0,
+	masked: false,
+	pending: new Map<number, (error: null, image: { ref: string } | null) => void>(),
+	released: [] as string[],
 };
 
 const imageSizes: Readonly<Record<string, number>> = { "display-image": 2880, "screencapture-image": 2880 };
@@ -48,16 +51,19 @@ mock.module("./koffi.js", () => ({
 		pointer: (name: string) => ({ name }),
 		opaque: () => ({}),
 		load: () => ({
-			func:
-				(name: string) =>
-				(...args: unknown[]) =>
-					nativeImpl(name, args),
+			func: (name: string) =>
+				Object.assign((...args: unknown[]) => nativeImpl(name, args), {
+					async(id: number, done: (error: null, image: { ref: string } | null) => void) {
+						if (name !== "CGDisplayCreateImage") throw new Error(name);
+						fake.pending.set(id, done);
+					},
+				}),
 		}),
 	},
 }));
 
 mock.module("./corefoundation.js", () => ({
-	cfRelease: () => undefined,
+	cfRelease: (image: { ref: string }) => fake.released.push(image.ref),
 	toCFString: () => ({ cf: true }),
 	withCFString: <T>(_value: string, run: (ref: unknown) => T): T => run({ cf: true }),
 }));
@@ -75,7 +81,7 @@ mock.module("./sckit.js", () => ({
 
 mock.module("../capture-mask.js", () => ({
 	CaptureMaskedError: class CaptureMaskedError extends Error {},
-	maskedCaptureWindows: () => [],
+	maskedCaptureWindows: () => (fake.masked ? [{ id: 5, bounds: { x: -100, y: 10, width: 50, height: 50 } }] : []),
 }));
 
 mock.module("./window-list.js", () => ({ listWindows: () => [] }));
@@ -91,7 +97,7 @@ mock.module("node:child_process", () => ({
 	},
 }));
 
-const { captureDisplayImage, captureDisplayRegionImage } = await import("./screenshot.js");
+const { captureDisplayImage, captureDisplayJpegAsync, captureDisplayRegionImage } = await import("./screenshot.js");
 
 const REGION = { x: -1340, y: 50, width: 400, height: 300 };
 let now = Date.UTC(2026, 0, 1);
@@ -106,6 +112,35 @@ beforeEach(() => {
 	fake.calls = [];
 	fake.screencaptureArgs = [];
 	fake.sckCaptures = 0;
+	fake.masked = false;
+	fake.pending.clear();
+	fake.released = [];
+});
+
+it("admits both native display reads before either completes and releases even a newly masked image", async () => {
+	const first = captureDisplayJpegAsync(1, 1440, 900, 72);
+	const second = captureDisplayJpegAsync(2, 720, 450, 72);
+	expect([...fake.pending.keys()]).toEqual([1, 2]);
+	fake.pending.get(2)?.(null, { ref: "display-image" });
+	expect(await second).toMatchObject({ width: 720, height: 450 });
+	fake.masked = true;
+	fake.pending.get(1)?.(null, { ref: "display-image" });
+	await expect(first).rejects.toThrow();
+	expect(fake.released.filter((ref) => ref === "display-image")).toHaveLength(2);
+	expect(fake.screencaptureArgs).toEqual([]);
+});
+
+it("only falls back after a refused native capture with permission", async () => {
+	const denied = captureDisplayJpegAsync(1, 720, 450, 72);
+	fake.screenCaptureAllowed = false;
+	fake.pending.get(1)?.(null, null);
+	await expect(denied).rejects.toThrow("permission");
+	expect(fake.screencaptureArgs).toEqual([]);
+	fake.screenCaptureAllowed = true;
+	const allowed = captureDisplayJpegAsync(1, 720, 450, 72);
+	fake.pending.get(1)?.(null, null);
+	expect(await allowed).toMatchObject({ width: 720, height: 450 });
+	expect(fake.screencaptureArgs).toHaveLength(1);
 });
 
 describe("#given another process holds in-process capture #when a region is captured #then the screencapture command supplies the display's pixels", () => {
