@@ -17,6 +17,8 @@ const INPUT_COMMAND_PATHS: ReadonlySet<string> = new Set([
 	"type",
 	"key",
 	"keypress",
+	"apps menu",
+	"apps pinch",
 	"apps set-value",
 	"apps perform-action",
 	"apps select-text",

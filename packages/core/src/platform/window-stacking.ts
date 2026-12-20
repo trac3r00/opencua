@@ -20,6 +20,8 @@ export interface DrawnWindow {
 export interface Occluder {
 	readonly id: number;
 	readonly app: string;
+	/** Present only for a cover absent from the full target inventory, before any app filter. */
+	readonly unlistedOwnerPid?: number;
 }
 
 export interface WindowStacking {
@@ -79,7 +81,9 @@ export function stackWindows(
 		const box = boxOf(window.bounds);
 		const occluder = { id: window.id, app: window.ownerName };
 		if (!listed.has(window.id)) {
-			if (coversAsUnlisted(window, box, displayBoxes)) covering.push({ occluder, box });
+			if (coversAsUnlisted(window, box, displayBoxes)) {
+				covering.push({ occluder: { ...occluder, unlistedOwnerPid: window.ownerPid }, box });
+			}
 			continue;
 		}
 		const onScreen = displayBoxes.length === 0 ? [box] : clipAll([box], displayBoxes);

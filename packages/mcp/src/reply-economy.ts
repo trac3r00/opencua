@@ -1,5 +1,3 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { NO_CHANGE_LIST_NOTE, OMITTED_ELEMENTS_NOTE, idList } from "./tool-result.js";
 
@@ -414,6 +412,12 @@ function compactState(ledger: ReplyLedger, call: ReplyCall, state: Payload, toke
 	if (state["frontmost"] === false) drop(out, ["frontmost"]);
 	if (state["axAvailable"] === true) drop(out, ["axAvailable"]);
 	if (state["contentKind"] === "ax") drop(out, ["contentKind"]);
+	if (state["appInstructions"] !== undefined && !ledger.news(`instructions:${pid}`, state["appInstructions"])) {
+		drop(out, ["appInstructions"]);
+	}
+	if (state["mirroring"] !== undefined && !ledger.news(`mirroring:${scope}`, state["mirroring"])) {
+		drop(out, ["mirroring"]);
+	}
 	if (state["windowBounds"] !== undefined && !ledger.news(`bounds:${scope}`, state["windowBounds"])) {
 		drop(out, ["windowBounds"]);
 	}
@@ -579,7 +583,7 @@ function compactCapabilities(call: ReplyCall, report: Payload): Payload {
 		...(vms === undefined || !Array.isArray(vms["running"]) || vms["running"].length === 0
 			? {}
 			: { vms: vms["running"] }),
-		more: "detail=true adds the standing guide: system UI, Spaces, virtual machines, workers",
+		more: "detail=true adds tools, step types, system UI, Spaces, virtual machines, workers",
 	};
 }
 
@@ -635,53 +639,42 @@ export function compactReply(ledger: ReplyLedger, call: ReplyCall, payload: unkn
 	return token === undefined ? out : { observation_token: token, ...out };
 }
 
-function jsonOf(text: string): unknown {
+function jsonOf(text: string, parse: (text: string) => unknown): unknown {
 	try {
-		return JSON.parse(text);
+		return parse(text);
 	} catch {
 		return undefined;
 	}
 }
 
 /** `result` with its JSON answer compact; text that is no JSON, and every image, pass as they are. */
-export function compactToolResult(ledger: ReplyLedger, call: ReplyCall, result: CallToolResult): CallToolResult {
+export function compactToolResult(
+	ledger: ReplyLedger,
+	call: ReplyCall,
+	result: CallToolResult,
+	parse: (text: string) => unknown = JSON.parse,
+): CallToolResult {
 	let answer = -1;
+	let payload: unknown;
 	for (let index = result.content.length - 1; index >= 0 && answer === -1; index -= 1) {
 		const item = result.content[index];
-		const parsed = item?.type === "text" ? jsonOf(item.text) : undefined;
-		if (typeof parsed === "object" && parsed !== null) answer = index;
+		payload = item?.type === "text" ? jsonOf(item.text, parse) : undefined;
+		if (typeof payload === "object" && payload !== null) answer = index;
 	}
 	const item = result.content[answer];
 	if (item?.type !== "text") {
 		return result;
 	}
-	const payload = jsonOf(item.text);
 	const compact = compactReply(ledger, call, payload, result.isError === true);
 	const said = isRecord(payload) ? payload["error"] : undefined;
 	const content = result.content.flatMap((entry, index): CallToolResult["content"] => {
-		if (index === answer) return [{ type: "text", text: JSON.stringify(compact) }];
+		if (index === answer) return [{ ...item, text: JSON.stringify(compact) }];
 		if (entry.type !== "text") return [entry];
 		// The timing of a reply that is a list rides as its own text, and a refused argument is said in plain text before
 		// the same words in the answer: neither tells a model anything the answer does not.
-		const other = jsonOf(entry.text);
+		const other = jsonOf(entry.text, parse);
 		const timingOnly = isRecord(other) && Object.keys(other).join() === "timing_ms";
 		return timingOnly || entry.text === said ? [] : [entry];
 	});
 	return { ...result, content };
-}
-
-/** Answer every tools/call compactly on this server's one connection (see the rules at the top of this file). */
-export function installReplyEconomy(server: McpServer, sessionFacts?: SessionFacts): void {
-	const ledger = new ReplyLedger(sessionFacts);
-	const original = server.server.setRequestHandler.bind(server.server);
-	server.server.setRequestHandler = (schema, handler) =>
-		original(schema, async (request, extra) => {
-			const result = await handler(request, extra);
-			if (request.method !== "tools/call") return result;
-			const parsed = CallToolResultSchema.safeParse(result);
-			if (!parsed.success) return result;
-			const args = request.params["arguments"];
-			const call = { name: String(request.params["name"]), args: isRecord(args) ? args : {} };
-			return { ...result, ...compactToolResult(ledger, call, parsed.data) };
-		});
 }

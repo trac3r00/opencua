@@ -1,4 +1,4 @@
-import { ToolFailure, type ToolFailureFields } from "@opencua/core";
+import { ToolFailure, type ToolFailureFields } from "@opencua/core/light";
 import type { ToolContent, ToolResult } from "./tool-result.js";
 
 const STALE_REF: ToolFailureFields = {
@@ -21,23 +21,44 @@ export class StaleElementRef extends ToolFailure {
 }
 
 /** Numeric strings remain supported; explicit refs bind the id to the exact one-use observation. */
-export function resolveSnapshotRefs(input: unknown): unknown {
-	if (typeof input !== "object" || input === null || Array.isArray(input)) return input;
-	const fields = Object.fromEntries(Object.entries(input));
-	const token = fields["observation_token"];
-	const visit = (value: unknown, key: string): unknown => {
+export function resolveSnapshotRefs(input: unknown, tool?: string): unknown {
+	if (!isJsonObject(input)) return input;
+	// Resolve every lane before dispatch, copying only paths containing explicit refs. Nested
+	// arguments cannot choose their own token: only the top-level run_parallel batches can.
+	const visit = (value: unknown, key: string, token: unknown, depth: number): unknown => {
+		if (depth > 256) throw new StaleElementRef();
 		if (key === "element_index" && typeof value === "string" && value.startsWith("@")) {
 			const match = /^@([^:]+):e(\d+)$/.exec(value);
-			if (match === null || match[1] !== token) throw new StaleElementRef();
+			if (match === null || match[1] !== token || !isElementId(match[2])) throw new StaleElementRef();
 			return match[2];
 		}
-		if (Array.isArray(value)) return value.map((item) => visit(item, ""));
-		if (typeof value === "object" && value !== null) {
-			return Object.fromEntries(Object.entries(value).map(([field, item]) => [field, visit(item, field)]));
+		if (Array.isArray(value)) {
+			const batches = tool === "run_parallel" && depth === 1 && key === "batches";
+			let copy: unknown[] | undefined;
+			for (let i = 0; i < value.length; i++) {
+				const item: unknown = value[i];
+				const lane = batches && isJsonObject(item) ? item["observation_token"] : token;
+				const resolved = visit(item, "", lane, depth + 1);
+				if (resolved !== item) {
+					copy ??= value.slice();
+					copy[i] = resolved;
+				}
+			}
+			return copy ?? value;
 		}
-		return value;
+		if (!isJsonObject(value)) return value;
+		let copy: Record<string, unknown> | undefined;
+		for (const field of Object.keys(value)) {
+			const item = value[field];
+			const resolved = visit(item, field, token, depth + 1);
+			if (resolved !== item) {
+				copy ??= { ...value };
+				copy[field] = resolved;
+			}
+		}
+		return copy ?? value;
 	};
-	return visit(fields, "");
+	return visit(input, "", input["observation_token"], 0);
 }
 
 /** The JSON object a text item holds, or undefined for any other text. */
@@ -69,7 +90,13 @@ function namesElement(value: unknown): boolean {
 		}
 		return false;
 	}
-	return typeof value === "string" && /^\d+\t/.test(value);
+	return namesRow(value);
+}
+
+function namesRow(value: unknown): boolean {
+	if (typeof value !== "string") return false;
+	const match = /^(\d+)\t/.exec(value);
+	return match !== null && Number.isSafeInteger(Number(match[1]));
 }
 
 function namesAnyElement(payload: Record<string, unknown>): boolean {
@@ -91,14 +118,7 @@ function namesAnyElement(payload: Record<string, unknown>): boolean {
 		}
 	}
 	const rows = payload["element_rows"];
-	return (
-		Array.isArray(rows) &&
-		rows.some((row) => {
-			if (typeof row !== "string") return false;
-			const id = Number(row.split("\t", 1)[0]);
-			return Number.isSafeInteger(id) && id >= 0;
-		})
-	);
+	return Array.isArray(rows) && rows.some(namesRow);
 }
 
 /**

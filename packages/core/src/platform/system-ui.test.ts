@@ -409,6 +409,123 @@ describe("controlcenter #given the panel closed or open #when read #then the ele
 	});
 });
 
+describe("notificationcenter #given a fake Notification Center accessibility tree", () => {
+	const process = { pid: 77, name: "Notification Center", bundleId: "com.apple.notificationcenterui" };
+	const close = (): FakeNode => ({ role: "AXButton", label: "Close", actions: ["AXPress"] });
+	const item = (text: string, button = close()): FakeNode => ({
+		role: "AXGroup",
+		identifier: "notification-item",
+		label: "Mail",
+		children: [{ role: "AXStaticText", value: text }, button],
+	});
+	const dialog = (children: FakeNode[]): FakeNode => ({ role: "AXWindow", subrole: "AXSystemDialog", children });
+	function center(windows: FakeNode[] | "unanswered") {
+		const state = fake({ processes: [process], roots: { "77:children": windows } });
+		return { ...state, source: createSystemUiSource(state.access) };
+	}
+
+	it("separates missing, closed with desktop widgets, and unanswered from a complete read", async () => {
+		const missing = createSystemUiSource(fake({ roots: {} }).access);
+		expect((await missing.read("notificationcenter")).notifications).toMatchObject({ status: "missing", items: [] });
+		const widget = { role: "AXWindow", label: "Weather", children: [item("Not a notification")] };
+		const { source } = center([widget]);
+		expect(await source.read("notificationcenter")).toMatchObject({
+			open: false,
+			notifications: { status: "closed", widgets: [0], items: [] },
+		});
+		expect((await center("unanswered").source.read("notificationcenter")).notifications).toMatchObject({
+			status: "partial",
+			items: [],
+		});
+	});
+
+	it("preserves unnamed boundaries, lists group members separately and excludes group and widget controls", async () => {
+		const custom = "Name:Close\nTarget:0x0\nSelector:(null)";
+		const second = { role: "AXGroup", subrole: "AXNotification", label: "Second", actions: [custom, "AXClearAll"] };
+		const group = {
+			role: "AXGroup",
+			identifier: "notification-group",
+			children: [{ ...close(), label: "Clear All" }, item("First"), second],
+		};
+		const widget = { role: "AXGroup", identifier: "widget", children: [item("Widget text")] };
+		const { source, performed } = center([dialog([group, widget])]);
+		const snapshot = await source.read("notificationcenter");
+		expect(snapshot).toMatchObject({
+			open: true,
+			notifications: {
+				status: "open",
+				groups: [{ id: 1, item_ids: [3, 6] }],
+				widgets: [7],
+				items: [
+					{ id: 3, group_id: 1, text: ["Mail", "First"], actions: [{ element_index: "5", action: "AXPress" }] },
+					{ id: 6, group_id: 1, text: ["Second"], actions: [{ element_index: "6", action: custom }] },
+				],
+			},
+		});
+		await expect(source.act(snapshot, 2, "AXPress")).rejects.toMatchObject({ delivery: "not_sent" });
+		await expect(source.act(snapshot, 6, "AXClearAll")).rejects.toMatchObject({ delivery: "not_sent" });
+		await source.act(snapshot, 6, custom);
+		expect(performed).toEqual([{ node: second, action: custom }]);
+	});
+
+	it("performs only the selected item's observed Close, releasing both walks", async () => {
+		const button = close();
+		const { source, performed, released } = center([dialog([item("First"), item("Second", button)])]);
+		const snapshot = await source.read("notificationcenter");
+		const id = snapshot.elements.filter((element) => element.label === "Close").at(-1)?.id ?? -1;
+		await source.act(snapshot, id, "AXPress");
+		source.close();
+		expect(performed).toHaveLength(1);
+		expect(performed[0]?.node).toBe(button);
+		expect(released).toHaveLength(14);
+	});
+
+	it.each(["reorder", "replace", "duplicate", "change text", "close panel", "disable item", "replace button"])(
+		"refuses a stale Close even if its retained reference still works: %s",
+		async (change) => {
+			const body = { role: "AXStaticText", label: "First" };
+			const children = [body, close()];
+			const first: FakeNode = { ...item("First"), children };
+			const items = [first, item("Second")];
+			const windows = [dialog(items)];
+			const { source, performed } = center(windows);
+			const snapshot = await source.read("notificationcenter");
+			const id = snapshot.elements.find((element) => element.label === "Close")?.id ?? -1;
+			if (change === "reorder") items.reverse();
+			if (change === "replace") items[0] = { ...first };
+			if (change === "duplicate") items.push({ ...first });
+			if (change === "change text") body.label = "Replacement";
+			if (change === "close panel") windows.length = 0;
+			if (change === "disable item") first.enabled = false;
+			if (change === "replace button") children[1] = close();
+			await expect(source.act(snapshot, id, "AXPress")).rejects.toMatchObject({
+				code: "STALE_REF",
+				delivery: "not_sent",
+			});
+			expect(performed).toEqual([]);
+		},
+	);
+
+	it("withholds actions for ambiguous copies, incomplete walks, unrecognized layouts and bulk buttons", async () => {
+		const { source, performed } = center([
+			dialog([item("Same"), item("Same"), item("Third", { ...close(), label: "Clear All" })]),
+		]);
+		const snapshot = await source.read("notificationcenter");
+		expect(snapshot.notifications?.items.map((item) => item.actions)).toEqual([[], [], []]);
+		for (const id of [3, 6, 9]) {
+			await expect(source.act(snapshot, id, "AXPress")).rejects.toMatchObject({ delivery: "not_sent" });
+		}
+		const partial = await source.read("notificationcenter", { maxElements: 4 });
+		expect(partial.notifications).toMatchObject({ status: "partial", items: [{ actions: [] }] });
+		await expect(source.act(partial, 3, "AXPress")).rejects.toMatchObject({ delivery: "not_sent" });
+		const unknown = await center([dialog([{ role: "AXGroup", children: [close()] }])]).source.read(
+			"notificationcenter",
+		);
+		expect(unknown.notifications).toMatchObject({ status: "partial", items: [] });
+		expect(performed).toEqual([]);
+	});
+});
+
 describe("act #given an observed element #when acted on #then the action goes to that element only while the observation still stands", () => {
 	it("performs the action on the element observed", async () => {
 		const state = menuBarFake();

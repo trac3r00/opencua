@@ -178,11 +178,43 @@ function tomlTable(text: string, header: RegExp): string[] | undefined {
 	return body;
 }
 
+const TOML_ESCAPES: Readonly<Record<string, string>> = {
+	b: "\b",
+	t: "\t",
+	n: "\n",
+	f: "\f",
+	r: "\r",
+	e: "\x1b",
+	'"': '"',
+	"\\": "\\",
+};
+
+/**
+ * The text of a TOML basic string body. TOML escapes are not JSON's (\U0001F600, \e, raw tabs), so JSON.parse would
+ * throw on a valid config; an escape TOML does not define is kept as written.
+ */
+function decodeTomlBasicString(body: string): string {
+	const escapes = /\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))/gs;
+	return body.replace(escapes, (sequence: string, u4?: string, u8?: string, x2?: string, single?: string) => {
+		const hex = u4 ?? u8 ?? x2;
+		if (hex !== undefined) {
+			const code = Number.parseInt(hex, 16);
+			const scalar = code <= 0x10ffff && (code < 0xd800 || code > 0xdfff);
+			return scalar ? String.fromCodePoint(code) : sequence;
+		}
+		return TOML_ESCAPES[single ?? ""] ?? sequence;
+	});
+}
+
+/** The value of `key` when it is a one-line TOML basic ("...") or literal ('...') string. */
 function tomlStringValue(body: readonly string[], key: string): string | undefined {
 	for (const line of body) {
-		const match = new RegExp(`^\\s*${key}\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(line);
+		const match = new RegExp(`^\\s*${key}\\s*=\\s*(?:"((?:[^"\\\\]|\\\\.)*)"|'([^'\\n]*)')`).exec(line);
 		if (match?.[1] !== undefined) {
-			return JSON.parse(`"${match[1]}"`) as string;
+			return decodeTomlBasicString(match[1]);
+		}
+		if (match?.[2] !== undefined) {
+			return match[2];
 		}
 	}
 	return undefined;

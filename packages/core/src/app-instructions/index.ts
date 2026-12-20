@@ -15,6 +15,24 @@ const APP_INSTRUCTIONS: ReadonlyMap<string, string> = new Map([
 			"Typing removes placeholder text, so never select and delete placeholders.",
 		].join("\n"),
 	],
+	[
+		"com.apple.screencontinuity",
+		[
+			"iPhone Mirroring displays the iPhone screen as pixels with no iOS accessibility tree on macOS (contentKind is 'image' when connected).",
+			"Observe with profile 'visual' (or include_screenshot: true) and act by window coordinates (click x,y, drag, scroll) or keyboard input.",
+			"Use macOS menu commands via press_menu for reliable iOS navigation: ['View', 'Home Screen'] (Cmd+1), ['View', 'App Switcher'] (Cmd+2), ['View', 'Spotlight'] (Cmd+3).",
+			"Check mirroring.state before acting: for not_found, timed_out, or paused, press mirroring.retryButton when present; for in_use, needs_unlock, or needs_auth, call ask_user.",
+		].join("\n"),
+	],
+	[
+		"iphone mirroring",
+		[
+			"iPhone Mirroring displays the iPhone screen as pixels with no iOS accessibility tree on macOS (contentKind is 'image' when connected).",
+			"Observe with profile 'visual' (or include_screenshot: true) and act by window coordinates (click x,y, drag, scroll) or keyboard input.",
+			"Use macOS menu commands via press_menu for reliable iOS navigation: ['View', 'Home Screen'] (Cmd+1), ['View', 'App Switcher'] (Cmd+2), ['View', 'Spotlight'] (Cmd+3).",
+			"Check mirroring.state before acting: for not_found, timed_out, or paused, press mirroring.retryButton when present; for in_use, needs_unlock, or needs_auth, call ask_user.",
+		].join("\n"),
+	],
 ]);
 
 export function resolveAppInstructions(appName: string, bundleId: string): string | undefined {

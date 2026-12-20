@@ -164,8 +164,43 @@ function targetWithFind(target: unknown, options: unknown): Record<string, unkno
 	return { ...fields, ...find };
 }
 
+function gestureFields(target: unknown, options: unknown): StepObject {
+	const point = pointFields(target);
+	if (point !== undefined) {
+		if (!isRecord(target) || Object.keys(target).some((key) => key !== "x" && key !== "y")) {
+			throw invalid("a gesture point takes only x and y, not an element selector");
+		}
+		return point;
+	}
+	if (isRecord(target)) {
+		for (const [key, value] of Object.entries(target)) {
+			if (key === "index") {
+				if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+					throw invalid("target index must be a non-negative integer");
+				}
+			} else if (typeof value !== "string" || !value.trim()) {
+				throw invalid(`target ${key} must be a non-empty string`);
+			}
+		}
+	}
+	return targetWithFind(target, options);
+}
+
 /** Build run_steps step objects from the same arguments the app methods take, for `app.batch([...])`. */
 const stepBuilders = Object.freeze({
+	hover: (target: unknown, options?: unknown): StepObject => ({
+		type: "hover",
+		...gestureFields(target, options),
+	}),
+	pinch: (scale: unknown, target?: unknown, options?: unknown): StepObject => ({
+		type: "pinch",
+		scale,
+		...(target === undefined ? {} : gestureFields(target, options)),
+		...defined({
+			duration_ms: pick(options, "durationMs") ?? pick(options, "duration_ms"),
+			modifiers: pick(options, "modifiers"),
+		}),
+	}),
 	click: (target: unknown, options?: unknown): StepObject => ({
 		type: "click",
 		...(isRecord(target) && Object.keys(queryFields(target)).length === 0 && pointFields(target) !== undefined
@@ -458,11 +493,15 @@ async function arrange(handles: unknown, options?: unknown): Promise<unknown> {
 		throw invalid("apple.arrange could not read the screen layout (or options.screen names no screen)");
 	}
 	const width = Math.floor((area.width - gap * (apps.length - 1)) / apps.length);
+	const height = Math.floor(area.height);
+	if (!Number.isSafeInteger(width) || width < 1 || !Number.isSafeInteger(height) || height < 1) {
+		throw invalid("apple.arrange cannot fit the windows and requested gap in the screen's usable area");
+	}
 	const frames = apps.map((_app, index) => ({
 		x: Math.round(area.x + index * (width + gap)),
 		y: Math.round(area.y),
 		width,
-		height: Math.floor(area.height),
+		height,
 	}));
 	await Promise.all(apps.map((app, index) => app.step({ type: "set_window_frame", ...frames[index] })));
 	return apps.map((app, index) => ({ app: app.name, frame: frames[index] }));
@@ -490,6 +529,145 @@ function handleSpec(
 	);
 }
 
+const WATCH_DEFAULT_MS = 5_000;
+const WATCH_MAX_MS = 60_000;
+const WATCH_DEFAULT_INTERVAL_MS = 250;
+const WATCH_MIN_INTERVAL_MS = 50;
+const WATCH_LISTED_PER_KIND = 20;
+
+interface WatchedElement {
+	readonly id: number;
+	readonly role: string;
+	readonly label: string | null;
+	readonly value: string | null;
+}
+
+function watchedElements(state: unknown): Map<number, WatchedElement> {
+	const elements = pick(state, "elements");
+	const byId = new Map<number, WatchedElement>();
+	if (!Array.isArray(elements)) return byId;
+	for (const element of elements) {
+		const id = pick(element, "id");
+		if (typeof id !== "number") continue;
+		const text = (key: string) => {
+			const value = pick(element, key);
+			return typeof value === "string" ? value : null;
+		};
+		byId.set(id, { id, role: text("role") ?? "", label: text("label"), value: text("value") });
+	}
+	return byId;
+}
+
+/** Count the full diff without allocating entries beyond what the caller can see. */
+function watchChanges(previous: Map<number, WatchedElement>, current: Map<number, WatchedElement>) {
+	const counts = { added: 0, removed: 0, changed: 0 };
+	const added: WatchedElement[] = [];
+	const removed: WatchedElement[] = [];
+	const changed: (WatchedElement & { from: Omit<WatchedElement, "id"> })[] = [];
+	for (const element of current.values()) {
+		const before = previous.get(element.id);
+		if (before === undefined) {
+			counts.added++;
+			if (added.length < WATCH_LISTED_PER_KIND) added.push(element);
+		} else if (before.role !== element.role || before.value !== element.value || before.label !== element.label) {
+			counts.changed++;
+			if (changed.length < WATCH_LISTED_PER_KIND) {
+				changed.push({ ...element, from: { role: before.role, label: before.label, value: before.value } });
+			}
+		}
+	}
+	for (const element of previous.values()) {
+		if (current.has(element.id)) continue;
+		counts.removed++;
+		if (removed.length < WATCH_LISTED_PER_KIND) removed.push(element);
+	}
+	return { counts, added, removed, changed };
+}
+
+function boundedMs(value: unknown, fallback: number, min: number, max: number): number {
+	return typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, min), max) : fallback;
+}
+
+/** Compare each sample directly: a second read after a diff can miss a transient button or sheet. */
+async function watchApp(target: WorkerTarget, options: unknown): Promise<unknown> {
+	if (options !== undefined && !isRecord(options)) {
+		throw invalid("watch takes {timeoutMs, intervalMs, until(event)}");
+	}
+	const until = pick(options, "until");
+	if (until !== undefined && typeof until !== "function") {
+		throw invalid("watch's until is a function that gets each event and returns true to stop");
+	}
+	const timeoutMs = boundedMs(
+		pick(options, "timeoutMs") ?? pick(options, "timeout_ms"),
+		WATCH_DEFAULT_MS,
+		1,
+		WATCH_MAX_MS,
+	);
+	const intervalMs = boundedMs(
+		pick(options, "intervalMs") ?? pick(options, "interval_ms"),
+		WATCH_DEFAULT_INTERVAL_MS,
+		WATCH_MIN_INTERVAL_MS,
+		WATCH_MAX_MS,
+	);
+	// With frames, every whole read also keeps the window's image (run_script include_screenshot), so a video model
+	// gets the clip in the reply and each event names its picture by frame_index.
+	const frames = pick(options, "frames") === true;
+	const wholeRead = frames ? { diffOnly: false, frame: true } : { diffOnly: false, includeScreenshot: false };
+	const started = performance.now();
+	const deadline = started + timeoutMs;
+	let last = await call("observe", target, [wholeRead, "watch"]);
+	const windowId = pick(last, "windowId");
+	const bound =
+		target.window === undefined && typeof windowId === "number" && windowId > 0
+			? { id: nextHandle++, app: target.app, window: windowId }
+			: target;
+	const firstFrame = pick(last, "frame_index");
+	let previous = watchedElements(last);
+	let title = pick(last, "windowTitle");
+	const events: Record<string, unknown>[] = [];
+	let stoppedBy: "timeout" | "until" = "timeout";
+	while (performance.now() < deadline) {
+		// The script sleep helper caps waits at 10 s, but watch intervals may be up to 60 s.
+		const next = performance.now() + intervalMs;
+		const delay = Math.ceil(Math.min(next, deadline) - performance.now());
+		await new Promise<void>((resolve) => setTimeout(resolve, delay));
+		if (next >= deadline || performance.now() >= deadline) break;
+		const priorFrame = pick(last, "frame_index");
+		last = await call("observe", bound, [wholeRead, "watch"]);
+		if (performance.now() >= deadline) break;
+		const frameIndex = pick(last, "frame_index");
+		const pixelsChanged = typeof frameIndex === "number" && frameIndex !== priorFrame;
+		const current = watchedElements(last);
+		const changes = watchChanges(previous, current);
+		const { added, removed, changed } = changes.counts;
+		const nextTitle = pick(last, "windowTitle");
+		if (!pixelsChanged && added + removed + changed === 0 && nextTitle === title) {
+			previous = current;
+			continue;
+		}
+		const event: Record<string, unknown> = {
+			at_ms: Math.round(performance.now() - started),
+			...(nextTitle === title ? {} : { window_title: { from: title ?? null, to: nextTitle ?? null } }),
+			...changes,
+			...(typeof frameIndex === "number" ? { frame_index: frameIndex } : {}),
+		};
+		events.push(event);
+		previous = current;
+		title = nextTitle;
+		if (until !== undefined && (await (until as (event: unknown) => unknown)(event)) === true) {
+			stoppedBy = "until";
+			break;
+		}
+	}
+	return {
+		events,
+		stopped_by: stoppedBy,
+		elapsed_ms: Math.round(performance.now() - started),
+		...(typeof firstFrame === "number" ? { first_frame_index: firstFrame } : {}),
+		observation: last,
+	};
+}
+
 function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> {
 	const act = (raw: StepObject, options?: unknown): Promise<unknown> => call("step", target, [raw, options]);
 	return Object.freeze({
@@ -498,6 +676,9 @@ function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> 
 		observe: (options?: unknown) => call("observe", target, [options]),
 		getAppState: (options?: unknown) => call("observe", target, [options]),
 		find: (query: unknown, options?: unknown) => call("find", target, [query, options]),
+		windowState: (action: unknown) => act({ type: "window_state", action }),
+		hover: (element: unknown, options?: unknown) => act(stepBuilders.hover(element, options)),
+		pinch: (scale: unknown, element?: unknown, options?: unknown) => act(stepBuilders.pinch(scale, element, options)),
 		click: (element: unknown, options?: unknown) => act(stepBuilders.click(element, options)),
 		drag: (from: unknown, to: unknown, options?: unknown) => act(stepBuilders.drag(from, to, options)),
 		setValue: (element: unknown, value: unknown, options?: unknown) =>
@@ -513,6 +694,7 @@ function makeAppHandle(target: WorkerTarget): Readonly<Record<string, unknown>> 
 		secondaryAction: (element: unknown, action: unknown, options?: unknown) =>
 			act(stepBuilders.secondaryAction(element, action, options)),
 		waitFor: (element: unknown, options?: unknown) => act(stepBuilders.waitFor(element, options)),
+		watch: (options?: unknown) => watchApp(target, options),
 		step: (raw: unknown, options?: unknown) => {
 			if (!isRecord(raw)) {
 				throw invalid("step needs a step object such as {type:'click', element_index:'9'}");
@@ -974,7 +1156,13 @@ function serializeValue(text: string | undefined): { readonly value: unknown; re
 
 function failure(error: unknown): ScriptOutcome {
 	if (error instanceof ScriptActionError) {
-		return { ok: false, kind: "action-failed", error: error.message, payload: error.payload };
+		return {
+			ok: false,
+			kind: "action-failed",
+			error: error.message,
+			...(error.refused === undefined ? {} : { refused: error.refused }),
+			payload: error.payload,
+		};
 	}
 	return { ok: false, kind: "script-error", error: errorMessage(error) };
 }

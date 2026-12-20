@@ -18,6 +18,23 @@ export {
 	type KnownTarget,
 	learningEnabled,
 } from "./session.js";
+export {
+	type CachedSpot,
+	MAX_SPOTS_PER_APP,
+	MAX_SPOT_APPS,
+	type RelativeRect,
+	type ResolvedSpot,
+	SPOT_CACHE_SCHEMA,
+	SPOT_CACHE_TTL_ENV,
+	SPOT_CACHE_TTL_MS,
+	SPOT_MISS_EVICT_THRESHOLD,
+	SpotCache,
+	type SpotCacheOptions,
+	type SpotCacheStats,
+	type SpotQuery,
+	resolveSpotCacheTtlMs,
+	spotKey,
+} from "./spot-cache.js";
 export { type KnowledgeListing, KnowledgeStore, type KnowledgeStoreOptions } from "./store.js";
 export { type SeenControl, locateControl } from "./tree.js";
 export {

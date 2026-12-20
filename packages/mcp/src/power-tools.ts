@@ -6,10 +6,11 @@ import type {
 	InputObservation,
 	InvokeMenuOptions,
 	InvokeMenuResult,
+	MacOSHostComputer,
 	Rect,
 } from "@opencua/core";
 import { z } from "zod/v4";
-import { cleanupLedger } from "./cleanup-ledger.js";
+import { cleanupLedger, frameWriteGuard } from "./cleanup-ledger.js";
 import { appOpenedWithMenu, opensFinderNameEditor, selectionCommandOfMenu } from "./finder-items.js";
 import type { GuardedSession } from "./guarded-session.js";
 import { clipboardNote } from "./mutation-actions.js";
@@ -55,6 +56,7 @@ const clipboardWriteSchema = z
 	);
 
 interface PowerComputerExtensions {
+	changeWindowState?: MacOSHostComputer["changeWindowState"];
 	invokeMenu?(pid: number, path: readonly string[], options?: InvokeMenuOptions): Promise<InvokeMenuResult>;
 	setWindowFrame?(
 		pid: number,
@@ -169,6 +171,18 @@ export async function dispatchPowerStep(
 				...(report.shortcut === undefined ? {} : { shortcut: report.shortcut }),
 			};
 		}
+		case "window_state": {
+			if (!powerComputer.changeWindowState) throw new Error("window_state unavailable on this computer");
+			const report = await powerComputer.changeWindowState(observation, step.action);
+			return {
+				route: "accessibility",
+				delivery: "background",
+				detail: report,
+				...(report.verified
+					? { confirmed: "window_state" as const, alreadySatisfied: !report.dispatched }
+					: { unconfirmed: report.reason ?? "window state not confirmed; observe again before retrying" }),
+			};
+		}
 		case "set_window_frame": {
 			const requested = { x: step.x, y: step.y, width: step.width, height: step.height };
 			const report = await setFrame(powerComputer, targetPid, observation, requested);
@@ -244,7 +258,7 @@ export function registerPowerTools(
 		"set_window_frame",
 		{
 			description:
-				"Set an observed top-level window's desktop geometry and verify through WindowServer within 2 points. Requires a one-use observation_token. The window moves without being raised or activated.",
+				"While the person is away, move/resize the observed window without raising it. Verify within 2 points. Needs a one-use observation_token.",
 			inputSchema: setWindowFrameSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
@@ -346,9 +360,14 @@ async function setFrame(
 	observation: InputObservation,
 	requested: Rect,
 ): Promise<Awaited<ReturnType<typeof setWindowFrame>>> {
-	cleanupLedger.noteFrameChange({ pid, windowId: observation.windowId, original: observation.windowBounds });
-	return await (computer.setWindowFrame?.(pid, observation.windowId, requested) ??
-		setWindowFrame(pid, observation.windowId, requested));
+	const guard = frameWriteGuard(() =>
+		cleanupLedger.noteFrameChange({ pid, windowId: observation.windowId, original: observation.windowBounds }),
+	);
+	if (computer.setWindowFrame) {
+		guard();
+		return computer.setWindowFrame(pid, observation.windowId, requested);
+	}
+	return setWindowFrame(pid, observation.windowId, requested, undefined, guard);
 }
 
 function clipboardInput(input: {

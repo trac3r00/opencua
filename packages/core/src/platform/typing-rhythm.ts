@@ -96,3 +96,22 @@ export function humanCharacterDelay(
 	const nominal = base * transitionFactor(previous, next) * jitter;
 	return Math.max(floor, Math.round(Math.min(HUMAN_INTERVAL_CEILING_MILLISECONDS, nominal)));
 }
+
+const HUMAN_HOLD_MIN_MILLISECONDS = 22;
+const HUMAN_HOLD_MAX_MILLISECONDS = 68;
+
+export function humanKeyHoldDelay(
+	character: string,
+	base: number,
+	random: () => number,
+	pacing: number = base,
+): number {
+	if (base <= 4 || pacing <= 1) {
+		return 0;
+	}
+	const weight = character === "\n" || character === " " ? 1.15 : 1;
+	const scale = Math.min(1, base / HUMAN_BASE_MILLISECONDS);
+	const span = (HUMAN_HOLD_MAX_MILLISECONDS - HUMAN_HOLD_MIN_MILLISECONDS) * scale;
+	const raw = (HUMAN_HOLD_MIN_MILLISECONDS * scale + span * random()) * weight;
+	return Math.max(1, Math.min(HUMAN_HOLD_MAX_MILLISECONDS, Math.round(raw)));
+}

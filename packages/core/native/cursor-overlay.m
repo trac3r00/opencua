@@ -41,6 +41,12 @@ static NSMutableDictionary<NSNumber *, NSView *> *gMarkerViews = nil;
 static NSMutableDictionary<NSNumber *, NSNumber *> *gMarkerModes = nil;
 static NSMutableDictionary<NSNumber *, NSTimer *> *gMarkerTimers = nil;
 static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerHighlights = nil;
+// The part of the marked window each app's agent reads or is about to act in
+// (`region`): corner brackets inside the window's border that glide from the
+// last part to the next and fade out by themselves. Short-lived by design and
+// taken down with the app's cursor and border (apply_hide).
+static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerRegions = nil;
+static NSMutableDictionary<NSNumber *, NSTimer *> *gMarkerRegionTimers = nil;
 // The window each app's agent is working in: a lasting border with an OpenCUA
 // badge, so the person can tell at a glance which window is being driven.
 static NSMutableDictionary<NSNumber *, NSWindow *> *gMarkerFrames = nil;
@@ -221,7 +227,39 @@ static void fill_control_menu(NSMenu *menu);
 }
 - (void)startLasso:(id)sender {
   (void)sender;
-  opencua_start_lasso(@"menu");
+  opencua_send_buddy_command(@"lasso");
+}
+- (void)openBuddyPanel:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"toggle-panel");
+}
+- (void)startBuddyDraw:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"draw");
+}
+- (void)startBuddyVoice:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"voice");
+}
+- (void)startBuddyDictate:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"dictate");
+}
+- (void)startBuddyRunAgent:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"run-agent");
+}
+- (void)clearBuddyNotes:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"clear-notes");
+}
+- (void)openBuddySettings:(id)sender {
+  (void)sender;
+  opencua_send_buddy_command(@"settings");
+}
+- (void)toggleCursorFollow:(id)sender {
+  (void)sender;
+  opencua_set_cursor_follow(!opencua_cursor_follow_enabled());
 }
 - (void)toggleHudHidden:(id)sender {
   (void)sender;
@@ -246,26 +284,117 @@ static ControlMenuTarget *control_target(void) {
   return gControlTarget;
 }
 
+// The menu speaks the person's language: OPENCUA_UI_LANG ("en" or "ko")
+// first, then Buddy's buddyUiLanguage in config.json, then the system's
+// preferred languages, the order buddy_resolve_language uses for the pill.
+// Read once per menu fill or status refresh, not once per string.
+static BOOL gMenuKorean = NO;
+
+static void refresh_menu_language(void) {
+  NSString *setting =
+      NSProcessInfo.processInfo.environment[@"OPENCUA_UI_LANG"];
+  if (![setting isEqualToString:@"en"] && ![setting isEqualToString:@"ko"]) {
+    setting = opencua_string(opencua_settings(), @"buddyUiLanguage");
+  }
+  if ([setting isEqualToString:@"ko"] || [setting isEqualToString:@"en"]) {
+    gMenuKorean = [setting isEqualToString:@"ko"];
+    return;
+  }
+  gMenuKorean = NO;
+  for (NSString *language in NSLocale.preferredLanguages) {
+    NSString *code = language.lowercaseString;
+    if ([code hasPrefix:@"ko"] || [code hasPrefix:@"en"]) {
+      gMenuKorean = [code hasPrefix:@"ko"];
+      return;
+    }
+  }
+}
+
+// English titles double as keys, as in buddy-strings.h.
+static NSString *menu_t(NSString *english) {
+  static NSDictionary<NSString *, NSString *> *korean;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    korean = @{
+      @"Agents may act" : @"에이전트 작동 가능",
+      @"%@ has control" : @"%@ 제어 중",
+      @"Agents paused" : @"에이전트 일시정지",
+      @"Your turn · agents stopped" : @"내 차례 · 에이전트 멈춤",
+      @"Awaiting verification" : @"확인 대기",
+      @"No agent is working" : @"작업 중인 에이전트 없음",
+      @"Agent" : @"에이전트",
+      @"working" : @"작업 중",
+      @"Pause Agents" : @"에이전트 일시정지",
+      @"Resume Agents" : @"에이전트 재개",
+      @"Take Control" : @"제어권 가져오기",
+      @"Give Control Back" : @"제어권 돌려주기",
+      @"Buddy Add-on" : @"Buddy 애드온",
+      @"Open Buddy Panel" : @"Buddy 패널 열기",
+      @"Lasso…" : @"올가미…",
+      @"Voice Input" : @"음성 입력",
+      @"More Buddy Tools" : @"더 많은 Buddy 도구",
+      @"Dictate" : @"받아쓰기",
+      @"Run Agent" : @"작업 맡기기",
+      @"Clear Notes" : @"메모 지우기",
+      @"Companion Cursor" : @"Buddy 포인터",
+      @"Buddy Settings…" : @"Buddy 설정…",
+      @"Settings" : @"설정",
+      @"Hide Bottom HUD" : @"하단 HUD 숨기기",
+      @"Show Agent Name in Menu Bar" : @"메뉴 막대에 에이전트 이름 표시",
+      @"Keyboard stop: Control+Option+Command" :
+          @"키보드로 멈추기: Control+Option+Command",
+      @"Paused" : @"일시정지",
+      @"You" : @"나",
+    };
+  });
+  return gMenuKorean ? korean[english] ?: english : english;
+}
+
+// The status line uses Buddy HUD's words for who has control.
 static NSString *control_line(OpencuaControl control, NSString *harness) {
   switch (control) {
   case OpencuaControlAgent:
     return harness == nil
-               ? @"Agents may act"
-               : [harness stringByAppendingString:@" has control"];
+               ? menu_t(@"Agents may act")
+               : [NSString stringWithFormat:menu_t(@"%@ has control"),
+                                            harness];
   case OpencuaControlPaused:
-    return @"Agents are paused";
+    return menu_t(@"Agents paused");
   case OpencuaControlTakeover:
-    return @"You have control; agents are stopped";
+    return menu_t(@"Your turn · agents stopped");
   }
-  return @"Agents may act";
+  return menu_t(@"Agents may act");
 }
 
-static void add_line(NSMenu *menu, NSString *title) {
+// One template symbol per owner beside the plain title, so the first menu
+// line answers "who has control" at a glance without emoji in the text.
+static NSImage *control_symbol(OpencuaControl control) {
+  NSString *name = control == OpencuaControlPaused     ? @"pause.circle.fill"
+                   : control == OpencuaControlTakeover ? @"hand.raised.fill"
+                                                       : @"circle.fill";
+  NSImageSymbolConfiguration *size =
+      [NSImageSymbolConfiguration configurationWithPointSize:13
+                                                      weight:NSFontWeightRegular];
+  NSImage *image = [[NSImage imageWithSystemSymbolName:name
+                              accessibilityDescription:nil]
+      imageWithSymbolConfiguration:size];
+  image.template = YES;
+  return image;
+}
+
+// An agent that finished but has not been verified is never shown as done.
+static BOOL awaiting_verification(NSDictionary *entry) {
+  return [opencua_string(entry, @"state")
+      isEqualToString:@"awaiting_verification"];
+}
+
+static NSMenuItem *add_line(NSMenu *menu, NSString *title) {
   NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
                                                 action:NULL
                                          keyEquivalent:@""];
   item.enabled = NO;
   [menu addItem:item];
+  return item;
 }
 
 static NSMenuItem *add_action(NSMenu *menu, NSString *title, SEL action) {
@@ -288,14 +417,27 @@ static void add_agent_lines(NSMenu *menu, NSDictionary *current) {
     if (![agent isKindOfClass:NSDictionary.class]) {
       continue;
     }
-    NSString *name = opencua_string(agent, @"agent") ?: @"Agent";
-    NSString *doing = opencua_string(agent, @"text")
-                          ?: opencua_string(agent, @"state") ?: @"working";
-    add_line(menu, [NSString stringWithFormat:@"%@ · %@", name, doing]);
+    NSString *name = opencua_string(agent, @"agent") ?: menu_t(@"Agent");
+    NSString *doing =
+        awaiting_verification(agent)
+            ? menu_t(@"Awaiting verification")
+            : opencua_string(agent, @"text")
+                  ?: opencua_string(agent, @"state") ?: menu_t(@"working");
+    add_line(menu, [NSString stringWithFormat:@"   %@ · %@", name, doing]);
+    shown++;
+  }
+  if (shown == 0 && awaiting_verification(current)) {
+    NSString *text = opencua_string(current, @"text");
+    add_line(menu, text == nil
+                       ? [@"   " stringByAppendingString:
+                                 menu_t(@"Awaiting verification")]
+                       : [NSString stringWithFormat:@"   %@ · %@",
+                                                    menu_t(@"Awaiting verification"),
+                                                    text]);
     shown++;
   }
   if (shown == 0) {
-    add_line(menu, @"No agent is working");
+    add_line(menu, [@"   " stringByAppendingString:menu_t(@"No agent is working")]);
   }
 }
 
@@ -304,38 +446,67 @@ static void add_agent_lines(NSMenu *menu, NSDictionary *current) {
 static void fill_control_menu(NSMenu *menu) {
   [menu removeAllItems];
   menu.autoenablesItems = NO;
+  refresh_menu_language();
   OpencuaControl control = opencua_control_mode();
   NSDictionary *current = opencua_current_activity();
-  add_line(menu, control_line(control, opencua_active_harness(current)));
+  add_line(menu, control_line(control, opencua_active_harness(current)))
+      .image = control_symbol(control);
   add_agent_lines(menu, current);
   [menu addItem:[NSMenuItem separatorItem]];
-  if (control == OpencuaControlAgent) {
-    add_action(menu, @"Pause Agents", @selector(pauseAgents:));
-  } else {
-    add_action(menu, @"Resume Agents", @selector(resumeAgents:));
-  }
-  if (control == OpencuaControlTakeover) {
-    add_action(menu, @"Give Control Back", @selector(giveControlBack:));
-  } else {
-    add_action(menu, @"Take Control", @selector(takeControl:));
+  // A takeover is ended by giving control back, never by a plain resume, so
+  // it offers that one action.
+  switch (control) {
+  case OpencuaControlAgent:
+    add_action(menu, menu_t(@"Pause Agents"), @selector(pauseAgents:));
+    add_action(menu, menu_t(@"Take Control"), @selector(takeControl:));
+    break;
+  case OpencuaControlPaused:
+    add_action(menu, menu_t(@"Resume Agents"), @selector(resumeAgents:));
+    add_action(menu, menu_t(@"Take Control"), @selector(takeControl:));
+    break;
+  case OpencuaControlTakeover:
+    add_action(menu, menu_t(@"Give Control Back"),
+               @selector(giveControlBack:));
+    break;
   }
   [menu addItem:[NSMenuItem separatorItem]];
-  add_action(menu, @"Buddy Quick Assistant (Lasso)…", @selector(startLasso:));
+  add_line(menu, menu_t(@"Buddy Add-on"));
+  add_action(menu, menu_t(@"Open Buddy Panel"), @selector(openBuddyPanel:));
+  add_action(menu, menu_t(@"Lasso…"), @selector(startLasso:));
+  add_action(menu, menu_t(@"Voice Input"), @selector(startBuddyVoice:));
+  NSMenu *moreBuddy = [[NSMenu alloc] initWithTitle:menu_t(@"More Buddy Tools")];
+  moreBuddy.autoenablesItems = NO;
+  add_action(moreBuddy, menu_t(@"Dictate"), @selector(startBuddyDictate:));
+  add_action(moreBuddy, menu_t(@"Run Agent"), @selector(startBuddyRunAgent:));
+  add_action(moreBuddy, menu_t(@"Clear Notes"), @selector(clearBuddyNotes:));
+  NSMenuItem *moreBuddyItem =
+      [[NSMenuItem alloc] initWithTitle:menu_t(@"More Buddy Tools")
+                                 action:NULL
+                          keyEquivalent:@""];
+  moreBuddyItem.submenu = moreBuddy;
+  [menu addItem:moreBuddyItem];
+  add_action(menu, menu_t(@"Companion Cursor"), @selector(toggleCursorFollow:))
+      .state = opencua_cursor_follow_enabled() ? NSControlStateValueOn
+                                               : NSControlStateValueOff;
+  add_action(menu, menu_t(@"Buddy Settings…"), @selector(openBuddySettings:));
   [menu addItem:[NSMenuItem separatorItem]];
-  NSMenu *settings = [[NSMenu alloc] initWithTitle:@"Settings"];
+  NSMenu *settings = [[NSMenu alloc] initWithTitle:menu_t(@"Settings")];
   settings.autoenablesItems = NO;
-  add_action(settings, @"Hide Bottom HUD", @selector(toggleHudHidden:)).state =
+  add_action(settings, menu_t(@"Hide Bottom HUD"), @selector(toggleHudHidden:))
+      .state =
       opencua_hud_hidden() ? NSControlStateValueOn : NSControlStateValueOff;
-  add_action(settings, @"Show Agent Name in Menu Bar",
+  add_action(settings, menu_t(@"Show Agent Name in Menu Bar"),
              @selector(toggleShowHarness:))
       .state =
       opencua_show_harness() ? NSControlStateValueOn : NSControlStateValueOff;
-  NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings"
-                                                        action:NULL
-                                                 keyEquivalent:@""];
+  NSMenuItem *settingsItem =
+      [[NSMenuItem alloc] initWithTitle:menu_t(@"Settings")
+                                 action:NULL
+                          keyEquivalent:@""];
   settingsItem.submenu = settings;
   [menu addItem:settingsItem];
-  add_line(menu, @"Keyboard stop: Control+Option+Command");
+  [menu addItem:[NSMenuItem separatorItem]];
+  add_line(menu, menu_t(@"Keyboard stop: Control+Option+Command"));
 }
 
 // --status-only: opencua's one menu bar item, with no cursor. No other helper
@@ -445,6 +616,7 @@ static void update_status_item(void) {
   if (gStatusItem == nil) {
     return;
   }
+  refresh_menu_language();
   OpencuaControl control = opencua_control_mode();
   NSString *harness = opencua_active_harness(opencua_current_activity());
   NSString *symbol = @"cursorarrow";
@@ -456,11 +628,11 @@ static void update_status_item(void) {
     break;
   case OpencuaControlPaused:
     symbol = @"pause.circle.fill";
-    title = @"Paused";
+    title = menu_t(@"Paused");
     break;
   case OpencuaControlTakeover:
-    symbol = @"person.fill";
-    title = @"You";
+    symbol = @"hand.raised.fill";
+    title = menu_t(@"You");
     break;
   }
   NSString *state =
@@ -1291,7 +1463,8 @@ static void stack_marker(NSWindow *window, NSNumber *key) {
 // The user can raise, hide or move the target app at any time; re-stack every
 // marker and per-app highlight so each stays just above its own app.
 static void restack_markers(void) {
-  if (gMarkerWindows.count == 0 && gMarkerHighlights.count == 0) {
+  if (gMarkerWindows.count == 0 && gMarkerHighlights.count == 0 &&
+      gMarkerRegions.count == 0) {
     return;
   }
   NSArray<NSDictionary *> *windows = onscreen_windows();
@@ -1300,6 +1473,10 @@ static void restack_markers(void) {
   for (NSNumber *key in gMarkerHighlights.allKeys) {
     if (gMarkerHighlights[key].isVisible)
       stack_marker_window(gMarkerHighlights[key], key, windows);
+  }
+  for (NSNumber *key in gMarkerRegions.allKeys) {
+    if (gMarkerRegions[key].isVisible)
+      stack_marker_window(gMarkerRegions[key], key, windows);
   }
   for (NSNumber *key in gMarkerWindows.allKeys) {
     if (gMarkerWindows[key].isVisible)
@@ -1465,6 +1642,84 @@ static void start_ripple(NSPoint windowOrigin) {
   [outline setLineWidth:5.0];
   [cua_fill(0.9) setStroke];
   [outline stroke];
+}
+@end
+
+// Reading region geometry. The region window is padded on every side so the
+// glow around the brackets is not clipped by its edges.
+static const CGFloat kRegionPad = 6.0;
+static const CGFloat kRegionLine = 1.5;
+// Phases of one region, in seconds from its `region` command: it glides from
+// the last region over kRegionMove, fades in over kRegionFadeIn, starts
+// fading out at kRegionHold and is gone kRegionFadeOut later.
+static const NSTimeInterval kRegionMove = 0.28;
+static const NSTimeInterval kRegionFadeIn = 0.15;
+static const NSTimeInterval kRegionHold = 1.6;
+static const NSTimeInterval kRegionFadeOut = 0.45;
+
+// The bracket outline of a region drawn into `bounds` (the padded window):
+// a faint full outline and wash say "this part", and four corner brackets in
+// the cursor's colour with a soft glow carry the eye. Clearly lighter than the
+// window's 3 pt border.
+static void draw_reading_region(NSRect bounds) {
+  NSRect r = NSInsetRect(bounds, kRegionPad, kRegionPad);
+  CGFloat shorter = fmin(NSWidth(r), NSHeight(r));
+  if (shorter <= 0.0) {
+    return;
+  }
+  CGFloat radius = fmin(8.0, shorter / 4.0);
+  NSBezierPath *outline = [NSBezierPath bezierPathWithRoundedRect:r
+                                                          xRadius:radius
+                                                          yRadius:radius];
+  [cua_fill(0.06) setFill];
+  [outline fill];
+  [outline setLineWidth:1.0];
+  [cua_fill(0.28) setStroke];
+  [outline stroke];
+  CGFloat arm = fmax(radius, fmin(18.0, shorter / 3.0));
+  NSBezierPath *brackets = [NSBezierPath bezierPath];
+  CGFloat minX = NSMinX(r), maxX = NSMaxX(r), minY = NSMinY(r),
+          maxY = NSMaxY(r);
+  [brackets moveToPoint:NSMakePoint(minX, minY + arm)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(minX, minY)
+                                     toPoint:NSMakePoint(minX + arm, minY)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(minX + arm, minY)];
+  [brackets moveToPoint:NSMakePoint(maxX - arm, minY)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(maxX, minY)
+                                     toPoint:NSMakePoint(maxX, minY + arm)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(maxX, minY + arm)];
+  [brackets moveToPoint:NSMakePoint(maxX, maxY - arm)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(maxX, maxY)
+                                     toPoint:NSMakePoint(maxX - arm, maxY)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(maxX - arm, maxY)];
+  [brackets moveToPoint:NSMakePoint(minX + arm, maxY)];
+  [brackets appendBezierPathWithArcFromPoint:NSMakePoint(minX, maxY)
+                                     toPoint:NSMakePoint(minX, maxY - arm)
+                                      radius:radius];
+  [brackets lineToPoint:NSMakePoint(minX, maxY - arm)];
+  [brackets setLineWidth:kRegionLine];
+  [brackets setLineCapStyle:NSLineCapStyleRound];
+  [NSGraphicsContext saveGraphicsState];
+  NSShadow *glow = [[NSShadow alloc] init];
+  glow.shadowColor = cua_fill(0.7);
+  glow.shadowBlurRadius = 4.0;
+  glow.shadowOffset = NSZeroSize;
+  [glow set];
+  [cua_fill(0.95) setStroke];
+  [brackets stroke];
+  [NSGraphicsContext restoreGraphicsState];
+}
+
+@interface RegionView : NSView
+@end
+
+@implementation RegionView
+- (void)drawRect:(NSRect)dirtyRect {
+  (void)dirtyRect;
+  draw_reading_region(self.bounds);
 }
 @end
 
@@ -1876,6 +2131,95 @@ static void apply_highlight(double x, double y, double w, double h,
     gMarkerHighlightTimers[key] = fade;
 }
 
+static void remove_region(NSNumber *key) {
+  [gMarkerRegionTimers[key] invalidate];
+  [gMarkerRegionTimers removeObjectForKey:key];
+  [gMarkerRegions[key] orderOut:nil];
+  [gMarkerRegions removeObjectForKey:key];
+}
+
+static double ease_out_cubic(double t) {
+  double clamped = fmin(1.0, fmax(0.0, t));
+  return 1.0 - pow(1.0 - clamped, 3.0);
+}
+
+// Outline the part (x, y, w, h in global top-left points) of the window the
+// agent of `key` reads. A region still showing glides from where it is to the
+// new part, so it reads as the eyes moving; a new one fades in in place. Either
+// way it fades out on its own after kRegionHold. Reduced motion skips the
+// glide.
+static void apply_region(double x, double y, double w, double h,
+                         NSNumber *key) {
+  if (key == nil || w <= 0.0 || h <= 0.0) {
+    return;
+  }
+  NSRect target =
+      NSInsetRect(NSMakeRect(x, primary_screen_height() - y - h, w, h),
+                  -kRegionPad, -kRegionPad);
+  NSWindow *window = gMarkerRegions[key];
+  BOOL showing = window != nil && window.isVisible && window.alphaValue > 0.01;
+  if (window == nil) {
+    window = [[NSWindow alloc] initWithContentRect:target
+                                         styleMask:NSWindowStyleMaskBorderless
+                                           backing:NSBackingStoreBuffered
+                                             defer:NO];
+    [window setOpaque:NO];
+    [window setBackgroundColor:[NSColor clearColor]];
+    [window setHasShadow:NO];
+    [window setIgnoresMouseEvents:YES];
+    [window setLevel:NSNormalWindowLevel];
+    [window setCollectionBehavior:gHighlightWindow.collectionBehavior];
+    [window setAnimationBehavior:NSWindowAnimationBehaviorNone];
+    [window setContentView:[[RegionView alloc] initWithFrame:target]];
+    gMarkerRegions[key] = window;
+  }
+  BOOL reduced =
+      [[NSWorkspace sharedWorkspace] accessibilityDisplayShouldReduceMotion];
+  NSRect from = showing && !reduced ? window.frame : target;
+  double startAlpha = showing ? window.alphaValue : 0.0;
+  [window setFrame:from display:YES];
+  [window setAlphaValue:startAlpha];
+  [window.contentView setNeedsDisplay:YES];
+  stack_marker(window, key);
+  [gMarkerRegionTimers[key] invalidate];
+  NSTimeInterval start = [NSDate timeIntervalSinceReferenceDate];
+  NSTimer *timer = [NSTimer
+      timerWithTimeInterval:1.0 / 60.0
+                    repeats:YES
+                      block:^(NSTimer *tick) {
+                        NSTimeInterval t =
+                            [NSDate timeIntervalSinceReferenceDate] - start;
+                        if (t >= kRegionHold + kRegionFadeOut) {
+                          [tick invalidate];
+                          if (gMarkerRegionTimers[key] == tick) {
+                            remove_region(key);
+                          }
+                          return;
+                        }
+                        double moved = ease_out_cubic(t / kRegionMove);
+                        NSRect frame = NSMakeRect(
+                            NSMinX(from) + (NSMinX(target) - NSMinX(from)) * moved,
+                            NSMinY(from) + (NSMinY(target) - NSMinY(from)) * moved,
+                            NSWidth(from) + (NSWidth(target) - NSWidth(from)) * moved,
+                            NSHeight(from) +
+                                (NSHeight(target) - NSHeight(from)) * moved);
+                        if (!NSEqualRects(window.frame, frame)) {
+                          [window setFrame:frame display:YES];
+                          [window.contentView setNeedsDisplay:YES];
+                        }
+                        double alpha =
+                            t < kRegionFadeIn
+                                ? startAlpha +
+                                      (1.0 - startAlpha) * (t / kRegionFadeIn)
+                            : t < kRegionHold
+                                ? 1.0
+                                : 1.0 - (t - kRegionHold) / kRegionFadeOut;
+                        [window setAlphaValue:fmax(0.0, fmin(1.0, alpha))];
+                      }];
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+  gMarkerRegionTimers[key] = timer;
+}
+
 // Mark the window an app's agent works in until that agent's cursor is hidden
 // or the overlay goes idle. `followed` is that window's id; a sender that
 // names none means the app's window at exactly this rect. From here on the
@@ -1933,6 +2277,7 @@ static void apply_hide(NSNumber *markerKey) {
     [gMarkerHighlightTimers removeObjectForKey:markerKey];
     [gMarkerHighlights[markerKey] orderOut:nil];
     [gMarkerHighlights removeObjectForKey:markerKey];
+    remove_region(markerKey);
     [gMarkerFrames[markerKey] orderOut:nil];
     [gMarkerFrames removeObjectForKey:markerKey];
     [gMarkerFrameWindowIds removeObjectForKey:markerKey];
@@ -2386,6 +2731,15 @@ static int dispatch_command_line(const char *line, int replyFd) {
       apply_highlight(x, y, w, h, markerKey);
       reset_idle_timer();
     });
+  } else if (sscanf(command, "region %lf %lf %lf %lf", &x, &y, &w, &h) == 4) {
+    if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h)) {
+      return 0;
+    }
+    NSNumber *markerKey = key;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      apply_region(x, y, w, h, markerKey);
+      reset_idle_timer();
+    });
   } else if (strncmp(command, "hide", 4) == 0) {
     NSNumber *markerKey = key;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2581,7 +2935,8 @@ static void *socket_reader(void *arg) {
 
 // --snapshot <file>: draws the cursor (the arrow, or with --mode keyboard the
 // keyboard cue, and the --label pill beside it), a window outline with its
-// badge and the highlight ring in this cursor's colour into a PNG (or BMP for
+// badge with a reading region inside it, and the highlight ring in this
+// cursor's colour into a PNG (or BMP for
 // a .bmp path), offscreen; no window is ever ordered front, so checks leave
 // the screen alone.
 static int write_snapshot(const char *path, const char *labelArgument) {
@@ -2601,6 +2956,11 @@ static int write_snapshot(const char *path, const char *labelArgument) {
   [canvas addSubview:[[FrameView alloc]
                          initWithFrame:NSMakeRect(450, 20, 220,
                                                   170 + kFrameBadgeRise)]];
+  // One pane of that window being read: the right two thirds, below its top.
+  [canvas addSubview:[[RegionView alloc]
+                         initWithFrame:NSInsetRect(
+                                           NSMakeRect(530, 34, 128, 120),
+                                           -kRegionPad, -kRegionPad)]];
   NSString *text = labelArgument == NULL ? nil : label_text(labelArgument);
   if (text != nil) {
     NSSize size = label_size(text);
@@ -2693,6 +3053,8 @@ int main(int argc, const char *argv[]) {
     gMarkerTimers = [NSMutableDictionary dictionary];
     gMarkerHighlights = [NSMutableDictionary dictionary];
     gMarkerHighlightTimers = [NSMutableDictionary dictionary];
+    gMarkerRegions = [NSMutableDictionary dictionary];
+    gMarkerRegionTimers = [NSMutableDictionary dictionary];
     gMarkerFrames = [NSMutableDictionary dictionary];
     gMarkerFrameWindowIds = [NSMutableDictionary dictionary];
     gLabelWindows = [NSMutableDictionary dictionary];

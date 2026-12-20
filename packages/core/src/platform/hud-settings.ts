@@ -8,12 +8,36 @@ import { dirname, join } from "node:path";
 // The machine-wide stop switch (<stateDir>/stop.json, stop-switch.ts) is what agents obey; control.json only says
 // which kind of stop it is, so a stop made elsewhere (the chord, `opencua stop`) still reads as paused.
 
+export type HudPlacement = "bottom" | "notch";
+export type CursorFollowSide = "left" | "right";
+export type BuddyVoiceProvider = "apple-speech" | "whisper" | "gemini" | "custom" | "hex" | "elevenlabs";
+
 export interface HudSettings {
 	/** The person hid the bottom pill; it is not drawn or respawned until shown again. */
 	readonly hudHidden: boolean;
 	/** The menu bar item names the harness in control next to its icon. */
 	readonly showHarnessInMenubar: boolean;
 	readonly buddyShortcut?: string;
+	readonly buddyUiLanguage?: "auto" | "en" | "ko";
+	readonly buddyTourCompleted?: boolean;
+	/** Where the Buddy HUD pill sits: bottom-center (default) or anchored into the MacBook notch. */
+	readonly hudPlacement?: HudPlacement;
+	/** When true, Buddy's virtual cursor passively follows the user's real pointer at a non-occluding offset. */
+	readonly cursorFollow?: boolean;
+	/** Which side of the user's real pointer the Buddy virtual cursor sits on when cursorFollow is enabled. */
+	readonly cursorFollowSide?: CursorFollowSide;
+	/** When true, Buddy speaks answers aloud in addition to printing them. */
+	readonly buddySpeakAnswers?: boolean;
+	/** Show answers as they arrive from supported agents (default on). */
+	readonly buddyStreamAnswers?: boolean;
+	/** Speech transcription provider for Buddy voice input. */
+	readonly buddyVoiceProvider?: BuddyVoiceProvider;
+	/** Installed speech output voice; omitted or "auto" selects by language. */
+	readonly buddyTtsVoice?: string;
+	/** Active Buddy agent id selected in Buddy HUD or Settings. */
+	readonly activeBuddyAgent?: string;
+	/** When true (default), Buddy merges OpenCUA's learned app knowledge into its context. */
+	readonly buddyUseOpenCuaIntelligence?: boolean;
 }
 
 export type ControlMode = "agent" | "paused" | "user-takeover";
@@ -26,7 +50,12 @@ export interface ControlState {
 	readonly reason?: string;
 }
 
-export type HarnessId = "claude" | "codex" | "omo" | "bop" | "hermes" | "custom";
+/** Read side of `<stateDir>/hud/control.json`, so sessions can observe pause/takeover/handback transitions. */
+export interface ControlStateSource {
+	read(): ControlState;
+}
+
+export type HarnessId = "claude" | "codex" | "omo" | "hermes" | "openclaw" | "grok" | "bop" | "custom";
 
 export interface Harness {
 	readonly id: HarnessId;
@@ -89,11 +118,50 @@ function parseSettings(raw: JsonObject | undefined): HudSettings {
 	const hudHidden = raw["hudHidden"];
 	const showHarness = raw["showHarnessInMenubar"];
 	const shortcut = raw["buddyShortcut"];
+	const uiLanguage = raw["buddyUiLanguage"];
+	const tourCompleted = raw["buddyTourCompleted"];
+	const placement = raw["hudPlacement"];
+	const cursorFollow = raw["cursorFollow"];
+	const cursorFollowSide = raw["cursorFollowSide"];
+	const speakAnswers = raw["buddySpeakAnswers"];
+	const streamAnswers = raw["buddyStreamAnswers"];
+	const voiceProvider = raw["buddyVoiceProvider"];
+	const ttsVoice = raw["buddyTtsVoice"];
+	const activeBuddyAgent = raw["activeBuddyAgent"];
+	const useIntel = raw["buddyUseOpenCuaIntelligence"];
 	return {
 		hudHidden: typeof hudHidden === "boolean" ? hudHidden : DEFAULT_SETTINGS.hudHidden,
 		showHarnessInMenubar: typeof showHarness === "boolean" ? showHarness : DEFAULT_SETTINGS.showHarnessInMenubar,
 		...(typeof shortcut === "string" && shortcut.length > 0 ? { buddyShortcut: shortcut } : {}),
+		...(uiLanguage === "auto" || uiLanguage === "en" || uiLanguage === "ko" ? { buddyUiLanguage: uiLanguage } : {}),
+		...(typeof tourCompleted === "boolean" ? { buddyTourCompleted: tourCompleted } : {}),
+		...(placement === "bottom" || placement === "notch" ? { hudPlacement: placement } : {}),
+		...(typeof cursorFollow === "boolean" ? { cursorFollow } : {}),
+		...(cursorFollowSide === "left" || cursorFollowSide === "right" ? { cursorFollowSide } : {}),
+		...(typeof speakAnswers === "boolean" ? { buddySpeakAnswers: speakAnswers } : {}),
+		...(typeof streamAnswers === "boolean" ? { buddyStreamAnswers: streamAnswers } : {}),
+		...(voiceProvider === "apple-speech" ||
+		voiceProvider === "whisper" ||
+		voiceProvider === "gemini" ||
+		voiceProvider === "custom" ||
+		voiceProvider === "hex" ||
+		voiceProvider === "elevenlabs"
+			? { buddyVoiceProvider: voiceProvider }
+			: {}),
+		...(typeof ttsVoice === "string" && ttsVoice.trim().length > 0 ? { buddyTtsVoice: ttsVoice } : {}),
+		...(typeof activeBuddyAgent === "string" && activeBuddyAgent.length > 0 ? { activeBuddyAgent } : {}),
+		...(typeof useIntel === "boolean" ? { buddyUseOpenCuaIntelligence: useIntel } : {}),
 	};
+}
+
+/** Resolved HUD placement, defaulting to bottom-center when unset. */
+export function resolveHudPlacement(settings: HudSettings): HudPlacement {
+	return settings.hudPlacement ?? "bottom";
+}
+
+/** Resolved main-cursor-following toggle, defaulting to false when unset. */
+export function resolveCursorFollow(settings: HudSettings): boolean {
+	return settings.cursorFollow === true;
 }
 
 /** The person's HUD settings; a missing or unreadable config.json gives the defaults. */
@@ -143,6 +211,11 @@ export function writeControlState(stateDir: string, state: ControlState): Contro
 	return state;
 }
 
+/** File-backed control-state reader bound to `stateDir`. */
+export function fileControlStateSource(stateDir: string): ControlStateSource {
+	return { read: () => readControlState(stateDir) };
+}
+
 /**
  * Who has control, given the recorded state and whether the stop switch is engaged. The stop switch decides
  * whether agents may act; the recorded mode only tells a takeover apart from a pause.
@@ -159,8 +232,16 @@ const KNOWN_HARNESSES: readonly { readonly harness: Harness; readonly matches: (
 		harness: { id: "omo", displayName: "OmO", badge: "OmO" },
 		matches: (words) => /\bomo\b/.test(words) || /\boh ?my ?open ?code\b/.test(words),
 	},
-	{ harness: { id: "bop", displayName: "Bop", badge: "BOP" }, matches: (words) => /\bbop\b/.test(words) },
 	{ harness: { id: "hermes", displayName: "Hermes", badge: "HM" }, matches: (words) => /\bhermes\b/.test(words) },
+	{
+		harness: { id: "openclaw", displayName: "OpenClaw", badge: "OC" },
+		matches: (words) => /\bopenclaw\b/.test(words) || /\bopen claw\b/.test(words),
+	},
+	{
+		harness: { id: "grok", displayName: "Grok Bot", badge: "GRK" },
+		matches: (words) => /\bgrok\b/.test(words) || /\bgrokbot\b/.test(words),
+	},
+	{ harness: { id: "bop", displayName: "Bop", badge: "BOP" }, matches: (words) => /\bbop\b/.test(words) },
 ];
 
 /**

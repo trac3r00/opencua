@@ -167,51 +167,48 @@ describe("LineFramer properties", () => {
 });
 
 describe("supervisor properties", () => {
-	it.failing(
-		"#given any OPENCUA_SUPERVISOR_DRAIN_MS string #when a restart waits for an in-flight call #then the drain delay is a non-negative safe integer and non-digit strings use the default (invariant inv-1572)",
-		() => {
-			const original = Object.getOwnPropertyDescriptor(globalThis, "setTimeout");
-			const real = globalThis.setTimeout;
-			const delays: number[] = [];
-			Object.defineProperty(globalThis, "setTimeout", {
-				configurable: true,
-				writable: true,
-				value: (_handler: unknown, delay?: number) => {
-					delays.push(delay ?? -1);
-					return real(() => undefined, 0);
+	it("#given any OPENCUA_SUPERVISOR_DRAIN_MS string #when a restart waits for an in-flight call #then the drain delay is a non-negative safe integer and non-digit strings use the default (invariant inv-1572)", () => {
+		const original = Object.getOwnPropertyDescriptor(globalThis, "setTimeout");
+		const real = globalThis.setTimeout;
+		const delays: number[] = [];
+		Object.defineProperty(globalThis, "setTimeout", {
+			configurable: true,
+			writable: true,
+			value: (_handler: unknown, delay?: number) => {
+				delays.push(delay ?? -1);
+				return real(() => undefined, 0);
+			},
+		});
+		const previous = process.env["OPENCUA_SUPERVISOR_DRAIN_MS"];
+		try {
+			const run = forAll(
+				gen.oneOf(
+					gen.string({ chars: "0123456789", min: 1, max: 30 }),
+					gen.map(gen.int(16, 40), (n) => "9".repeat(n)),
+					gen.string(),
+					gen.pick(["", " ", "0", " 7 ", "-1", "1e3", "0x10", "1.5", "9".repeat(400)]),
+				),
+				(value) => {
+					process.env["OPENCUA_SUPERVISOR_DRAIN_MS"] = value;
+					delays.length = 0;
+					const h = harness();
+					sendClient(h, { jsonrpc: "2.0", id: 1, method: "tools/call" });
+					h.handle.requestRestart("r");
+					const delay = delays.at(-1);
+					finish(h);
+					expect(delay).toBeDefined();
+					const d = delay ?? -1;
+					expect(Number.isSafeInteger(d) && d >= 0).toBe(true);
+					if (!/^\d+$/.test(value.trim())) expect(d).toBe(15_000);
 				},
-			});
-			const previous = process.env["OPENCUA_SUPERVISOR_DRAIN_MS"];
-			try {
-				const run = forAll(
-					gen.oneOf(
-						gen.string({ chars: "0123456789", min: 1, max: 30 }),
-						gen.map(gen.int(16, 40), (n) => "9".repeat(n)),
-						gen.string(),
-						gen.pick(["", " ", "0", " 7 ", "-1", "1e3", "0x10", "1.5", "9".repeat(400)]),
-					),
-					(value) => {
-						process.env["OPENCUA_SUPERVISOR_DRAIN_MS"] = value;
-						delays.length = 0;
-						const h = harness();
-						sendClient(h, { jsonrpc: "2.0", id: 1, method: "tools/call" });
-						h.handle.requestRestart("r");
-						const delay = delays.at(-1);
-						finish(h);
-						expect(delay).toBeDefined();
-						const d = delay ?? -1;
-						expect(Number.isSafeInteger(d) && d >= 0).toBe(true);
-						if (!/^\d+$/.test(value.trim())) expect(d).toBe(15_000);
-					},
-				);
-				expect(run.cases).toBe(200);
-			} finally {
-				if (original) Object.defineProperty(globalThis, "setTimeout", original);
-				if (previous === undefined) Reflect.deleteProperty(process.env, "OPENCUA_SUPERVISOR_DRAIN_MS");
-				else process.env["OPENCUA_SUPERVISOR_DRAIN_MS"] = previous;
-			}
-		},
-	);
+			);
+			expect(run.cases).toBe(200);
+		} finally {
+			if (original) Object.defineProperty(globalThis, "setTimeout", original);
+			if (previous === undefined) Reflect.deleteProperty(process.env, "OPENCUA_SUPERVISOR_DRAIN_MS");
+			else process.env["OPENCUA_SUPERVISOR_DRAIN_MS"] = previous;
+		}
+	});
 
 	it.failing(
 		"#given a client id equal to a supervisor internal id #when the child answers it #then the client receives exactly one response (invariant inv-1568)",
@@ -240,38 +237,33 @@ describe("supervisor properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given a cached start then a restart #when client messages arrive before re-initialization completes #then the new child sees only the handshake first and queued messages later in order (invariant inv-1569)",
-		() => {
-			const cache: StartCache = {
-				read: () => ({ initialize: { capabilities: {} }, tools: { tools: [] } }),
-				write: () => undefined,
-			};
-			const methods = ["tools/call", "tools/list"];
-			const run = exhaustive([methods, methods] as const, (first: string, second: string) => {
-				const h = harness(cache);
-				sendClient(h, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
-				sendClient(h, { jsonrpc: "2.0", method: "notifications/initialized" });
-				h.handle.requestRestart("r");
-				childAt(h, 0).exit();
-				sendClient(h, { jsonrpc: "2.0", id: 10, method: first });
-				sendClient(h, { jsonrpc: "2.0", id: 11, method: second });
-				const child = childAt(h, 1);
-				const before = child.stdin.lines.map((line) => line["id"]);
-				const init = child.stdin.lines[0];
-				child.reply({ jsonrpc: "2.0", id: init?.["id"], result: { capabilities: {} } });
-				const probe = child.stdin.lines.at(-1);
-				child.reply({ jsonrpc: "2.0", id: probe?.["id"], result: { tools: [] } });
-				const forwarded = child.stdin.lines.map((line) => line["id"]).filter((id) => id === 10 || id === 11);
-				finish(h);
-				expect(before.every((id) => typeof id === "string" && id.startsWith("opencua-supervisor-init-"))).toBe(
-					true,
-				);
-				expect(forwarded).toEqual([10, 11]);
-			});
-			expect(run.cases).toBe(4);
-		},
-	);
+	it("#given a cached start then a restart #when client messages arrive before re-initialization completes #then the new child sees only the handshake first and queued messages later in order (invariant inv-1569)", () => {
+		const cache: StartCache = {
+			read: () => ({ initialize: { capabilities: {} }, tools: { tools: [] } }),
+			write: () => undefined,
+		};
+		const methods = ["tools/call", "tools/list"];
+		const run = exhaustive([methods, methods] as const, (first: string, second: string) => {
+			const h = harness(cache);
+			sendClient(h, { jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+			sendClient(h, { jsonrpc: "2.0", method: "notifications/initialized" });
+			h.handle.requestRestart("r");
+			childAt(h, 0).exit();
+			sendClient(h, { jsonrpc: "2.0", id: 10, method: first });
+			sendClient(h, { jsonrpc: "2.0", id: 11, method: second });
+			const child = childAt(h, 1);
+			const before = child.stdin.lines.map((line) => line["id"]);
+			const init = child.stdin.lines[0];
+			child.reply({ jsonrpc: "2.0", id: init?.["id"], result: { capabilities: {} } });
+			const probe = child.stdin.lines.at(-1);
+			child.reply({ jsonrpc: "2.0", id: probe?.["id"], result: { tools: [] } });
+			const forwarded = child.stdin.lines.map((line) => line["id"]).filter((id) => id === 10 || id === 11);
+			finish(h);
+			expect(before.every((id) => typeof id === "string" && id.startsWith("opencua-supervisor-init-"))).toBe(true);
+			expect(forwarded).toEqual([10, 11]);
+		});
+		expect(run.cases).toBe(4);
+	});
 
 	it.failing(
 		"#given a restart before any initialize #when a client request arrives during the restart and the new child echoes everything #then the client gets exactly one response (invariant inv-1567)",

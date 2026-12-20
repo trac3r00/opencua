@@ -25,6 +25,10 @@
 			"types": "./dist/light.d.ts",
 			"import": "./dist/light.js"
 		},
+		"./windows": {
+			"types": "./dist/windows.d.ts",
+			"import": "./dist/windows.js"
+		},
 		"./hud": {
 			"types": "./dist/platform/hud-settings.d.ts",
 			"import": "./dist/platform/hud-settings.js"
@@ -37,6 +41,7 @@
 	"scripts": {
 		"build": "pnpm run build:native && tsgo -p tsconfig.build.json",
 		"build:ts": "tsgo -p tsconfig.build.json",
+		"build:windows-surface": "dotnet publish native/windows/OpenCuaSurface/OpenCuaSurface.csproj --configuration Release --output dist/native/windows/OpenCuaSurface",
 		"build:native": "./native/build.sh",
 		"test": "bun test --parallel"
 	},
@@ -52,19 +57,45 @@
 		"native/opencua-surface.m",
 		"native/opencua-surface",
 		"native/buddy-hud.m",
+		"native/buddy-build.sh",
+		"native/buddy-writing.h",
+		"native/buddy-writing-field.h",
+		"native/buddy-writing-controller.h",
+		"native/buddy-writing-store.h",
+		"native/buddy-writing-model.swift",
+		"native/buddy-history.h",
+		"native/buddy-strings.h",
+		"native/buddy-stream.h",
+		"native/buddy-memory.h",
+		"native/buddy-watch.h",
 		"native/buddy-lasso.h",
 		"native/buddy-pill-view.h",
+		"native/buddy-draw.h",
+		"native/buddy-settings-window.h",
+		"native/buddy-callout-view.h",
+		"native/buddy-cursor-view.h",
+		"native/buddy-bubble-view.h",
+		"native/buddy-secrets.h",
+		"native/buddy-info.plist",
 		"native/opencua-control.h",
 		"native/buddy-hud",
+		"native/voice-input.m",
+		"native/voice-input-info.plist",
+		"native/voice-input",
 		"native/permission-drag.m",
 		"native/permission-drag",
 		"native/virtual-space.m",
 		"native/virtual-space",
-		"native/surface-pages"
+		"native/surface-pages",
+		"native/windows/OpenCuaSurface/*.csproj",
+		"native/windows/OpenCuaSurface/*.cs",
+		"native/windows/OpenCuaSurface/Build-Framework.ps1"
 	],
 	"dependencies": {
 		"get-windows": "9.3.0",
-		"koffi": "2.16.2",
+		"koffi": "2.16.2"
+	},
+	"optionalDependencies": {
 		"node-mac-permissions": "2.5.0"
 	},
 	"engines": {

@@ -5,6 +5,7 @@ import {
 	type CGEventRef,
 	type CGEventSourceRef,
 	type CGPoint,
+	K_CG_EVENT_GESTURE,
 	K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE,
 	K_CG_HID_EVENT_TAP,
 	K_CG_SCROLL_EVENT_UNIT_PIXEL,
@@ -68,6 +69,12 @@ const CGEventSetIntegerValueField = coreGraphics.func("CGEventSetIntegerValueFie
 	CG_EVENT_REF,
 	"uint32_t",
 	"int64_t",
+]) as KoffiFunc<(event: CGEventRef, field: number, value: number) => void>;
+
+const CGEventSetDoubleValueField = coreGraphics.func("CGEventSetDoubleValueField", "void", [
+	CG_EVENT_REF,
+	"uint32_t",
+	"double",
 ]) as KoffiFunc<(event: CGEventRef, field: number, value: number) => void>;
 
 const CGEventSetTimestamp = coreGraphics.func("CGEventSetTimestamp", "void", [CG_EVENT_REF, "uint64_t"]) as KoffiFunc<
@@ -153,6 +160,21 @@ export function createScrollEvent(deltaX: number, deltaY: number): CGEventRef {
 	}
 }
 
+export function createGestureEvent(): CGEventRef {
+	const source = createEventSource();
+	try {
+		const event = CGEventCreate(source);
+		if (event === null) {
+			throw new Error("CGEventCreate returned null for gesture event");
+		}
+		setEventType(event, K_CG_EVENT_GESTURE);
+		stampEvent(event);
+		return event;
+	} finally {
+		cfRelease(source);
+	}
+}
+
 export function createCursorEvent(): CGEventRef {
 	const event = CGEventCreate(null);
 	if (event === null) {
@@ -175,6 +197,10 @@ export function setEventType(event: CGEventRef, eventType: number): void {
 
 export function setIntegerValueField(event: CGEventRef, field: number, value: number): void {
 	CGEventSetIntegerValueField(event, field, value);
+}
+
+export function setDoubleValueField(event: CGEventRef, field: number, value: number): void {
+	CGEventSetDoubleValueField(event, field, value);
 }
 
 export function setLocation(event: CGEventRef, position: CGPoint): void {

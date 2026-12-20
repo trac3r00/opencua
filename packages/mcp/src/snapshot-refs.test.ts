@@ -46,7 +46,10 @@ function referenceWithSnapshotRefs(result: ToolResult): ToolResult {
 		if (Array.isArray(rows)) {
 			for (const row of rows) {
 				if (typeof row !== "string") continue;
-				const id = Number(row.split("\t", 1)[0]);
+				// An empty column is not id zero, even though Number("") is zero.
+				const [column, role] = row.split("\t", 2);
+				if (role === undefined || !column || !/^\d+$/.test(column)) continue;
+				const id = Number(column);
 				if (Number.isSafeInteger(id) && id >= 0) ids.add(id);
 			}
 		}
@@ -71,15 +74,27 @@ describe("snapshot refs", () => {
 		expect(input.updates[0]?.element_index).toBe("@snapshot-a:e9");
 	});
 
-	it.each(["@old:e9", "@snapshot-a:e-1", "@snapshot-a:e9:extra", "@snapshot-a:e", "@:e9"])(
-		"#given malformed or stale ref %s #when resolving #then dispatch is rejected",
-		(element_index) => {
-			expect(() => resolveSnapshotRefs({ observation_token: "snapshot-a", element_index })).toThrow(StaleElementRef);
-		},
-	);
+	it.each([
+		"@old:e9",
+		"@snapshot-a:e-1",
+		"@snapshot-a:e9:extra",
+		"@snapshot-a:e",
+		"@:e9",
+		"@snapshot-a:e9007199254740992",
+	])("#given malformed or stale ref %s #when resolving #then dispatch is rejected", (element_index) => {
+		expect(() => resolveSnapshotRefs({ observation_token: "snapshot-a", element_index })).toThrow(StaleElementRef);
+	});
 
 	it("#given a ref without a token #when resolving #then the ref cannot authorize itself", () => {
 		expect(() => resolveSnapshotRefs({ element_index: "@snapshot-a:e9" })).toThrow(StaleElementRef);
+	});
+
+	it("does not accept nested credentials in ordinary tools or copy unmodified inputs", () => {
+		const plain = { steps: [{ element_index: "9" }] };
+		expect(resolveSnapshotRefs(plain)).toBe(plain);
+		const batches = [{ observation_token: "other", element_index: "@other:e9" }];
+		expect(() => resolveSnapshotRefs({ batches }, "run_steps")).toThrow(StaleElementRef);
+		expect(() => resolveSnapshotRefs({ steps: [{ batches }] }, "run_parallel")).toThrow(StaleElementRef);
 	});
 
 	it("#given JSON elements and compact rows #when projecting refs #then ids bind to the returned snapshot", () => {

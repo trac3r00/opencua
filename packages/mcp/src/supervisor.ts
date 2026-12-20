@@ -11,6 +11,8 @@ export const SUPERVISED_CHILD_FLAG = "--supervised-child";
 const MAX_LINE_BYTES = 32 * 1024 * 1024;
 /** Requested restarts wait at most this long for in-flight calls; override with OPENCUA_SUPERVISOR_DRAIN_MS. */
 const DEFAULT_DRAIN_MS = 15_000;
+/** Node schedules delays above the signed 32-bit limit after just one millisecond. */
+const MAX_TIMER_MS = 2_147_483_647;
 /** A restarted child that cannot answer its own tools/list must not hold the client queue forever. */
 const DEFAULT_TOOLS_PROBE_MS = 5_000;
 const EARLY_INITIALIZE_ID = "opencua-supervisor-early-initialize";
@@ -22,7 +24,7 @@ function drainMilliseconds(value: string | undefined): number {
 	if (value === undefined || value.trim() === "") return DEFAULT_DRAIN_MS;
 	if (!/^\d+$/.test(value.trim())) return DEFAULT_DRAIN_MS;
 	const parsed = Number(value);
-	return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_DRAIN_MS;
+	return parsed <= MAX_TIMER_MS ? parsed : DEFAULT_DRAIN_MS;
 }
 
 export interface SupervisedChild {
@@ -234,6 +236,8 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 		clearDrainTimer();
 		options.log(`opencua restarting: ${pendingRestart}`);
 		pendingRestart = undefined;
+		// A cached tools answer belongs only to the child that received the early initialize.
+		earlyTools = undefined;
 		restarting = true;
 		child?.kill("SIGTERM");
 	};
@@ -347,6 +351,7 @@ export function startSupervisor(options: SupervisorOptions): SupervisorHandle {
 			const removeExit = current.onExit(() => {
 				detach();
 				child = undefined;
+				earlyTools = undefined;
 				clearDrainTimer();
 				clearToolsProbeTimer();
 				if (stopped) return;

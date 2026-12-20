@@ -4,6 +4,7 @@ import { type ActionOutcome, dialogKind, effectsOf, openedKind } from "./effects
 import { type KnownSection, activeControls, buildKnown, controlsNamed, nameOfControl } from "./known.js";
 import { Taint, chromeTitle, looksLikeBrowser, safeMenuPath, scopedLabel } from "./privacy.js";
 import { type LearnableStep, generalizeStep, routeId, routeSpent, stepLiterals } from "./routes.js";
+import { type ResolvedSpot, SpotCache, type SpotCacheStats, type SpotQuery } from "./spot-cache.js";
 import { KnowledgeStore } from "./store.js";
 import {
 	type SeenControl,
@@ -75,6 +76,8 @@ export interface AppKnowledgeOptions {
 	readonly learns?: (bundleId: string) => boolean;
 	/** Where a failure to read or write knowledge is told. Learning never fails the call it rides on. */
 	readonly report?: (error: unknown) => void;
+	readonly spotCacheTtlMs?: number | undefined;
+	readonly persistSpotCache?: boolean | undefined;
 }
 
 interface AppMemory {
@@ -168,6 +171,7 @@ function upsertControl(record: AppKnowledgeRecord, seen: SeenControl, counted: b
  */
 export class AppKnowledge {
 	private readonly store: KnowledgeStore;
+	readonly spots: SpotCache;
 	private readonly taint = new Taint();
 	private readonly apps = new Map<string, AppMemory>();
 	private readonly readings = new WeakMap<object, TreeReading>();
@@ -177,6 +181,12 @@ export class AppKnowledge {
 		this.now = options.now ?? Date.now;
 		this.store = new KnowledgeStore({
 			...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+			now: this.now,
+		});
+		this.spots = new SpotCache({
+			...(options.stateDir === undefined ? {} : { stateDir: options.stateDir }),
+			...(options.spotCacheTtlMs === undefined ? {} : { ttlMs: options.spotCacheTtlMs }),
+			...(options.persistSpotCache === undefined ? {} : { persist: options.persistSpotCache }),
 			now: this.now,
 		});
 	}
@@ -213,7 +223,34 @@ export class AppKnowledge {
 	 * with a diff although it walked everything.
 	 */
 	sight(state: AppState, observation?: object, tree?: readonly AXTreeElement[]): void {
-		this.guarded(undefined, () => this.learn(state, observation, tree));
+		this.guarded(undefined, () => {
+			this.learn(state, observation, tree);
+			if (this.on(state.bundleId)) {
+				const memory = this.memory({ bundleId: state.bundleId, pid: state.pid, name: state.app });
+				const sourceState = tree !== undefined && tree.length > 0 ? { ...state, elements: [...tree] } : state;
+				this.spots.rememberFromState(sourceState, memory.identity.version);
+			}
+		});
+	}
+
+	lookupSpot(
+		app: KnowledgeApp,
+		query: SpotQuery,
+		windowFrame?: { x: number; y: number; width: number; height: number },
+	): ResolvedSpot | undefined {
+		return this.guarded(undefined, () => {
+			if (!this.on(app.bundleId)) return undefined;
+			const version = this.memory(app).identity.version;
+			return this.spots.lookup(app.bundleId, query, { windowFrame, version });
+		});
+	}
+
+	recordSpotMiss(bundleId: string, key: string): boolean {
+		return this.guarded(false, () => this.spots.recordMiss(bundleId, key));
+	}
+
+	spotStats(): SpotCacheStats {
+		return this.spots.stats();
 	}
 
 	/** As {@link sight}; answers the `known` section when this is the app's first observation in the session. */

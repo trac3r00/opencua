@@ -54,11 +54,9 @@ export function screenshotPointToScreen(point: Point, viewport: ScreenshotViewpo
 	const { windowBounds } = viewport;
 	const screenshotWidth = assertPositiveFinite(viewport.screenshotWidth, "screenshotWidth");
 	const screenshotHeight = assertPositiveFinite(viewport.screenshotHeight, "screenshotHeight");
-	const fractionX = clamp(point.x / screenshotWidth, 0, 1);
-	const fractionY = clamp(point.y / screenshotHeight, 0, 1);
 	return {
-		x: Math.round(windowBounds.x + fractionX * windowBounds.width),
-		y: Math.round(windowBounds.y + fractionY * windowBounds.height),
+		x: screenCoordinate(point.x / screenshotWidth, windowBounds.x, windowBounds.width),
+		y: screenCoordinate(point.y / screenshotHeight, windowBounds.y, windowBounds.height),
 	};
 }
 
@@ -86,6 +84,11 @@ function assertPositiveFinite(value: number, name: string): number {
 	return value;
 }
 
-function clamp(value: number, minimum: number, maximum: number): number {
-	return Math.min(maximum, Math.max(minimum, value));
+function screenCoordinate(fraction: number, origin: number, extent: number): number {
+	// Round inward at fractional edges. A sub-point window may contain no integer at all.
+	const first = Math.ceil(origin);
+	const last = Math.floor(origin + extent);
+	if (first > last) return origin;
+	const rounded = Math.round(origin + (Number.isNaN(fraction) ? 0 : fraction) * extent);
+	return Math.min(last, Math.max(first, rounded));
 }

@@ -47,7 +47,8 @@ if [[ ! -f "$signing_keychain" && -f "$repo/.signing/apple-cua-signing.keychain-
 	keychain_password="apple-cua-local-signing"
 fi
 if [[ -z "${OPENCUA_SIGN_IDENTITY:-}" && -f "$signing_keychain" ]]; then
-	if security find-identity -p codesigning -v "$signing_keychain" 2>/dev/null | grep -q "$stable_identity"; then
+	# No -v: the self-signed certificate is not trusted (trusting it needs a password dialog) and signs all the same.
+	if security find-identity -p codesigning "$signing_keychain" 2>/dev/null | grep -q "\"$stable_identity\""; then
 		OPENCUA_SIGN_IDENTITY="$stable_identity"
 	fi
 fi
@@ -118,6 +119,8 @@ info_plist() {
 	<string>$minimum_macos</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>opencua drives the apps you approve.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>opencua Buddy uses your microphone so you can talk to it.</string>
 </dict>
 </plist>
 PLIST

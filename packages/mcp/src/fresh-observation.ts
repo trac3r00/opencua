@@ -1,5 +1,3 @@
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { systemUiTargetOf } from "@opencua/core";
 
@@ -23,6 +21,7 @@ const APP_TOOLS: ReadonlySet<string> = new Set([
 	"select_text",
 	"drag",
 	"scroll",
+	"pinch",
 	"type_text",
 	"press_keys",
 	"invoke_menu",
@@ -31,6 +30,18 @@ const APP_TOOLS: ReadonlySet<string> = new Set([
 const OBSERVED_AGAIN =
 	"Observed again for you: observation is the app now and observation_token is live. Go on from them; no get_app_state is needed first.";
 
+/** The sentences of a refusal message that tell the caller to observe again, which a fresh observation answers. */
+const OBSERVE_AGAIN_SENTENCES = [
+	/\s*Nothing was dispatched; observe the app again before retrying\./g,
+	/;?\s*observe the app again for a fresh token\.?/g,
+	/,?\s*then observe again\.?/g,
+];
+
+function withoutObserveAgain(message: string): string {
+	const trimmed = OBSERVE_AGAIN_SENTENCES.reduce((text, sentence) => text.replace(sentence, ""), message).trim();
+	return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
 /** Observes `app` again: `windowId` when given, else the window its reads are bound to (see GuardedSession). */
 export type ObserveAgain = (app: string, windowId: number | undefined) => Promise<CallToolResult>;
 
@@ -38,12 +49,15 @@ function isRecord(value: unknown): value is Payload {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function answerOf(result: CallToolResult): { readonly index: number; readonly payload: Payload } | undefined {
+function answerOf(
+	result: CallToolResult,
+	parse: (text: string) => unknown = JSON.parse,
+): { readonly index: number; readonly payload: Payload } | undefined {
 	for (let index = result.content.length - 1; index >= 0; index -= 1) {
 		const item = result.content[index];
 		if (item?.type !== "text") continue;
 		try {
-			const payload: unknown = JSON.parse(item.text);
+			const payload = parse(item.text);
 			if (isRecord(payload)) return { index, payload };
 		} catch {
 			// Plain text (the SDK's own wording of a refused argument) is no answer to add to.
@@ -60,6 +74,9 @@ function answerOf(result: CallToolResult): { readonly index: number; readonly pa
  */
 function wantsObservation(name: string, failed: boolean, payload: Payload): boolean {
 	if (typeof payload["observation_token"] === "string") {
+		return false;
+	}
+	if (payload["control_handoff"] === true || payload["reason"] === "control-handoff") {
 		return false;
 	}
 	if (name === "open_app") {
@@ -81,8 +98,9 @@ export async function withFreshObservation(
 	call: { readonly name: string; readonly args: Readonly<Payload> },
 	result: CallToolResult,
 	observeAgain: ObserveAgain,
+	parse?: (text: string) => unknown,
 ): Promise<CallToolResult> {
-	const answer = APP_TOOLS.has(call.name) ? answerOf(result) : undefined;
+	const answer = APP_TOOLS.has(call.name) ? answerOf(result, parse) : undefined;
 	if (answer === undefined || !wantsObservation(call.name, result.isError === true, answer.payload)) {
 		return result;
 	}
@@ -106,28 +124,17 @@ export async function withFreshObservation(
 	}
 	const { observation_token, timing_ms: _timing, element_ref_format: _refs, ...state } = observation;
 	const { needsExplicitObservation: _needs, paused: _paused, ...kept } = answer.payload;
+	const message = kept["message"];
 	const merged = {
 		...kept,
+		// The answer now carries the observation its message asked for: telling the caller to observe again would
+		// contradict the suggestion below and cost it a turn.
+		...(typeof message === "string" ? { message: withoutObserveAgain(message) } : {}),
 		...(result.isError === true ? { suggestion: OBSERVED_AGAIN } : {}),
 		observation_token,
 		observation: state,
 	};
 	const content = [...result.content];
-	content[answer.index] = { type: "text", text: JSON.stringify(merged) };
+	content[answer.index] = { ...content[answer.index], type: "text", text: JSON.stringify(merged) };
 	return { ...result, content };
-}
-
-/** Every tools/call answer of `server` passes through {@link withFreshObservation}. */
-export function installFreshObservation(server: McpServer, observeAgain: ObserveAgain): void {
-	const original = server.server.setRequestHandler.bind(server.server);
-	server.server.setRequestHandler = (schema, handler) =>
-		original(schema, async (request, extra) => {
-			const result = await handler(request, extra);
-			if (request.method !== "tools/call") return result;
-			const parsed = CallToolResultSchema.safeParse(result);
-			if (!parsed.success) return result;
-			const args = request.params["arguments"];
-			const call = { name: String(request.params["name"]), args: isRecord(args) ? args : {} };
-			return { ...result, ...(await withFreshObservation(call, parsed.data, observeAgain)) };
-		});
 }

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync } from "node:fs";
 import { type Socket, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -44,6 +44,12 @@ export interface PointerOverlay {
 	 * `windowId` the overlay follows that window itself: its border moves, resizes and is raised with it.
 	 */
 	frame?(rect: Rect, pid: number, windowId?: number): void;
+	/**
+	 * Outline the part of the marked window the agent reads or is about to act in (a pane read on its own, a matched
+	 * control): a thin bracket outline inside the window's border that moves there from the last part it outlined and
+	 * fades out by itself after a moment. `hide(pid)` takes it down with the border.
+	 */
+	region?(rect: Rect, pid: number): void;
 	setMode(mode: PointerMode, pid?: number): void;
 	setScrollMode?(direction: ScrollDirection, pid?: number): void;
 	/**
@@ -54,6 +60,12 @@ export interface PointerOverlay {
 	keyPress?(pid?: number): void;
 	hide(pid?: number): void;
 	close(): void;
+	/**
+	 * Resolves once every command sent so far, to every cursor identity, has reached its overlay or been given up, or
+	 * after `deadlineMs`. A process on its way out awaits it after `close()`: its hides are queued, not yet delivered,
+	 * and an exit would leave the cursors and borders drawn on the person's screen.
+	 */
+	flush?(deadlineMs: number): Promise<void>;
 }
 
 // A transport carries newline-terminated commands ("set x y\n", "highlight ...\n",
@@ -63,6 +75,8 @@ export interface PointerOverlay {
 export interface OverlayTransport {
 	send(command: string, pid?: number, direct?: boolean): void;
 	queryState?(options?: { readonly deadlineMs?: number }): Promise<CursorState | null>;
+	/** Resolves once the commands sent so far are delivered or given up, or after `deadlineMs`. */
+	flush?(deadlineMs: number): Promise<void>;
 	close(): void;
 }
 
@@ -101,12 +115,29 @@ const overlayBinaryCandidatePaths: readonly string[] = [
 	join(moduleDirectory, "../../native/cursor-overlay"),
 ];
 
-export function cursorOverlaySocketPath(identity?: string): string {
+/** macOS sun_path holds 104 bytes including its terminator; a longer path is cut short when the daemon binds it. */
+const MAX_SOCKET_PATH_BYTES = 103;
+
+export function cursorOverlaySocketPath(identity?: string, directory: string = tmpdir(), shortRoot = "/tmp"): string {
 	const key = validCursorIdentity(identity);
-	// macOS sun_path holds 104 bytes including its terminator. Keep the filename
-	// short enough for the per-user /var/folders temporary directory.
-	const digest = createHash("sha256").update(key).digest("hex").slice(0, 24);
-	return join(tmpdir(), `ac-${digest}.sock`);
+	const name = `ac-${createHash("sha256").update(key).digest("hex").slice(0, 24)}.sock`;
+	const preferred = join(directory, name);
+	if (Buffer.byteLength(preferred) <= MAX_SOCKET_PATH_BYTES) return preferred;
+	// A long TMPDIR (a sandbox, CI, an agent's run directory) would leave the daemon listening on a cut name: no
+	// command would reach it and every one would start another daemon. The fallback is short, and a directory only
+	// this user can enter, so no other account can put a socket at the path first.
+	return join(ownedDirectory(join(shortRoot, `opencua-${process.getuid?.() ?? 0}`)), name);
+}
+
+/** `path` as a directory this user owns and nobody else can enter; anything else there is refused, not used. */
+function ownedDirectory(path: string): string {
+	mkdirSync(path, { recursive: true, mode: 0o700 });
+	const stat = lstatSync(path);
+	const uid = process.getuid?.();
+	if (!stat.isDirectory() || (uid !== undefined && stat.uid !== uid) || (stat.mode & 0o077) !== 0) {
+		throw new Error(`${path} is not a private directory of this user; the agent cursor is not drawn`);
+	}
+	return path;
 }
 // The task's hold (see task-hold.ts): the cursor and the window's border stay up through the agent's thinking between
 // calls instead of fading out and back in; the daemon still exits once the task is truly idle.
@@ -237,6 +268,12 @@ export function createCursorOverlay(
 			const bounds = `${Math.round(rect.x)} ${Math.round(rect.y)} ${Math.round(rect.width)} ${Math.round(rect.height)}`;
 			send(windowId === undefined ? `frame ${bounds}\n` : `frame ${bounds} ${windowId}\n`, pid);
 		},
+		region(rect: Rect, pid: number): void {
+			send(
+				`region ${Math.round(rect.x)} ${Math.round(rect.y)} ${Math.round(rect.width)} ${Math.round(rect.height)}\n`,
+				pid,
+			);
+		},
 		setMode(mode: PointerMode, pid?: number): void {
 			if (mode !== "keyboard") keyboardIntents().delete(pid);
 			send(`mode ${mode}\n`, pid);
@@ -267,6 +304,7 @@ export function createCursorOverlay(
 			}
 			labelsByIdentity.clear();
 			keyboardIntentsByIdentity.clear();
+			// Transports are kept (closing them is a no-op), so flush() can still wait for the hides queued here.
 			// Intentionally does NOT stop the daemon — it is shared across commands and
 			// self-terminates on its idle timeout. Closing here would kill the cursor
 			// the moment a single verb's process exits (the original "never showed" bug).
@@ -277,6 +315,11 @@ export function createCursorOverlay(
 					/* shared daemon outlives this command */
 				}
 			}
+		},
+		async flush(deadlineMs: number): Promise<void> {
+			await Promise.all(
+				[...new Set(transportsByIdentity.values())].map((transport) => transport?.flush?.(deadlineMs)),
+			);
 		},
 	};
 }
@@ -368,13 +411,15 @@ export function defaultSocketTransport(
 	socketPath = cursorOverlaySocketPath(),
 	connectSocket: ConnectOverlaySocket = connect,
 	color?: string,
-): OverlayTransport {
+): Required<OverlayTransport> {
 	let lastSpawnAt = Number.NEGATIVE_INFINITY;
 	// A binary that cannot be executed (ENOENT/EACCES) will not become executable by retrying every
 	// second, so one failure turns daemon spawning off; the overlay then stays a silent no-op.
 	let spawnFailed = false;
 	async function queryState(options?: { readonly deadlineMs?: number }): Promise<CursorState | null> {
-		const deadline = options?.deadlineMs === undefined ? undefined : Date.now() + Math.max(0, options.deadlineMs);
+		const budget = options?.deadlineMs;
+		if (budget !== undefined && (!Number.isFinite(budget) || budget <= 0)) return null;
+		const deadline = budget === undefined ? undefined : Date.now() + budget;
 		for (let attempt = 0; attempt <= 2; attempt += 1) {
 			const remaining = deadline === undefined ? undefined : deadline - Date.now();
 			if (remaining !== undefined && remaining <= 0) return null;
@@ -384,9 +429,10 @@ export function defaultSocketTransport(
 			} catch {
 				if (attempt < 2) {
 					const remainingAfterAttempt = deadline === undefined ? undefined : deadline - Date.now();
-					if (remainingAfterAttempt !== undefined && remainingAfterAttempt <= 0) return null;
-					const retryDelay = remainingAfterAttempt === undefined ? 150 : Math.min(150, remainingAfterAttempt);
-					await delay(retryDelay);
+					// A retry at the deadline cannot start. Don't spend the remaining budget waiting for it.
+					const retryDelay = 150;
+					if (remainingAfterAttempt !== undefined && remainingAfterAttempt <= retryDelay) return null;
+					await new Promise<void>((resolve) => setTimeout(resolve, retryDelay));
 				}
 			}
 		}
@@ -483,10 +529,14 @@ export function defaultSocketTransport(
 
 	const pending: Array<{ readonly command: string; readonly direct: boolean }> = [];
 	let sending = false;
+	/** Flushes waiting for the queue to run dry. */
+	const drained = new Set<() => void>();
 	function sendNext(): void {
 		const next = pending.shift();
 		if (next === undefined) {
 			sending = false;
+			for (const resolve of drained) resolve();
+			drained.clear();
 			return;
 		}
 		deliver(next.command, 0, sendNext, next.direct);
@@ -504,6 +554,18 @@ export function defaultSocketTransport(
 				sending = true;
 				sendNext();
 			}
+		},
+		flush(deadlineMs: number): Promise<void> {
+			if (!sending) return Promise.resolve();
+			return new Promise<void>((resolve) => {
+				const done = (): void => {
+					clearTimeout(deadline);
+					drained.delete(done);
+					resolve();
+				};
+				const deadline = setTimeout(done, deadlineMs);
+				drained.add(done);
+			});
 		},
 		close(): void {
 			/* shared daemon outlives this transport */

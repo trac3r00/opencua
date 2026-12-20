@@ -18,7 +18,7 @@ import {
 } from "./permission-entries.js";
 import { loadSettings, plannedRegistration } from "./settings.js";
 
-/** The oldest macOS opencua supports: the latest major release and the one before it (Tahoe and Sequoia). */
+/** The oldest macOS opencua supports (macOS 15 Sequoia, macOS 26 Tahoe, and macOS 27). */
 const MINIMUM_MACOS = "15.0";
 const MINIMUM_MACOS_NAME = "Sequoia";
 const MINIMUM_NODE_MAJOR = 20;
@@ -26,6 +26,7 @@ const MINIMUM_NODE_MAJOR = 20;
 export const HELPER_DISPLAY_NAME = "opencua-mcp";
 /** The System Settings panes `opencua doctor --fix` opens for a missing grant. */
 export const PRIVACY_PANES = {
+	microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
 	accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
 	screenRecording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
 	automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
@@ -113,6 +114,7 @@ export interface SelfCheckReport {
 	readonly permissions: {
 		readonly accessibility: boolean;
 		readonly screenRecording: boolean;
+		readonly microphone?: boolean | undefined;
 		/** Why a permission reads false because its check threw in the helper, not because it was denied. */
 		readonly errors?: PermissionErrors | undefined;
 	};
@@ -251,15 +253,19 @@ export function detectArchitecture(probe: ArchitectureProbe): HostArchitecture {
 	return { hardwareArch, nodeArch, nodeTranslated };
 }
 
+const DOT_VERSION_PATTERN = /^\d+(?:\.\d+)*$/;
+
 function versionAtLeast(version: string, minimum: string): boolean {
-	const actual = version.split(".").map((part) => Number.parseInt(part, 10));
-	const wanted = minimum.split(".").map((part) => Number.parseInt(part, 10));
+	const trimmedVersion = version.trim();
+	const trimmedMinimum = minimum.trim();
+	if (!DOT_VERSION_PATTERN.test(trimmedVersion) || !DOT_VERSION_PATTERN.test(trimmedMinimum)) {
+		return false;
+	}
+	const actual = trimmedVersion.split(".").map((part) => Number.parseInt(part, 10));
+	const wanted = trimmedMinimum.split(".").map((part) => Number.parseInt(part, 10));
 	for (let index = 0; index < Math.max(actual.length, wanted.length); index += 1) {
 		const left = actual[index] ?? 0;
 		const right = wanted[index] ?? 0;
-		if (Number.isNaN(left) || Number.isNaN(right)) {
-			return false;
-		}
 		if (left !== right) {
 			return left > right;
 		}
@@ -867,6 +873,7 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckReport | undefine
 		permissions: {
 			accessibility: permissions["accessibility"],
 			screenRecording: permissions["screenRecording"],
+			...(typeof permissions["microphone"] === "boolean" ? { microphone: permissions["microphone"] } : {}),
 			errors: Object.keys(errors).length > 0 ? errors : undefined,
 		},
 		sessionMode: typeof session?.["mode"] === "string" ? session["mode"] : undefined,

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import { McpError } from "@modelcontextprotocol/sdk/types.js";
@@ -13,6 +14,33 @@ import { failurePayload } from "./tool-errors.js";
 import type { ToolContent, ToolResult } from "./tool-result.js";
 
 const MAX_SAMPLES = 512;
+const MAX_TRACES = 128;
+
+export interface ToolTraceEntry {
+	readonly trace_id: string;
+	readonly tool: string;
+	readonly app?: string;
+	readonly started_at: string;
+	readonly handler_ms: number;
+	readonly format_ms: number;
+	readonly total_ms: number;
+	readonly bytes: number;
+	readonly ok: boolean;
+	readonly effect?: string;
+	readonly verified?: boolean;
+	readonly reason?: string;
+	readonly interrupted?: boolean;
+	readonly wrong_window?: boolean;
+}
+
+export interface AppUsageSnapshot {
+	readonly calls: number;
+	readonly errors: number;
+	readonly wrong_window: number;
+	readonly p50_ms: number;
+	readonly p95_ms: number;
+	readonly max_ms: number;
+}
 
 type ToolStats = {
 	calls: number;
@@ -26,18 +54,19 @@ type ToolSnapshot = {
 	calls: number;
 	errors: number;
 	p50_ms: number;
+	p95_ms: number;
 	max_ms: number;
 	bytes: number;
 };
 
-function quantile(samples: readonly number[], percentile: number): number {
-	if (samples.length === 0) return 0;
-	const sorted = [...samples].sort((left, right) => left - right);
-	return sorted[Math.ceil(percentile * sorted.length) - 1] ?? 0;
+function emptyStats(): ToolStats {
+	return { calls: 0, errors: 0, bytes: 0, samples: [], sampleIndex: 0 };
 }
 
-function addSample(stats: ToolStats, durationMs: number): void {
-	const duration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
+function addSample(stats: ToolStats, duration: number, isError: boolean, bytes: number): void {
+	stats.calls++;
+	stats.errors += Number(isError);
+	stats.bytes += bytes;
 	if (stats.samples.length < MAX_SAMPLES) {
 		stats.samples.push(duration);
 		return;
@@ -47,23 +76,25 @@ function addSample(stats: ToolStats, durationMs: number): void {
 }
 
 function snapshotTool(stats: ToolStats): ToolSnapshot {
+	const sorted = [...stats.samples].sort((left, right) => left - right);
 	return {
 		calls: stats.calls,
 		errors: stats.errors,
-		p50_ms: quantile(stats.samples, 0.5),
-		max_ms: stats.samples.length === 0 ? 0 : Math.max(...stats.samples),
+		p50_ms: sorted[Math.ceil(0.5 * sorted.length) - 1] ?? 0,
+		p95_ms: sorted[Math.ceil(0.95 * sorted.length) - 1] ?? 0,
+		max_ms: sorted.at(-1) ?? 0,
 		bytes: stats.bytes,
 	};
 }
 
+type AppStats = ToolStats & { wrongWindow: number };
+
 export class ToolUsageRegistry {
 	private readonly startedAt: number;
 	private readonly tools = new Map<string, ToolStats>();
-	private calls = 0;
-	private errors = 0;
-	private totalBytes = 0;
-	private readonly samples: number[] = [];
-	private sampleIndex = 0;
+	private readonly apps = new Map<string, AppStats>();
+	private readonly traceRing: ToolTraceEntry[] = [];
+	private readonly overall = emptyStats();
 
 	constructor(now: () => number = Date.now) {
 		this.startedAt = now();
@@ -71,34 +102,39 @@ export class ToolUsageRegistry {
 
 	record(name: string, durationMs: number, isError: boolean, bytes: number): void {
 		const duration = Number.isFinite(durationMs) ? Math.max(0, durationMs) : 0;
-		const byteCount = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
-		const stats = this.tools.get(name) ?? {
-			calls: 0,
-			errors: 0,
-			bytes: 0,
-			samples: [],
-			sampleIndex: 0,
-		};
-		stats.calls++;
-		stats.errors += Number(isError);
-		stats.bytes += byteCount;
-		this.tools.set(name, stats);
-		this.calls++;
-		this.errors += Number(isError);
-		this.totalBytes += byteCount;
-		addSample(stats, duration);
-		const overall: ToolStats = {
-			calls: this.calls,
-			errors: this.errors,
-			bytes: this.totalBytes,
-			samples: this.samples,
-			sampleIndex: this.sampleIndex,
-		};
-		addSample(overall, duration);
-		this.sampleIndex = overall.sampleIndex;
+		const byteCount = Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : 0;
+		let stats = this.tools.get(name);
+		if (stats === undefined) {
+			stats = emptyStats();
+			this.tools.set(name, stats);
+		}
+		addSample(stats, duration, isError, byteCount);
+		addSample(this.overall, duration, isError, byteCount);
 	}
 
-	snapshot(): {
+	recordTrace(entry: ToolTraceEntry): void {
+		if (this.traceRing.length >= MAX_TRACES) {
+			this.traceRing.shift();
+		}
+		this.traceRing.push(entry);
+		if (entry.app !== undefined && entry.app.length > 0) {
+			let appStats = this.apps.get(entry.app);
+			if (appStats === undefined) {
+				appStats = { ...emptyStats(), wrongWindow: 0 };
+				this.apps.set(entry.app, appStats);
+			}
+			addSample(appStats, entry.total_ms, !entry.ok, entry.bytes);
+			if (entry.wrong_window === true) {
+				appStats.wrongWindow += 1;
+			}
+		}
+	}
+
+	traces(): readonly ToolTraceEntry[] {
+		return [...this.traceRing];
+	}
+
+	snapshot(options?: { readonly includeTraces?: boolean }): {
 		since: number;
 		calls: number;
 		errors: number;
@@ -108,20 +144,41 @@ export class ToolUsageRegistry {
 		max_ms: number;
 		slowest_ms: number;
 		by_tool: Record<string, ToolSnapshot>;
+		by_app?: Record<string, AppUsageSnapshot>;
+		recent_traces?: readonly ToolTraceEntry[];
 	} {
 		const byTool = Object.fromEntries([...this.tools].map(([name, stats]) => [name, snapshotTool(stats)]));
-		const samples = [...this.samples];
-		const max = samples.length === 0 ? 0 : Math.max(...samples);
-		return {
+		const { bytes, ...overall } = snapshotTool(this.overall);
+		const base = {
 			since: this.startedAt,
-			calls: this.calls,
-			errors: this.errors,
-			total_bytes: this.totalBytes,
-			p50_ms: quantile(samples, 0.5),
-			p95_ms: quantile(samples, 0.95),
-			max_ms: max,
-			slowest_ms: max,
+			...overall,
+			total_bytes: bytes,
+			slowest_ms: overall.max_ms,
 			by_tool: byTool,
+		};
+		if (options?.includeTraces !== true) {
+			return base;
+		}
+		const byApp = Object.fromEntries(
+			[...this.apps].map(([app, stats]) => {
+				const snap = snapshotTool(stats);
+				return [
+					app,
+					{
+						calls: snap.calls,
+						errors: snap.errors,
+						wrong_window: stats.wrongWindow,
+						p50_ms: snap.p50_ms,
+						p95_ms: snap.p95_ms,
+						max_ms: snap.max_ms,
+					},
+				];
+			}),
+		);
+		return {
+			...base,
+			by_app: byApp,
+			recent_traces: [...this.traceRing],
 		};
 	}
 }
@@ -154,10 +211,6 @@ function withTiming(payload: Record<string, unknown>, timing: Timing): Record<st
 	};
 }
 
-function resultOf(content: ToolContent[], isError: boolean | undefined): ToolResult {
-	return { content, ...(isError === undefined ? {} : { isError }) };
-}
-
 /** A result with no JSON object gets timing as its own text, ahead of the original last text item when there is one. */
 function withTimingText(result: ToolResult, timing: Timing): ToolResult {
 	const timingText = { type: "text" as const, text: JSON.stringify({ timing_ms: timing }) };
@@ -165,31 +218,37 @@ function withTimingText(result: ToolResult, timing: Timing): ToolResult {
 	const content = result.content.some((item) => item.type === "text")
 		? [timingText, ...result.content]
 		: [...result.content, timingText];
-	return resultOf(content, result.isError);
+	return { ...result, content };
 }
 
 export function mergeTiming(result: ToolResult, timing: Timing): ToolResult {
 	const found = timedPayload(result.content);
 	if (found === undefined) return withTimingText(result, timing);
 	const content = [...result.content];
-	content[found.index] = { type: "text", text: JSON.stringify(withTiming(found.payload, timing)) };
-	return resultOf(content, result.isError);
+	content[found.index] = {
+		...content[found.index],
+		type: "text",
+		text: JSON.stringify(withTiming(found.payload, timing)),
+	};
+	return { ...result, content };
 }
 
 /**
  * What a wrapped tool answers: `withSnapshotRefs(mergeTiming(result, timing))`, byte for byte, with the payload parsed
  * and serialized once instead of twice. An observation's payload is most of its cost to answer.
  */
-export function finishToolResult(result: ToolResult, timing: Timing): ToolResult {
+export function finishToolResult(result: ToolResult, timing: Timing, traceId?: string): ToolResult {
 	const found = timedPayload(result.content);
 	if (found === undefined) return withSnapshotRefs(withTimingText(result, timing));
+	const withMeta = withTiming(found.payload, timing);
+	const enriched = traceId === undefined ? withMeta : { ...withMeta, trace_id: traceId };
 	const content = result.content.map(
 		(item, index): ToolContent =>
 			index === found.index
-				? { type: "text", text: JSON.stringify(withSnapshotRefFormat(withTiming(found.payload, timing))) }
+				? { ...item, type: "text", text: JSON.stringify(withSnapshotRefFormat(enriched)) }
 				: withSnapshotRefText(item),
 	);
-	return resultOf(content, result.isError);
+	return { ...result, content };
 }
 
 export type HeartbeatTimer = { readonly unref?: () => unknown };
@@ -233,18 +292,21 @@ export class TimingHeartbeat {
 		if (this.progressToken === undefined || this.timer !== undefined || this.stopped) return;
 		const progressToken = this.progressToken;
 		const startedAt = this.now();
-		this.timer = this.schedule(() => {
+		this.timer = this.schedule(async () => {
 			if (this.stopped || this.sending) return;
 			this.sending = true;
-			this.progress = Math.max(this.progress + 1, Math.floor((this.now() - startedAt) / 1000));
-			void Promise.resolve(
-				this.send({
+			const elapsed = Math.floor((this.now() - startedAt) / 1000);
+			this.progress = Math.max(this.progress + 1, Number.isFinite(elapsed) ? elapsed : 0);
+			try {
+				await this.send({
 					method: "notifications/progress",
 					params: { progressToken, progress: this.progress },
-				}),
-			).finally(() => {
+				});
+			} catch {
+				// Progress is advisory. A disconnected listener must not stop later ticks.
+			} finally {
 				this.sending = false;
-			});
+			}
 		}, 1000);
 		this.timer.unref?.();
 	}
@@ -274,6 +336,74 @@ function resultBytes(result: CallToolResult): number {
 	}, 0);
 }
 
+function traceIdFrom(extra: ToolInvocationExtra): string {
+	const meta = extra?._meta as Record<string, unknown> | undefined;
+	const supplied = meta?.["traceId"] ?? meta?.["trace_id"];
+	if (typeof supplied === "string" && supplied.trim().length > 0) {
+		return supplied.trim();
+	}
+	return `tr_${randomBytes(6).toString("hex")}`;
+}
+
+function appNameFromInput(input: unknown): string | undefined {
+	if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+	const rec = input as Record<string, unknown>;
+	const app = rec["app"] ?? rec["name"];
+	return typeof app === "string" && app.trim().length > 0 ? app.trim() : undefined;
+}
+
+const WRONG_WINDOW_REASONS = new Set([
+	"window-missing",
+	"window-changed",
+	"window-bounds-changed",
+	"token-observation-mismatch",
+	"control-handoff",
+]);
+
+function roundTenth(ms: number): number {
+	return Math.round(Math.max(0, ms) * 10) / 10;
+}
+
+function extractTraceOutcome(result: ToolResult): {
+	readonly effect?: string;
+	readonly verified?: boolean;
+	readonly reason?: string;
+	readonly interrupted?: boolean;
+	readonly wrong_window?: boolean;
+} {
+	const found = timedPayload(result.content);
+	if (found === undefined) return {};
+	const payload = found.payload;
+	const effect = typeof payload["effect"] === "string" ? payload["effect"] : undefined;
+	const reason =
+		typeof payload["reason"] === "string"
+			? payload["reason"]
+			: typeof payload["refused"] === "string"
+				? payload["refused"]
+				: undefined;
+	const verification =
+		typeof payload["verification"] === "object" && payload["verification"] !== null
+			? (payload["verification"] as Record<string, unknown>)
+			: undefined;
+	const verified =
+		typeof payload["verified"] === "boolean"
+			? payload["verified"]
+			: typeof verification?.["verified"] === "boolean"
+				? verification["verified"]
+				: effect === "confirmed"
+					? true
+					: undefined;
+	const interrupted = reason === "user-stopped" || reason === "interrupted" || undefined;
+	const wrong_window = (reason !== undefined && WRONG_WINDOW_REASONS.has(reason)) || undefined;
+	return {
+		...(effect === undefined ? {} : { effect }),
+		...(verified === undefined ? {} : { verified }),
+		...(reason === undefined ? {} : { reason }),
+		...(interrupted === undefined ? {} : { interrupted }),
+		...(wrong_window === undefined ? {} : { wrong_window }),
+	};
+}
+
 /**
  * Install always-on timing and a progress heartbeat on every tool this server registers. The wrapper
  * measures the handler, records bounded usage, merges `timing_ms` into the model-visible JSON, and
@@ -287,35 +417,81 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 			const hasInputSchema = config.inputSchema !== undefined;
 			const input = hasInputSchema ? invocation[0] : undefined;
 			const extra = (hasInputSchema ? invocation[1] : invocation[0]) as ToolInvocationExtra;
+			const traceId = traceIdFrom(extra);
+			const app = appNameFromInput(input);
+			const startedIso = new Date().toISOString();
 			const token = progressTokenFrom(extra);
-			const heartbeat = new TimingHeartbeat({
-				progressToken: token,
-				send: async (notification) => {
-					if (extra === undefined) return;
-					try {
-						await extra.sendNotification(notification);
-					} catch (error: unknown) {
-						const details = error instanceof Error ? error.message : String(error);
-						process.stderr.write(`Failed to send ${name} heartbeat: ${details}\n`);
-					}
-				},
-			});
-			heartbeat.start();
+			const heartbeat =
+				token === undefined || extra === undefined
+					? undefined
+					: new TimingHeartbeat({
+							progressToken: token,
+							send: (notification) => extra.sendNotification(notification),
+						});
+			heartbeat?.start();
 			const startedAt = performance.now();
 			try {
-				const callbackArgs = hasInputSchema ? [resolveSnapshotRefs(input), extra] : [extra];
+				const callbackArgs = hasInputSchema ? [resolveSnapshotRefs(input, name), extra] : [extra];
 				const result = (await Reflect.apply(callback, undefined, callbackArgs)) as CallToolResult;
-				const durationMs = performance.now() - startedAt;
+				const handlerEnd = performance.now();
+				const handlerMs = handlerEnd - startedAt;
 				const bytes = resultBytes(result);
-				usage.record(name, durationMs, result.isError === true, bytes);
-				return finishToolResult(result as ToolResult, {
-					total: Math.round(durationMs * 10) / 10,
-					handler: Math.round(durationMs * 10) / 10,
+				const outcome = extractTraceOutcome(result as ToolResult);
+				const formatStart = performance.now();
+				const formatted = finishToolResult(
+					result as ToolResult,
+					{
+						handler: roundTenth(handlerMs),
+						format: 0,
+						total: roundTenth(handlerMs),
+						bytes,
+					},
+					traceId,
+				);
+				const formatMs = performance.now() - formatStart;
+				const totalMs = handlerMs + formatMs;
+				const finalResult =
+					roundTenth(formatMs) > 0
+						? finishToolResult(
+								result as ToolResult,
+								{
+									handler: roundTenth(handlerMs),
+									format: roundTenth(formatMs),
+									total: roundTenth(totalMs),
+									bytes,
+								},
+								traceId,
+							)
+						: formatted;
+				usage.record(name, totalMs, result.isError === true, bytes);
+				usage.recordTrace({
+					trace_id: traceId,
+					tool: name,
+					...(app === undefined ? {} : { app }),
+					started_at: startedIso,
+					handler_ms: roundTenth(handlerMs),
+					format_ms: roundTenth(formatMs),
+					total_ms: roundTenth(totalMs),
 					bytes,
+					ok: result.isError !== true,
+					...outcome,
 				});
+				return finalResult;
 			} catch (error: unknown) {
-				const durationMs = performance.now() - startedAt;
-				usage.record(name, durationMs, true, 0);
+				const handlerMs = performance.now() - startedAt;
+				usage.record(name, handlerMs, true, 0);
+				usage.recordTrace({
+					trace_id: traceId,
+					tool: name,
+					...(app === undefined ? {} : { app }),
+					started_at: startedIso,
+					handler_ms: roundTenth(handlerMs),
+					format_ms: 0,
+					total_ms: roundTenth(handlerMs),
+					bytes: 0,
+					ok: false,
+					reason: error instanceof McpError ? "mcp-error" : "handler-error",
+				});
 				if (error instanceof McpError) {
 					throw error;
 				}
@@ -331,15 +507,21 @@ export function installToolTiming(server: McpServer, usage: ToolUsageRegistry): 
 										message.trim().length === 0
 											? "tool failed without error details; observe the app before retrying"
 											: message,
+									trace_id: traceId,
 									...failurePayload(error),
 								}),
 							},
 						],
 					},
-					{ total: Math.round(durationMs * 10) / 10, handler: Math.round(durationMs * 10) / 10, bytes: 0 },
+					{
+						total: roundTenth(handlerMs),
+						handler: roundTenth(handlerMs),
+						format: 0,
+						bytes: 0,
+					},
 				);
 			} finally {
-				heartbeat.stop();
+				heartbeat?.stop();
 			}
 		}) as typeof callback;
 		return original(name, config, wrapped);

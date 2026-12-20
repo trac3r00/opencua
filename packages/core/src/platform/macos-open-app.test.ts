@@ -441,3 +441,68 @@ describe("#given a background launch whose first window comes later #when opened
 		expect(result.windowReady).toBe(false);
 	});
 });
+
+describe("#given an absolute .app path #when opened #then the launched bundle is matched by its path (issue #85)", () => {
+	const samplePath = "/Users/me/Build/Sample Editor.app";
+	const sample: AppInfo = {
+		name: "Sample Editor",
+		bundleId: "org.example.sample-editor",
+		pid: 4321,
+		isRunning: true,
+		path: samplePath,
+	};
+	const otherInstall: AppInfo = { ...sample, pid: 9999, path: "/Applications/Sample Editor.app" };
+
+	for (const target of [
+		"Sample Editor",
+		"org.example.sample-editor",
+		"Sample Editor.app",
+		samplePath,
+		`${sample.path}/`,
+	]) {
+		it(`answers with the launched pid for ${JSON.stringify(target)}, even with a zero timeout`, async () => {
+			const lister = new FakeLister();
+			const { launcher, targets } = recordingLauncher();
+			const launching: AppOpenLauncher = {
+				async launch(name: string): Promise<void> {
+					await launcher.launch(name);
+					lister.apps = [sample];
+				},
+			};
+
+			const result = await openApplication(lister, target, { launcher: launching, timeoutMs: 0 });
+
+			expect(result.pid).toBe(4321);
+			expect(result.launched).toBe(true);
+			expect(targets).toEqual([target]);
+		});
+	}
+
+	it("does not take another installation with the same bundle file name for the requested one", async () => {
+		const lister = new FakeLister();
+		lister.apps = [otherInstall];
+		const { launcher, targets } = recordingLauncher();
+		const launching: AppOpenLauncher = {
+			async launch(name: string): Promise<void> {
+				await launcher.launch(name);
+				lister.apps = [otherInstall, sample];
+			},
+		};
+
+		const result = await openApplication(lister, samplePath, { launcher: launching, timeoutMs: 0 });
+
+		expect(targets).toEqual([samplePath]);
+		expect(result.pid).toBe(4321);
+	});
+
+	it("finds the requested installation already running without launching it again", async () => {
+		const lister = new FakeLister();
+		lister.apps = [otherInstall, sample];
+		const { launcher, targets } = recordingLauncher();
+
+		const result = await openApplication(lister, samplePath, { launcher: { ...launcher, background: true } });
+
+		expect(result).toMatchObject({ pid: 4321, launched: false });
+		expect(targets).toEqual([]);
+	});
+});

@@ -301,3 +301,65 @@ describe("#given an ad-hoc signed helper that holds grants #when --fix would reb
 		expect(mac.printed()).not.toContain("is signed ad hoc and holds");
 	});
 });
+
+describe("#given Accessibility and Screen Recording are already granted with only optional Automation warnings #when --fix plans or runs #then it does not ask to grant another permission (G5)", () => {
+	function readyWithAutomationWarnings(): DoctorFacts {
+		const facts = readyFacts();
+		return {
+			...facts,
+			selfCheck: {
+				ok: true,
+				report: {
+					permissions: { accessibility: true, screenRecording: true },
+					sessionMode: "console",
+					processArch: "arm64",
+					processNode: "v22.23.2",
+					nativeCapture: { available: true, error: "" },
+					automation: {
+						"com.apple.systemevents": "not-determined",
+						"com.apple.finder": "denied",
+					},
+				},
+			},
+		};
+	}
+
+	it("plans zero repairs and makes zero grant/open calls when only optional Automation warnings remain", async () => {
+		const report = evaluateDoctor(readyWithAutomationWarnings());
+		expect(report.ready).toBe(true);
+		expect(planRepairs(report)).toEqual([]);
+
+		const mac = fakeMac();
+		const outcome = await runDoctorFix(
+			{ ...UNATTENDED, guidePermissions: true },
+			{ ...mac.deps, gather: readyWithAutomationWarnings },
+		);
+
+		expect(mac.calls).toEqual([]);
+		expect(outcome.report.ready).toBe(true);
+	});
+
+	it("opens only failed required permission panes in unattended mode, ignoring optional Automation warnings", async () => {
+		const facts = readyWithAutomationWarnings();
+		const missingAccOnly: DoctorFacts = {
+			...facts,
+			selfCheck: {
+				ok: true,
+				report: {
+					permissions: { accessibility: false, screenRecording: true },
+					sessionMode: "console",
+					processArch: "arm64",
+					processNode: "v22.23.2",
+					nativeCapture: { available: true, error: "" },
+					automation: { "com.apple.finder": "denied" },
+				},
+			},
+		};
+		const mac = fakeMac();
+
+		await runDoctorFix(UNATTENDED, { ...mac.deps, gather: () => missingAccOnly });
+
+		expect(mac.calls).toEqual(["register permissions", `open ${PRIVACY_PANES.accessibility}`]);
+		expect(mac.printed()).not.toContain(PRIVACY_PANES.automation);
+	});
+});

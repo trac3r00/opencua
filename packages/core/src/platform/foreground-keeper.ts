@@ -18,8 +18,7 @@ import {
  *   it within LAUNCH_WATCH_MILLISECONDS (a launch answers late). An app that comes forward with nothing sent to it
  *   just before is the person's;
  * - nothing shows the person at it: no mouse button or switch key down, the pointer at rest, and not on the Dock or
- *   on a window of that app (see person-switch.ts). Typing in their own app is no such sign: a person typing while
- *   another app takes the front is the case the keeper exists for.
+ *   on a window of that app (see person-switch.ts). Once a touched app has the front, typing might be meant for it.
  * Otherwise the app stays in front, the watch ends and the next reply says so (takeLeftInFront): in doubt the front
  * is never taken back.
  */
@@ -27,11 +26,12 @@ export interface ForegroundKeeperDeps {
 	frontmostPid(): number | undefined;
 	/** The person's keyboard, mouse and pointer as they are now. */
 	readonly person: PhysicalInputProbe;
+	/** Also veto ordinary typing, which is not an app-switch gesture. */
+	readonly keyboardBusy?: () => boolean;
 	/**
-	 * Bring `pid` back to the front; false when it was not done. An app that takes the front again is sent back again
-	 * only while `unopposed` answers true: it turns false once something shows the person at the app in front.
+	 * Recheck `unopposed` immediately before every write, including the first. Never queue an activation for later.
 	 */
-	restore(pid: number, unopposed: () => boolean): Promise<boolean>;
+	restore(pid: number, unopposed: () => boolean, thief: number): Promise<boolean>;
 	now(): number;
 }
 
@@ -117,13 +117,19 @@ export class ForegroundKeeper {
 	private touch(pid: number, frontBefore: number | undefined, watchMs: number, ownMs: number): Sent | undefined {
 		const now = this.deps.now();
 		const front = frontBefore ?? this.deps.frontmostPid();
-		const previous = this.watch !== undefined && now <= this.watch.until ? this.watch : undefined;
-		const personPid =
-			front !== undefined && front !== pid && previous?.touched.has(front) !== true ? front : previous?.personPid;
-		if (personPid === undefined) {
+		if (front === undefined) {
 			this.stop();
 			return undefined;
 		}
+		let previous = this.watch;
+		if (previous !== undefined && (now > previous.until || front !== previous.personPid)) {
+			// Only a still-attributable steal can bridge two inputs. A different owner starts a fresh watch.
+			if (!previous.touched.has(front) || !this.canRestore(previous, front)) {
+				this.stop();
+				previous = undefined;
+			}
+		}
+		const personPid = previous?.personPid ?? front;
 		if (personPid === pid) {
 			// Input to the app the person has in front: it cannot take the front from itself, so it is never a thief.
 			return undefined;
@@ -151,7 +157,7 @@ export class ForegroundKeeper {
 	/** Put the person's app back if a touched app took the front from them; undefined when nothing was done. */
 	async check(): Promise<ForegroundRestore | undefined> {
 		const watch = this.watch;
-		if (watch === undefined || this.checking) {
+		if (watch === undefined) {
 			return undefined;
 		}
 		const now = this.deps.now();
@@ -161,24 +167,48 @@ export class ForegroundKeeper {
 		}
 		watch.person.sample();
 		const front = this.deps.frontmostPid();
-		if (front === undefined || !watch.touched.has(front)) {
+		if (front === watch.personPid) {
 			this.lastOtherFrontAt = now;
 			return undefined;
 		}
-		const since = this.lastOtherFrontAt - SWITCH_SLACK_MILLISECONDS;
-		const reason = this.ownInput(front, now) ? watch.person.signal(front, since) : "no_own_input";
-		if (reason !== undefined) {
-			this.left = { pid: front, reason };
+		if (front === undefined || !watch.touched.has(front)) {
 			this.stop();
 			return undefined;
 		}
+		// Continue observing while another check awaits its native retry, but never start two restores.
+		if (!this.canRestore(watch, front) || this.checking) {
+			return undefined;
+		}
 		this.checking = true;
+		let pending = true;
 		try {
-			const unopposed = (): boolean => watch.person.signal(front, since) === undefined;
-			return { thief: front, restored: watch.personPid, ok: await this.deps.restore(watch.personPid, unopposed) };
+			const unopposed = (): boolean => pending && this.canRestore(watch, front);
+			const ok = await this.deps.restore(watch.personPid, unopposed, front);
+			// A failed hand-back can mean the window or front changed while we were waiting. Do not
+			// start it again on the next poll, and do not cancel a replacement watch.
+			if (!ok && this.watch === watch) this.stop();
+			return { thief: front, restored: watch.personPid, ok: ok && this.watch === watch };
 		} finally {
+			pending = false;
 			this.checking = false;
 		}
+	}
+
+	private canRestore(watch: Watch, front: number): boolean {
+		if (this.watch !== watch) return false;
+		const signal = watch.person.signal(front, this.lastOtherFrontAt - SWITCH_SLACK_MILLISECONDS);
+		const busy = this.deps.keyboardBusy?.() === true;
+		// Hit-testing can be slow. Read the front and the deadlines *after* the probes.
+		const current = this.deps.frontmostPid();
+		const now = this.deps.now();
+		if (this.watch !== watch) return false;
+		const reason = this.ownInput(front, now) ? signal : "no_own_input";
+		if (current === front && now <= watch.until && reason === undefined && !busy) return true;
+		if (current === front && now <= watch.until && reason !== undefined) {
+			this.left = { pid: front, reason };
+		}
+		this.stop();
+		return false;
 	}
 
 	/** Whether app `pid` coming forward now is OpenCUA's doing: input to it is going out, or went out just before. */

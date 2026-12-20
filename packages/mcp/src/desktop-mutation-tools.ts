@@ -12,13 +12,16 @@ import {
 	clickResolvedTarget,
 	drag,
 	performSecondaryAction,
+	pinch,
 	pressKeys,
+	requirePinch,
 	scroll,
 	selectText,
 	setValue,
 	typeText,
 	validateClick,
 	validateDrag,
+	validatePinch,
 } from "./mutation-actions.js";
 import {
 	type ScreenHandoff,
@@ -35,6 +38,7 @@ import {
 	clickTargetSchema,
 	dragSchema,
 	keySequenceEntries,
+	macosPinchSchema,
 	parseRunSteps,
 	performSecondaryActionSchema,
 	pressKeysSchema,
@@ -73,7 +77,10 @@ function outcomeOptions(input: {
 }
 
 /** Cancellation and progress for a long batch, taken from the MCP request that started it. */
-function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotification>): RunControl {
+function runControlFrom(
+	extra: RequestHandlerExtra<ServerRequest, ServerNotification>,
+	notes?: readonly string[],
+): RunControl {
 	const progressToken = extra._meta?.progressToken;
 	if (progressToken === undefined) {
 		return { signal: extra.signal };
@@ -81,8 +88,13 @@ function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotifica
 	return {
 		signal: extra.signal,
 		onProgress: (progress, total, message) => {
+			const note = notes?.[progress - 1];
+			const status = note ? `${message}: ${note.replace(/[\r\n\t]/g, " ")}` : message;
 			extra
-				.sendNotification({ method: "notifications/progress", params: { progressToken, progress, total, message } })
+				.sendNotification({
+					method: "notifications/progress",
+					params: { progressToken, progress, total, message: status },
+				})
 				.catch((error: unknown) => {
 					const details = error instanceof Error ? error.message : String(error);
 					process.stderr.write(`Failed to send run_steps progress: ${details}\n`);
@@ -308,7 +320,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Run up to 20 ordered steps in one call: a known flow costs one turn. A step names its element by element_index (rechecked) or target (resolved right before it, so UI an earlier step opened is reached); wait_for pauses until a target or window_title shows. All steps validate before dispatch; stops at the first failure, no match or timeout with that step's status and reason. Cancellable between steps; progress needs progressToken. expect verifies the outcome; pace=fast uses cheap guards between actions.",
+				"Prevalidate up to 20 steps; stop on failure or timeout. Recheck element_index or resolve target per step. wait_for: target or window_title. Cancel between steps. progressToken streams status with optional step_notes. pace=fast keeps guards. Dispatch isn't success: verify with expect.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -321,7 +333,7 @@ export function registerDesktopMutationTools(
 				expectFromInput(input.expect),
 				createRunStepDriver(resolvedComputer),
 				outcomeOptions(input),
-				{ ...runControlFrom(extra), ...(input.pace === undefined ? {} : { pace: input.pace }) },
+				{ ...runControlFrom(extra, input.step_notes), ...(input.pace === undefined ? {} : { pace: input.pace }) },
 			),
 	);
 
@@ -403,6 +415,31 @@ export function registerDesktopMutationTools(
 				outcomeOptions(input),
 			);
 		},
+	);
+
+	server.registerTool(
+		"pinch",
+		{
+			description: mutationDescription(
+				"Send a trackpad magnify gesture at an observed element, screenshot coordinates x,y, or window centre. Use scale > 1 for zoom in or 0 < scale < 1 for zoom out. Driver support does not prove the app zoomed; verify the zoom level or inspect the resulting screenshot.",
+			),
+			inputSchema: macosPinchSchema,
+			annotations: MUTATION_ANNOTATIONS,
+		},
+		async (input) =>
+			await session.mutate(
+				input.observation_token,
+				input.app,
+				(observation) => {
+					validatePinch(input, observation);
+					requirePinch(resolvedComputer);
+				},
+				async (targetPid, observation) => await pinch(resolvedComputer, targetPid, observation, input),
+				{
+					...outcomeOptions(input),
+					screenPoints: true,
+				},
+			),
 	);
 
 	server.registerTool(

@@ -2,10 +2,22 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { StopStatus, StopStatusSource } from "@opencua/core";
+import type { ControlState, ControlStateSource, StopStatus, StopStatusSource } from "@opencua/core";
 import { StopSwitch } from "@opencua/core";
 import { createHarness, jsonPayload, observe } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
+
+class MutableControl implements ControlStateSource {
+	state: ControlState = { mode: "agent", updatedAt: "2026-01-01T00:00:00.000Z" };
+
+	set(mode: ControlState["mode"], updatedAt: string, reason?: string): void {
+		this.state = { mode, updatedAt, ...(reason === undefined ? {} : { reason }) };
+	}
+
+	read(): ControlState {
+		return this.state;
+	}
+}
 
 class MutableStop implements StopStatusSource {
 	state: StopStatus = { stopped: false };
@@ -205,5 +217,108 @@ describe("user stop #given the user stopped computer use #when an agent mutates 
 		} finally {
 			rmSync(directory, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("control handoff #given the user pauses or takes over and hands control back #then pre-handoff tokens are invalidated and window changes are reported", () => {
+	it("refuses a pre-takeover token after explicit handback even in compact mode without auto-reobserving", async () => {
+		const stop = new MutableStop();
+		const control = new MutableControl();
+		const harness = await createHarness(new FakeGuardedComputer(), undefined, undefined, {
+			stopSwitch: stop,
+			serverOptions: { controlState: control, replies: "compact" },
+		});
+		closeHarness = harness.close;
+		const token = await observe(harness);
+
+		stop.stop("cli");
+		control.set("user-takeover", "2026-01-01T00:00:05.000Z", "user takeover");
+		stop.resume();
+		control.set("agent", "2026-01-01T00:00:10.000Z", "the person gave control back");
+
+		const click = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: token, element_index: "9" },
+		});
+
+		expect(click.isError).toBe(true);
+		const payload = jsonPayload(click);
+		expect(payload).toMatchObject({
+			input: "not_sent",
+			effect: "refused",
+			reason: "control-handoff",
+			control_handoff: true,
+			escalation: { target: "session", reason: "stale_observation" },
+		});
+		expect(payload["observation_token"]).toBeUndefined();
+		expect(harness.computer.effects.filter((effect) => effect.kind !== "close")).toEqual([]);
+	});
+
+	it("reports changed_since_handoff on the first post-handback observation when the window or title changed", async () => {
+		const stop = new MutableStop();
+		const control = new MutableControl();
+		const computer = new FakeGuardedComputer();
+		const harness = await createHarness(computer, undefined, undefined, {
+			stopSwitch: stop,
+			serverOptions: { controlState: control },
+		});
+		closeHarness = harness.close;
+
+		computer.stateExtras = { windowTitle: "Original Document" };
+		const initialToken = await observe(harness);
+		expect(initialToken).toEqual(expect.any(String));
+
+		stop.stop("cli");
+		control.set("user-takeover", "2026-01-01T00:01:00.000Z", "takeover");
+		computer.windowId = 999;
+		computer.stateExtras = { windowTitle: "Different Document" };
+		stop.resume();
+		control.set("agent", "2026-01-01T00:01:10.000Z", "handback");
+
+		const fresh = await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder" } });
+		expect(fresh.isError).not.toBe(true);
+		expect(jsonPayload(fresh)["changed_since_handoff"]).toMatchObject({
+			previous_window_id: 71,
+			previous_window_title: "Original Document",
+			current_window_id: 999,
+			current_window_title: "Different Document",
+			reasons: expect.arrayContaining(["window_changed", "title_changed"]),
+		});
+	});
+
+	it("allows acting after handback once the agent explicitly re-observes an unchanged window", async () => {
+		const stop = new MutableStop();
+		const control = new MutableControl();
+		const harness = await createHarness(new FakeGuardedComputer(), undefined, undefined, {
+			stopSwitch: stop,
+			serverOptions: { controlState: control },
+		});
+		closeHarness = harness.close;
+
+		const staleToken = await observe(harness);
+		stop.stop("cli");
+		control.set("paused", "2026-01-01T00:02:00.000Z", "paused");
+		stop.resume();
+		control.set("agent", "2026-01-01T00:02:05.000Z", "resumed");
+
+		const refused = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: staleToken, element_index: "9" },
+		});
+		expect(refused.isError).toBe(true);
+		expect(jsonPayload(refused)).toMatchObject({ reason: "control-handoff", actionDispatched: false });
+
+		const fresh = await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder" } });
+		const freshPayload = jsonPayload(fresh);
+		expect(freshPayload["changed_since_handoff"]).toBeUndefined();
+
+		const clicked = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "Finder", observation_token: freshPayload["observation_token"], element_index: "9" },
+		});
+		expect(clicked.isError).not.toBe(true);
+		expect(harness.computer.effects.filter((effect) => effect.kind !== "close")).toEqual([
+			{ kind: "performAction", pid: 1234, id: 9, action: "AXPress" },
+		]);
 	});
 });

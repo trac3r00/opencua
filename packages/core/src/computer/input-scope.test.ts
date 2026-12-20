@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
+import { VMWindowComputer } from "../platform/vm.js";
 import { withTargetedApp } from "./actions.js";
 import {
 	InputInterrupted,
@@ -60,6 +61,49 @@ function untouchedComputer(): ComputerInterface {
 }
 
 const NO_COMPUTER = untouchedComputer();
+
+describe("nested input guards", () => {
+	it("stops background VM typing when the person takes over between events", async () => {
+		let stopped = false;
+		const sent: string[] = [];
+		const host: ComputerInterface = {
+			...untouchedComputer(),
+			delivery: "background",
+			async type(text) {
+				const scope = currentInputScope();
+				expect(scope?.target).toEqual({ pid: 77, windowId: 12 });
+				for (const character of text) {
+					assertInputMayContinue(scope);
+					sent.push(character);
+					stopped = true;
+				}
+			},
+		};
+		const vm = new VMWindowComputer(host, { tool: "utm", pid: 77, windowId: 12 });
+		const interruption = () => (stopped ? "user stopped input" : undefined);
+
+		await expect(runInInputScope({ interruption }, () => vm.type("ab"))).rejects.toThrow(
+			new InputInterrupted("user stopped input"),
+		);
+		expect(sent).toEqual(["a"]);
+	});
+
+	it("honors both the person's stop and a nested cancellation without leaking the latter", async () => {
+		let stopped = false;
+		let cancelled = false;
+		await runInInputScope({ interruption: () => (stopped ? "stopped" : undefined) }, async () => {
+			await runInInputScope({ interruption: () => (cancelled ? "cancelled" : undefined) }, async () => {
+				const scope = currentInputScope();
+				stopped = true;
+				expect(() => assertInputMayContinue(scope)).toThrow(new InputInterrupted("stopped"));
+				stopped = false;
+				cancelled = true;
+				expect(() => assertInputMayContinue(scope)).toThrow(new InputInterrupted("cancelled"));
+			});
+			expect(() => assertInputMayContinue(currentInputScope())).not.toThrow();
+		});
+	});
+});
 
 describe("#given withTargetedApp #when actions for two apps overlap #then each keeps its own target", () => {
 	it("#when the first action is parked until the second has run #then neither sees the other's app, and neither leaves one behind", async () => {

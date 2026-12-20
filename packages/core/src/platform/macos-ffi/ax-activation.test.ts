@@ -161,6 +161,23 @@ describe("#given a cold Electron app", () => {
 		expect(host.attributes.get(`10:${AX_MANUAL_ACCESSIBILITY_ATTRIBUTE}`)).toBe(false);
 		expect(activation.restore(10)).toEqual([]);
 	});
+
+	it("retries a refused restore with the original value and forgets it only on success", () => {
+		const host = fakeHost({ 10: SLACK });
+		const activation = createAxActivation(host.deps);
+		activation.beforeWalk(10);
+		host.refuseWrites = true;
+		expect(activation.restore(10)).toEqual([
+			{ pid: 10, attribute: AX_MANUAL_ACCESSIBILITY_ATTRIBUTE, restoredTo: false, restored: false },
+		]);
+		host.refuseWrites = false;
+		activation.beforeWalk(10);
+		expect(activation.restore()).toEqual([
+			{ pid: 10, attribute: AX_MANUAL_ACCESSIBILITY_ATTRIBUTE, restoredTo: false, restored: true },
+		]);
+		expect(host.attributes.get(`10:${AX_MANUAL_ACCESSIBILITY_ATTRIBUTE}`)).toBe(false);
+		expect(activation.restore()).toEqual([]);
+	});
 });
 
 describe("#given an Electron app whose accessibility was already on", () => {

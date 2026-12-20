@@ -7,6 +7,7 @@ export {
 	type OpenCUAMcpOptions,
 	connectOpenCUA,
 	defaultServerCommand,
+	resolveServerSpawn,
 } from "./mcp-client.js";
 export {
 	type AnthropicTool,
@@ -20,6 +21,31 @@ export {
 	toOpenAITools,
 } from "./agent-tools.js";
 export { SdkError, type SdkErrorCode, type SdkErrorOptions } from "./errors.js";
+export {
+	LIVE_MAX_DURATION_MS,
+	type LiveClock,
+	type LiveEndReason,
+	type LiveFrame,
+	type LiveHandoffReason,
+	LiveStream,
+	type LiveStreamDeps,
+	type LiveStreamOptions,
+} from "./live.js";
+export {
+	type ForwardLiveVideoOptions,
+	type LiveVideoForwardResult,
+	type RealtimeVideoInput,
+	type RealtimeVideoSession,
+	forwardLiveVideo,
+	toRealtimeVideoInput,
+} from "./live-video.js";
+export {
+	type ForwardSharedFramesOptions,
+	type SharedFrame,
+	type SharedFrameChange,
+	SharedFrameReader,
+	forwardSharedFrames,
+} from "./shared-frames.js";
 export { Observation, type ObservationDiff } from "./observation.js";
 export { ObservationIndex } from "./observation-index.js";
 export { AppSession, type AppSessionDeps } from "./session.js";
@@ -40,6 +66,7 @@ export type {
 	ParallelOptions,
 	ParallelResult,
 	PermissionsReport,
+	PinchActionOptions,
 	Step,
 	StepExpectation,
 	StepResult,
@@ -84,3 +111,65 @@ export type {
 	WindowInfo,
 } from "@opencua/core";
 export { StopSwitch, ToolFailure, describeQuery, normalizeText } from "@opencua/core/light";
+export type { WindowsDriver, WindowsHostComputerOptions } from "@opencua/core/windows";
+export {
+	AgentIphoneCliBackend,
+	type AgentIphoneCliBackendOptions,
+	DeviceCtlSimctlBackend,
+	type DeviceCtlSimctlBackendOptions,
+	MockPhoneBackend,
+	type MockPhoneBackendOptions,
+	type PhoneActionKind,
+	type PhoneActionRequest,
+	type PhoneActionResult,
+	type PhoneAppEntry,
+	type PhoneAxElement,
+	type PhoneAxScreen,
+	type PhoneBackend,
+	type PhoneBackendSnapshot,
+	PhoneClient,
+	type PhoneClientOptions,
+	PhoneControlLock,
+	type PhoneControlLockOptions,
+	type PhoneControlLockResult,
+	PhoneControlPolicy,
+	type PhoneControlPolicyOptions,
+	type PhoneCoordinateSpace,
+	type PhoneDevice,
+	type PhoneDeviceClass,
+	type PhoneDoctorCheck,
+	type PhoneDoctorReport,
+	type PhoneGuardAlerts,
+	PhoneGuardError,
+	type PhoneLockState,
+	type PhoneObservation,
+	type PhoneObserveOptions,
+	type PhoneOrientation,
+	PhonePolicyError,
+	type PhoneSelector,
+	PhoneSelectorError,
+	type PhoneStatus,
+	type PhoneTransportKind,
+	type PhoneUiElement,
+	type PublicPhoneLease,
+	canonicalPhoneAxRole,
+	classifyLockFromAx,
+	createPhoneClient,
+	decodeUiAccessibilityTraits,
+	deviceClassFromProductType,
+	evaluatePhoneGuards,
+	findPhoneElements,
+	formatSomRef,
+	normalizePhoneActionName,
+	parseCoordinateSpace,
+	parseLockStateResponse,
+	parsePhoneOrientation,
+	parsePhoneSelector,
+	parseSomRef,
+	resolveOnePhoneElement,
+	resolveSomElement,
+	rotateNormalizedForHid,
+	toHidPoint,
+	toPixelPoint,
+	unrotateNormalizedFromHid,
+} from "@opencua/core/light";

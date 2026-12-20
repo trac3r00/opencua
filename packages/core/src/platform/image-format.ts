@@ -28,11 +28,17 @@ export function parseImageDimensions(data: Buffer): { width: number; height: num
 function parseJpegDimensions(data: Buffer): { width: number; height: number } {
 	let offset = 2;
 	while (offset + 9 < data.byteLength) {
-		if (data[offset] !== 0xff) {
+		// Only the last 0xff in a run is the marker prefix; earlier bytes are fill.
+		if (data[offset] !== 0xff || data[offset + 1] === 0xff) {
 			offset += 1;
 			continue;
 		}
 		const marker = data[offset + 1] ?? 0;
+		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+			// TEM and restart markers have no segment length.
+			offset += 2;
+			continue;
+		}
 		if (isJpegStartOfFrame(marker)) {
 			return { height: data.readUInt16BE(offset + 5), width: data.readUInt16BE(offset + 7) };
 		}

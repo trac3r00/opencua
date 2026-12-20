@@ -1,8 +1,19 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ActivityFeed, defaultActivityFeed } from "../platform/activity-feed.js";
 import { writeFileAtomic } from "../platform/hud-settings.js";
 import { resolveStateDir } from "../platform/stop-switch.js";
+
+export * from "./agents.js";
+export * from "./api-keys.js";
+export * from "./cursor-follow.js";
+export * from "./drawing.js";
+export * from "./harness.js";
+export * from "./jobs.js";
+export * from "./knowledge.js";
+export * from "./platform-windows.js";
+export * from "./routines.js";
+export * from "./voice.js";
 
 // Buddy's quick assistant: the person lassoes a part of the screen (`buddy-hud --lasso`), and Buddy gathers what is
 // there (pixels, recognized text, the accessibility elements under it) into one bundle an agent can answer about.
@@ -54,6 +65,7 @@ const BUDDY_SOURCE = "buddy-lasso";
 const BUDDY_AGENT = "Buddy";
 const LAST_LASSO_FILE = "last-lasso.json";
 const LASSO_TRIGGER_FILE = "lasso-trigger.json";
+const LASSO_QUEUE_FILE = "lasso-queue.json";
 
 export function buddyDir(stateDir: string): string {
 	return join(stateDir, "buddy");
@@ -66,6 +78,33 @@ export function lastLassoPath(stateDir: string): string {
 /** Where the menu bar item and the pill's lasso button record a selection the person made from them. */
 export function lassoTriggerPath(stateDir: string): string {
 	return join(buddyDir(stateDir), LASSO_TRIGGER_FILE);
+}
+
+export function lassoQueuePath(stateDir: string): string {
+	return join(buddyDir(stateDir), LASSO_QUEUE_FILE);
+}
+
+export function listLassoQueue(stateDir: string): readonly BuddyContextBundle[] {
+	try {
+		const parsed: unknown = JSON.parse(readFileSync(lassoQueuePath(stateDir), "utf8"));
+		return Array.isArray(parsed) ? (parsed as BuddyContextBundle[]) : [];
+	} catch {
+		return [];
+	}
+}
+
+export function enqueueLassoRegion(stateDir: string, bundle: BuddyContextBundle): readonly BuddyContextBundle[] {
+	const queue = [...listLassoQueue(stateDir), bundle];
+	mkdirSync(buddyDir(stateDir), { recursive: true, mode: 0o700 });
+	writeFileAtomic(lassoQueuePath(stateDir), `${JSON.stringify(queue)}\n`);
+	return queue;
+}
+
+export function clearLassoQueue(stateDir: string): number {
+	const count = listLassoQueue(stateDir).length;
+	mkdirSync(buddyDir(stateDir), { recursive: true, mode: 0o700 });
+	writeFileAtomic(lassoQueuePath(stateDir), "[]\n");
+	return count;
 }
 
 function finite(value: unknown): value is number {

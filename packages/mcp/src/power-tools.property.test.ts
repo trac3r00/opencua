@@ -6,12 +6,18 @@ import type { GuardedSession } from "./guarded-session.js";
 import type { RunStep } from "./tool-schemas.js";
 
 const coreCalls: string[] = [];
+let personPresent = false;
 
 const actualCore = await import("@opencua/core");
 const actualLedger = await import("./cleanup-ledger.js");
 
 mock.module("@opencua/core", () => ({
 	...actualCore,
+	readUserPresence: () => ({
+		present: personPresent,
+		thresholdSeconds: 300,
+		away: personPresent ? undefined : "idle",
+	}),
 	invokeMenu: async () => {
 		coreCalls.push("invokeMenu");
 		return { resolvedPath: ["core"], action: "core" };
@@ -36,6 +42,35 @@ mock.module("./cleanup-ledger.js", () => ({
 }));
 
 const { dispatchPowerStep, registerPowerTools } = await import("./power-tools.js");
+
+it("does not move a window over the person's desktop while they are present", async () => {
+	personPresent = true;
+	coreCalls.length = 0;
+	try {
+		const step = { type: "set_window_frame", x: 0, y: 0, width: 800, height: 600 } as const;
+		await expect(dispatchPowerStep({} as GuardedComputerInterface, step, 42, observation)).rejects.toMatchObject({
+			code: "USER_PRESENT_WOULD_RAISE",
+			delivery: "not_sent",
+		});
+		await expect(
+			dispatchPowerStep(goodComputer() as unknown as GuardedComputerInterface, step, 42, observation),
+		).rejects.toMatchObject({ code: "USER_PRESENT_WOULD_RAISE", delivery: "not_sent" });
+		expect(coreCalls).toEqual([]);
+	} finally {
+		personPresent = false;
+	}
+});
+
+it("stops between position and size without declaring a partial write safe to replay", () => {
+	const guard = actualLedger.frameWriteGuard();
+	guard();
+	personPresent = true;
+	try {
+		expect(guard).toThrow(expect.objectContaining({ delivery: "sent", retry: "unsafe" }));
+	} finally {
+		personPresent = false;
+	}
+});
 
 type Handler = (input: unknown) => Promise<unknown>;
 interface Schema {

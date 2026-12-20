@@ -102,27 +102,24 @@ describe("worker registry properties", () => {
 		expect(run.cases).toBe(100);
 	});
 
-	it.failing(
-		"#given a worker running in another process #when its owner claims it again #then a second run is still refused (invariant inv-1733)",
-		() => {
-			const run = exhaustive(
-				[
-					["w", "é한"],
-					[1, 2],
-				],
-				(workerId: string, appPid: number) =>
-					withDir((directory) => {
-						const owner = fileWorkerRegistry(directory, { identify: running, ownerPid: 111 });
-						const other = fileWorkerRegistry(directory, { identify: running, ownerPid: 222 });
-						owner.claim([claimOf(workerId, appPid, 111)]);
-						other.beginRun(workerId);
-						owner.claim([claimOf(workerId, appPid, 111)]);
-						expect(() => owner.beginRun(workerId)).toThrow();
-					}),
-			);
-			expect(run.cases).toBe(4);
-		},
-	);
+	it("#given a worker running in another process #when its owner claims it again #then a second run is still refused (invariant inv-1733)", () => {
+		const run = exhaustive(
+			[
+				["w", "é한"],
+				[1, 2],
+			],
+			(workerId: string, appPid: number) =>
+				withDir((directory) => {
+					const owner = fileWorkerRegistry(directory, { identify: running, ownerPid: 111 });
+					const other = fileWorkerRegistry(directory, { identify: running, ownerPid: 222 });
+					owner.claim([claimOf(workerId, appPid, 111)]);
+					other.beginRun(workerId);
+					owner.claim([claimOf(workerId, appPid, 111)]);
+					expect(() => owner.beginRun(workerId)).toThrow();
+				}),
+		);
+		expect(run.cases).toBe(4);
+	});
 
 	it("#given another process holds a worker #when a batch conflicting with it is claimed #then a ToolFailure is thrown and nothing is written (invariant inv-1735)", () => {
 		const run = exhaustive(

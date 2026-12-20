@@ -39,6 +39,36 @@ function payloadOf(state: AppState): Record<string, unknown> {
 	return text?.type === "text" ? JSON.parse(text.text) : {};
 }
 
+it("omits only wholly redundant static text in the same sibling group", () => {
+	const element = (id: number, role: string, label: string | null, children: number[] = []): AXTreeElement => ({
+		id,
+		role,
+		label,
+		value: null,
+		actions: [],
+		frame: { x: 0, y: 0, width: 10, height: 10 },
+		children,
+	});
+	const elements = [
+		element(1, "AXWindow", "Parent", [2, 3, 4, 5, 6, 7, 8]),
+		element(2, "AXButton", "Save"),
+		element(3, "AXStaticText", "Save"),
+		element(4, "AXImage", "Parent"),
+		{ ...element(5, "AXStaticText", "Save"), value: "pending" },
+		{ ...element(6, "AXStaticText", "Save"), actions: ["AXPress"] },
+		{ ...element(7, "AXUnknown", null), value: "Save" },
+		element(8, "AXStaticText", null),
+		element(9, "AXStaticText", "Save"),
+		element(10, "AXStaticText", "Save"),
+		element(11, "AXStaticText", "Open"),
+		element(12, "AXButton", "Open"),
+	];
+	const text = stateResult({ ...base, elements }, "token", "table").content.at(-1);
+	const rows: string[] = text?.type === "text" ? JSON.parse(text.text).element_rows : [];
+	expect(rows.map((row) => row.split("\t")[0])).toEqual(["1", "2", "5", "6", "8", "9", "10", "12"]);
+	expect(rows[0]).toEndWith("\t2,5,6,8");
+});
+
 describe("#given 400 seeded trees #when written as table rows #then each row equals the column reference", () => {
 	it("matches the reference for full trees and diff-only changes, with breaks, prefixes and odd frames", () => {
 		const { next, pick } = seededPicker(4242);

@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import type { KoffiFunc } from "koffi";
 import { whileUserAway } from "../computer/host-interaction-policy.js";
 import type { InputDelivery, Point } from "../types/index.js";
 import {
@@ -15,6 +16,7 @@ import {
 import { isAxMessagingTimeout } from "./macos-ffi/ax-timeout.js";
 import { cfRelease, fromCFBoolean, isCFBoolean } from "./macos-ffi/corefoundation.js";
 import { getCurrentCursorPosition, postMouseEvent, warpCursorPosition } from "./macos-ffi/coregraphics.js";
+import { koffi } from "./macos-ffi/koffi.js";
 import { findRunningApplication, getRunningApplications, systemProcess } from "./macos-ffi/workspace.js";
 import { frontmostPid } from "./macos-frontmost.js";
 import {
@@ -87,6 +89,9 @@ function factsOf(element: AXUIElementRef): SystemUiFacts {
 	};
 }
 
+type AXEqual = (left: AXUIElementRef, right: AXUIElementRef) => boolean;
+let equalAX: KoffiFunc<AXEqual> | undefined;
+
 const nativeAccess: SystemUiAccess<AXUIElementRef> = {
 	process: (bundleId) => {
 		const process = systemProcess(bundleId);
@@ -112,6 +117,12 @@ const nativeAccess: SystemUiAccess<AXUIElementRef> = {
 	},
 	facts: factsOf,
 	children: copyElementChildren,
+	equal: (left, right) => {
+		equalAX ??= koffi
+			.load("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+			.func("bool CFEqual(void *left, void *right)") as KoffiFunc<AXEqual>;
+		return equalAX(left, right);
+	},
 	perform: performAction,
 	release: releaseAXElement,
 	now: () => Date.now(),
@@ -130,9 +141,13 @@ export function createNativeSystemUiSource(): SystemUiSource {
 /** How long the pointer stays where it clicked before it is put back: the press has to be taken first. */
 const POINTER_RETURN_MILLISECONDS = 120;
 
+function matchesPostedCoordinate(current: number, posted: number): boolean {
+	return current === posted || current === Math.round(posted);
+}
+
 /**
  * One click of the real pointer at a screen point, the way a person clicks the menu bar or the Dock: the pointer goes
- * there, clicks, and is put back where it was. It is global input, so background delivery sends it only while the
+ * there, clicks, and returns unless the person takes over. It is global input, so background delivery sends it only while the
  * person is away (read here, right before it is sent) and refuses it otherwise with nothing sent; attended delivery
  * always may.
  */
@@ -160,5 +175,9 @@ export async function clickSystemUiPoint(
 		}
 	});
 	await sleep(POINTER_RETURN_MILLISECONDS);
+	// The click already happened. Leave a new pointer owner alone rather than failing and inviting a retry.
+	if (delivery !== "attended" && readUserPresence().present) return;
+	const current = getCurrentCursorPosition();
+	if (!matchesPostedCoordinate(current.x, point.x) || !matchesPostedCoordinate(current.y, point.y)) return;
 	whileUserAway(() => warpCursorPosition(before));
 }

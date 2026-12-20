@@ -21,6 +21,12 @@ vi.mock("commander", () => ({
 		argument() {
 			return this;
 		}
+		allowExcessArguments() {
+			return this;
+		}
+		alias() {
+			return this;
+		}
 		action() {
 			return this;
 		}
@@ -52,6 +58,7 @@ vi.mock("./layout.js", () => ({
 vi.mock("./lifecycle-commands.js", () => ({
 	registerLifecycleCommands: vi.fn(),
 	resolveCursorMotion: vi.fn(),
+	runBuddyPermissionsGrant: vi.fn(),
 }));
 const { waitForCursorOverlayAck } = await import("./cli.js");
 

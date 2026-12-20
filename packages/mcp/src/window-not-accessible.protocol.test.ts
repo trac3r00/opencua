@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import type { TopLevelWindow } from "@opencua/core";
+import type { TopLevelWindow, TopLevelWindowOptions } from "@opencua/core";
 import { ToolFailure, windowNotAccessible } from "@opencua/core";
 import { createHarness, jsonPayload, observe } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -61,6 +61,88 @@ describe("#given a window the app keeps out of accessibility on another Space", 
 		});
 		expect(payload).not.toHaveProperty("elements");
 		expect(payload).not.toHaveProperty("observation_token");
+	});
+});
+
+describe("#86: a panel covers the owner and its sheet but has no window row", () => {
+	async function covered(panelPid = 1234) {
+		const panel = { id: 93, app: "Finder", unlistedOwnerPid: panelPid };
+		const sheet = { id: 72, app: "Finder" };
+		const other = { id: 80, app: "Other" };
+		const harness = await createHarness(new FakeGuardedComputer(), async (options?: TopLevelWindowOptions) =>
+			[72, 71].map((id, z) => ({
+				id,
+				ownerPid: 1234,
+				ownerName: "Finder",
+				title: id === 72 ? "Settings" : "Owner",
+				bounds: { x: 0, y: 0, width: 600, height: 400 },
+				...(options?.withStacking
+					? {
+							stacking: {
+								z,
+								occludedBy: id === 72 ? [panel, other] : [panel, other, sheet],
+								visibleFraction: 0.2,
+							},
+						}
+					: {}),
+			})),
+		);
+		closeHarness = harness.close;
+		harness.computer.missingWindowIds.add(93);
+		return harness;
+	}
+
+	it("marks only the unlisted occluder, not the sheet or another app filtered out of list_windows", async () => {
+		const { client } = await covered();
+		const listing = jsonPayload(await client.callTool({ name: "list_windows", arguments: { app: "Finder" } }));
+
+		expect(listing["windows"]).toMatchObject([
+			{ window_id: 72, occluded_by: { Finder: [93], Other: [80] } },
+			{ window_id: 71, occluded_by: { Finder: [93, 72], Other: [80] } },
+		]);
+		expect(listing["unlisted_occluders"]).toEqual([93]);
+	});
+
+	it("asks the person for help when get_app_state targets the unlisted panel", async () => {
+		const { client } = await covered();
+		const result = await client.callTool({ name: "get_app_state", arguments: { app: "Finder", window_id: 93 } });
+		const payload = jsonPayload(result);
+
+		expect(result.isError).toBe(true);
+		expect(payload).toMatchObject({
+			code: "TOOL_ERROR",
+			retry: "never",
+			suggestion: expect.stringMatching(/ask the person.*Finder/i),
+			disposition: { delivery: "not_sent", evidence: { unlisted_occluder: 93 } },
+		});
+		expect(payload).not.toHaveProperty("observation_token");
+	});
+
+	it("explains the possible blocking panel when find_elements cannot read the sheet", async () => {
+		const { client, computer } = await covered();
+		computer.stateError = windowNotAccessible({ app: "Finder", windowId: 72 }, "not-in-ax");
+		const result = await client.callTool({
+			name: "find_elements",
+			arguments: { app: "Finder", window_id: 72, query: { role: "AXButton" } },
+		});
+		const payload = jsonPayload(result);
+
+		expect(result.isError).toBe(true);
+		expect(payload).toMatchObject({
+			code: "WINDOW_NOT_ACCESSIBLE",
+			retry: "never",
+			suggestion: expect.stringMatching(/ask the person.*panel.*Finder/i),
+			disposition: { delivery: "not_sent", evidence: { window_id: 72, reason: "not-in-ax", unlisted_occluder: 93 } },
+		});
+		expect(payload).not.toHaveProperty("observation_token");
+	});
+
+	it("does not blame a different process with the same name or a listed sheet", async () => {
+		const { client, computer } = await covered(5678);
+		computer.stateError = windowNotAccessible({ app: "Finder", windowId: 71 }, "not-in-ax");
+		const result = await client.callTool({ name: "get_app_state", arguments: { app: "Finder", window_id: 71 } });
+
+		expect(jsonPayload(result)).toMatchObject({ code: "WINDOW_NOT_ACCESSIBLE", retry: "safe" });
 	});
 });
 

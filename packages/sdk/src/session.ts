@@ -19,6 +19,7 @@ import {
 	clickPoint,
 	currentInputScope,
 	describeQuery,
+	incompleteWindowTree,
 	parseKeyChord,
 	pressElement,
 	pressKeySequence,
@@ -29,6 +30,7 @@ import {
 	withTargetedApp,
 } from "@opencua/core/light";
 import { SdkError } from "./errors.js";
+import { LiveStream, type LiveStreamOptions } from "./live.js";
 import { Observation } from "./observation.js";
 import type {
 	ActionTarget,
@@ -37,6 +39,7 @@ import type {
 	BatchResult,
 	ClickOptions,
 	DragActionOptions,
+	PinchActionOptions,
 	Step,
 	StepExpectation,
 	StepResult,
@@ -117,6 +120,7 @@ export class AppSession {
 	private readonly invokeMenuFn: AppSessionDeps["invokeMenu"];
 	private readonly defaultObserveOptions: AppStateOptions | undefined;
 	private latestObservation: Observation | undefined;
+	private liveRunning = false;
 
 	constructor(deps: AppSessionDeps) {
 		this.computer = deps.computer;
@@ -142,10 +146,52 @@ export class AppSession {
 			...options,
 			...(this.windowId !== undefined && options?.windowId === undefined ? { windowId: this.windowId } : {}),
 		};
+		if (this.windowId !== undefined && merged.windowId !== this.windowId) {
+			throw new SdkError("Requested window conflicts with this session's window", { code: "INVALID_TARGET" });
+		}
 		const appState = await this.computer.getAppState(this.pid, merged);
+		if (
+			appState.pid !== this.pid ||
+			(!merged.appOnly && merged.windowId !== undefined && appState.windowId !== merged.windowId)
+		) {
+			this.latestObservation = undefined;
+			throw new SdkError("The driver did not return the requested app window", { code: "OBSERVATION_REQUIRED" });
+		}
 		const observation = new Observation(appState);
 		this.latestObservation = observation;
 		return observation;
+	}
+
+	/**
+	 * A bounded live stream of this session's window: each frame is a guarded {@link observe} bound to the session's
+	 * window, else the latest observed window, else the first frame's. Nothing is read until it is iterated, and frames
+	 * stay in this process unless the caller forwards them.
+	 */
+	live(options?: LiveStreamOptions): LiveStream {
+		const latest = this.latestObservation;
+		const latestWindow =
+			latest !== undefined && !latest.state.appOnly && !latest.state.windowless && (latest.windowId ?? 0) > 0
+				? latest.windowId
+				: undefined;
+		const windowId = this.windowId ?? latestWindow;
+		return new LiveStream(
+			{
+				observe: (observeOptions) => this.observe(observeOptions),
+				assertNotStopped: () => this.assertNotStopped(),
+				pid: this.pid,
+				...(windowId === undefined ? {} : { windowId }),
+				claim: () => {
+					if (this.liveRunning) {
+						throw new SdkError("This session already has a running live stream", { code: "STREAM_ACTIVE" });
+					}
+					this.liveRunning = true;
+				},
+				release: () => {
+					this.liveRunning = false;
+				},
+			},
+			options,
+		);
 	}
 
 	async click(target: ActionTarget, options?: ClickOptions): Promise<Observation | undefined> {
@@ -193,7 +239,7 @@ export class AppSession {
 			await clickPoint(this.computer, screenPoint, button, clickCount, modifiers);
 		});
 
-		return options?.observeAfter ? await this.observe() : undefined;
+		return options?.observeAfter ? await this.observeCurrentWindow() : undefined;
 	}
 
 	async doubleClick(
@@ -240,8 +286,10 @@ export class AppSession {
 	async setValue(target: number | ElementQuery, value: string): Promise<{ readonly typed: boolean }> {
 		this.assertNotStopped();
 		const { observation, element } = await this.resolveElement(target);
-		this.assertCurrent(observation);
-		return await this.runScoped(async () => await setElementValue(this.computer, this.pid, element.id, value));
+		return await this.runScoped(async () => {
+			this.assertCurrent(observation);
+			return await setElementValue(this.computer, this.pid, element.id, value);
+		});
 	}
 
 	async press(chord: string, options?: KeyOptions): Promise<void> {
@@ -277,18 +325,59 @@ export class AppSession {
 		});
 	}
 
+	async hover(target: ActionTarget): Promise<void> {
+		this.assertNotStopped();
+		if (!this.computer.capabilities.supportsInput || typeof this.computer.move !== "function") {
+			throw new SdkError("This computer driver does not support hover", { code: "PLATFORM_UNSUPPORTED" });
+		}
+		const located = await this.locateGesture(target);
+		await this.runScoped(async () => {
+			const position = await this.toScreen(located);
+			this.assertGestureReady();
+			await this.computer.move(position);
+		});
+	}
+
+	async pinch(scale: number, options?: PinchActionOptions): Promise<void> {
+		this.assertNotStopped();
+		const pinch = this.computer.pinch;
+		if (!this.computer.capabilities.supportsInput || typeof pinch !== "function") {
+			throw new SdkError("This computer driver does not support pinch", { code: "PLATFORM_UNSUPPORTED" });
+		}
+		if (!Number.isFinite(scale) || scale <= 0 || scale > 10) {
+			throw new SdkError("Pinch scale must be finite and in (0, 10]", { code: "INVALID_TARGET" });
+		}
+		const { target, duration, modifiers } = options ?? {};
+		if (duration !== undefined && (!Number.isFinite(duration) || duration < 0 || duration > 30_000)) {
+			throw new SdkError("Pinch duration must be finite and between 0 and 30000 ms", { code: "INVALID_TARGET" });
+		}
+		const located = target === undefined ? undefined : await this.locateGesture(target);
+		await this.runScoped(async () => {
+			const position = located === undefined ? undefined : await this.toScreen(located);
+			this.assertGestureReady();
+			await pinch.call(this.computer, {
+				scale,
+				...(position === undefined ? {} : { position }),
+				...(duration === undefined ? {} : { duration }),
+				...(modifiers === undefined ? {} : { modifiers }),
+			});
+		});
+	}
+
 	async drag(from: ActionTarget, to: ActionTarget, options?: DragActionOptions): Promise<void> {
 		this.assertNotStopped();
-		const fromPoint = await this.resolvePoint(from);
-		const toPoint = await this.resolvePoint(to);
-		let waypoints: Point[] | undefined;
-		if (options?.waypoints !== undefined) {
-			waypoints = [];
-			for (const wp of options.waypoints) {
-				waypoints.push(await resolveScreenPoint(this.computer, this.pid, wp));
-			}
-		}
+		const fromTarget = await this.locate(from);
+		const toTarget = await this.locate(to);
 		await this.runScoped(async () => {
+			const fromPoint = await this.toScreen(fromTarget);
+			const toPoint = await this.toScreen(toTarget);
+			let waypoints: Point[] | undefined;
+			if (options?.waypoints !== undefined) {
+				waypoints = [];
+				for (const wp of options.waypoints) {
+					waypoints.push(await resolveScreenPoint(this.computer, this.pid, wp));
+				}
+			}
 			await this.computer.drag({
 				from: fromPoint,
 				to: toPoint,
@@ -306,8 +395,10 @@ export class AppSession {
 	): Promise<{ readonly verified: boolean } | undefined> {
 		this.assertNotStopped();
 		const { observation, element } = await this.resolveElement(target);
-		this.assertCurrent(observation);
-		return await this.runScoped(async () => await this.computer.selectText(this.pid, element.id, options));
+		return await this.runScoped(async () => {
+			this.assertCurrent(observation);
+			return await this.computer.selectText(this.pid, element.id, options);
+		});
 	}
 
 	async menu(path: readonly string[], options?: InvokeMenuOptions): Promise<InvokeMenuResult> {
@@ -315,7 +406,7 @@ export class AppSession {
 		if (path.length === 0) {
 			throw new SdkError("Menu path must contain at least one item", { code: "INVALID_TARGET" });
 		}
-		return await this.runScoped(async () => await this.invokeMenuFn(this.pid, path, options));
+		return await this.runScoped(async () => await this.invokeMenuFn(this.pid, path, options), true);
 	}
 
 	async waitFor(
@@ -332,7 +423,7 @@ export class AppSession {
 			if (signal?.aborted) {
 				throw new SdkError("Wait aborted", { code: "ABORTED", cause: signal.reason });
 			}
-			const observation = await this.observe(options?.observeOptions);
+			const observation = await this.observeCurrentWindow(options?.observeOptions);
 			const match = observation.find(query);
 			if (
 				match !== undefined &&
@@ -429,6 +520,12 @@ export class AppSession {
 			case "scroll":
 				await this.scroll(step.options);
 				return;
+			case "hover":
+				await this.hover(step.target);
+				return;
+			case "pinch":
+				await this.pinch(step.scale, step.options);
+				return;
 			case "drag":
 				await this.drag(step.from, step.to, step.options);
 				return;
@@ -444,9 +541,17 @@ export class AppSession {
 		}
 	}
 
+	/** Never verify one document by reading the app's new default document after an action. */
+	private observeCurrentWindow(options?: AppStateOptions): Promise<Observation> {
+		const windowId = options?.windowId ?? this.latestObservation?.windowId;
+		return this.observe(windowId !== undefined && windowId > 0 ? { ...options, windowId } : options);
+	}
+
 	private async verifyExpectation(expectation: StepExpectation, observeForExpect: boolean): Promise<void> {
 		const observation =
-			observeForExpect || this.latestObservation === undefined ? await this.observe() : this.latestObservation;
+			observeForExpect || this.latestObservation === undefined
+				? await this.observeCurrentWindow()
+				: this.latestObservation;
 		if ("exists" in expectation) {
 			if (observation.find(expectation.exists) === undefined) {
 				throw new SdkError(`Expected element not found: ${describeQuery(expectation.exists)}`, {
@@ -460,6 +565,13 @@ export class AppSession {
 				throw new SdkError(`Expected element to be absent: ${describeQuery(expectation.absent)}`, {
 					code: "EXPECTATION_FAILED",
 				});
+			}
+			const incomplete = incompleteWindowTree(observation.state);
+			if (incomplete !== undefined) {
+				throw new SdkError(
+					`Cannot verify absence of ${describeQuery(expectation.absent) || "element"}: ${incomplete}`,
+					{ code: "EXPECTATION_FAILED" },
+				);
 			}
 			return;
 		}
@@ -509,17 +621,61 @@ export class AppSession {
 		return { observation, element: match.element };
 	}
 
-	private async resolvePoint(target: ActionTarget): Promise<Point> {
+	/** The screenshot point a target names, with the observation an element target was found in. */
+	private async locate(target: ActionTarget): Promise<{ readonly point: Point; readonly observation?: Observation }> {
 		if (isPoint(target)) {
-			return await resolveScreenPoint(this.computer, this.pid, target);
+			return { point: target };
 		}
 		const { observation, element } = await this.resolveElement(target);
-		this.assertCurrent(observation);
 		const center = observation.centerOf(element);
 		if (center === undefined) {
 			throw new SdkError(`Element ${element.id} has zero-size frame`, { code: "INVALID_TARGET" });
 		}
-		return await resolveScreenPoint(this.computer, this.pid, center);
+		return { point: center, observation };
+	}
+
+	private async locateGesture(target: ActionTarget) {
+		if (
+			typeof target !== "number" &&
+			(typeof target !== "object" || target === null || (("x" in target || "y" in target) && !isPoint(target)))
+		) {
+			throw new SdkError("Expected an element or a point with both x and y", { code: "INVALID_TARGET" });
+		}
+		const located = await this.locate(target);
+		const { x, y } = located.point;
+		const state = (located.observation ?? this.latestObservation)?.state;
+		if (
+			!Number.isFinite(x) ||
+			!Number.isFinite(y) ||
+			x < 0 ||
+			y < 0 ||
+			(state && state.screenshotWidth > 0 && x >= state.screenshotWidth) ||
+			(state && state.screenshotHeight > 0 && y >= state.screenshotHeight)
+		) {
+			throw new SdkError("Gesture point must be finite and inside the viewport", { code: "INVALID_TARGET" });
+		}
+		return located;
+	}
+
+	private assertGestureReady(): void {
+		this.assertNotStopped();
+		const reason = currentInputScope()?.interruption?.();
+		if (reason !== undefined) throw new InputInterrupted(reason);
+		const state = this.latestObservation?.state;
+		if (state?.appOnly || state?.windowless || state?.unboundWindow) {
+			throw new SdkError("Observe a window before sending a gesture", { code: "OBSERVATION_REQUIRED" });
+		}
+	}
+
+	/**
+	 * The global screen point of a located target. Call it inside {@link runScoped}: the host reads the session's window
+	 * from the input scope, so the staleness check and the conversion use that window and not the pid's latest one.
+	 */
+	private async toScreen(located: { readonly point: Point; readonly observation?: Observation }): Promise<Point> {
+		if (located.observation !== undefined) {
+			this.assertCurrent(located.observation);
+		}
+		return await resolveScreenPoint(this.computer, this.pid, located.point);
 	}
 
 	private assertCurrent(observation: Observation): void {
@@ -528,16 +684,25 @@ export class AppSession {
 		}
 	}
 
-	private async runScoped<TValue>(fn: () => Promise<TValue>): Promise<TValue> {
+	private async runScoped<TValue>(fn: () => Promise<TValue>, menu = false): Promise<TValue> {
+		const observation = this.latestObservation;
+		const menuWindow = observation?.state.appOnly ? observation.windowId : undefined;
+		if (menuWindow !== undefined && !menu) {
+			throw new SdkError("Menu observation only; observe the window before input", { code: "OBSERVATION_REQUIRED" });
+		}
 		const scoped = () => {
-			if (this.windowId !== undefined) {
+			const windowId = this.windowId ?? observation?.windowId;
+			if (windowId !== undefined) {
 				const outer = currentInputScope();
 				return runInInputScope(
 					{
-						target: { pid: this.pid, windowId: this.windowId },
+						target: { pid: this.pid, windowId },
 						...(outer?.interruption === undefined ? {} : { interruption: outer.interruption }),
 					},
-					fn,
+					() => {
+						if (menuWindow !== undefined && observation) this.assertCurrent(observation);
+						return fn();
+					},
 				);
 			}
 			return withTargetedApp(this.computer, this.pid, fn);

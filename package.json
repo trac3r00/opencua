@@ -19,7 +19,8 @@
 		"pretest": "pnpm --filter @opencua/core build:ts",
 		"test": "scripts/bun-test.sh packages scripts/test-support",
 		"test:watch": "bun test --watch",
-		"check": "biome check . && pnpm typecheck && pnpm test",
+		"check:model": "bun specs/tla/live-recovery.tla.ts",
+		"check": "biome check . && pnpm typecheck && pnpm check:model && pnpm test",
 		"setup": "./scripts/setup.sh",
 		"doctor": "node packages/cli/dist/cli.js doctor",
 		"test:scripts": "bun test --isolate scripts/test-support"
@@ -27,7 +28,7 @@
 	"devDependencies": {
 		"@biomejs/biome": "^1.9.4",
 		"@types/bun": "1.4.4",
-		"@types/node": "^22.20.7",
+		"@types/node": "^22.20.8",
 		"@typescript/native-preview": "^7.0.0-dev.20260707.2",
 		"typescript": "^5.9.3"
 	},

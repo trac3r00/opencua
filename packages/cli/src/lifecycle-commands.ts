@@ -788,10 +788,12 @@ function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantM
 			}
 			const accessibility = answer["accessibility"];
 			const screenRecording = answer["screenRecording"];
+			const microphone = answer["microphone"];
 			const automation = automationAnswer(answer["automation"]);
 			return {
 				...(typeof accessibility === "boolean" ? { accessibility } : {}),
 				...(typeof screenRecording === "boolean" ? { screenRecording } : {}),
+				...(typeof microphone === "boolean" ? { microphone } : {}),
 				...(automation === undefined ? {} : { automation }),
 			};
 		},
@@ -860,16 +862,32 @@ function approvedBrowsers(layout: Layout): string[] {
 	}
 }
 
-function runGrant(layout: Layout, say: Say, open: boolean, mode: GrantMode): Promise<GrantOutcome> {
+function runGrant(
+	layout: Layout,
+	say: Say,
+	open: boolean,
+	mode: GrantMode,
+	includeMicrophone = false,
+): Promise<GrantOutcome> {
 	return grantPermissions(
 		{
 			mode,
 			openPanes: open,
 			helperApp: layout.helperApp,
 			extraAutomationTargets: approvedBrowsers(layout),
+			...(includeMicrophone ? { includeMicrophone: true } : {}),
 		},
 		grantDependencies(layout, say, open, mode),
 	);
+}
+
+/** Runs Buddy permission onboarding: Microphone first, then Accessibility & Screen Recording drag-and-drop. */
+export async function runBuddyPermissionsGrant(
+	options: { readonly open: boolean; readonly wait: boolean },
+	json: boolean,
+): Promise<GrantOutcome> {
+	const layout = resolveLayout();
+	return runGrant(layout, json ? quiet : print, options.open, await grantMode(options.wait, !json), true);
 }
 
 async function runPermissionsGrantCommand(
@@ -1015,11 +1033,15 @@ async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): P
 
 // --- update and uninstall ------------------------------------------------------------------------------------------
 
-/** See UpdateDependencies.rebuildKeepsGrants: a signing keychain in the checkout and an unchanged bundle id. */
+/**
+ * See UpdateDependencies.rebuildKeepsGrants: a signing keychain in the checkout, a helper already signed with a
+ * certificate (an ad-hoc one's grants are bound to its own hash) and an unchanged bundle id.
+ */
 function rebuildKeepsGrants(layout: Layout): boolean {
-	const signed = ["opencua", "apple-cua"].some((name) =>
-		existsSync(join(layout.checkout, `.signing/${name}-signing.keychain-db`)),
-	);
+	const signed =
+		["opencua", "apple-cua"].some((name) =>
+			existsSync(join(layout.checkout, `.signing/${name}-signing.keychain-db`)),
+		) && readCodeIdentity(layout.helperApp)?.requirement.startsWith("cdhash") === false;
 	let current: string | undefined;
 	try {
 		current = /<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/.exec(

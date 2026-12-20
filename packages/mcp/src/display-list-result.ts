@@ -11,12 +11,14 @@ export interface DisplayListSources {
 
 /** Every online display, which one holds the cursor, and the app in front. Reading them posts no input. */
 export async function listDisplaysResult(sources: DisplayListSources): Promise<ToolResult> {
-	const displays = sources.displays?.();
+	if (!sources.displays) throw new Error("The display layout could not be read on this host.");
+	// Do not carry a stale display or pointer snapshot across an asynchronous app listing.
+	const frontmost = (await sources.computer.listApps()).find((app) => app.isFrontmost === true);
+	const cursor = sources.personPointer?.() ?? (await sources.computer.getCursorPosition());
+	const displays = sources.displays();
 	if (displays === undefined) {
 		throw new Error("The display layout could not be read on this host.");
 	}
-	const cursor = sources.personPointer?.() ?? (await sources.computer.getCursorPosition());
-	const frontmost = (await sources.computer.listApps()).find((app) => app.isFrontmost === true);
 	return textResult(
 		JSON.stringify({
 			displays: displays.map((display) => ({

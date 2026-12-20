@@ -248,13 +248,13 @@ can_ask() {
 version_at_least() {
 	local -a have want
 	local index count
+	[[ "$1" =~ ^[0-9]+(\.[0-9]+)*$ && "$2" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
 	IFS=. read -r -a have <<<"$1"
 	IFS=. read -r -a want <<<"$2"
 	count=${#want[@]}
 	((${#have[@]} > count)) && count=${#have[@]}
 	for ((index = 0; index < count; index++)); do
 		local left="${have[index]:-0}" right="${want[index]:-0}"
-		[[ "$left" =~ ^[0-9]+$ && "$right" =~ ^[0-9]+$ ]] || return 1
 		if ((10#$left > 10#$right)); then return 0; fi
 		if ((10#$left < 10#$right)); then return 1; fi
 	done
@@ -680,6 +680,14 @@ clear_legacy_entries() {
 }
 
 step "signed helper app (\"opencua-mcp\")"
+# macOS keeps a grant for the helper's designated requirement. Ad hoc that is one build's hash, so every rebuild (an
+# update that changes the launcher, --rebuild-helper) loses the grants; this Mac's own certificate keeps them.
+signing_ready=1
+if ! signing_output="$(bash "$repo/scripts/create-signing-identity.sh" --if-missing 2>&1)"; then
+	signing_ready=0
+	warn "could not make this Mac's signing identity, so a rebuilt helper is signed ad hoc and loses its permission grants"
+fi
+[[ -z "$signing_output" ]] || printf '%s\n' "$signing_output" | sed 's/^/          /'
 helper_reason=""
 if ((rebuild_helper)); then
 	helper_reason="--rebuild-helper was given"
@@ -697,9 +705,12 @@ if [[ -z "$helper_reason" ]]; then
 else
 	if [[ -d "$helper_app" ]]; then
 		warn "rebuilding the helper because $helper_reason"
-		if [[ ! -f "$repo/.signing/opencua-signing.keychain-db" && ! -f "$repo/.signing/apple-cua-signing.keychain-db" ]]; then
+		if ((!signing_ready)); then
 			warn "the rebuild is ad-hoc signed, a new code identity: macOS refuses the Accessibility and Screen Recording entries it holds, so both are granted once more"
-			info "to make this the last time, create the signing identity before a later rebuild: $repo/scripts/create-signing-identity.sh"
+			info "to make this the last time, fix what create-signing-identity.sh reported above and re-run setup"
+		elif [[ "$(helper_requirement)" == cdhash* ]]; then
+			warn "the helper it replaces was signed ad hoc, so macOS refuses its Accessibility and Screen Recording entries: both are granted once more"
+			info "this is the last time: the new helper is signed with this Mac's own identity, and later rebuilds keep its grants"
 		fi
 		info "helpers built before the opencua-mcp name was used are listed as \"node\" in Privacy & Security;"
 		info "that entry is no longer used and can be removed there with the minus button"
@@ -832,7 +843,6 @@ grant_permissions() {
 	# Has the helper ask macOS to list it, opens System Settings and moves on as soon as each switch is on. In a
 	# terminal, typing s skips one; without one (an agent running setup) it watches each switch for up to five minutes,
 	# and on CI or a locked screen it only lists what is missing.
-	can_ask || info "no terminal: switch each permission on in System Settings as it opens; setup moves on by itself"
 	if node "$cli_js" permissions grant; then
 		ok "every permission is granted"
 	else
@@ -864,12 +874,18 @@ if ! node "$cli_js" doctor; then
 	fi
 fi
 
-printf '\nNext:\n'
-printf '  %-28s %s\n' "$cua config" "optionally restrict apps and choose the MCP clients to register with" \
-	"$cua permissions grant" "walk through the macOS permissions of \"opencua-mcp\"" \
-	"$cua doctor --fix" "check the installation and repair what is safe to repair" \
-	"$cua update" "update this checkout and everything setup built" \
-	"$cua uninstall" "remove opencua again"
+print_next_commands() {
+	printf '\nNext:\n'
+	printf '  %-28s %s\n' "$cua config" "optionally restrict apps and choose the MCP clients to register with"
+	if [[ "$doctor_verdict" != ready ]]; then
+		printf '  %-28s %s\n' "$cua permissions grant" "walk through the macOS permissions of \"opencua-mcp\""
+	fi
+	printf '  %-28s %s\n' "$cua doctor --fix" "check the installation and repair what is safe to repair" \
+		"$cua update" "update this checkout and everything setup built" \
+		"$cua uninstall" "remove opencua again"
+}
+
+print_next_commands
 
 case "$doctor_verdict" in
 	ready) printf '\nopencua is set up and ready.\n' ;;

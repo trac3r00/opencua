@@ -2,8 +2,8 @@
 	"name": "@opencua/sdk",
 	"version": "0.5.0",
 	"type": "module",
-	"description": "High-level TypeScript SDK for native macOS computer-use automation with OpenCUA",
-	"keywords": ["computer-use", "macos", "sdk", "automation", "accessibility", "opencua", "agent"],
+	"description": "High-level TypeScript SDK for native macOS and Windows computer-use automation with OpenCUA",
+	"keywords": ["computer-use", "macos", "windows", "sdk", "automation", "accessibility", "opencua", "agent"],
 	"license": "MIT",
 	"repository": {
 		"type": "git",
@@ -20,7 +20,7 @@
 	},
 	"scripts": {
 		"build": "tsgo -p tsconfig.build.json",
-		"test": "../../scripts/bun-test.sh ."
+		"test": "node ../../scripts/bun-test.mjs ."
 	},
 	"files": ["dist", "README.md", "LICENSE"],
 	"dependencies": {

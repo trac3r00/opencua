@@ -27,6 +27,7 @@ export const STANDARD_ONLY_TOOL_NAMES = [
 	"select_text",
 	"drag",
 	"scroll",
+	"pinch",
 	"type_text",
 	"press_keys",
 	"invoke_menu",
@@ -51,6 +52,7 @@ export const FULL_ONLY_TOOL_NAMES = [
 	"virtual_space",
 	"record_window",
 	"run_applescript",
+	"phone",
 ] as const;
 
 /** Every tool this server can register. */

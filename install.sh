@@ -89,7 +89,7 @@ main() {
 	local version major
 	version="${OPENCUA_MACOS_VERSION:-$(sw_vers -productVersion)}"
 	major="${version%%.*}"
-	if ! [[ "$major" =~ ^[0-9]+$ ]] || ((major < MIN_MACOS_MAJOR)); then
+	if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]] || ((10#$major < MIN_MACOS_MAJOR)); then
 		die "opencua supports macOS 15 (Sequoia) and later, and this Mac runs macOS $version" \
 			"update macOS in System Settings > General > Software Update, then run the installer again"
 	fi

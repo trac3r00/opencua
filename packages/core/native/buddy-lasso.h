@@ -129,7 +129,7 @@ static NSString *lasso_json(NSRect selection, NSRect screenFrame,
                        displayId];
 }
 
-static int run_lasso(NSScreen *screen) {
+__attribute__((unused)) static int run_lasso(NSScreen *screen) {
   NSApplication *app = NSApplication.sharedApplication;
   app.activationPolicy = NSApplicationActivationPolicyAccessory;
   NSRect frame = screen.frame;

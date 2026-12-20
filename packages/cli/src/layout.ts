@@ -129,8 +129,10 @@ export function isInside(path: string, root: string): boolean {
 
 /** `~/...` for a path under the home directory (as given or with symlinks resolved), so output stays short. */
 export function displayPath(path: string, home: string): string {
-	for (const root of new Set([home, canonicalPath(home)])) {
-		if (root !== "/" && isInside(path, root)) {
+	// A HOME spelled with a trailing slash ("/Users/me/") names the same directory; without trimming it, the slice
+	// below would also eat the separator and print "~x".
+	for (const root of new Set([home, canonicalPath(home)].map((spelling) => spelling.replace(/\/+$/, "")))) {
+		if (root !== "" && isInside(path, root)) {
 			return path === root ? "~" : `~${path.slice(root.length)}`;
 		}
 	}

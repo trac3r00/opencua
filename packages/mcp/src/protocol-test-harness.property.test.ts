@@ -228,40 +228,37 @@ describe("protocol-test-harness properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given a subtree read #when performAction or setValue receives an observed id #then it acts on the original element it named and never on another original id (invariant inv-1480)",
-		async () => {
-			const run = await forAllAsync(
-				gen.record({
-					rows: gen.int(0, 5),
-					root: gen.pick([200, 9, 20, 21]),
-					observed: gen.oneOf(gen.int(0, 11), gen.pick([9, 20, 21, 200, 201])),
-				}),
-				async (value) => {
-					const reference = new FakeGuardedComputer();
-					withList(reference, value.rows, 3);
-					const fullIds = new Set((await reference.getAppState(1234)).elements.map((entry) => entry.id));
-					const computer = new FakeGuardedComputer();
-					withList(computer, value.rows, 3);
-					await computer.getAppState(1234, { subtreeOf: value.root });
-					const expected = computer["subtreeIds"]?.get(value.observed);
-					await computer.performAction(1234, value.observed, "AXPress");
-					const action = computer.effects.at(-1);
-					await computer.setValue(1234, value.observed, "x");
-					const write = computer.effects.at(-1);
-					for (const effect of [action, write]) {
-						const id = effect !== undefined && "id" in effect ? effect.id : undefined;
-						if (expected !== undefined) {
-							expect(id).toBe(expected);
-						} else {
-							expect(id !== undefined && fullIds.has(id)).toBe(false);
-						}
+	it("#given a subtree read #when performAction or setValue receives an observed id #then it acts on the original element it named and never on another original id (invariant inv-1480)", async () => {
+		const run = await forAllAsync(
+			gen.record({
+				rows: gen.int(0, 5),
+				root: gen.pick([200, 9, 20, 21]),
+				observed: gen.oneOf(gen.int(0, 11), gen.pick([9, 20, 21, 200, 201])),
+			}),
+			async (value) => {
+				const reference = new FakeGuardedComputer();
+				withList(reference, value.rows, 3);
+				const fullIds = new Set((await reference.getAppState(1234)).elements.map((entry) => entry.id));
+				const computer = new FakeGuardedComputer();
+				withList(computer, value.rows, 3);
+				await computer.getAppState(1234, { subtreeOf: value.root });
+				const expected = computer["subtreeIds"]?.get(value.observed);
+				await computer.performAction(1234, value.observed, "AXPress");
+				const action = computer.effects.at(-1);
+				await computer.setValue(1234, value.observed, "x");
+				const write = computer.effects.at(-1);
+				for (const effect of [action, write]) {
+					const id = effect !== undefined && "id" in effect ? effect.id : undefined;
+					if (expected !== undefined) {
+						expect(id).toBe(expected);
+					} else {
+						expect(id !== undefined && fullIds.has(id)).toBe(false);
 					}
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+				}
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it("#given every combination of read options after no read, a full read or a skipped read #when getAppState answers #then treeSkipped, treeOmitted and elements agree and the observation holds the walked ids (invariant inv-1482)", async () => {
 		const bools = [false, true] as const;

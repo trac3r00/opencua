@@ -17,11 +17,13 @@ import { createNSEventBackedMouseEvent } from "./appkit.js";
 import { cfRelease } from "./corefoundation.js";
 import {
 	createCursorEvent,
+	createGestureEvent,
 	createKeyboardEvent,
 	createMouseEvent,
 	createScrollEvent,
 	getLocation,
 	postToHidEventTap,
+	setDoubleValueField,
 	setEventType,
 	setFlags,
 	setIntegerValueField,
@@ -34,6 +36,10 @@ import {
 	type CGEventRef,
 	type CGPoint,
 	K_CG_EVENT_FLAGS_CHANGED,
+	K_CG_EVENT_GESTURE_HID_TYPE,
+	K_CG_EVENT_GESTURE_PHASE,
+	K_CG_EVENT_GESTURE_ZOOM_VALUE,
+	K_CG_GESTURE_TYPE_MAGNIFY,
 	K_CG_MOUSE_EVENT_BUTTON_NUMBER,
 	K_CG_MOUSE_EVENT_CLICK_STATE,
 	K_CG_MOUSE_EVENT_SUBTYPE,
@@ -43,7 +49,9 @@ import {
 	type MouseButton,
 	type MouseEventKind,
 	type MouseEventOptions,
+	type PinchEventOptions,
 	type ScrollEventOptions,
+	gesturePhaseCode,
 	mouseButtonNumber,
 	mouseEventType,
 } from "./coregraphics-types.js";
@@ -122,6 +130,24 @@ export function postUnicodeText(
 export function postScrollEvent(options: ScrollEventOptions): void {
 	const event = createScrollEvent(options.deltaX, options.deltaY);
 	try {
+		if (options.flags !== undefined) {
+			setFlags(event, options.flags);
+		}
+		if (options.position !== undefined) {
+			stampScrollLocation(event, options.position, options.targetPid, options.targetWindow);
+		}
+		postThroughHidWhenGlobal(options.targetPid, () => postScroll(event, options.targetPid, options.targetWindow));
+	} finally {
+		cfRelease(event);
+	}
+}
+
+export function postPinchEvent(options: PinchEventOptions): void {
+	const event = createGestureEvent();
+	try {
+		setIntegerValueField(event, K_CG_EVENT_GESTURE_HID_TYPE, K_CG_GESTURE_TYPE_MAGNIFY);
+		setIntegerValueField(event, K_CG_EVENT_GESTURE_PHASE, gesturePhaseCode(options.phase));
+		setDoubleValueField(event, K_CG_EVENT_GESTURE_ZOOM_VALUE, options.magnification);
 		if (options.flags !== undefined) {
 			setFlags(event, options.flags);
 		}

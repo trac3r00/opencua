@@ -58,26 +58,29 @@ const special = gen.pick([
 const level = gen.oneOf(special, gen.float(-2, 2), gen.float(0, 1e6));
 
 describe("surface-listen properties", () => {
-	it.failing(
-		"#given a WebKit GPU process started later in the same wall-clock second as the surface #when listening with native identity #then it is accepted (invariant inv-1026)",
-		async () => {
-			const base = new Date(2026, 11, 4, 12, 0, 0, 0).getTime();
-			const run = await forAllAsync(
-				gen.map(gen.tuple(gen.int(1, 998), gen.int(0, 998)), ([surfaceMs, extra]) => ({
-					surfaceMs,
-					gpuMs: Math.min(999, surfaceMs + 1 + extra),
-				})),
-				async ({ surfaceMs, gpuMs }) => {
-					surfaceIso = new Date(base + surfaceMs).toISOString();
-					psLine = `${lstart(base + gpuMs)}     ${GPU}\n`;
-					const heard = await listenToSurface(4242, 1_000, {});
-					expect(typeof heard.rmsDb).toBe("number");
-				},
-				{ cases: 100 },
-			);
-			expect(run.cases).toBe(100);
-		},
-	);
+	it("#given a WebKit GPU process started later in the same wall-clock second as the surface #when listening with native identity #then it is accepted (invariant inv-1026)", async () => {
+		const base = new Date(2026, 11, 4, 12, 0, 0, 0).getTime();
+		const run = await forAllAsync(
+			gen.map(gen.tuple(gen.int(1, 998), gen.int(0, 998)), ([surfaceMs, extra]) => ({
+				surfaceMs,
+				gpuMs: Math.min(999, surfaceMs + 1 + extra),
+			})),
+			async ({ surfaceMs, gpuMs }) => {
+				surfaceIso = new Date(base + surfaceMs).toISOString();
+				psLine = `${lstart(base + gpuMs)}     ${GPU}\n`;
+				const heard = await listenToSurface(4242, 1_000, {});
+				expect(typeof heard.rmsDb).toBe("number");
+			},
+			{ cases: 100 },
+		);
+		expect(run.cases).toBe(100);
+	});
+
+	it("rejects a WebKit GPU process from the preceding second", async () => {
+		surfaceIso = new Date(SURFACE_STARTED).toISOString();
+		psLine = `${lstart(SURFACE_STARTED - 1)}     ${GPU}\n`;
+		await expect(listenToSurface(4242, 1_000)).rejects.toThrow(/is gone or is not its WebKit GPU process/);
+	});
 
 	it.failing(
 		"#given any rms and peak from measure including NaN and infinities #when listening #then rmsDb and peakDb are finite and at least -160 (invariant inv-1022)",

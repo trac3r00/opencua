@@ -74,7 +74,7 @@ vi.mock("./macos-ffi/display-list.js", () => ({
 const { listTopLevelWindows } = await import("./macos-top-level-windows.js");
 
 describe("listTopLevelWindows #given an all-windows listing whose order differs from the on-screen front-to-back order", () => {
-	const bar = { id: 5, app: "Window Server" };
+	const bar = { id: 5, app: "Window Server", unlistedOwnerPid: 430 };
 	const byFront = { id: 1, app: "app 10" };
 	const byMiddle = { id: 2, app: "app 20" };
 

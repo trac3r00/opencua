@@ -52,6 +52,45 @@ describe("#given a Mac older than macOS 15 #when setup or the installer runs #th
 		},
 		30_000,
 	);
+
+	it.each(["scripts/setup.sh", "install.sh"])(
+		"%s refuses malformed macOS 26/27 version strings before changing anything",
+		(script) => {
+			for (const bad of ["27.beta", "26abc", "27."]) {
+				const result = run(script, [], { OPENCUA_MACOS_VERSION: bad });
+
+				expect(result.status).toBe(1);
+				expect(result.stderr).toContain(`runs macOS ${bad}`);
+				expect(readdirSync(home)).toEqual([]);
+			}
+		},
+		30_000,
+	);
+
+	it("setup.sh version_at_least accepts macOS 15, 26, and 27 together and rejects older or malformed strings", () => {
+		const probe = spawnSync(
+			"/bin/bash",
+			[
+				"-c",
+				`
+				eval "$(awk '/^version_at_least\\(\\)/,/^}/' "$1")"
+				for v in 15.0 15.7.2 26 26.0 26.7 27 27.0 27.2.1; do
+					version_at_least "$v" 15.0 || { echo "rejected:$v"; exit 1; }
+				done
+				for v in 14.7 14.99 27.beta 26abc 27. "" 26..1; do
+					if version_at_least "$v" 15.0; then echo "accepted:$v"; exit 1; fi
+				done
+				echo "ok"
+				`,
+				"_",
+				join(repo, "scripts/setup.sh"),
+			],
+			{ encoding: "utf8" },
+		);
+
+		expect(probe.status).toBe(0);
+		expect(probe.stdout.trim()).toBe("ok");
+	});
 });
 
 describe("#given the helper build script #when it is asked for its inputs digest #then it reports the identity inputs only", () => {
@@ -152,6 +191,18 @@ describe("#given setup's permission steps #when they run #then no entry is clear
 		const attended = runSetupFunctions(["grant_permissions"], "assume_yes=0; grant_permissions", false);
 		expect(attended.result.status).toBe(0);
 		expect(attended.calls).toEqual(["node cli.js permissions grant"]);
+		expect(attended.result.stdout).not.toContain("switch each permission on in System Settings as it opens");
+	});
+
+	it("omits permissions grant from Next commands when doctor_verdict is ready and includes it when permissions remain (G7)", () => {
+		const ready = runSetupFunctions(["print_next_commands"], "doctor_verdict=ready; print_next_commands", false);
+		expect(ready.result.status).toBe(0);
+		expect(ready.result.stdout).not.toContain("permissions grant");
+		expect(ready.result.stdout).toContain("opencua config");
+
+		const manual = runSetupFunctions(["print_next_commands"], "doctor_verdict=manual; print_next_commands", false);
+		expect(manual.result.status).toBe(0);
+		expect(manual.result.stdout).toContain("opencua permissions grant");
 	});
 });
 
@@ -225,5 +276,72 @@ describe("#given a cua-history login service from an earlier version #when setup
 		expect(outcome.result.status).toBe(0);
 		expect(outcome.launchctlCalls).toEqual([]);
 		expect(outcome.result.stdout).toBe("");
+	});
+});
+
+describe("#given a Mac without opencua's signing identity #when setup asks for one #then it is made without asking the person and kept on every later run", () => {
+	function identity(args: readonly string[]) {
+		const bin = join(home, "bin");
+		mkdirSync(bin, { recursive: true });
+		// Records every security call and refuses trust changes, which show the person a password dialog.
+		writeFileSync(
+			join(bin, "security"),
+			`#!/bin/bash\necho "$1" >>"${join(home, "security-calls")}"\ncase "$1" in add-trusted-cert | trust-settings-import) exit 99 ;; esac\nexec /usr/bin/security "$@"\n`,
+			{ mode: 0o755 },
+		);
+		return run("scripts/create-signing-identity.sh", args, {
+			OPENCUA_SIGNING_DIR: join(home, "signing"),
+			PATH: `${bin}:/usr/bin:/bin:/usr/sbin:/sbin`,
+		});
+	}
+	const keychain = () => join(home, "signing/opencua-signing.keychain-db");
+	const fingerprint = () =>
+		spawnSync(
+			"/usr/bin/openssl",
+			["x509", "-in", join(home, "signing/opencua-signing.crt"), "-noout", "-fingerprint"],
+			{
+				encoding: "utf8",
+			},
+		).stdout;
+
+	it("signs with a requirement every rebuild keeps, never touching the trust settings, and keeps the identity on a second run", () => {
+		const first = identity(["--if-missing"]);
+		expect(first.stderr).toBe("");
+		expect(first.status).toBe(0);
+		const binary = join(home, "probe");
+		writeFileSync(binary, readFileSync("/bin/echo"), { mode: 0o755 });
+		const signed = spawnSync(
+			"/usr/bin/codesign",
+			["--force", "--sign", "opencua dev", "--keychain", keychain(), binary],
+			{
+				encoding: "utf8",
+			},
+		);
+		expect(signed.status).toBe(0);
+		const requirement = spawnSync("/usr/bin/codesign", ["-d", "-r-", binary], { encoding: "utf8" });
+		expect(requirement.stdout).toContain('certificate root = H"');
+		expect(readFileSync(join(home, "security-calls"), "utf8")).not.toContain("trust");
+
+		const before = fingerprint();
+		const second = identity(["--if-missing"]);
+		expect(second.status).toBe(0);
+		expect(second.stdout).toBe("");
+		expect(fingerprint()).toBe(before);
+	});
+
+	it("finishes an identity whose keychain is missing with the same certificate, and refuses to replace it on a plain run", () => {
+		expect(identity(["--if-missing"]).status).toBe(0);
+		const before = fingerprint();
+		rmSync(keychain());
+
+		const repaired = identity(["--if-missing"]);
+		expect(repaired.status).toBe(0);
+		expect(existsSync(keychain())).toBe(true);
+		expect(fingerprint()).toBe(before);
+
+		const replaced = identity([]);
+		expect(replaced.status).toBe(1);
+		expect(replaced.stderr).toContain("already exists");
+		expect(fingerprint()).toBe(before);
 	});
 });

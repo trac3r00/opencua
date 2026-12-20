@@ -43,6 +43,7 @@ function make(): object {
 
 mock.module("./coregraphics-bindings.js", () => ({
 	createCursorEvent: () => make(),
+	createGestureEvent: () => make(),
 	createKeyboardEvent: (_keyCode: number, keyDown: boolean) => {
 		const event = make();
 		state.keyEvents.push({ event, keyDown });
@@ -56,6 +57,7 @@ mock.module("./coregraphics-bindings.js", () => ({
 	},
 	postToHidEventTap: () => step("postToHidEventTap"),
 	setEventType: () => step("setEventType"),
+	setDoubleValueField: () => step("setDoubleValueField"),
 	setFlags: () => step("setFlags"),
 	setIntegerValueField: () => step("setIntegerValueField"),
 	setLocation: () => step("setLocation"),

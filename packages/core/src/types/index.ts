@@ -45,11 +45,12 @@ export interface AppStateOptions {
 	 */
 	appOnly?: boolean;
 	/**
-	 * Capture viewport dimensions are still reported when false, but no image is
-	 * captured, so element frames and coordinate mapping stay valid while the
-	 * observation costs no screenshot time or image tokens. Default true.
+	 * False omits the screenshot but keeps viewport dimensions. To prevent even a
+	 * fallback capture for OCR, also set allowOcrFallback to false. Default true.
 	 */
 	includeScreenshot?: boolean;
+	/** Read inaccessible window content using OCR on macOS. Disable for AX-only checks. Default true. */
+	allowOcrFallback?: boolean;
 	/**
 	 * Skip the accessibility walk and the settle wait, and return the capture only: the cheapest
 	 * observation, for previews and for callers that already hold the tree. No element ids are
@@ -125,6 +126,12 @@ export interface DragOptions extends PointerOptions {
 	duration?: number;
 	waypoints?: readonly Point[];
 	button?: "left" | "right" | "middle";
+}
+
+export interface PinchOptions extends PointerOptions {
+	scale: number;
+	position?: Point;
+	duration?: number;
 }
 
 export interface ComputerCapabilities {

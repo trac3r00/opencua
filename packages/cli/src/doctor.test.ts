@@ -338,6 +338,19 @@ describe("#given broken or missing pieces #when the doctor evaluates them #then 
 		);
 	});
 
+	it("accepts macOS 26 and macOS 27 together and rejects malformed version strings", () => {
+		const facts = readyFacts();
+
+		for (const version of ["26", "26.0", "26.7", "27", "27.0", "27.2.1"]) {
+			expect(macosSupported(version)).toBe(true);
+			expect(statusOf({ ...facts, macos: { ...facts.macos, version } }, "macos")).toBe("ok");
+		}
+		for (const version of ["26abc", "27.beta", "27.", "27.-1", "26..1", ""]) {
+			expect(macosSupported(version)).toBe(false);
+			expect(statusOf({ ...facts, macos: { ...facts.macos, version } }, "macos")).toBe("fail");
+		}
+	});
+
 	it("fails a Node older than 20 and a server that does not answer through the helper", () => {
 		const facts = readyFacts();
 

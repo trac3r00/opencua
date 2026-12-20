@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { ToolFailureFields } from "./tool-failure.js";
 
 /**
  * The app one dispatch is aimed at and, when the dispatch was validated against an observation, the window that
@@ -27,9 +28,17 @@ export interface InputScope {
 
 /** Raised when a scope's interruption stops input part-way; what was held has been released. */
 export class InputInterrupted extends Error {
-	constructor(reason: string) {
+	readonly delivery: ToolFailureFields["delivery"] | undefined;
+	readonly retry: ToolFailureFields["retry"] | undefined;
+
+	constructor(
+		reason: string,
+		readonly failure?: ToolFailureFields,
+	) {
 		super(reason);
 		this.name = "InputInterrupted";
+		this.delivery = failure?.delivery;
+		this.retry = failure?.retry;
 	}
 }
 
@@ -48,12 +57,21 @@ export function onInputTarget(listener: InputTargetListener | undefined): void {
 	inputTargetListener = listener;
 }
 
-/** Run `action` with `scope` as the input scope of everything it awaits, and of nothing else. */
+/** Retargeting may add a stop check, never replace the enclosing dispatch's check. */
+function nestedInterruption(inner: InputScope["interruption"]): InputScope["interruption"] {
+	const outer = currentInputScope()?.interruption;
+	if (outer === undefined) return inner;
+	if (inner === undefined || inner === outer) return outer;
+	return () => outer() ?? inner();
+}
+
+/** Run `action` with its own target and all enclosing stop checks in its async flow. */
 export async function runInInputScope<T>(scope: InputScope, action: () => Promise<T>): Promise<T> {
 	const target = scope.target === undefined ? undefined : Object.freeze({ ...scope.target });
+	const interruption = nestedInterruption(scope.interruption);
 	const frozen: InputScope = Object.freeze({
 		...(target === undefined ? {} : { target }),
-		...(scope.interruption === undefined ? {} : { interruption: scope.interruption }),
+		...(interruption === undefined ? {} : { interruption }),
 	});
 	const sent = target === undefined ? undefined : inputTargetListener?.(target.pid);
 	try {

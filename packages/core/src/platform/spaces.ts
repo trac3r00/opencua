@@ -1,3 +1,4 @@
+import { matchedDisplayIds, uniqueSpaceIds } from "./display-placement.js";
 import type { ManagedDisplaySpaces } from "./macos-ffi/sls-spaces.js";
 
 /** A desktop, a Space an app made by going full screen (one app, or two in Split View), or one the system keeps. */
@@ -46,14 +47,17 @@ export function layoutSpaces(
 	displayIds: ReadonlyMap<string, number>,
 ): readonly DisplaySpaces[] {
 	let desktops = 0;
+	const matched = matchedDisplayIds(displays, displayIds);
+	const unique = uniqueSpaceIds(displays);
 	return displays.map((display) => {
-		const displayId = displayIds.get(display.displayIdentifier);
+		const displayId = matched.get(display.displayIdentifier);
 		return {
 			display: display.displayIdentifier,
 			...(displayId === undefined ? {} : { displayId }),
 			spaces: display.spaces.map((space, position) => {
 				const kind = kindOf(space.type);
-				const onIt = windows.filter((window) => window.spaceIds.includes(space.id));
+				const unambiguous = unique.has(space.id);
+				const onIt = unambiguous ? windows.filter((window) => window.spaceIds.includes(space.id)) : [];
 				if (kind === "desktop") desktops += 1;
 				const apps = [...new Set(onIt.map((window) => window.ownerName))];
 				return {
@@ -68,7 +72,7 @@ export function layoutSpaces(
 								: apps.length === 0
 									? "Full screen"
 									: apps.join(" & "),
-					current: space.id === display.currentSpaceId,
+					current: unambiguous && space.id === display.currentSpaceId,
 					windows: onIt.map((window) => window.id),
 				};
 			}),
@@ -76,7 +80,7 @@ export function layoutSpaces(
 	});
 }
 
-/** Where a window is: the Space shown when it is on one that is, else the first Space that holds it. */
+/** Prefer a unique shown Space for a sticky window; never guess between multiple destinations. */
 export function spaceOfWindow(
 	layout: readonly DisplaySpaces[],
 	windowId: number,
@@ -90,5 +94,7 @@ export function spaceOfWindow(
 				space,
 			})),
 	);
-	return holding.find((place) => place.space.current) ?? holding[0];
+	if (holding.length <= 1) return holding[0];
+	const shown = holding.filter((place) => place.space.current);
+	return shown.length === 1 ? shown[0] : undefined;
 }

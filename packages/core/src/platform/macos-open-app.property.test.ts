@@ -60,29 +60,26 @@ it("#given a background launch whose window comes after k checks #when opened #t
 	expect(run.cases).toBe(10);
 });
 
-it.failing(
-	"#given known app names and bundle ids #when building open arguments #then names go to -a and ids go to -b (invariant inv-903)",
-	() => {
-		const oracle: readonly (readonly [string, "-a" | "-b"])[] = [
-			["Safari", "-a"],
-			["Foo.app", "-a"],
-			["Safari.app", "-a"],
-			["node.js", "-a"],
-			["Paint.NET", "-a"],
-			["Final.Cut", "-a"],
-			["1.2", "-a"],
-			["com.apple.Safari", "-b"],
-			["com.foo_bar.app", "-b"],
-		];
-		const run = exhaustive([oracle, [true, false]], (entry, background) => {
-			const args = openArguments(entry[0], background);
-			const flagAt = args.indexOf(entry[1]);
-			expect(flagAt).toBeGreaterThanOrEqual(0);
-			expect(args[flagAt + 1]).toBe(entry[0]);
-		});
-		expect(run.cases).toBe(18);
-	},
-);
+it("#given known app names and bundle ids #when building open arguments #then names go to -a and ids go to -b (invariant inv-903)", () => {
+	const oracle: readonly (readonly [string, "-a" | "-b"])[] = [
+		["Safari", "-a"],
+		["Foo.app", "-a"],
+		["Safari.app", "-a"],
+		["node.js", "-a"],
+		["Paint.NET", "-a"],
+		["Final.Cut", "-a"],
+		["1.2", "-a"],
+		["com.apple.Safari", "-b"],
+		["com.foo_bar.app", "-b"],
+	];
+	const run = exhaustive([oracle, [true, false]], (entry, background) => {
+		const args = openArguments(entry[0], background);
+		const flagAt = args.indexOf(entry[1]);
+		expect(flagAt).toBeGreaterThanOrEqual(0);
+		expect(args[flagAt + 1]).toBe(entry[0]);
+	});
+	expect(run.cases).toBe(18);
+});
 
 it("#given scripted background opens with possible focus theft #when opened #then opened precedes restore and restore targets only frontBefore (invariant inv-909)", async () => {
 	const run = await forAllAsync(

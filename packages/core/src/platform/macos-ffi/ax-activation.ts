@@ -78,7 +78,7 @@ export interface AxActivation {
 	readonly afterWalk: (pid: number, observation: AxWalkObservation) => void;
 	/** The limits for a walk of `pid` that did not ask for its own. */
 	readonly walkLimits: (pid: number) => AxWalkLimits;
-	/** Put back every flag this process changed (or only `pid`'s) and forget it. */
+	/** Put back every flag this process changed (or only `pid`'s), keeping refused restores for another attempt. */
 	readonly restore: (pid?: number) => readonly AxRestoreResult[];
 	/** Drop what is known about exited processes: a flag set on a process that is gone has nothing to put back. */
 	readonly forgetExcept: (runningPids: ReadonlySet<number>) => void;
@@ -245,15 +245,19 @@ export function createAxActivation(deps: AxActivationDeps): AxActivation {
 			const pids = pid === undefined ? [...states.keys()] : [pid];
 			for (const target of pids) {
 				const activation = states.get(target)?.activation;
-				states.delete(target);
 				if (activation === undefined || !activation.written) {
+					states.delete(target);
 					continue;
+				}
+				const restored = deps.writeBooleanAttribute(target, activation.attribute, activation.prior);
+				if (restored) {
+					states.delete(target);
 				}
 				results.push({
 					pid: target,
 					attribute: activation.attribute,
 					restoredTo: activation.prior,
-					restored: deps.writeBooleanAttribute(target, activation.attribute, activation.prior),
+					restored,
 				});
 			}
 			return results;

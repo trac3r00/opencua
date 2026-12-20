@@ -9,6 +9,8 @@ export {
 	type ElementMatch,
 	type ElementQuery,
 	describeQuery,
+	hasElementMatch,
+	incompleteWindowTree,
 	matchElements,
 	normalizeText,
 	suggestNearMisses,
@@ -19,6 +21,7 @@ export {
 	AppKnowledge,
 	type AppKnowledgeOptions,
 	type AppKnowledgeRecord,
+	type CachedSpot,
 	KNOWN_MAX_BYTES,
 	type KnowledgeApp,
 	type KnowledgeListing,
@@ -27,10 +30,24 @@ export {
 	type KnownSection,
 	type KnownTarget,
 	type LearnableStep,
+	MAX_SPOTS_PER_APP,
+	MAX_SPOT_APPS,
+	type RelativeRect,
+	type ResolvedSpot,
+	SPOT_CACHE_SCHEMA,
+	SPOT_CACHE_TTL_ENV,
+	SPOT_CACHE_TTL_MS,
+	SPOT_MISS_EVICT_THRESHOLD,
 	type SeenControl,
+	SpotCache,
+	type SpotCacheOptions,
+	type SpotCacheStats,
+	type SpotQuery,
 	learningEnabled,
 	locateControl,
 	parseControlName,
+	resolveSpotCacheTtlMs,
+	spotKey,
 } from "./knowledge/index.js";
 export {
 	AX_PRESS_ACTION,
@@ -121,8 +138,17 @@ export {
 export { type ListedWindow, listWindows } from "./platform/macos-ffi/window-list.js";
 export { onlineDisplaysWithSpaces } from "./platform/macos-ffi/display-list.js";
 export { ownerAtScreenPoint } from "./platform/macos-ffi/accessibility.js";
-export { captureDisplayImage, screenCaptureAllowed } from "./platform/macos-ffi/screenshot.js";
-export { type TypingRhythm, typingRhythm } from "./platform/typing-rhythm.js";
+export { captureDisplayImage, captureDisplayJpegAsync, screenCaptureAllowed } from "./platform/macos-ffi/screenshot.js";
+export { type TypingRhythm, humanKeyHoldDelay, typingRhythm } from "./platform/typing-rhythm.js";
+export {
+	type GesturePhase,
+	type HumanCurveOptions,
+	type PinchStep,
+	humanCurvePoint,
+	humanPath,
+	humanScrollTimings,
+	pinchEventPlan,
+} from "./platform/human-motion.js";
 export {
 	applicationIsHidden,
 	getRunningApplications,
@@ -213,6 +239,7 @@ export {
 	automationPermission,
 	automationStatusFromCode,
 	requestAccessibility,
+	requestMicrophone,
 	requestScreenRecording,
 	tccDecision,
 	tccDecisionFromCode,
@@ -233,9 +260,15 @@ export {
 	spawnOpenLauncher,
 } from "./platform/macos-open-app.js";
 export { waitForTypingPause } from "./platform/macos-physical-intent.js";
-export { DEFAULT_TASK_HOLD_MILLISECONDS, taskHoldMilliseconds } from "./computer/task-hold.js";
+export {
+	DEFAULT_MARK_HOLD_MILLISECONDS,
+	DEFAULT_TASK_HOLD_MILLISECONDS,
+	markHoldMilliseconds,
+	taskHoldMilliseconds,
+} from "./computer/task-hold.js";
 export { UrlBlockedError } from "./platform/macos-open-url.js";
 export { setWindowFrame } from "./platform/macos-window-frame.js";
+export type { WindowAction, WindowStateResult } from "./platform/macos-window-state.js";
 export { type ScreenFrames, visibleScreenFrames } from "./platform/macos-ffi/screen-frames.js";
 export {
 	type DockAction,
@@ -383,6 +416,7 @@ export type {
 	AppStateOptions,
 	KeyModifierName,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	Rect,
@@ -457,10 +491,12 @@ export {
 export {
 	type ControlMode,
 	type ControlState,
+	type ControlStateSource,
 	type Harness,
 	type HarnessId,
 	type HudSettings,
 	detectHarnessName,
+	fileControlStateSource,
 	readControlState,
 	readHudSettings,
 	resolveControlMode,
@@ -540,3 +576,17 @@ export {
 	shouldCompileProcedure,
 	synthesizeSoftProcedure,
 } from "./knowledge/macro-executor.js";
+export {
+	type ClassifyIphoneMirroringOptions,
+	type HidKeystrokeStep,
+	IPHONE_MIRRORING_APP_NAME,
+	IPHONE_MIRRORING_BUNDLE_ID,
+	type IphoneMirroringConnectionState,
+	type IphoneMirroringRetryButton,
+	type IphoneMirroringStatus,
+	classifyIphoneMirroringState,
+	isIphoneMirroringBundle,
+	planHidKeystrokes,
+} from "./platform/iphone-mirroring.js";
+export { clearVisionOcrCache } from "./platform/macos-ffi/vision.js";
+export * from "./phone/index.js";

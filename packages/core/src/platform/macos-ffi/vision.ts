@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { KoffiFunc } from "koffi";
 import { koffi } from "./koffi.js";
@@ -113,6 +114,26 @@ export function isVisionOcrAvailable(): boolean {
 	return bindings() !== null;
 }
 
+const OCR_CACHE_MAX_ENTRIES = 16;
+const ocrResultCache = new Map<string, readonly OcrTextObservation[]>();
+
+export function clearVisionOcrCache(): void {
+	ocrResultCache.clear();
+}
+
+function ocrCacheKey(imageBytes: Buffer, options: RecognizeTextOptions): string {
+	const digest = createHash("sha256").update(imageBytes).digest("base64url");
+	const level = options.level ?? "accurate";
+	const correction = options.usesLanguageCorrection ?? level !== "fast";
+	const languages = options.languages === undefined ? "" : options.languages.join(",");
+	const confidence = options.minimumConfidence === undefined ? "" : String(options.minimumConfidence);
+	const region =
+		options.region === undefined
+			? ""
+			: `${options.region.x},${options.region.y},${options.region.width},${options.region.height}`;
+	return `${digest}|${level}|${correction ? 1 : 0}|${languages}|${confidence}|${region}`;
+}
+
 /**
  * Recognised text for an encoded image (PNG or JPEG), one observation per recognised line.
  * Coordinates are image pixels with a top-left origin, so a caller maps them onto whatever
@@ -125,6 +146,13 @@ export function recognizeTextInImage(
 	const bound = requireBindings();
 	if (imageBytes.byteLength === 0) {
 		throw new Error("cannot recognise text in an empty image buffer");
+	}
+	const cacheKey = ocrCacheKey(imageBytes, options);
+	const cached = ocrResultCache.get(cacheKey);
+	if (cached !== undefined) {
+		ocrResultCache.delete(cacheKey);
+		ocrResultCache.set(cacheKey, cached);
+		return cached;
 	}
 
 	const data = bound.cfDataCreate(null, imageBytes, imageBytes.byteLength);
@@ -154,13 +182,19 @@ export function recognizeTextInImage(
 					throw new Error("CoreGraphics could not cut the recognition region out of the image");
 				}
 				try {
-					return filterByMinimumConfidence(
+					const observations = filterByMinimumConfidence(
 						offsetObservations(
 							recognizeWithBindings(bound, subject, options, crop?.width ?? width, crop?.height ?? height),
 							crop,
 						),
 						options.minimumConfidence,
 					);
+					if (ocrResultCache.size >= OCR_CACHE_MAX_ENTRIES) {
+						const oldest = ocrResultCache.keys().next().value;
+						if (oldest !== undefined) ocrResultCache.delete(oldest);
+					}
+					ocrResultCache.set(cacheKey, observations);
+					return observations;
 				} finally {
 					if (subject !== image) {
 						bound.cfRelease(subject);

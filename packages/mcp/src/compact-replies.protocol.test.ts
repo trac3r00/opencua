@@ -31,7 +31,16 @@ async function showing(
 	showFixture(computer, fixture);
 	const harness = await createHarness(computer, undefined, more.appLauncher, {
 		...(more.stopSwitch === undefined ? {} : { stopSwitch: more.stopSwitch }),
-		serverOptions: { toolset: "standard", replies },
+		serverOptions: {
+			toolset: "standard",
+			replies,
+			// get_capabilities reports this fixed Mac, not the real one: a locked screen must not decide what it says.
+			capabilityHostProbe: () => ({
+				permissions: { accessibility: true, screenRecording: true },
+				session: { screenLocked: false, onConsole: true },
+				mainDisplay: { logical: { width: 1512, height: 982 }, pixels: { width: 3024, height: 1964 } },
+			}),
+		},
 	});
 	closeHarness = harness.close;
 	return harness;
@@ -321,6 +330,23 @@ describe("compact replies #given an action #when it answers with its diff #then 
 });
 
 describe("fresh observation #given a call refused for a stale token #when it answers #then the answer carries a live token and the app as it is", () => {
+	it("refreshes a refused pinch without dispatching it", async () => {
+		const harness = await showing(textEditSaveSheet());
+		await observe(harness);
+		const refused = await call(harness, "pinch", {
+			app: APP,
+			observation_token: STALE_TOKEN,
+			scale: 1.5,
+			x: 10,
+			y: 20,
+		});
+		expect(refused.result.isError).toBe(true);
+		expect(refused.payload).toMatchObject({ code: "STALE_REF", input: "not_sent" });
+		expect(typeof refused.payload["observation_token"]).toBe("string");
+		expect(refused.payload["observation_token"]).not.toBe(STALE_TOKEN);
+		expect(inputEffects(harness)).toEqual([]);
+	});
+
 	it("lets the retry go ahead with no observation call in between", async () => {
 		const harness = await showing(textEditSaveSheet());
 		const first = await observe(harness);

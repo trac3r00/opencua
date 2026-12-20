@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type {
 	AXTreeElement,
+	ControlStateSource,
 	DisplaySpaceEntry,
 	ElementQuery,
 	GuardedComputerInterface,
@@ -9,7 +10,7 @@ import type {
 } from "@opencua/core";
 import {
 	ToolFailure,
-	captureDisplayImage,
+	captureDisplayJpegAsync,
 	describeQuery,
 	listWindows,
 	matchElements,
@@ -34,7 +35,7 @@ export function nativeScreenSources(): ScreenSources {
 		pointer: personPointerPosition,
 		ownerAt: (point) => ownerAtScreenPoint(point.x, point.y),
 		capture: (display, size) =>
-			screenCaptureAllowed() ? captureDisplayImage(display.id, size.width, size.height, "jpeg", 72) : undefined,
+			screenCaptureAllowed() ? captureDisplayJpegAsync(display.id, size.width, size.height, 72) : undefined,
 	};
 }
 
@@ -107,6 +108,8 @@ export function screenTargetOf(app: string): ScreenTarget | undefined {
 	return found[1] === undefined ? {} : { displayId: Number(found[1]) };
 }
 
+type ScreenImage = { readonly data: Buffer; readonly width: number; readonly height: number };
+
 export interface ScreenSources {
 	readonly displays: () => readonly DisplaySpaceEntry[] | undefined;
 	/** The windows drawn now, front to back, every layer (menu bar, Dock and panels included). */
@@ -119,7 +122,7 @@ export interface ScreenSources {
 	readonly capture?: (
 		display: DisplaySpaceEntry,
 		size: { readonly width: number; readonly height: number },
-	) => { readonly data: Buffer; readonly width: number; readonly height: number } | undefined;
+	) => ScreenImage | undefined | Promise<ScreenImage | undefined>;
 	readonly now?: () => number;
 }
 
@@ -132,9 +135,15 @@ export interface ScreenElement extends AXTreeElement {
 }
 
 interface ScreenObservation {
+	readonly controlStamp: string | undefined;
 	readonly display: DisplaySpaceEntry;
 	readonly elements: readonly ScreenElement[];
 	readonly issuedAt: number;
+}
+
+interface ScreenOptions {
+	readonly includeScreenshot?: boolean;
+	readonly maxElements?: number;
 }
 
 /** Where a point on a screen leads: the app window frontmost under it. */
@@ -207,21 +216,57 @@ export class ScreenSession {
 	private readonly tokens = new Map<string, ScreenObservation>();
 	private readonly now: () => number;
 
-	constructor(private readonly sources: ScreenSources) {
+	constructor(
+		private readonly sources: ScreenSources,
+		private readonly controlState?: ControlStateSource,
+	) {
 		this.now = sources.now ?? Date.now;
 	}
 
-	async observe(
-		target: ScreenTarget,
-		options: { readonly includeScreenshot?: boolean; readonly maxElements?: number } = {},
+	private controlStamp(): string | undefined {
+		const state = this.controlState?.read();
+		return state && `${state.mode}@${state.updatedAt}`;
+	}
+
+	/** One synchronous inventory per request. Never reuse this view for an action's hit test. */
+	batchObserver(options: ScreenOptions) {
+		let displays: readonly DisplaySpaceEntry[] | undefined;
+		let windows: readonly ListedWindow[] | undefined;
+		const seen = new Set<number>();
+		return async (target: ScreenTarget): Promise<ToolResult> => {
+			displays ??= this.sources.displays() ?? [];
+			const display = this.displayFor(target, displays);
+			if (seen.has(display.id)) throw invalid(`Display ${display.id} already appears in this observation.`);
+			windows ??= this.sources.drawnWindows() ?? [];
+			seen.add(display.id);
+			return this.render(this.read(display, options.maxElements, windows), displays, options);
+		};
+	}
+
+	async observe(target: ScreenTarget, options: ScreenOptions = {}): Promise<ToolResult> {
+		return this.batchObserver(options)(target);
+	}
+
+	private async render(
+		observation: ScreenObservation,
+		displays: readonly DisplaySpaceEntry[],
+		options: ScreenOptions,
 	): Promise<ToolResult> {
-		const observation = this.read(target, options.maxElements);
 		const token = this.issue(observation);
-		const image = options.includeScreenshot === true ? this.image(observation.display) : undefined;
+		let image: ScreenImage | "unavailable" | undefined;
+		if (options.includeScreenshot === true) {
+			try {
+				image = await this.image(observation.display);
+				if (!this.tokens.has(token)) throw staleRef("a newer observation superseded this screen capture.");
+			} catch (error) {
+				this.tokens.delete(token);
+				throw error;
+			}
+		}
 		const payload = {
 			surface: `screen:${observation.display.id}`,
 			display: displayListing(observation.display),
-			other_displays: this.otherDisplays(observation.display),
+			other_displays: this.otherDisplays(observation.display, displays),
 			elements: observation.elements.map(compact),
 			...(image === undefined
 				? {}
@@ -243,7 +288,7 @@ export class ScreenSession {
 		query: ElementQuery,
 		options: { readonly maxResults?: number; readonly maxElements?: number } = {},
 	): Promise<ToolResult> {
-		const observation = this.read(target, options.maxElements);
+		const observation = this.read(this.displayFor(target), options.maxElements);
 		const matches = matchElements(observation.elements, query);
 		const byId = new Map(observation.elements.map((element) => [element.id, element]));
 		const listed = (id: number) => {
@@ -294,42 +339,52 @@ export class ScreenSession {
 		const drawn = this.drawnOn(display);
 		// No window holds what answers there: the front app's menu bar, or a menu open over its window. Matching it to a
 		// window of the same app by bounds would click that window through its own menu.
-		const window =
-			owner.windowIds.length === 0
-				? undefined
-				: (drawn.find(
-						(candidate) =>
-							candidate.kind === "window" &&
-							candidate.pid === owner.pid &&
-							owner.windowIds.includes(candidate.windowId) &&
-							contains(candidate.frame, point),
-					) ??
-					drawn.find(
-						(candidate) =>
-							candidate.kind === "window" && candidate.pid === owner.pid && contains(candidate.frame, point),
-					));
+		const window = drawn.find(
+			(candidate) =>
+				candidate.kind === "window" &&
+				candidate.pid === owner.pid &&
+				owner.windowIds.includes(candidate.windowId) &&
+				contains(candidate.frame, point),
+		);
 		if (window === undefined) {
+			if (owner.windowIds.length > 0 && drawn.some((item) => item.pid === owner.pid && item.kind === "window")) {
+				throw staleRef("the window changed under the pointer; observe the screen again.");
+			}
 			const name = drawn.find((candidate) => candidate.pid === owner.pid)?.owner ?? `pid ${owner.pid}`;
 			throw invalid(
 				`(${point.x}, ${point.y}) is on ${name}'s system layer (the menu bar, the Dock or a panel), not in an app window. Observe menubar or dock to act there.`,
 				{ pid: owner.pid },
 			);
 		}
+		const observed = observation.elements.find((item) => item.kind === "window" && contains(item.frame, point));
+		if (
+			observed?.pid !== window.pid ||
+			observed.windowId !== window.windowId ||
+			observed.frame.x !== window.frame.x ||
+			observed.frame.y !== window.frame.y ||
+			observed.frame.width !== window.frame.width ||
+			observed.frame.height !== window.frame.height
+		) {
+			throw staleRef("the window changed at this point or was not listed; observe the screen again before acting.");
+		}
 		return { pid: window.pid, windowId: window.windowId, app: window.owner };
 	}
 
-	private read(target: ScreenTarget, maxElements: number | undefined): ScreenObservation {
-		const display = this.displayFor(target);
-		const elements = this.drawnOn(display);
+	private read(
+		display: DisplaySpaceEntry,
+		maxElements: number | undefined,
+		windows?: readonly ListedWindow[],
+	): ScreenObservation {
+		const elements = this.drawnOn(display, windows);
 		return {
 			display,
+			controlStamp: this.controlStamp(),
 			elements: maxElements === undefined ? elements : elements.slice(0, maxElements),
 			issuedAt: this.now(),
 		};
 	}
 
-	private displayFor(target: ScreenTarget): DisplaySpaceEntry {
-		const displays = this.sources.displays();
+	private displayFor(target: ScreenTarget, displays = this.sources.displays()): DisplaySpaceEntry {
 		if (displays === undefined || displays.length === 0) {
 			throw new ToolFailure("The display layout could not be read on this host.", {
 				code: "DISPLAYS_UNAVAILABLE",
@@ -358,9 +413,9 @@ export class ScreenSession {
 		);
 	}
 
-	private drawnOn(display: DisplaySpaceEntry): ScreenElement[] {
+	private drawnOn(display: DisplaySpaceEntry, windows = this.sources.drawnWindows()): ScreenElement[] {
 		const elements: ScreenElement[] = [];
-		for (const window of this.sources.drawnWindows() ?? []) {
+		for (const window of windows ?? []) {
 			const frame = { ...window.bounds };
 			if (
 				window.onScreen === false ||
@@ -389,16 +444,17 @@ export class ScreenSession {
 		return elements;
 	}
 
-	private otherDisplays(shown: DisplaySpaceEntry): readonly Record<string, unknown>[] {
-		return (this.sources.displays() ?? [])
+	private otherDisplays(
+		shown: DisplaySpaceEntry,
+		displays: readonly DisplaySpaceEntry[],
+	): readonly Record<string, unknown>[] {
+		return displays
 			.filter((display) => display.id !== shown.id)
 			.map((display) => ({ id: display.id, target: `screen:${display.id}`, ...displayListing(display) }));
 	}
 
-	private image(
-		display: DisplaySpaceEntry,
-	): { readonly data: Buffer; readonly width: number; readonly height: number } | "unavailable" | undefined {
-		const captured = this.sources.capture?.(
+	private async image(display: DisplaySpaceEntry): Promise<ScreenImage | "unavailable"> {
+		const captured = await this.sources.capture?.(
 			display,
 			resolveWindowScreenshotSize({ width: display.width, height: display.height }),
 		);
@@ -425,6 +481,9 @@ export class ScreenSession {
 		}
 		if (this.now() - observation.issuedAt >= TOKEN_TTL_MILLISECONDS) {
 			throw staleRef(`the screen observation is older than ${TOKEN_TTL_MILLISECONDS / 1000} s; observe it again.`);
+		}
+		if (observation.controlStamp !== this.controlStamp()) {
+			throw staleRef("control changed since this screen observation; observe the screen again.");
 		}
 		return observation;
 	}

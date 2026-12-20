@@ -19,7 +19,16 @@ export { activityFeedDir } from "./hud-settings.js";
 // OmO...). Each writer keeps one entry file in the feed folder and then rewrites
 // current.json, the composed state that the single `buddy-hud --status --feed <dir>` process draws.
 
-export type ActivityState = "idle" | "listening" | "hearing" | "thinking" | "working" | "speaking" | "done" | "error";
+export type ActivityState =
+	| "idle"
+	| "listening"
+	| "hearing"
+	| "thinking"
+	| "working"
+	| "speaking"
+	| "awaiting_verification"
+	| "done"
+	| "error";
 
 export interface ActivityEntry {
 	/** Who wrote it, unique per writer: "mcp-1234", "agent-claude-code". */
@@ -85,7 +94,10 @@ function clip(text: string | undefined): string | undefined {
 	if (text === undefined) return undefined;
 	const flat = text.replace(/\s+/g, " ").trim();
 	if (flat.length === 0) return undefined;
-	return flat.length > MAX_TEXT ? `${flat.slice(0, MAX_TEXT - 1)}…` : flat;
+	if (flat.length <= MAX_TEXT) return flat;
+	// Reserve one UTF-16 unit for the ellipsis without leaving half a surrogate pair.
+	const prefix = flat.slice(0, MAX_TEXT - 1).replace(/[\uD800-\uDBFF]$/, "");
+	return `${prefix}…`;
 }
 
 function counts(entry: ActivityEntry, now: number, isAlive: (pid: number) => boolean): boolean {

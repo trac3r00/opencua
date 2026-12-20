@@ -7,7 +7,7 @@ import {
 	currentInputScope,
 } from "../computer/input-scope.js";
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
-import { taskHoldMilliseconds } from "../computer/task-hold.js";
+import { markHoldMilliseconds, taskHoldMilliseconds } from "../computer/task-hold.js";
 import { ToolFailure } from "../computer/tool-failure.js";
 import { type VirtualPointer, VirtualPointerSet } from "../computer/virtual-pointer.js";
 import {
@@ -21,12 +21,15 @@ import type {
 	InputDelivery,
 	KeyModifierName,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	Rect,
 	ScrollOptions,
 } from "../types/index.js";
 import { type AppTurnOptions, AppTurns, type InputTurnKeeper } from "./app-turn.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
+import { humanCurvePoint, pinchEventPlan } from "./human-motion.js";
+import { isIphoneMirroringBundle, planHidKeystrokes } from "./iphone-mirroring.js";
 import { readRealCursorPosition } from "./macos-cursor.js";
 import {
 	focusWindowInApp,
@@ -42,10 +45,12 @@ import {
 	windowIdsAtScreenPoint,
 	windowTitlesForPid,
 } from "./macos-ffi/accessibility.js";
+import { K_CG_EVENT_FLAG_MASK_SHIFT } from "./macos-ffi/coregraphics-types.js";
 import {
 	type MouseButton,
 	postKeyboardEvent,
 	postMouseEvent,
+	postPinchEvent,
 	postScrollEvent,
 	postUnicodeText,
 } from "./macos-ffi/coregraphics.js";
@@ -65,9 +70,9 @@ import {
 } from "./macos-ffi/skylight.js";
 import { listOnscreenWindows, listWindows } from "./macos-ffi/window-list.js";
 import { selectedListItemNames } from "./macos-ffi/window-text-field.js";
-import { activateApplication, applicationIsHidden } from "./macos-ffi/workspace.js";
+import { activateApplication, applicationIsHidden, findRunningApplication } from "./macos-ffi/workspace.js";
 import { startFocusStealWatch } from "./macos-focus-watch.js";
-import { dragSteps, interpolatePointEased, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
+import { dragSteps, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
 import { pointerModifierFlags, withHeldModifiers } from "./macos-input-modifiers.js";
 import {
 	type MousePost,
@@ -86,7 +91,7 @@ import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import { isOwnedSurfacePid } from "./owned-surfaces.js";
 import { resolveStateDir } from "./stop-switch.js";
-import { humanBaseForText, humanCharacterDelay, typingRhythm } from "./typing-rhythm.js";
+import { humanBaseForText, humanCharacterDelay, humanKeyHoldDelay, typingRhythm } from "./typing-rhythm.js";
 import { type RaisedSurface, editorClosedForPerson, readUserPresence, userPresentWouldRaise } from "./user-presence.js";
 import { windowMinimizedState } from "./window-minimized.js";
 
@@ -151,6 +156,44 @@ let appHiddenSource: (pid: number) => boolean = applicationIsHidden;
 /** Test seam for whether the person hid an app; production asks AppKit. */
 export function setAppHiddenSourceForTesting(source: (pid: number) => boolean): void {
 	appHiddenSource = source;
+}
+
+const PID_BUNDLE_CACHE_MAX = 128;
+const pidBundleIdCache = new Map<number, string | null>();
+let pidBundleIdResolver: (pid: number) => string | undefined = (pid) => {
+	try {
+		return findRunningApplication(pid)?.bundleId;
+	} catch {
+		return undefined;
+	}
+};
+
+export function setPidBundleIdResolverForTesting(resolver: ((pid: number) => string | undefined) | undefined): void {
+	pidBundleIdCache.clear();
+	pidBundleIdResolver =
+		resolver ??
+		((pid) => {
+			try {
+				return findRunningApplication(pid)?.bundleId;
+			} catch {
+				return undefined;
+			}
+		});
+}
+
+function resolveBundleIdForPid(pid: number | undefined): string | undefined {
+	if (pid === undefined) return undefined;
+	const cached = pidBundleIdCache.get(pid);
+	if (cached !== undefined) {
+		return cached === null ? undefined : cached;
+	}
+	const resolved = pidBundleIdResolver(pid);
+	if (pidBundleIdCache.size >= PID_BUNDLE_CACHE_MAX) {
+		const oldest = pidBundleIdCache.keys().next().value;
+		if (oldest !== undefined) pidBundleIdCache.delete(oldest);
+	}
+	pidBundleIdCache.set(pid, resolved ?? null);
+	return resolved;
 }
 
 /** Whether the person hid the app (Cmd-H), through the same source input refusals read. */
@@ -831,12 +874,43 @@ interface InputCall {
 	readonly scope: InputScope | undefined;
 }
 
+/** Posting can throw during cleanup. A failed first post is ambiguous; a later failure cannot undo earlier posts. */
+class GestureDelivery {
+	private attempted = false;
+	private sent = 0;
+
+	begin(): void {
+		this.attempted = true;
+	}
+
+	posted(): void {
+		this.sent++;
+	}
+
+	failed(gesture: string, error: unknown): never {
+		if (!this.attempted) throw error;
+		const fields = {
+			code: error instanceof InputInterrupted ? "INPUT_INTERRUPTED" : "GESTURE_DELIVERY_FAILED",
+			delivery: this.sent > 0 ? "sent" : "unknown",
+			retry: "unsafe",
+			hint: "Some events may have reached the app. Observe the window and verify the effect before retrying.",
+			evidence: { posted: this.sent, cause: error instanceof Error ? error.message : String(error) },
+		} as const;
+		// GuardedSession recognizes cancellation by class, even after a partial dispatch.
+		if (error instanceof InputInterrupted) throw new InputInterrupted(error.message, fields);
+		throw new ToolFailure(`${gesture} stopped after input started. Check the app before repeating.`, fields);
+	}
+}
+
 /**
- * The task's hold (see task-hold.ts): how long the task's marks and idle-sleep hold last without another call, and
- * the bound on an app kept told it is active for a menu the session opened (see MacOSInputController.menuHolds). No
- * other call leaves an app told it is active once it has ended.
+ * The task's hold (see task-hold.ts): how long the task's idle-sleep hold lasts without another call, and the bound on
+ * an app kept told it is active for a menu the session opened (see MacOSInputController.menuHolds). No other call
+ * leaves an app told it is active once it has ended.
  */
 export const BACKGROUND_ACTIVATION_IDLE_MILLISECONDS = taskHoldMilliseconds();
+
+/** How long the border and drawn cursor stay on a driven window after the last call (see task-hold.ts). */
+export const MARK_IDLE_MILLISECONDS = markHoldMilliseconds();
 
 /**
  * What a window command shows over the person's front app while its app is told it is active (see withWindowCommand):
@@ -912,8 +986,10 @@ export class MacOSInputController {
 	private readonly activationReleaseTimers = new Map<number, NodeJS.Timeout>();
 	/** Ends the task once no call has touched it for the task's hold: the idle-sleep hold and marked windows go. */
 	private taskIdleTimer: NodeJS.Timeout | undefined;
-	/** Apps whose window this controller marked while driving it, cleared when the task ends. */
+	/** Apps whose window this controller marked while driving it, cleared when the task ends or the marks go idle. */
 	private readonly markedPids = new Set<number>();
+	/** Takes the marks down once no call has come for MARK_IDLE_MILLISECONDS; the task's other holds stay. */
+	private markIdleTimer: NodeJS.Timeout | undefined;
 	/**
 	 * Registered on process exit while any app is held: a process that ends (a server turns termination
 	 * signals into an exit) still tells every app it told it is active otherwise, synchronously on the way out.
@@ -996,6 +1072,7 @@ export class MacOSInputController {
 	 */
 	touchTask(): void {
 		if (this.closed) return;
+		if (this.markedPids.size > 0) this.armMarkIdle();
 		this.displaySleep.acquire();
 		// With nothing held (no sleep hold, no app told active) the task's end has nothing to let go of.
 		if (this.displaySleep !== NOOP_DISPLAY_SLEEP || this.activations.size > 0) this.armTaskIdle();
@@ -1029,11 +1106,30 @@ export class MacOSInputController {
 			if (this.activationHolders.has(pid)) continue;
 			this.releaseActivationOf(pid);
 		}
+		this.hideMarks();
+		this.displaySleep.release();
+	}
+
+	/** The mark hold starts over; once it runs out with no call in flight, the marks go and nothing else is released. */
+	private armMarkIdle(): void {
+		if (this.markIdleTimer !== undefined) clearTimeout(this.markIdleTimer);
+		this.markIdleTimer = setTimeout(() => {
+			this.markIdleTimer = undefined;
+			// A call still in flight keeps the marks; when it ends, dropActivationHold starts the hold again.
+			if (this.closed || this.activationHolders.size > 0) return;
+			this.hideMarks();
+		}, MARK_IDLE_MILLISECONDS);
+		this.markIdleTimer.unref?.();
+	}
+
+	/** The border and drawn cursor of every window this controller marked go off the person's screen. */
+	private hideMarks(): void {
+		if (this.markIdleTimer !== undefined) clearTimeout(this.markIdleTimer);
+		this.markIdleTimer = undefined;
 		for (const pid of this.markedPids) {
 			this.overlay.hide(pid);
 		}
 		this.markedPids.clear();
-		this.displaySleep.release();
 	}
 
 	private get isBackground(): boolean {
@@ -1135,6 +1231,7 @@ export class MacOSInputController {
 		targetWindow: SkyLightTargetWindow | undefined,
 		activation: "pointer" | "wheel",
 		gesture: (flags: number | undefined) => Promise<T>,
+		beforeModifiers?: () => Promise<void>,
 	): Promise<T> {
 		// Read first: an unknown modifier name is refused here, before anything is posted.
 		const modified = pointerModifierFlags(modifiers) !== 0;
@@ -1161,6 +1258,7 @@ export class MacOSInputController {
 			) {
 				await this.activateBehind(holder, targetWindow);
 			}
+			if (modified && beforeModifiers !== undefined) await beforeModifiers();
 			return await this.postWithHeldModifiers(call, modifiers, targetWindow, gesture);
 		} finally {
 			if (holder !== undefined) this.dropActivationHold(holder);
@@ -1329,6 +1427,8 @@ export class MacOSInputController {
 		}
 		this.activationHolders.delete(pid);
 		if (!this.closed && this.taskIdleTimer !== undefined) this.armTaskIdle();
+		// A long call (typing a page) counts as activity to its last key: the marks' hold starts when it ends.
+		if (!this.closed && this.markedPids.size > 0) this.armMarkIdle();
 		const kept =
 			(this.menuHolds.delete(pid) && this.activations.has(pid)) ||
 			(this.editorHolds.has(pid) && this.activations.has(pid) && nameEditorOpen(pid));
@@ -1913,12 +2013,45 @@ export class MacOSInputController {
 		return targetWindow;
 	}
 
+	/** Snapshot before queuing: a later window lookup must not replace the bounds the caller observed. */
+	private observedGestureWindow(call: InputCall): SkyLightTargetWindow | undefined {
+		if (!this.isBackground || call.pid === undefined || call.windowId === undefined) return undefined;
+		const remembered = this.targetWindowsByPid.get(call.pid);
+		return remembered?.id === call.windowId ? remembered : undefined;
+	}
+
+	/** A point still being inside is not enough: after a move the same point addresses different content. */
+	private async gestureWindow(
+		call: InputCall,
+		position: Point,
+		expected: SkyLightTargetWindow | undefined,
+	): Promise<SkyLightTargetWindow | undefined> {
+		const window = await this.pointerWindow(call, position);
+		this.requirePointerWindow(call, window);
+		if (
+			window !== undefined &&
+			(!rectContains(window.bounds, position) ||
+				(expected !== undefined && (window.id !== expected.id || !sameRect(window.bounds, expected.bounds))))
+		) {
+			throw new ToolFailure("Gesture refused: the target window changed or the point is outside it.", {
+				code: "STALE_TARGET",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Observe the window again and choose a point inside its current bounds.",
+			});
+		}
+		this.checkpoint(call);
+		assertScreenUnlocked(this.isLocked());
+		return window;
+	}
+
 	async move(position: Point): Promise<void> {
 		const call = this.beginCall("move the pointer");
+		const observed = this.observedGestureWindow(call);
+		const delivery = new GestureDelivery();
 		await this.serialize(call.pid, async () => {
 			this.beforeInput();
-			const window = await this.pointerWindow(call, position);
-			this.requirePointerWindow(call, window);
+			const window = await this.gestureWindow(call, position, observed);
 			const previous = this.pointerFor(call.pid).position();
 			// An app-targeted path starts inside that window, never through another app or display.
 			let from = previous;
@@ -1932,15 +2065,20 @@ export class MacOSInputController {
 			const steps = dragSteps(duration);
 			this.pointerCue(call.pid);
 			for (let step = 1; step <= steps; step += 1) {
+				if (window !== undefined) await this.gestureWindow(call, position, window);
 				this.checkpoint(call);
-				const at = interpolatePointEased(from, position, step / steps);
+				// Rounding the last sub-pixel point can put it on the exclusive right or bottom edge.
+				const at =
+					step === steps ? position : humanCurvePoint(from, position, step / steps, { bounds: window?.bounds });
+				delivery.begin();
 				await this.mousePost(call)("move", at, "left", undefined, window);
+				delivery.posted();
 				this.trackPointer(at, call.pid);
 				if (step < steps) {
 					await delayMilliseconds(duration / steps);
 				}
 			}
-		});
+		}).catch((error: unknown) => delivery.failed("hover", error));
 	}
 
 	private async postMove(call: InputCall, position: Point): Promise<void> {
@@ -1964,7 +2102,7 @@ export class MacOSInputController {
 					const remaining = started + (duration * step) / steps - performance.now();
 					if (remaining > 0) await delayMilliseconds(Math.ceil(remaining));
 					this.checkpoint(call);
-					const at = interpolatePointEased(from, position, step / steps);
+					const at = humanCurvePoint(from, position, step / steps, { bounds: window?.bounds });
 					await post("move", at, button, clickState, window, flags);
 					this.trackPointer(at, call.pid);
 				}
@@ -2065,6 +2203,87 @@ export class MacOSInputController {
 		// so a single delivery per char is reliable (no drops) without doubling.
 		const pacing = typeCharacterDelayMilliseconds();
 		const rhythm = typingRhythm();
+		const isIphoneMirroring = isIphoneMirroringBundle(resolveBundleIdForPid(keyboardPid ?? call.pid));
+		if (isIphoneMirroring) {
+			const steps = planHidKeystrokes(text);
+			const humanBase = humanBaseForText(steps.length, pacing);
+			const routed = this.routedPid(keyboardPid);
+			const shiftKeyCode = virtualKeyCodeFor("shift");
+			const fastTestPacing = process.env["OPENCUA_GESTURE_HOVER_MS"] === "1";
+			for (let i = 0; i < steps.length; i++) {
+				const step = steps[i];
+				if (step === undefined) continue;
+				this.checkpoint(call);
+				if (i > 0 && i % KEY_FOCUS_RECHECK_INTERVAL === 0) {
+					await this.assertKeysStillHeld(
+						call,
+						targetWindow,
+						`after ${i} of ${steps.length} characters`,
+						keyboardPid,
+					);
+				}
+				this.assertDeliverable(keyboardPid);
+				if (step.kind === "key") {
+					const hold =
+						rhythm === "human" && !fastTestPacing
+							? humanKeyHoldDelay(step.key, humanBase, Math.random, pacing)
+							: 0;
+					const keyFlags = step.shift ? K_CG_EVENT_FLAG_MASK_SHIFT : 0;
+					if (step.shift) {
+						postKeyboardEvent({
+							keyCode: shiftKeyCode,
+							keyDown: true,
+							flags: K_CG_EVENT_FLAG_MASK_SHIFT,
+							text: undefined,
+							targetPid: routed,
+							targetWindow,
+						});
+					}
+					try {
+						postKeyboardEvent({
+							keyCode: step.keyCode,
+							keyDown: true,
+							flags: keyFlags,
+							text: undefined,
+							targetPid: routed,
+							targetWindow,
+						});
+						if (hold > 0) await delayMilliseconds(hold);
+						postKeyboardEvent({
+							keyCode: step.keyCode,
+							keyDown: false,
+							flags: keyFlags,
+							text: undefined,
+							targetPid: routed,
+							targetWindow,
+						});
+					} finally {
+						if (step.shift) {
+							postKeyboardEvent({
+								keyCode: shiftKeyCode,
+								keyDown: false,
+								flags: 0,
+								text: undefined,
+								targetPid: routed,
+								targetWindow,
+							});
+						}
+					}
+				} else {
+					for (const segment of Array.from(step.text)) {
+						this.checkpoint(call);
+						this.assertDeliverable(keyboardPid);
+						postUnicodeText(segment, routed, targetWindow);
+					}
+				}
+				if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
+				this.noteKeyboardInput(call.pid);
+				if (pacing > 0 && i < steps.length - 1) {
+					await delayMilliseconds(pacing);
+				}
+			}
+			return;
+		}
 		const segments = Array.from(text);
 		const humanBase = humanBaseForText(segments.length, pacing);
 		for (let i = 0; i < segments.length; i++) {
@@ -2083,7 +2302,24 @@ export class MacOSInputController {
 				);
 			}
 			this.assertDeliverable(keyboardPid);
-			postUnicodeText(segment, this.routedPid(keyboardPid), targetWindow);
+			const fastTestPacing = process.env["OPENCUA_GESTURE_HOVER_MS"] === "1";
+			const hold =
+				rhythm === "human" && !fastTestPacing ? humanKeyHoldDelay(segment, humanBase, Math.random, pacing) : 0;
+			if (hold > 0) {
+				const routed = this.routedPid(keyboardPid);
+				postKeyboardEvent({ keyCode: 0, keyDown: true, flags: 0, text: segment, targetPid: routed, targetWindow });
+				await delayMilliseconds(hold);
+				postKeyboardEvent({
+					keyCode: 0,
+					keyDown: false,
+					flags: 0,
+					text: undefined,
+					targetPid: routed,
+					targetWindow,
+				});
+			} else {
+				postUnicodeText(segment, this.routedPid(keyboardPid), targetWindow);
+			}
 			if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
 			this.noteKeyboardInput(call.pid);
 			const next = segments[i + 1];
@@ -2120,30 +2356,57 @@ export class MacOSInputController {
 		await this.cueKeyboard(keyPressIntent(key, options?.modifiers), call.pid, keyboardPid, targetWindow, false);
 		this.checkpoint(call);
 		this.assertDeliverable(keyboardPid);
-		postKeyboardEvent({
-			keyCode,
-			keyDown: true,
-			flags,
-			text: undefined,
-			targetPid: this.routedPid(keyboardPid),
-			targetWindow,
-		});
-		if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
-		try {
-			if (options?.holdMilliseconds !== undefined) {
-				await this.holdKey(call, options.holdMilliseconds);
-			}
-		} finally {
-			// The release goes out even when a stop cuts the hold short: a key left down keeps repeating.
+		const routed = this.routedPid(keyboardPid);
+		const isIphoneMirroring = isIphoneMirroringBundle(resolveBundleIdForPid(keyboardPid ?? call.pid));
+		const postKeyEvents = async (effectiveFlags: number): Promise<void> => {
 			postKeyboardEvent({
 				keyCode,
-				keyDown: false,
-				flags,
+				keyDown: true,
+				flags: effectiveFlags,
 				text: undefined,
-				targetPid: this.routedPid(keyboardPid),
+				targetPid: routed,
 				targetWindow,
 			});
-			this.noteKeyboardInput(call.pid);
+			if (!this.isBackground || this.backgroundCues) this.overlay.keyPress?.(call.pid);
+			try {
+				const pacing = typeCharacterDelayMilliseconds();
+				const holdMs =
+					options?.holdMilliseconds ??
+					(typingRhythm() === "human" && pacing > 4
+						? humanKeyHoldDelay(key, humanBaseForText(1, pacing), Math.random, pacing)
+						: undefined);
+				if (holdMs !== undefined && holdMs > 0) {
+					await this.holdKey(call, holdMs);
+				}
+			} finally {
+				postKeyboardEvent({
+					keyCode,
+					keyDown: false,
+					flags: effectiveFlags,
+					text: undefined,
+					targetPid: routed,
+					targetWindow,
+				});
+				this.noteKeyboardInput(call.pid);
+			}
+		};
+		if (isIphoneMirroring && (options?.modifiers?.length ?? 0) > 0) {
+			await withHeldModifiers(
+				options?.modifiers,
+				(modKeyCode, keyDown, modFlags) => {
+					postKeyboardEvent({
+						keyCode: modKeyCode,
+						keyDown,
+						flags: modFlags,
+						text: undefined,
+						targetPid: routed,
+						targetWindow,
+					});
+				},
+				async (heldFlags) => postKeyEvents(heldFlags ?? flags),
+			);
+		} else {
+			await postKeyEvents(flags);
 		}
 	}
 
@@ -2248,6 +2511,73 @@ export class MacOSInputController {
 		});
 	}
 
+	async pinch(options: PinchOptions): Promise<void> {
+		const plan = pinchEventPlan(options.scale, options.duration);
+		if (plan.length === 0) {
+			throw new ToolFailure("Pinch scale is too close to 1 to send a magnification event.", {
+				code: "INVALID_ARGUMENT",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Choose a scale meaningfully above or below 1.",
+			});
+		}
+		const call = this.beginCall("pinch");
+		const observed = this.observedGestureWindow(call);
+		const delivery = new GestureDelivery();
+		await this.serialize(call.pid, async () => {
+			this.beforeInput();
+			const targetWindow = observed ?? (await this.requireSessionWindow(call, "pinch"));
+			const position: Point =
+				options.position ??
+				(targetWindow !== undefined
+					? {
+							x: targetWindow.bounds.x + targetWindow.bounds.width / 2,
+							y: targetWindow.bounds.y + targetWindow.bounds.height / 2,
+						}
+					: this.pointerFor(call.pid).position());
+			await this.gestureWindow(call, position, targetWindow);
+			await this.glidePointer(position, call.pid);
+			const beforeModifiers = async (): Promise<void> => {
+				await this.gestureWindow(call, position, targetWindow);
+				delivery.begin();
+			};
+			if (this.postsGlobally(call.pid) || options.modifiers?.length) {
+				await this.gestureWindow(call, position, targetWindow);
+			}
+			if (this.postsGlobally(call.pid)) {
+				delivery.begin();
+				await this.mousePost(call)("move", position, "left", undefined, targetWindow);
+				delivery.posted();
+			}
+			const duration = options.duration ?? (process.env["OPENCUA_GESTURE_HOVER_MS"] === "1" ? 0 : 260);
+			const magnify = async (flags: number | undefined): Promise<void> => {
+				const started = performance.now();
+				for (const [index, step] of plan.entries()) {
+					if (index > 0 && duration > 0) {
+						const remaining = started + (duration * index) / plan.length - performance.now();
+						if (remaining > 0) {
+							await delayMilliseconds(Math.ceil(remaining));
+						}
+					}
+					await this.gestureWindow(call, position, targetWindow);
+					this.checkpoint(call);
+					this.assertDeliverable(call.pid);
+					delivery.begin();
+					postPinchEvent({
+						magnification: step.magnification,
+						phase: step.phase,
+						targetPid: this.routedPid(call.pid),
+						targetWindow,
+						flags,
+						position,
+					});
+					delivery.posted();
+				}
+			};
+			await this.holdModifiers(call, options.modifiers, targetWindow, "wheel", magnify, beforeModifiers);
+		}).catch((error: unknown) => delivery.failed("pinch", error));
+	}
+
 	async drag(options: DragOptions): Promise<void> {
 		if (options.duration !== undefined) {
 			dragSteps(options.duration);
@@ -2311,6 +2641,8 @@ export class MacOSInputController {
 		this.closed = true;
 		if (this.taskIdleTimer !== undefined) clearTimeout(this.taskIdleTimer);
 		this.taskIdleTimer = undefined;
+		if (this.markIdleTimer !== undefined) clearTimeout(this.markIdleTimer);
+		this.markIdleTimer = undefined;
 		for (const timer of this.activationReleaseTimers.values()) {
 			clearTimeout(timer);
 		}
@@ -2354,13 +2686,15 @@ export class MacOSInputController {
 		}
 	}
 
-	/**
-	 * Keep the window being driven marked while input goes to it. The overlay is told which window it is, so the mark
-	 * follows that window when it moves, resizes or is raised after this.
-	 */
+	holdsMark(pid: number): boolean {
+		return this.markedPids.has(pid);
+	}
+
 	private frameWindow(pid: number | undefined, window: SkyLightTargetWindow | undefined): void {
+		if (this.closed || this.overlay === NOOP_POINTER_OVERLAY) return;
 		if (pid === undefined || window === undefined || (this.isBackground && !this.backgroundCues)) return;
 		this.markedPids.add(pid);
+		this.armMarkIdle();
 		this.overlay.frame?.(window.bounds, pid, window.id);
 	}
 
@@ -2607,7 +2941,7 @@ export class MacOSInputController {
 	private async boundWindow(
 		pid: number,
 		windowId: number,
-		action: "pointer" | "keyboard" | "scroll",
+		action: "pointer" | "keyboard" | "scroll" | "pinch",
 		windows?: readonly MacOSWindowInfo[],
 	): Promise<SkyLightTargetWindow> {
 		// An observed window on another Space stays the target in both modes: background input reaches it per process, and
@@ -2756,7 +3090,7 @@ export class MacOSInputController {
 	 */
 	private async requireSessionWindow(
 		call: InputCall,
-		action: "keyboard" | "scroll",
+		action: "keyboard" | "scroll" | "pinch",
 	): Promise<SkyLightTargetWindow | undefined> {
 		const pid = call.pid;
 		if (pid === undefined) {

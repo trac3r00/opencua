@@ -29,6 +29,7 @@ import type {
 	AppStateOptions,
 	DragOptions,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	Rect,
@@ -48,6 +49,7 @@ import { execFileStdout, execFileStdoutBuffer } from "./exec-util.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
 import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
+import { classifyIphoneMirroringState, isIphoneMirroringBundle } from "./iphone-mirroring.js";
 import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
 import {
 	accessibilitySnapshotPids,
@@ -79,6 +81,7 @@ import {
 	sheetOwnersForPid,
 	typeIntoFocusedAXElement,
 	windowDocumentPath,
+	windowMinimizedForPid,
 	windowTitlesForPid,
 } from "./macos-ffi/accessibility.js";
 import type { AccessibilityTreeOptions } from "./macos-ffi/accessibility.js";
@@ -167,6 +170,7 @@ import { type OpenUrlReport, openUrlInApp, openableUrl } from "./macos-open-url.
 import { observedWindowForPid, openWindowsForTargeting } from "./macos-open-windows.js";
 import { waitForTypingPause } from "./macos-physical-intent.js";
 import { readScreenStack } from "./macos-top-level-windows.js";
+import type { WindowAction, WindowStateController } from "./macos-window-state.js";
 import { selectAccessibilityTargetWindow } from "./macos-window-target-fallback.js";
 import { resolveTargetWindow, toTargetWindow, visibleWindowsForPid } from "./macos-window-target.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
@@ -268,6 +272,13 @@ const SURFACE_PAGE_POLL_MILLISECONDS = 75;
 const AX_SETTLE_QUIET_MILLISECONDS = 60;
 /** How often, and how many times, a scrolled-into-view element's frame is re-read until it holds still. */
 const SCROLL_SETTLE_POLL_MILLISECONDS = 25;
+/**
+ * How long the border an observation alone drew stays up. A read the agent acts on within this time hands the border to
+ * the task's input, which holds it between steps (see task-hold.ts); a read nothing follows releases it after this,
+ * instead of after the whole task hold. Back-to-back calls of one flow land well inside it, so the border does not
+ * blink between them.
+ */
+export const OBSERVATION_FRAME_GRACE_MILLISECONDS = 5_000;
 const SCROLL_SETTLE_MAX_POLLS = 12;
 /** Element budget for settle polls: enough to see the visible tree change, far cheaper to walk. */
 const SETTLE_SIGNATURE_MAX_ELEMENTS = 250;
@@ -329,6 +340,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	/** The keys the latest value write to each app left to be typed, until they are asked for (see takeValueKeys). */
 	private readonly valueKeys = new Map<number, string>();
 	private readonly observedAxPids = new Set<number>();
+	private windowStates?: WindowStateController;
 	private readonly appApproval: AppApprovalStore | undefined;
 	readonly delivery: InputDelivery;
 	private readonly urlBlocklist: readonly string[];
@@ -337,6 +349,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly highlightedApps = new Set<number>();
 	/** Apps whose window an observation marked, unmarked when the task ends. */
 	private readonly framedPids = new Set<number>();
+	/** The pending release of each border an observation alone drew (see OBSERVATION_FRAME_GRACE_MILLISECONDS). */
+	private readonly observationFrameReleases = new Map<number, ReturnType<typeof setTimeout>>();
 	private readonly inputObservations = new CursorKeyedObservations<InputObservation>(hasCursorLanes);
 	/** The ids elements are observed under, when they outlive a walk (see MacOSHostComputerOptions.stableElementIds). */
 	private readonly elementIds: ObservedElementIds | undefined;
@@ -400,12 +414,50 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	/** The task ended: release what it held (apps told active, window marks, the idle-sleep hold). */
 	endTask(): void {
+		this.windowStates?.clear();
 		this.input.endTask();
+		this.cancelObservationFrameReleases();
 		for (const pid of this.framedPids) {
 			this.overlay.hide(pid);
 		}
 		this.framedPids.clear();
 		this.highlightedApps.clear();
+	}
+
+	/**
+	 * A border an observation drew belongs to that read, not to a task. Unless input of the task marks the window within
+	 * the grace (the input controller then holds the border between steps), it is taken down, with whatever else of this
+	 * app the overlay shows.
+	 */
+	private releaseObservationFrameLater(pid: number): void {
+		clearTimeout(this.observationFrameReleases.get(pid));
+		const release = setTimeout(() => {
+			this.observationFrameReleases.delete(pid);
+			if (this.input.holdsMark(pid)) return;
+			this.framedPids.delete(pid);
+			this.overlay.hide(pid);
+		}, OBSERVATION_FRAME_GRACE_MILLISECONDS);
+		release.unref?.();
+		this.observationFrameReleases.set(pid, release);
+	}
+
+	private cancelObservationFrameReleases(): void {
+		for (const release of this.observationFrameReleases.values()) clearTimeout(release);
+		this.observationFrameReleases.clear();
+	}
+
+	/**
+	 * Outline the part of an app's window the agent reads or acts in (global logical points), inside the border this
+	 * session draws on that window. A window this session does not mark (held by another session, cues off, a window it
+	 * never read) gets none, so the outline never outlives or strays from its border.
+	 */
+	showReadingRegion(targetPid: number, frame: Rect): void {
+		if (this.overlay.region === undefined) return;
+		if (!this.framedPids.has(targetPid) && !this.input.holdsMark(targetPid)) return;
+		const window = this.lastViewportByPid.get(targetPid)?.windowBounds;
+		const region = window === undefined ? frame : intersectRect(frame, window);
+		if (region === undefined || !(region.width > 0 && region.height > 0)) return;
+		this.overlay.region(region, targetPid);
 	}
 
 	async screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult> {
@@ -496,7 +548,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	 * chosen, which is the order the refusal of a path names. A tilde is left alone: a file name can hold one.
 	 */
 	private async emptySaveNameForGoToFolder(pid: number | undefined, text: string): Promise<void> {
-		if (pid !== undefined && text === "/" && emptyFocusedSavePanelName(pid)) {
+		if (pid === undefined || text !== "/") return;
+		if (emptyFocusedSavePanelName(pid, this.inputWindowId(pid))) {
 			await this.settleAccessibilityWrite(pid);
 		}
 	}
@@ -973,13 +1026,18 @@ export class MacOSHostComputer implements ComputerInterface {
 		return report;
 	}
 
+	/** Keep NO_WINDOW_ID distinct from an unbound call: it cannot authorize clearing a focused Save field. */
+	private inputWindowId(pid: number): number | undefined {
+		const target = currentInputScope()?.target;
+		return target?.pid === pid ? target.windowId : this.inputObservations.get(pid)?.windowId;
+	}
+
 	/**
 	 * The window an Edit command of this call is meant for in background delivery: the window its input scope is bound to,
 	 * else the app's observed one; undefined when neither names a window.
 	 */
 	private editWindowId(pid: number): number | undefined {
-		const target = currentInputScope()?.target;
-		const windowId = target?.pid === pid ? target.windowId : this.inputObservations.get(pid)?.windowId;
+		const windowId = this.inputWindowId(pid);
 		return this.delivery !== "background" || windowId === undefined || windowId === NO_WINDOW_ID
 			? undefined
 			: windowId;
@@ -1231,6 +1289,10 @@ export class MacOSHostComputer implements ComputerInterface {
 		await this.inputLock.run(() => this.input.scroll(options));
 	}
 
+	async pinch(options: PinchOptions): Promise<void> {
+		await this.inputLock.run(() => this.input.pinch(options));
+	}
+
 	async drag(options: DragOptions): Promise<void> {
 		const burst = () => this.input.drag(options);
 		await ((options.button ?? "left") === "left"
@@ -1442,7 +1504,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		// An app with no window at all (launched hidden, or its last window closed) is still an app: its menu bar is
 		// app-level, so it is observed without a window and without an image. Only a requested window that is gone fails.
-		const windowless = appOnly || (requireWindow && targetWindow === undefined && options?.windowId === undefined);
+		let windowless = appOnly || (requireWindow && targetWindow === undefined && options?.windowId === undefined);
 		if (requireWindow && targetWindow === undefined && !windowless) {
 			throw new Error(`No visible target window available for pid ${app.pid}`);
 		}
@@ -1460,14 +1522,16 @@ export class MacOSHostComputer implements ComputerInterface {
 		) {
 			offscreen = { ...offscreen, onHiddenSpace: false };
 		}
-		const windowOffscreen =
+		let windowOffscreen: AppState["windowOffscreen"] =
 			offscreen === undefined
 				? undefined
 				: offscreen.minimized
-					? ("minimized" as const)
+					? "minimized"
 					: offscreen.onHiddenSpace
-						? ("other-space" as const)
-						: ("hidden" as const);
+						? "other-space"
+						: appIsHidden(app.pid)
+							? "hidden"
+							: "offscreen";
 		// macOS can keep an inactive app's window on another Space out of accessibility. Nothing is read in its place:
 		// the app's root or another of its windows would come back labelled as this window.
 		const outOfReach = offscreen?.onHiddenSpace === true && !offscreen.accessible;
@@ -1529,7 +1593,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		// Scope the screenshot to the target window at its own aspect ratio (capped),
 		// so the model sees an undistorted window image and coordinates invert cleanly.
 		// Without a target window, fall back to the full display.
-		const size =
+		let size =
 			options?.screenshotSize ??
 			(targetWindow !== undefined ? resolveWindowScreenshotSize(targetWindow.bounds) : await this.getScreenSize());
 		// Without Screen Recording a capture would raise macOS's permission prompt mid-task, and a minimized window has
@@ -1544,9 +1608,10 @@ export class MacOSHostComputer implements ComputerInterface {
 						: screenCaptureAllowed()
 							? undefined
 							: ("screen-recording-permission" as const);
-		const captured = await this.captureSettledObservation({
+		const isIphoneMirroring = isIphoneMirroringBundle(app.bundleId);
+		let captured = await this.captureSettledObservation({
 			pid: app.pid,
-			settleMs,
+			settleMs: isIphoneMirroring ? 0 : settleMs,
 			walkOptions: captureTree ? walkOptions : undefined,
 			screenshot:
 				options?.includeScreenshot === false || screenshotUnavailable !== undefined || windowless
@@ -1571,21 +1636,78 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 			throw error;
 		});
+		let { tree } = captured;
+		if (tree?.windowUnresolved === true && targetWindow !== undefined) {
+			const hiddenSpace =
+				windowOnHiddenSpace(targetWindow.id) === true && (await stillOnHiddenSpace(targetWindow.id));
+			if (hiddenSpace || options?.windowId !== undefined) {
+				throw windowNotAccessible(
+					{ app: app.name, windowId: targetWindow.id, title: inventoryTitle },
+					hiddenSpace ? "other-space" : "not-in-ax",
+				);
+			}
+			const unresolvedId = targetWindow.id;
+			const fallbackWindow = visibleWindowsForPid(windows, app.pid).find(
+				(candidate) =>
+					candidate.id !== unresolvedId &&
+					(candidate.layer ?? 0) === 0 &&
+					offscreenWindowState(app.pid, candidate.id).accessible,
+			);
+			if (fallbackWindow !== undefined) {
+				targetWindow = toTargetWindow(fallbackWindow);
+				size = options?.screenshotSize ?? resolveWindowScreenshotSize(targetWindow.bounds);
+				const fbOffscreen =
+					this.delivery === "background" && currentOnscreenWindowIds()?.includes(targetWindow.id) !== true
+						? offscreenWindowState(app.pid, targetWindow.id)
+						: undefined;
+				windowOffscreen =
+					fbOffscreen === undefined
+						? undefined
+						: fbOffscreen.minimized
+							? "minimized"
+							: fbOffscreen.onHiddenSpace
+								? "other-space"
+								: appIsHidden(app.pid)
+									? "hidden"
+									: "offscreen";
+				captured = await this.captureSettledObservation({
+					pid: app.pid,
+					settleMs: isIphoneMirroring ? 0 : settleMs,
+					walkOptions: captureTree ? { ...walkOptions, windowId: targetWindow.id } : undefined,
+					screenshot:
+						options?.includeScreenshot === false || screenshotUnavailable !== undefined
+							? undefined
+							: { size, windowId: targetWindow.id },
+				});
+				tree = captured.tree;
+			} else {
+				targetWindow = undefined;
+				windowless = true;
+				windowOffscreen = undefined;
+				captured = await this.captureSettledObservation({
+					pid: app.pid,
+					settleMs: 0,
+					walkOptions: captureTree
+						? {
+								...(options?.maxElements === undefined ? {} : { maxElements: options.maxElements }),
+								includeMenuBar: options?.includeMenuBar ?? true,
+								...(options?.subtreeOf === undefined
+									? {}
+									: { subtreeOf: this.walkElementId(app.pid, options.subtreeOf) }),
+								...(options?.visibleOnly === true ? { visibleOnly: true } : {}),
+							}
+						: undefined,
+					screenshot: undefined,
+				});
+				tree = captured.tree;
+			}
+		}
 		const screenshot = captured.screenshot ?? {
 			data: Buffer.alloc(0),
 			mimeType: "image/png" as const,
 			width: size.width,
 			height: size.height,
 		};
-		const { tree } = captured;
-		if (tree?.windowUnresolved === true && targetWindow !== undefined) {
-			throw windowNotAccessible(
-				{ app: app.name, windowId: targetWindow.id, title: inventoryTitle },
-				windowOnHiddenSpace(targetWindow.id) === true && (await stillOnHiddenSpace(targetWindow.id))
-					? "other-space"
-					: "not-in-ax",
-			);
-		}
 		// WindowServer can hide titles without Screen Recording while the matched AX window still
 		// exposes them. Use that observed title, not an unrelated window from an app-wide fallback.
 		const targetWindowTitle = tree?.windowTitle ?? inventoryTitle;
@@ -1607,7 +1729,12 @@ export class MacOSHostComputer implements ComputerInterface {
 			});
 		}
 		const ocrText =
-			tree?.windowContentUnavailable === true && targetWindow !== undefined
+			options?.allowOcrFallback !== false &&
+			tree?.windowContentUnavailable === true &&
+			targetWindow !== undefined &&
+			!locked &&
+			offscreen?.minimized !== true &&
+			screenshotUnavailable === undefined
 				? await this.readWindowText(screenshot, size, targetWindow)
 				: undefined;
 		const displays = displayInventory;
@@ -1638,6 +1765,10 @@ export class MacOSHostComputer implements ComputerInterface {
 				if (this.overlay.frame !== undefined) {
 					this.framedPids.add(app.pid);
 					this.overlay.frame(viewport.windowBounds, app.pid, targetWindow.id);
+					this.releaseObservationFrameLater(app.pid);
+					// A read of one part of the window (a pane, a list) outlines that part: element 0 of a subtree walk is its root.
+					const scope = options?.subtreeOf === undefined ? undefined : tree?.elements.find(({ id }) => id === 0);
+					if (scope !== undefined) this.showReadingRegion(app.pid, scope.frame);
 				} else if (!this.highlightedApps.has(app.pid)) {
 					this.highlightedApps.add(app.pid);
 					this.overlay.highlight(viewport.windowBounds, app.pid);
@@ -1681,10 +1812,15 @@ export class MacOSHostComputer implements ComputerInterface {
 				...(tree.walkScopeKey === undefined ? {} : { walkScopeKey: tree.walkScopeKey }),
 			});
 		}
+		const mirroring = isIphoneMirroring
+			? classifyIphoneMirroringState(elements, { hasWindow: targetWindow !== undefined })
+			: undefined;
 		const contentKind =
-			tree === undefined
-				? undefined
-				: classifyContentKind(elements, { width: screenshot.width, height: screenshot.height });
+			mirroring?.connected === true
+				? "image"
+				: tree === undefined
+					? undefined
+					: classifyContentKind(elements, { width: screenshot.width, height: screenshot.height });
 		const diffOnly = options?.diffOnly === true && previousTree !== undefined && tree !== undefined;
 		const observationKey = currentObservationKey(app.pid);
 		// An app-level read names the app's focused dialog too: an Open panel its menu command opened is followed.
@@ -1740,6 +1876,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			...(axChanges !== undefined ? { axChanges } : {}),
 			...(diffOnly ? { treeOmitted: true } : {}),
 			...(appInstructions !== undefined ? { appInstructions } : {}),
+			...(mirroring !== undefined ? { mirroring } : {}),
 			...(windowBounds !== undefined ? { windowBounds } : {}),
 			...(windowDisplayId === undefined ? {} : { windowDisplayId }),
 			...(windowOverlaps.length === 0
@@ -1789,6 +1926,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					bounds: { ...bounds },
 				},
 				observedElementIds: new Set(elements.map((element) => element.id)),
+				...(offscreen?.minimized ? { minimized: true as const } : {}),
 				...(windowless ? { windowless: true as const } : {}),
 			});
 		}
@@ -2263,9 +2401,10 @@ export class MacOSHostComputer implements ComputerInterface {
 		} catch {
 			return undefined;
 		}
-		return frame !== undefined && frame.width > 0 && frame.height > 0
-			? { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 }
-			: undefined;
+		if (frame === undefined || !(frame.width > 0 && frame.height > 0)) return undefined;
+		// The element the action is about to land on is where the agent's eyes are.
+		this.showReadingRegion(targetPid, frame);
+		return { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
 	}
 
 	/** Glide the drawn cursor onto the element and wait for it, so the action happens where the cursor is. */
@@ -2397,6 +2536,16 @@ export class MacOSHostComputer implements ComputerInterface {
 		return this.inputObservations.get(targetPid);
 	}
 
+	async changeWindowState(observation: InputObservation, action: WindowAction) {
+		// Reading a window does not need AppKit's screen geometry or an AX frame writer.
+		const { WindowStateController } = await import("./macos-window-state.js");
+		if (this.delivery !== "background" || this.getInputObservation(observation.pid) !== observation) {
+			throw new Error("window_state requires a current background observation");
+		}
+		this.windowStates ??= new WindowStateController();
+		return this.windowStates.change(observation, action);
+	}
+
 	/** The position in the app's latest walk of the element observed under `id`: `id` itself when ids are walk positions. */
 	private walkElementId(targetPid: number, id: number): number {
 		return this.elementIds === undefined ? id : this.elementIds.walkId(targetPid, id);
@@ -2471,12 +2620,17 @@ export class MacOSHostComputer implements ComputerInterface {
 				? { ok: true }
 				: { ok: false, reason: "window-missing", detail: WINDOWLESS_INPUT_DETAIL };
 		}
+		if (stored.minimized && !options?.restoreMinimized) {
+			return { ok: false, reason: "window-missing", detail: "Observed minimized; restore it or observe again." };
+		}
 
 		let targetWindow: Awaited<ReturnType<typeof queryVisibleTargetWindow>>;
 		try {
 			// Off-Space windows stay legal targets in both modes: attended input brings the app forward first, and another
 			// app's activation (a parallel batch) can move an observed window off the current Space.
-			targetWindow = await queryVisibleTargetWindow(expected.pid, expected.windowId, true);
+			const restore =
+				options?.restoreMinimized === true && stored.minimized === true && this.delivery === "background";
+			targetWindow = await queryVisibleTargetWindow(expected.pid, expected.windowId, true, restore);
 		} catch (error) {
 			if (error instanceof Error) {
 				return { ok: false, reason: "window-missing" };
@@ -2520,6 +2674,7 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	async close(): Promise<void> {
 		try {
+			this.cancelObservationFrameReleases();
 			this.input.close();
 		} finally {
 			this.inputObservations.clear();
@@ -2528,8 +2683,18 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 			this.observedAxPids.clear();
 		}
+		// Closing the input queued a hide for every cursor and border of every identity; a server exits right after this
+		// close, which would drop the hides still in flight and leave them drawn on the person's screen.
+		await this.overlay.flush?.(OVERLAY_FLUSH_MILLISECONDS);
 	}
 }
+
+/**
+ * How long closing waits for the overlay to take its last hides. A hide reaches a running daemon over a local socket in
+ * milliseconds, and one with no daemon gives up after two 150 ms retries; the bound keeps a wedged daemon from holding
+ * the exit, well inside the server's shutdown grace.
+ */
+const OVERLAY_FLUSH_MILLISECONDS = 1_000;
 
 /** The app's own titles for its windows; an app that cannot answer leaves them untitled. */
 function appWindowTitles(pid: number): ReadonlyMap<number, string> {
@@ -2554,7 +2719,7 @@ function appWindowsOnEverySpaceOnce(pid: number): () => Promise<readonly MacOSWi
 	};
 }
 
-async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOffscreen = false) {
+async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOffscreen = false, restore = false) {
 	let windows = await openWindowsForTargeting();
 	const onscreen = currentOnscreenWindowIds();
 	if (windowId !== undefined) {
@@ -2566,6 +2731,7 @@ async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOff
 		if (requested.kind !== "resolved") {
 			return undefined;
 		}
+		if (restore) return windowMinimizedForPid(pid, windowId) === true ? requested.window : undefined;
 		if (allowOffscreen && !onscreen?.includes(windowId) && windowMinimizedState(pid, windowId) !== false) {
 			return undefined;
 		}
@@ -2625,6 +2791,7 @@ function sameObservation(left: InputObservation, right: InputObservation): boole
 		left.pid === right.pid &&
 		left.bundleId === right.bundleId &&
 		left.windowId === right.windowId &&
+		left.minimized === right.minimized &&
 		sameRect(left.windowBounds, right.windowBounds) &&
 		left.screenshotViewport.width === right.screenshotViewport.width &&
 		left.screenshotViewport.height === right.screenshotViewport.height &&
@@ -2637,6 +2804,15 @@ function sameObservation(left: InputObservation, right: InputObservation): boole
 export function agentCursorEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
 	const value = environment["OPENCUA_CURSOR"]?.trim().toLowerCase();
 	return !(value === "off" || value === "0" || value === "false" || value === "no");
+}
+
+/** The part of `rect` inside `bounds`; undefined when they do not overlap. */
+function intersectRect(rect: Rect, bounds: Rect): Rect | undefined {
+	const x = Math.max(rect.x, bounds.x);
+	const y = Math.max(rect.y, bounds.y);
+	const right = Math.min(rect.x + rect.width, bounds.x + bounds.width);
+	const bottom = Math.min(rect.y + rect.height, bounds.y + bounds.height);
+	return right > x && bottom > y ? { x, y, width: right - x, height: bottom - y } : undefined;
 }
 
 function sameRect(left: Rect, right: Rect): boolean {
@@ -3021,14 +3197,16 @@ async function resolveObservedApp(targetPid: number | undefined): Promise<Runnin
 		releaseSnapshotsForExitedPids(apps.map((runningApp) => runningApp.pid));
 		return resolveTargetApp(apps, targetPid);
 	}
+	const snapshots = accessibilitySnapshotPids();
 	const stillRunning: number[] = [];
-	for (const pid of accessibilitySnapshotPids()) {
-		if ((await findRunningApp(pid)) !== undefined) {
+	for (const pid of snapshots) {
+		if (pid !== targetPid && (await findRunningApp(pid)) !== undefined) {
 			stillRunning.push(pid);
 		}
 	}
-	releaseSnapshotsForExitedPids(stillRunning);
 	const app = await findRunningApp(targetPid);
+	if (app !== undefined && snapshots.includes(targetPid)) stillRunning.push(targetPid);
+	releaseSnapshotsForExitedPids(stillRunning);
 	if (app === undefined) {
 		throw appNotRunning(`No running app matched pid ${targetPid}`);
 	}

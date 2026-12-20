@@ -71,6 +71,23 @@ describe("#given an overlay transport #when marking the window an agent works in
 	});
 });
 
+describe("#given a marked window #when the agent reads one part of it #then that part is outlined for that app's cursor", () => {
+	it("sends the rounded region scoped to the app, and close() hides that app with it", () => {
+		const transport = fakeTransport();
+		const overlay = createCursorOverlay(() => transport);
+
+		overlay.frame?.({ x: 100, y: 200, width: 800, height: 600 }, 7, 4242);
+		overlay.region?.({ x: 120.4, y: 260.6, width: 300, height: 499.5 }, 7);
+		overlay.close();
+
+		expect(transport.sends).toEqual([
+			"pid 7 frame 100 200 800 600 4242\n",
+			"pid 7 region 120 261 300 500\n",
+			"pid 7 hide\n",
+		]);
+	});
+});
+
 describe("#given keyboard mode #when selected #then it serializes the native mode", () => {
 	it("sends the keyboard mode command", () => {
 		const transport = fakeTransport();

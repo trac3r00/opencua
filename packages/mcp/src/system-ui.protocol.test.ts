@@ -8,6 +8,7 @@ import type {
 	SystemUiTarget,
 	UserPresence,
 } from "@opencua/core";
+import { type SystemUiFacts, createSystemUiSource } from "../../core/src/platform/system-ui.js";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
 
@@ -96,6 +97,9 @@ async function setup(
 		readonly delivery?: "background" | "attended";
 		readonly presence?: UserPresence;
 		readonly stopped?: boolean;
+		readonly source?: SystemUiSource;
+		readonly stopStatus?: () => StopStatus;
+		readonly readPresence?: () => UserPresence;
 	} = {},
 ): Promise<Setup> {
 	const state: Omit<Setup, "harness"> = { reads: [], acted: [], pointed: [] };
@@ -126,12 +130,13 @@ async function setup(
 	computer.delivery = options.delivery ?? "background";
 	const harness = await createHarness(computer, undefined, undefined, {
 		...(options.stopped === true ? { stopSwitch: { status: () => STOPPED } } : {}),
+		...(options.stopStatus === undefined ? {} : { stopSwitch: { status: options.stopStatus } }),
 		serverOptions: {
 			toolset: "full",
 			systemUi: {
-				source,
+				source: options.source ?? source,
 				probeHost: () => HOST,
-				presence: () => presence,
+				presence: options.readPresence ?? (() => presence),
 				pointerClick: async (point, button) => {
 					state.pointed.push([point.x, point.y, button]);
 				},
@@ -222,6 +227,121 @@ describe("find_elements #given a system UI target #when a query matches #then th
 
 		expect(payload).toMatchObject({ found: false, matchCount: 0 });
 		expect(s.acted).toEqual([]);
+	});
+});
+
+describe("notificationcenter #given fake AX items #when handling one notification by secondary action", () => {
+	const app = "notificationcenter";
+	const action = { app, element_index: "2", action: "AXClose" };
+	function notifications(after: "removed" | "closed" | "partial" | "unanswered" = "removed") {
+		const facts = (role: string, label: string, more: Partial<SystemUiFacts>): SystemUiFacts => ({
+			role,
+			label,
+			value: null,
+			frame: { x: 0, y: 0, width: 100, height: 100 },
+			actions: [],
+			...more,
+		});
+		const panel = facts("AXWindow", "Notification Center", { subrole: "AXSystemDialog" });
+		const list = facts("AXList", "Notifications", { identifier: "notification-list" });
+		const mail = facts("AXGroup", "Mail: Hello", { subrole: "AXNotification", actions: ["AXClose", "AXClearAll"] });
+		const other = facts("AXGroup", "Calendar: Meeting", { subrole: "AXNotification", actions: ["AXDismiss"] });
+		const sent: Array<[SystemUiFacts, string]> = [];
+		let reads = 0;
+		const source = createSystemUiSource<SystemUiFacts>({
+			process: (bundleId) =>
+				bundleId === "com.apple.notificationcenterui" ? { pid: 77, name: "Notification Center" } : undefined,
+			apps: () => [],
+			frontApp: () => undefined,
+			roots: () => {
+				reads++;
+				if (sent.length && after === "unanswered") throw new Error("timeout");
+				return sent.length && after === "closed" ? [] : [panel];
+			},
+			facts: (node) => node,
+			children: (node) => {
+				if (node === panel) return sent.length && after === "partial" ? [] : [list];
+				if (node === list) return sent.length ? [other] : [mail, other];
+				return [];
+			},
+			perform: (node, name) => sent.push([node, name]),
+			release: () => undefined,
+			now: () => 0,
+			unanswered: (error) => error instanceof Error && error.message === "timeout",
+		});
+		return { source, sent, mail, reads: () => reads };
+	}
+
+	it("returns actionable ids in state and find, consumes the newest token and verifies only the selected disappearance", async () => {
+		const fixture = notifications();
+		const s = await setup(fixture);
+		const state = jsonPayload(await call(s, "get_app_state", { app }));
+		const found = jsonPayload(await call(s, "find_elements", { app, query: { label_contains: "Hello" } }));
+		for (const payload of [state, found]) {
+			expect(payload["notifications"]).toMatchObject({
+				status: "open",
+				items: [
+					{ id: 2, text: ["Mail: Hello"], actions: [{ element_index: "2", action: "AXClose" }] },
+					{ id: 3, text: ["Calendar: Meeting"], actions: [{ element_index: "3", action: "AXDismiss" }] },
+				],
+			});
+		}
+		const act = (token: unknown) => call(s, "perform_secondary_action", { ...action, observation_token: token });
+		expect(jsonPayload(await act(state["observation_token"]))).toMatchObject({ code: "STALE_REF" });
+		const result = jsonPayload(await act(found["observation_token"]));
+		expect(result).toMatchObject({
+			actionDispatched: true,
+			user_away: true,
+			effect: "observed_change",
+			notification_effect: "no_longer_observed",
+			notifications: { items: [{ text: ["Calendar: Meeting"] }] },
+		});
+		expect(jsonPayload(await act(found["observation_token"]))).toMatchObject({ code: "STALE_REF" });
+		expect(fixture.sent).toEqual([[fixture.mail, "AXClose"]]);
+		expect(s.pointed).toEqual([]);
+	});
+
+	it.each(["closed", "partial", "unanswered"] as const)("does not infer dismissal from a %s panel", async (after) => {
+		const fixture = notifications(after);
+		const s = await setup(fixture);
+		const observation_token = await observed(s, app);
+		const result = jsonPayload(await call(s, "perform_secondary_action", { ...action, observation_token }));
+		expect(result).toMatchObject({
+			actionDispatched: true,
+			effect: "unverifiable",
+			notification_effect: "unverifiable",
+		});
+		expect(fixture.sent).toHaveLength(1);
+	});
+
+	it("refuses bulk, unlisted actions and both element and point click fallback", async () => {
+		const fixture = notifications();
+		const s = await setup(fixture);
+		for (const [name, args] of [
+			["perform_secondary_action", { ...action, action: "AXClearAll" }],
+			["perform_secondary_action", { ...action, action: "AXDismiss" }],
+			["click", { app, element_index: "2" }],
+			["click", { app, x: 10, y: 10 }],
+		] as const) {
+			const result = await call(s, name, { ...args, observation_token: await observed(s, app) });
+			expect(result.isError).toBe(true);
+		}
+		expect(fixture.sent).toEqual([]);
+		expect(s.pointed).toEqual([]);
+	});
+
+	it.each(["presence", "stop"])("rechecks %s after the native identity walk before sending", async (gate) => {
+		const fixture = notifications();
+		const s = await setup({
+			source: fixture.source,
+			readPresence: () => (gate === "presence" && fixture.reads() > 1 ? PRESENT : AWAY),
+			stopStatus: () => (gate === "stop" && fixture.reads() > 1 ? STOPPED : { stopped: false }),
+		});
+		const observation_token = await observed(s, app);
+		const result = await call(s, "perform_secondary_action", { ...action, observation_token });
+		expect(result.isError).toBe(true);
+		expect(fixture.sent).toEqual([]);
+		expect(s.pointed).toEqual([]);
 	});
 });
 

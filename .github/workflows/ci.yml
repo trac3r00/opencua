@@ -27,6 +27,9 @@ jobs:
             - uses: biomejs/setup-biome@v2
             - name: Biome
               run: biome ci .
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: 1.4.4
             - uses: pnpm/action-setup@v4
             - uses: actions/setup-node@v4
               with:
@@ -35,12 +38,45 @@ jobs:
             # Types only: no install scripts, so no native addon builds on Linux.
             - name: Typecheck
               run: pnpm install --frozen-lockfile --ignore-scripts && pnpm typecheck
+            - name: Check live observation and recovery transitions
+              run: pnpm check:model
             - name: shellcheck
               run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
             - name: actionlint
               run: |
                   bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
                   ./actionlint -color
+
+    windows-sdk:
+        name: windows-latest (SDK build & tests)
+        needs: preflight
+        runs-on: windows-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@v4
+            - uses: pnpm/action-setup@v4
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+                  cache: pnpm
+            - uses: oven-sh/setup-bun@v2
+              with:
+                  bun-version: 1.4.4
+            - name: Install dependencies (no macOS native scripts)
+              run: pnpm install --frozen-lockfile --ignore-scripts
+            - name: Build TypeScript core, SDK and Windows MCP bundle
+              run: pnpm --filter @opencua/core build:ts && pnpm --filter @opencua/sdk build && pnpm --filter @opencua/mcp build
+            - name: Compile the nonactivating Windows WebView2 host
+              run: pnpm --filter @opencua/core build:windows-surface
+            - name: Test SDK, Windows platform and MCP protocol
+              run: |
+                  $protocol = (Get-ChildItem packages/mcp/src/windows*.test.ts).FullName
+                  node scripts/bun-test.mjs packages/sdk packages/core/src/platform/windows packages/core/src/computer/actions.test.ts @protocol
+            - name: Start Windows helpers without posting input
+              run: node scripts/verify-windows-helpers.mjs
+            - name: Cold-import built @opencua/sdk on Windows
+              run: |
+                  node --input-type=module -e "import { createOpenCUA, defaultServerCommand, resolveServerSpawn } from './packages/sdk/dist/index.js'; const cmd = defaultServerCommand(); const launch = resolveServerSpawn(cmd.command, cmd.args); console.log('win32 sdk cold import ok:', { platform: process.platform, cmd, launch }); const cua = createOpenCUA(); await cua.close();"
 
     check:
         name: ${{ matrix.runner }} (${{ matrix.arch }}, tests ${{ matrix.shard }})
@@ -91,6 +127,17 @@ jobs:
                   sw_vers
                   echo "uname -m: $(uname -m); node $(node -p 'process.version + " " + process.arch')"
                   test "$(uname -m)" = "$EXPECTED_ARCH"
+
+            - name: Make the local signing identity discoverable on the ephemeral runner
+              run: |
+                  bash scripts/create-signing-identity.sh --if-missing
+                  keychain="$PWD/.signing/opencua-signing.keychain-db"
+                  existing=()
+                  while IFS= read -r path; do
+                    existing+=("$path")
+                  done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//;s/"$//')
+                  security list-keychains -d user -s "$keychain" "${existing[@]}"
+                  security find-identity -p codesigning | grep -F '"opencua dev"'
 
             - name: Setup, non-interactive, the way a user runs it
               run: ./scripts/setup.sh --yes --no-doctor
