@@ -1061,20 +1061,20 @@ secondary action. Dependents start only after `verified` or `satisfied`. Goals o
 (up to `max_parallel`); goals on one app or sharing a `resources` name run one at a time. Ordinary writes to the same
 window are never simultaneous.
 
-**One goal already met.** Ask for the map, then run the goal. The request:
+**One goal already met.** In this example the test app has a `Note` field. Ask for the map:
 
 ```json
 {"app":"Finder","profile":"fast","action_goal":"set the note to draft"}
 ```
 
-Then, with that token in place of `<token>`:
+Then preview `run_goals` with that token in place of `<token>`. Leave out `execute`:
 
 ```json
-{"targets":[{"app":"Finder","observation_token":"<token>"}],"goals":[{"id":"note","target":"Finder","expect":{"checks":[{"target":{"label":"Note","role":"textfield"},"value":"draft"}]},"routes":[{"id":"direct","steps":[{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"draft"}]}]}],"execute":true}
+{"targets":[{"app":"Finder","observation_token":"<token>"}],"goals":[{"id":"note","target":"Finder","expect":{"checks":[{"target":{"label":"Note","role":"textfield"},"value":"draft"}]},"routes":[{"id":"direct","steps":[{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"draft"}]}]}]}
 ```
 
-The field already reads `draft`, so the goal is `satisfied` with its `checks` and nothing is sent; the reply still
-carries a new `tokens.Finder`.
+If the field already reads `draft`, the goal is `satisfied`. If only its value has changed, the preview
+reports `planned` on route `direct`. Neither result writes to the field. Both return a fresh `tokens.Finder`.
 
 **Alternatives and a dependency across two apps.** `note` has a longer and a direct route, and `status` in another app
 waits for it. Omit `execute` to preview:
