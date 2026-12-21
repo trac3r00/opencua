@@ -544,7 +544,17 @@ function checkCount(checks: readonly GoalCheck[]): number {
  */
 export function leftNoTrace(steps: readonly GoalStep[], before: AppState, after: AppState): boolean {
 	const facts = (state: AppState): string =>
-		JSON.stringify(state.elements.map(({ role, label, value, selected }) => [role, label, value, selected === true]));
+		JSON.stringify(
+			state.elements.map(({ role, label, value, selected, actions, valueSettable, frame }) => [
+				role,
+				label,
+				value,
+				selected === true,
+				actions,
+				valueSettable,
+				frame,
+			]),
+		);
 	return (
 		steps.every((step) => step.type === "set_value" || step.type === "wait_for") &&
 		before.windowId === after.windowId &&
@@ -552,9 +562,17 @@ export function leftNoTrace(steps: readonly GoalStep[], before: AppState, after:
 	);
 }
 
-/** A step by what it would do, so a write that was already sent is never sent again by another route. */
-function stepIdentity(step: GoalStep): string {
-	return JSON.stringify(toRunStep(step));
+/**
+ * An input by what it does to which name, so one that was already sent is never sent again by another route. The role is
+ * left out: a route that names it and one that does not reach the same control.
+ */
+function inputIdentity(step: ActionStep): string {
+	const detail = step.type === "set_value" ? step.value : step.type === "click" ? "" : step.action;
+	return JSON.stringify([step.type, normalizeText(step.target.label), detail]);
+}
+
+function inputIdentities(steps: readonly GoalStep[]): string[] {
+	return steps.flatMap((step) => (step.type === "wait_for" ? [] : [inputIdentity(step)]));
 }
 
 /**
@@ -568,6 +586,9 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 	const reports = new Map<string, GoalReport>();
 	const byId = new Map(plan.goals.map((goal) => [goal.id, goal]));
 	const planned = new Map<string, { readonly read: FreshRead; readonly at: number }>();
+	/** Batches started, and those still running, on any app: apps can show the same data, so a write to one ends them all. */
+	let batches = 0;
+	let running = 0;
 	const writes = new Set(
 		plan.goals
 			.filter((goal) => goal.routes.some((route) => route.steps.some((step) => step.type === "set_value")))
@@ -585,8 +606,8 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 
 	/**
 	 * One guarded read of the goal's checks on the target's newest token; the token it issues replaces the old. Goals
-	 * planned one after another on an app, with nothing sent in between, share one planning read. Input never relies on
-	 * it: run_steps resolves each control on a read of its own.
+	 * planned one after another on an app, with nothing sent to any app in between, share one planning read. Input never
+	 * relies on it: run_steps resolves each control on a read of its own.
 	 */
 	const freshCheck = async (
 		goal: GoalSpec,
@@ -612,6 +633,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		if (token === undefined) {
 			return { blocked: "no_current_token" };
 		}
+		const batchesBefore = batches;
 		let read: FreshRead | undefined;
 		let result: ToolResult;
 		try {
@@ -634,7 +656,9 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		if (read === undefined) {
 			return { blocked: "no_fresh_evidence" };
 		}
-		if (phase === "plan") planned.set(goal.target, { read, at: Date.now() });
+		if (phase === "plan" && running === 0 && batches === batchesBefore) {
+			planned.set(goal.target, { read, at: Date.now() });
+		}
 		const checks = Array.isArray(payload["checks"]) ? payload["checks"].length : 0;
 		return { read, verified: payload["verified"] === true, count: checks };
 	};
@@ -705,7 +729,13 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		}
 		const route = goal.routes.find((entry) => entry.id === selected.id);
 		const goalSteps = route?.steps ?? [];
-		planned.delete(goal.target);
+		planned.clear();
+		batches += 1;
+		running += 1;
+		let inputs = 0;
+		const onProgress = (completed: number): void => {
+			if (goalSteps[completed - 1]?.type !== "wait_for") inputs += 1;
+		};
 		let refusedAtDispatch: string | undefined;
 		let outcome: FreshRead | undefined;
 		const onOutcome: FreshStateCallback = (state, recall) => {
@@ -723,19 +753,22 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				verifyRequest(goal, goal.timeoutMs ?? 0),
 				deps.driver,
 				{},
-				signal === undefined ? { admit, onOutcome } : { signal, admit, onOutcome },
+				{ admit, onOutcome, onProgress, ...(signal === undefined ? {} : { signal }) },
 			);
 		} catch (error: unknown) {
 			return {
 				id: goal.id,
 				status: "failed",
 				reason: "run_failed",
+				sent: inputs,
 				error:
 					refusedAtDispatch === undefined
 						? goalError(codeOf(error), "run_failed")
 						: goalError(refusedAtDispatch, "admission"),
 				...shown,
 			};
+		} finally {
+			running -= 1;
 		}
 		const payload = payloadOf(result);
 		keepToken(goal.target, payload);
@@ -809,12 +842,12 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 
 	/**
 	 * Runs a goal and, when the plan allows a fallback, its next listed route after one that a fresh read shows changed
-	 * nothing. A route holding a step already sent is dropped. When no later route sends anything, the report stays the
+	 * nothing. A route holding an input already sent is dropped. When no later route sends anything, the report stays the
 	 * one of the route that did, so `blocked` keeps meaning that nothing went out.
 	 */
 	const runOne = async (goal: GoalSpec, signal: AbortSignal | undefined): Promise<GoalReport> => {
 		const tried: string[] = [];
-		const sentSteps = new Set<string>();
+		const sentInputs = new Set<string>();
 		let routes = goal.routes;
 		let last: GoalReport | undefined;
 		for (;;) {
@@ -828,8 +861,8 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 			const { ran } = trace;
 			if (plan.fallback !== true || ran === undefined || report.route === undefined || isAborted(signal))
 				return shown;
-			for (const step of ran.steps) sentSteps.add(stepIdentity(step));
-			routes = routes.filter((route) => !route.steps.some((step) => sentSteps.has(stepIdentity(step))));
+			for (const input of inputIdentities(ran.steps)) sentInputs.add(input);
+			routes = routes.filter((route) => !inputIdentities(route.steps).some((input) => sentInputs.has(input)));
 			if (routes.length === 0) return shown;
 			const now = await freshCheck(goal, "plan");
 			if ("blocked" in now || !leftNoTrace(ran.steps, ran.before, now.read.state)) return shown;

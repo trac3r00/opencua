@@ -193,6 +193,32 @@ describe("run_goals reads #given goals on one app #when run #then each read answ
 		expect(await verifyValues(harness, tokenFor(run.payload), { Note: "draft", Status: "done" })).toBe(true);
 	});
 
+	it("reads again for a goal planned after a write to another app that shows the same data", async () => {
+		const harness = await start();
+		const tokens = { finder: await observe(harness), other: await observe(harness, "Other") };
+		const { goals } = await runGoals(harness, {
+			targets: twoApps(tokens),
+			goals: [
+				goal("first", [{ target: NOTE, value: "draft" }], [setNote("draft")]),
+				{
+					...goal("elsewhere", [{ target: NOTE, value: "new" }], [setNote("new")], { depends_on: ["first"] }),
+					target: "Other",
+				},
+				goal(
+					"after",
+					[{ target: NOTE, value: "draft" }],
+					[{ id: "gone", steps: [["click", { label: "Missing" }]] }],
+					{
+						depends_on: ["elsewhere"],
+					},
+				),
+			],
+			execute: true,
+		});
+		expect(goals.get("elsewhere")?.status).toBe("verified");
+		expect(goals.get("after")?.status).toBe("blocked");
+	});
+
 	it("reads again for a goal planned after a write on the same app", async () => {
 		const harness = await start();
 		const { goals } = await runGoals(harness, {
@@ -250,10 +276,43 @@ describe("run_goals fallback #given a first route whose write the app ignores #w
 		expect(kinds).toEqual(["setValue"]);
 	});
 
-	it("never resends a write through another route", async () => {
-		const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), viaPress]);
+	it("never resends a write through another route, however that route names the field", async () => {
+		const unnamedRole = { id: "plain", steps: [{ type: "set_value", target: { label: "note" }, value: "hello" }] };
+		for (const other of [viaPress, unnamedRole]) {
+			const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), other]);
+			expect(note).toMatchObject({ status: "unverified", sent: 1 });
+			expect(kinds).toEqual(["setValue"]);
+		}
+	});
+
+	it("stops when the write left the text alone but changed whether the field takes one", async () => {
+		class LocksField extends IgnoresWrites {
+			override async getAppState(pid?: number, options?: AppStateOptions) {
+				const state = await super.getAppState(pid, options);
+				const valueSettable = !this.effects.some((effect) => effect.kind === "setValue");
+				return {
+					...state,
+					elements: state.elements.map((element) => (element.id === 20 ? { ...element, valueSettable } : element)),
+				};
+			}
+		}
+		const { kinds, note } = await runNote(new LocksField(), [setNote("hello"), press]);
 		expect(note).toMatchObject({ status: "unverified", route: "direct", sent: 1 });
 		expect(kinds).toEqual(["setValue"]);
+	});
+
+	it("counts what a fallback sent before a read failed under it", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.valueWriteEffect = "ignore";
+		computer.onStateCall = () => {
+			if (computer.effects.some((effect) => effect.kind === "performAction")) {
+				computer.stateError = new Error("accessibility read failed");
+			}
+		};
+		const longer = [...press.steps, { type: "set_value", target: STATUS, value: "a" }];
+		const { kinds, note } = await runNote(computer, [setNote("hello"), { id: "longer", steps: longer }]);
+		expect(kinds).toEqual(["setValue", "performAction"]);
+		expect(note).toMatchObject({ status: "failed", route: "longer", tried: ["direct"], sent: 2 });
 	});
 
 	it("does not follow a press, whose effect the window may not show", async () => {
