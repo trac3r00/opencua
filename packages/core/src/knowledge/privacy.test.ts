@@ -145,8 +145,15 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 
 	it("leaves an ordinary field and a button that only mentions a password", () => {
 		expect(isSecureElement(field("AXTextField", "Search"))).toBe(false);
+		expect(isSecureElement(field("AXTextField", "Meeting time"))).toBe(false);
 		expect(isSecureElement(field("AXButton", "Show Password"))).toBe(false);
 	});
+
+	for (const label of ["One-time code", "One time code", "패스워드", "密码", "パスワード"]) {
+		it(`recognizes the credential label ${label} on a plain text field`, () => {
+			expect(isSecureElement(field("AXTextField", label))).toBe(true);
+		});
+	}
 });
 
 describe("roles #given an element's role #when classified #then controls and content holders are told apart", () => {

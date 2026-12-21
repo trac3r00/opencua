@@ -944,25 +944,21 @@ const UNSAFE_LATE: readonly (readonly [string, string, (computer: FakeGuardedCom
 		],
 	];
 
-describe("run_goals dispatch admission #given a later control that shows up only after a click #when executed #then a goal step acts only on one exact, supported, non-secure control of the read it resolved in", () => {
-	for (const label of ["API Key", "Token", "인증번호", "Verification code"]) {
-		it(`refuses the newly revealed ${label} before writing to it`, async () => {
-			const computer = new FakeGuardedComputer();
-			onceInputWent(computer, () =>
-				computer.extraElements.push(lateControl(90, ["AXSetValue"], {}, "AXTextField", label)),
-			);
-			const steps = [
-				{ type: "click", target: { label: "Open" } },
-				{ type: "set_value", target: { label, role: "AXTextField" }, value: "ana" },
-			];
-			const { harness, goals } = await runLate(computer, "compact", [fillAfterOpen(steps, { label: "Open" })]);
-			expect(inputEffects(harness)).toEqual([OPENED]);
-			expect(goals.get("send")).toMatchObject({ sent: 1, error: { code: "secure_target" } });
-		});
-	}
+const LATE_CREDENTIALS = ["API Key", "Token", "인증번호", "Verification code"].map(
+	(label): (typeof UNSAFE_LATE)[number] => [
+		`the newly revealed ${label} field`,
+		"secure_target",
+		(computer) => computer.extraElements.push(lateControl(90, ["AXSetValue"], {}, "AXTextField", label)),
+		[
+			{ type: "click", target: { label: "Open" } },
+			{ type: "set_value", target: { label, role: "AXTextField" }, value: "ana" },
+		],
+	],
+);
 
+describe("run_goals dispatch admission #given a later control that shows up only after a click #when executed #then a goal step acts only on one exact, supported, non-secure control of the read it resolved in", () => {
 	for (const replies of ["compact", "verbose"] as const) {
-		for (const [name, code, appear, steps] of UNSAFE_LATE) {
+		for (const [name, code, appear, steps] of [...UNSAFE_LATE, ...LATE_CREDENTIALS]) {
 			it(`keeps the first click but sends nothing to ${name} (${replies})`, async () => {
 				const computer = new FakeGuardedComputer();
 				onceInputWent(computer, () => appear(computer));
