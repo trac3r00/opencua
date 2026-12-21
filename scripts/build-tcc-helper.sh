@@ -65,14 +65,14 @@ minimum_macos="15.0"
 stamp="Contents/Resources/helper-inputs.sha256"
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
+bundle_id="dev.opencua.mcp"
 if [[ -n "${OPENCUA_BUNDLE_ID:-}" ]]; then
 	bundle_id="$OPENCUA_BUNDLE_ID"
-else
-	bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)"
-	# Helpers built before the OpenCUA rename carry dev.applecua.mcp; move them to the OpenCUA id.
-	if [[ -z "$bundle_id" || "$bundle_id" == "dev.applecua.mcp" ]]; then
-		bundle_id="dev.opencua.mcp"
-	fi
+# macOS 15 plutil can write errors to stdout. Older builds may even have saved one as the ID.
+elif [[ -f "$app/Contents/Info.plist" ]] &&
+	previous_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" &&
+	[[ "$previous_id" =~ ^[A-Za-z0-9.-]+$ && "$previous_id" != "dev.applecua.mcp" ]]; then
+	bundle_id="$previous_id"
 fi
 # This Mac's CPU, also from a shell that runs under Rosetta, where uname -m says x86_64.
 if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then

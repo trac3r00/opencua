@@ -130,13 +130,16 @@ jobs:
 
             - name: Setup, non-interactive, the way a user runs it
               run: |
+                  set -eo pipefail
                   before="$(security list-keychains -d user)"
                   ./scripts/setup.sh --yes --no-doctor
                   test "$(security list-keychains -d user)" = "$before"
                   app=packages/mcp/dist/opencua-mcp.app
                   hash="$(openssl x509 -in .signing/opencua-signing.crt -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)"
                   for path in "$app" "$app/Contents/Resources/node"; do
-                    codesign -d -r- "$path" | grep -Fi "certificate root = H\"$hash\""
+                    codesign -d -r- "$path" 2>&1 |
+                      grep -F 'designated => identifier "dev.opencua.mcp"' |
+                      grep -Fi "certificate root = H\"$hash\""
                   done
 
             # Biome and the typecheck already ran once in preflight; the macOS runners only test.
