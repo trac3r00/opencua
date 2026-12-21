@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { vi } from "@opencua/test-support";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
+import { installLeanToolList } from "./tool-list.js";
 import {
 	FULL_ONLY_TOOL_NAMES,
 	LEAN_TOOL_NAMES,
@@ -31,6 +35,36 @@ async function connect(serverOptions?: McpServerOptions) {
 function mentionedTools(instructions: string): string[] {
 	return TOOL_NAMES.filter((name) => new RegExp(`\\b${name}\\b`).test(instructions));
 }
+
+it("keeps repeated lists current across updates, removal and registration on the same connection", async () => {
+	const server = new McpServer({ name: "registry", version: "1" });
+	installLeanToolList(server);
+	const answer = () => ({ content: [] });
+	const first = server.registerTool("first", { description: "initial" }, answer);
+	const client = new Client({ name: "reader", version: "1" });
+	const [left, right] = InMemoryTransport.createLinkedPair();
+	try {
+		await Promise.all([server.connect(left), client.connect(right)]);
+		const list = async () => (await client.listTools()).tools.map(({ name, description }) => [name, description]);
+		expect(await list()).toEqual([["first", "initial"]]);
+		expect(await list()).toEqual([["first", "initial"]]);
+		first.update({ description: "changed" });
+		expect(await list()).toEqual([["first", "changed"]]);
+		first.disable();
+		expect(await list()).toEqual([]);
+		first.enable();
+		server.registerTool("second", { description: "added" }, answer);
+		expect(await list()).toEqual([
+			["first", "changed"],
+			["second", "added"],
+		]);
+		first.remove();
+		expect(await list()).toEqual([["second", "added"]]);
+	} finally {
+		await client.close();
+		await server.close();
+	}
+});
 
 describe("lean toolset #given toolset=lean #when tools are listed #then exactly the lean tools are registered", () => {
 	it("registers the lean list, serves skills, and names only registered tools in its instructions", async () => {

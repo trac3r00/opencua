@@ -35,6 +35,17 @@ function scripted(answers: readonly string[]) {
 }
 
 describe("#given a person at the terminal #when opencua config asks #then Enter keeps a value and each answer becomes the change", () => {
+	it("asks only for app restrictions and client selection on a new installation", async () => {
+		const session = scripted(["TextEdit", "none"]);
+		const change = await askForChanges(DEFAULT_SETTINGS, session.ask, session.say, ["omo"], true);
+		expect(session.questions).toHaveLength(2);
+		expect(change).toMatchObject({ allow: ["TextEdit"], register: [], delivery: "background", toolset: "standard" });
+		const defaults = scripted(["", ""]);
+		const accepted = await askForChanges(DEFAULT_SETTINGS, defaults.ask, defaults.say, ["omo", "codex"], true);
+		expect(accepted.register).toEqual(["omo", "codex"]);
+		expect(defaults.questions).toHaveLength(2);
+	});
+
 	it("turns answers into a change and asks again after an answer it cannot use", async () => {
 		const session = scripted(["TextEdit, com.apple.finder", "", "maybe", "lean", "omo,windsurf", "omo,codex"]);
 

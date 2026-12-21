@@ -28,10 +28,13 @@ export function webPageElementIds(elements: readonly AXTreeElement[]): ReadonlyS
 		if (element.role === "AXWebArea") enqueue(element.children);
 	}
 	if (pending.length === 0) return undefined;
-	const byId = new Map<number, AXTreeElement>();
-	for (const element of elements) byId.set(element.id, element);
+	let byId: Map<number, AXTreeElement> | undefined;
+	if (!elements.every((element, index) => element.id === index)) {
+		byId = new Map<number, AXTreeElement>();
+		for (const element of elements) byId.set(element.id, element);
+	}
 	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
-		const element = byId.get(id);
+		const element = byId === undefined ? elements[id] : byId.get(id);
 		if (element !== undefined) enqueue(element.children);
 	}
 	return inside;

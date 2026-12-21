@@ -1,6 +1,13 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AppState, ElementQuery } from "@opencua/core";
-import { describeQuery, incompleteWindowTree, matchElements, resolveAppPid, withoutSecret } from "@opencua/core/light";
+import {
+	describeQuery,
+	hasElementMatch,
+	incompleteWindowTree,
+	matchElements,
+	resolveAppPid,
+	withoutSecret,
+} from "@opencua/core/light";
 import { AX_PERMISSION_EXIT_CODE, type CommandResult, type ReadCommandHost, output } from "./read-commands.js";
 
 export type AppsQueryOptions = ElementQuery & {
@@ -40,7 +47,9 @@ function queryResult(
 	options: AppsQueryOptions,
 ): CommandResult | undefined {
 	const { app, bundleId, pid, windowId, windowTitle } = state;
-	const matches = matchElements(state.elements, query).map(({ element }) => ({
+	const waitingForGone = options.timeoutMs !== undefined && options.gone === true;
+	if (waitingForGone && hasElementMatch(state.elements, query)) return undefined;
+	const matches = (waitingForGone ? [] : matchElements(state.elements, query)).map(({ element }) => ({
 		id: element.id,
 		role: element.role,
 		label: withoutSecret(element).label,
@@ -59,6 +68,9 @@ function queryResult(
 	const header = `${app} pid=${pid} window=${windowId} ${describeQuery(query)}`;
 	const lines = matches.map(({ id, role, label, value }) => `#${id}\t${role}\t${label ?? ""}\t${value ?? ""}`);
 	if (!found) lines.push(options.gone ? "Gone" : "No matches");
+	if (status === "not-found") {
+		lines.push(`Inspect roles and labels with \`opencua apps state ${pid} --window-id ${windowId}\`.`);
+	}
 	if (partial) lines.push("Partial results: accessibility read was truncated.");
 	const payload = { ok, status, app, bundleId, pid, windowId, windowTitle, query, partial, matches };
 	return { ...output(host, payload, [header, ...lines].join("\n")), exitCode: ok ? 0 : 1 };

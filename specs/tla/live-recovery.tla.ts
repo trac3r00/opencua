@@ -8,7 +8,7 @@
  * - nestedInterruption and postDragSequence: two cursor identities on one PID, starting
  *   after successful down. Native posts succeed. Only moves checkpoint before release.
  * - script-worker.watchApp: 50 ms ticks, 150 ms timeout, unconditional baseline.
- * - GuardedSession.waitForStep: one preceding write, zero or three 150 ms poll periods.
+ * - GuardedSession.waitForStep: one preceding write, zero or three ticks; AX wakes in one, fallback in two.
  *   Unlike watch, a read begun in budget may satisfy the wait after expiry.
  * - defaultSocketTransport.queryState under waitForCursorOverlayAck(requestedMode):
  *   instant errors, silence or replies. Each 100 ms CLI poll gets a new attempt budget.
@@ -297,10 +297,16 @@ check<Wait>("wait_for", {
 			case "delay":
 				emit("cancel", { ...s, pc: "done" });
 				if (s.left <= 1) return emit("expired", { ...s, pc: "done", left: 0 });
+				emit("AX wake", {
+					...s,
+					pc: bug === "trustEvent" ? "successor" : "resolve",
+					left: s.left - 1,
+				});
+				if (s.left === 2) return emit("expired", { ...s, pc: "done", left: 0 });
 				return emit(s.pinned ? "retry pinned" : "repoll", {
 					...s,
 					pc: bug === "replay" ? "write" : "resolve",
-					left: s.left - 1,
+					left: s.left - 2,
 				});
 			case "successor":
 				return emit("dispatch next", { ...s, pc: "done" });
@@ -321,12 +327,13 @@ check<Wait>("wait_for", {
 		"APP_BUSY:not_sent:safe",
 		"WINDOW_NOT_ACCESSIBLE:not_sent:safe",
 		"retry pinned",
+		"AX wake",
 		"expired",
 		"late match",
 		"propagate",
 		"dispatch next",
 	],
-	mutations: { replay: "NoReplay", unpin: "SameWindow", retryHidden: "SafeOnly" },
+	mutations: { replay: "NoReplay", unpin: "SameWindow", retryHidden: "SafeOnly", trustEvent: "EvidenceRequired" },
 });
 
 type Overlay = {

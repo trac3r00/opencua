@@ -77,6 +77,30 @@ describe("#given no terminal at all, as on CI #when setup must ask #then it take
 });
 
 describe("#given opencua config with stdin from a pipe in a terminal #when it asks #then the questions reach the terminal", () => {
+	it("saves app access and a skipped registration in two prompts during quick setup", () => {
+		const transcript = expectScript(
+			[
+				`spawn /bin/bash -c {${nodeExecutable()} --experimental-strip-types ${cli} config --quick < /dev/null}`,
+				"expect -re {Restrict to apps[^\\n]*: }",
+				'send "com.apple.TextEdit\\r"',
+				"expect {",
+				"  -re {Delivery|Toolset} {exit 1}",
+				'  -re {Register with[^\\n]*: } {send "none\\r"}',
+				"  timeout {exit 1}",
+				"}",
+				"expect eof",
+			].join("\n"),
+			{ HOME: home, OPENCUA_HOME: join(home, ".opencua"), PATH: SYSTEM_PATH },
+		);
+		expect(transcript).toContain("EXIT 0");
+		expect(JSON.parse(readFileSync(join(home, ".opencua/config.json"), "utf8"))).toMatchObject({
+			allowedApps: ["com.apple.TextEdit"],
+			delivery: "background",
+			toolset: "standard",
+			clients: [],
+		});
+	}, 30_000);
+
 	it("asks on the terminal and saves the answers", () => {
 		const transcript = expectScript(
 			[

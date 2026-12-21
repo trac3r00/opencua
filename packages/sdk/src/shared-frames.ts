@@ -34,6 +34,7 @@ export interface SharedFrame {
 // Zero invalidates the slot during updates and on close. A published version is the live sequence plus one.
 const HEADER = BigUint64Array.BYTES_PER_ELEMENT;
 const MAX_BYTES = 128 * 1024 * 1024;
+const BLOCK = 64 * 1024;
 
 function clear(buffer: SharedArrayBuffer): void {
 	Atomics.store(new BigUint64Array(buffer, 0, 1), 0, 0n);
@@ -48,6 +49,15 @@ function changed(
 ): SharedFrameChange {
 	let start = 0;
 	let end = after.length;
+	if (end >= BLOCK) {
+		const slot = Buffer.from(before.buffer, before.byteOffset, before.byteLength);
+		while (start + BLOCK <= end && slot.compare(after, start, start + BLOCK, start, start + BLOCK) === 0) {
+			start += BLOCK;
+		}
+		while (end - BLOCK >= start && slot.compare(after, end - BLOCK, end, end - BLOCK, end) === 0) {
+			end -= BLOCK;
+		}
+	}
 	while (start < end && before[start] === after[start]) start++;
 	if (start === end) return { kind: "unchanged" };
 	while (before[end - 1] === after[end - 1]) end--;
@@ -87,6 +97,11 @@ function copyChange(target: Uint8Array, source: Uint8Array, width: number, chang
 			target.set(source.subarray(change.offset, change.offset + change.length), change.offset);
 			break;
 		case "rect":
+			if (change.width === width) {
+				const offset = change.y * width * 4;
+				target.set(source.subarray(offset, offset + change.height * width * 4), offset);
+				break;
+			}
 			for (let row = change.y; row < change.y + change.height; row++) {
 				const offset = (row * width + change.x) * 4;
 				target.set(source.subarray(offset, offset + change.width * 4), offset);

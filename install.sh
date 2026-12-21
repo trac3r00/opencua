@@ -57,6 +57,7 @@ Options are passed to scripts/setup.sh, for example:
   --register <client>   register the MCP server with omo, claude, codex, gemini, cursor, hermes, openclaw, or
                         json (prints a block to paste); repeatable or comma-separated
   --allow <apps>        optionally restrict agents to these apps, by name or bundle id (e.g. TextEdit)
+  --defer-permissions   leave the permission walk-through to the user after installation
   -y, --yes             do not ask and wait for no permission switch; download Node.js when needed (the helper
                         still asks macOS to list "opencua-mcp", which shows macOS's own dialog once)
 
@@ -123,6 +124,12 @@ main() {
 			"$(json_string "$checkout")" "$(json_string "$repo")" "$(json_string "$ref")" >"$home/install.json"
 	fi
 
+	for argument in "$@"; do
+		if [[ "$argument" == --defer-permissions ]] && ! grep -q -- '--defer-permissions)' "$checkout/scripts/setup.sh"; then
+			die "$checkout does not support --defer-permissions" \
+				"update this checkout before retrying, or choose a new OPENCUA_HOME and OPENCUA_BIN_DIR"
+		fi
+	done
 	if ! bash "$checkout/scripts/setup.sh" "$@"; then
 		die "setup did not finish" \
 			"fix what it reported above, then run the installer again (or $checkout/scripts/setup.sh)"

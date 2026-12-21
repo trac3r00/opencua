@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { AutomationStatus, StopStatus, TccDecision } from "@opencua/core";
 import { StopSwitch } from "@opencua/core/light";
 import { missingSkillLink } from "./client-skills.js";
-import { CLIENT_NAMES, type ClientInspection, inspectClient } from "./clients.js";
+import { type ClientInspection, inspectClient } from "./clients.js";
 import { type Environment, type Layout, displayPath, homeDirectory, resolveLayout } from "./layout.js";
 import {
 	type CodeIdentity,
@@ -57,7 +58,7 @@ export function automationAppName(bundleId: string): string {
 export const HELPER_INPUTS_STAMP = "Contents/Resources/helper-inputs.sha256";
 const SELF_CHECK_TIMEOUT_MS = 30_000;
 const PERMISSION_REQUEST_TIMEOUT_MS = 5 * 60_000;
-const NATIVE_INPUTS_FILE = "build-inputs.sha256";
+export const NATIVE_INPUTS_FILE = "build-inputs.sha256";
 
 export type MachArchitecture = "arm64" | "x86_64";
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -639,7 +640,7 @@ function clientChecks(facts: DoctorFacts): DoctorCheck[] {
 				"clients",
 				"warn",
 				"no MCP client is registered, so no agent can use opencua yet",
-				`Register it and allow an app: opencua config --register ${CLIENT_NAMES.join("|")} --allow TextEdit`,
+				"Find installed clients: opencua config --detect. For a manual configuration: opencua config --register json",
 			),
 		];
 	}
@@ -788,16 +789,16 @@ export function formatDoctorReport(report: DoctorReport): string {
 }
 
 function readHeader(path: string): Buffer | undefined {
-	if (!existsSync(path)) {
-		return undefined;
-	}
-	const descriptor = openSync(path, "r");
+	let descriptor: number | undefined;
 	try {
+		descriptor = openSync(path, "r");
 		const header = Buffer.alloc(4096);
 		const length = readSync(descriptor, header, 0, header.length, 0);
 		return header.subarray(0, length);
+	} catch {
+		return undefined;
 	} finally {
-		closeSync(descriptor);
+		if (descriptor !== undefined) closeSync(descriptor);
 	}
 }
 
@@ -940,6 +941,24 @@ export function readRtk(
 	return { version: output === undefined || output === "" ? undefined : output.replace(/^rtk\s+/, "") };
 }
 
+/** The same one-basename-per-line inventory setup reads, also shipped with @opencua/core. */
+export function nativeOutputNames(): string[] {
+	const inventory = createRequire(import.meta.url).resolve("@opencua/core/native-outputs");
+	const names = readFileSync(inventory, "utf8").replace(/\n$/, "").split("\n");
+	if (names.some((name) => !/^[a-z0-9][a-z0-9.-]*$/.test(name)) || new Set(names).size !== names.length) {
+		throw new Error(`Invalid native output inventory: ${inventory}`);
+	}
+	return names;
+}
+
+export function readNativeBinaries(nativeDir: string): NativeBinaryFacts[] {
+	return nativeOutputNames().map((name) => {
+		const path = join(nativeDir, name);
+		const header = readHeader(path);
+		return { name, path, architectures: header === undefined ? undefined : machOArchitectures(header) };
+	});
+}
+
 /** Compares packages/core/native/build-inputs.sha256 (written by build.sh) with the sources it names. */
 export function readNativeInputs(nativeDir: string): DoctorFacts["nativeInputs"] {
 	let recorded: string;
@@ -1043,12 +1062,6 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 		procTranslated: commandOutput("/usr/sbin/sysctl", ["-n", "sysctl.proc_translated"]),
 		processArch: process.arch,
 	});
-	const natives = ["libsckit.dylib", "cursor-overlay"].map((name) => {
-		const path = join(layout.nativeDir, name);
-		const header = readHeader(path);
-		return { name, path, architectures: header === undefined ? undefined : machOArchitectures(header) };
-	});
-
 	const launcher = layout.helperExecutable;
 	const bundledNodePath = join(layout.helperApp, "Contents/Resources/node");
 	const present = existsSync(launcher) && existsSync(bundledNodePath);
@@ -1083,7 +1096,7 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 			arch: architecture.nodeArch,
 			translated: architecture.nodeTranslated,
 		},
-		natives,
+		natives: readNativeBinaries(layout.nativeDir),
 		nativeInputs: readNativeInputs(layout.nativeDir),
 		server: { path: layout.server, present: serverPresent },
 		helper: {

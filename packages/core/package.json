@@ -13,6 +13,7 @@
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
 	"exports": {
+		"./native-outputs": "./native/outputs.txt",
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
@@ -50,6 +51,7 @@
 		"vendor",
 		"native/sckit.m",
 		"native/build.sh",
+		"native/outputs.txt",
 		"native/build-inputs.sha256",
 		"native/libsckit.dylib",
 		"native/cursor-overlay.m",
