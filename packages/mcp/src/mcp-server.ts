@@ -35,6 +35,7 @@ import type {
 } from "@opencua/core";
 import { activityHudDisabled, defaultActivityFeed } from "@opencua/core/light";
 import { resolveStateDir } from "@opencua/core/stop";
+import { unsupportedActionMap } from "./action-map.js";
 import { AppleScriptGuardSession } from "./applescript-session.js";
 import { registerCapabilityTools, registerSkillResources } from "./capability-tools.js";
 import { cleanupLedger, nativeCleanupDeps } from "./cleanup-ledger.js";
@@ -44,6 +45,7 @@ import { DockGuardSession } from "./dock-session.js";
 import { ExtrasGuardSession } from "./extras-session.js";
 import { withFreshObservation } from "./fresh-observation.js";
 import { installFrontAppReport, leftInFront } from "./front-app-report.js";
+import { registerGoalTools } from "./goal-tools.js";
 import { GuardedSession } from "./guarded-session.js";
 import { registerHandsTools } from "./hands-tools.js";
 import { detectHost, spawnGuidance } from "./host-detection.js";
@@ -72,6 +74,7 @@ import { activityReporter, agentLabel, cursorHarnessName, installToolActivity } 
 import { installToolErrorEnvelope } from "./tool-errors.js";
 import { installLeanToolList, installToolsetFilter } from "./tool-list.js";
 import { toolNamesFor } from "./tool-names.js";
+import { type ToolResult, withAnswerFields } from "./tool-result.js";
 import {
 	emptySchema,
 	findElementsSchema,
@@ -362,7 +365,7 @@ export function createMcpServer(
 		"verify_state",
 		{
 			description:
-				"Fresh AX checks, no image; needs latest token. Verify existence, value/label or window_title. timeout_ms waits; returns verified and actual values.",
+				"Fresh AX checks, no image; needs latest token: existence, value/label or window_title; timeout_ms waits. Returns verified and actual values.",
 			inputSchema: verifyStateSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
@@ -389,7 +392,7 @@ export function createMcpServer(
 		"open_app",
 		{
 			description:
-				"Opens an app, or file (absolute path; a folder for Finder) in it, and waits until observable. Background never activates and leaves a running app alone unless given file; attended may. Returns pid, bundle id, file's window. quit=true quits an app this session opened, unactivated. Authorizes no input.",
+				"Opens an app, or an absolute file (Finder: folder) in it; waits until observable. Background never activates and leaves a running app alone unless given file; attended may. Returns pid, bundle id, file's window. quit=true quits, unactivated, an app this session opened. Authorizes no input.",
 			inputSchema: openAppSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
@@ -406,7 +409,7 @@ export function createMcpServer(
 		"list_windows",
 		{
 			description:
-				"Windows on every Space: id, pid, app, title, bounds, space (current|other), display. Drawn: z (0=front), occluded_by ({app: [window_id, ...]} in front, any layer), visible_fraction (on-screen, uncovered), frontmost. app filters. Authorizes no input.",
+				"Windows on every Space: id, pid, app, title, bounds, space (current|other), display; drawn ones add z (0=front), occluded_by ({app: [ids]} in front, any layer), visible_fraction (uncovered), frontmost. Authorizes no input.",
 			inputSchema: listWindowsSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
@@ -454,20 +457,26 @@ export function createMcpServer(
 			include_menu_bar,
 			subtree_of,
 			element_format,
+			action_goal,
 		}) => {
+			const unranked = (result: ToolResult): ToolResult =>
+				action_goal === undefined
+					? result
+					: withAnswerFields(result, { action_map: unsupportedActionMap(action_goal, "unsupported_target") });
 			const systemUiTarget = systemUiTargetOf(app);
 			if (systemUiTarget !== undefined) {
-				return await systemUi.observe(
-					systemUiTarget,
-					max_elements === undefined ? {} : { maxElements: max_elements },
+				return unranked(
+					await systemUi.observe(systemUiTarget, max_elements === undefined ? {} : { maxElements: max_elements }),
 				);
 			}
 			const screenTarget = screenTargetOf(app);
 			if (screenTarget !== undefined) {
-				return await screen.observe(screenTarget, {
-					includeScreenshot: include_screenshot ?? profile === "visual",
-					...(max_elements === undefined ? {} : { maxElements: max_elements }),
-				});
+				return unranked(
+					await screen.observe(screenTarget, {
+						includeScreenshot: include_screenshot ?? profile === "visual",
+						...(max_elements === undefined ? {} : { maxElements: max_elements }),
+					}),
+				);
 			}
 			const defaults = profileDefaults(profile);
 			return await session.observe({
@@ -485,6 +494,7 @@ export function createMcpServer(
 				...(include_menu_bar === undefined ? {} : { includeMenuBar: include_menu_bar }),
 				...(subtree_of === undefined ? {} : { subtreeOf: subtree_of }),
 				...(element_format === undefined ? {} : { elementFormat: element_format }),
+				...(action_goal === undefined ? {} : { actionGoal: action_goal }),
 			});
 		},
 	);
@@ -493,7 +503,7 @@ export function createMcpServer(
 		"find_elements",
 		{
 			description:
-				"Find ranked ids/scoped refs and one-use token. All query fields match; role ignores AX/case, label normalizes whitespace, text ignores case. Misses return near misses; pixels opt-in.",
+				"Ranked ids/scoped refs and a one-use token. All query fields match; role ignores AX/case, label whitespace, text case. Misses return near misses; pixels opt-in.",
 			inputSchema: findElementsSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
@@ -526,6 +536,7 @@ export function createMcpServer(
 	// Standard and full register the same modules: the profile's name list (installToolsetFilter) keeps what each offers.
 	if (toolset !== "lean") {
 		registerDesktopMutationTools(server, session, resolvedComputer, systemUi, screen);
+		registerGoalTools(server, session, resolvedComputer);
 		server.registerTool(
 			"run_applescript",
 			{

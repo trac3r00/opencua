@@ -20,6 +20,8 @@ export const MAX_DRAG_WAYPOINTS = 100;
 const MAX_WAIT_MILLISECONDS = 10_000;
 /** Upper bound for the matches one element query answers with. */
 const MAX_FIND_RESULTS = 25;
+/** Upper bound for an observation's action_goal: a goal, not a document. */
+export const ACTION_GOAL_MAX_LENGTH = 200;
 
 export const emptySchema = z.object({});
 
@@ -30,7 +32,7 @@ export const runAppleScriptSchema = z.object({
 });
 
 export const listWindowsSchema = z.object({
-	app: appSchema.optional().describe("Only this app's windows: name, bundle id or pid. Omit to list every app's."),
+	app: appSchema.optional().describe("Name, bundle id or pid; omit for every app."),
 });
 
 const directions = z.enum(["up", "down", "left", "right"]);
@@ -58,7 +60,7 @@ const compactQuerySchema = z
 		},
 		unknownQueryKeys,
 	)
-	.describe("At least one field; all fields must match.");
+	.describe("All given fields must match.");
 
 /** A described element as the wire names it: click and step targets, wait_for, and expect checks. */
 export type ElementQueryInput = z.infer<typeof compactQuerySchema>;
@@ -80,7 +82,7 @@ export function elementQueryFromInput(input: ElementQueryInput): ElementQuery {
 const verifyCheckSchema = z
 	.object({
 		element_index: elementIndexSchema.optional(),
-		target: compactQuerySchema.optional().describe("Instead of element_index; best match in the checked read."),
+		target: compactQuerySchema.optional().describe("Or element_index; best match in the read."),
 		exists: z.boolean().optional(),
 		value: z.string().optional(),
 		label: z.string().optional(),
@@ -150,6 +152,7 @@ export const getAppStateSchema = z.object({
 	include_menu_bar: z.boolean().optional(),
 	subtree_of: z.number().int().nonnegative().optional(),
 	element_format: z.enum(["json", "table"]).optional(),
+	action_goal: z.string().trim().min(1).max(ACTION_GOAL_MAX_LENGTH).optional(),
 });
 
 /**
@@ -160,7 +163,7 @@ const modifiersSchema = z
 	.array(z.enum(["command", "shift", "option", "control", "cmd", "opt", "alt", "ctrl"]))
 	.max(4)
 	.optional()
-	.describe("Held during gesture; aliases cmd/opt/alt/ctrl. Sent to app, not real keyboard.");
+	.describe("Held during the gesture; sent to the app, not the real keyboard.");
 const modifierFields = { modifiers: modifiersSchema };
 
 const clickFields = {
@@ -176,7 +179,7 @@ export const clickSchema = z.object({
 	app: appSchema,
 	observation_token: observationTokenSchema,
 	...clickFields,
-	hover_first: z.boolean().optional().describe("Hover first, for hover-only controls."),
+	hover_first: z.boolean().optional().describe("For hover-only controls."),
 	full_state: fullStateSchema,
 	include_screenshot: includeScreenshotSchema,
 });
@@ -293,9 +296,7 @@ export const dragSchema = z.object({
 });
 
 const scrollFields = {
-	modifiers: modifiersSchema.describe(
-		"Refused: modified wheel events do not scroll a background app, so nothing is dispatched.",
-	),
+	modifiers: modifiersSchema.describe("Refused: a modified wheel does not scroll a background app; nothing is sent."),
 	direction: z.enum(["up", "down", "left", "right"]),
 	element_index: elementIndexSchema,
 	pages: z.number().positive().optional(),
@@ -574,7 +575,7 @@ const paceSchema = z
 	.enum(["verified", "fast"])
 	.optional()
 	.describe(
-		"verified (default) reads before each element step; fast resolves known targets from one read, with cheap guards between steps. Unknown targets and wait_for still read; intermediate states are not read.",
+		"verified (default) reads before each element step; fast resolves known targets from one read, guards between steps, intermediate states unread.",
 	);
 
 /** Published shape of `find`: field names and enums only; the strict {@link findSchema} does the real validation. */
@@ -583,7 +584,7 @@ const compactFindSchema = z
 		scroll_within: z
 			.union([elementIndexSchema, z.record(z.string(), z.string())])
 			.optional()
-			.describe("Scrollable area (default largest): element_index or query."),
+			.describe("Area to page (default largest): element_index or query."),
 		direction: directions.optional().describe("default down"),
 		max_pages: z
 			.number()
@@ -594,11 +595,9 @@ const compactFindSchema = z
 		vision: z
 			.enum(["auto", "off", "only"])
 			.optional()
-			.describe(
-				"auto: accessibility then OCR; off: accessibility only; only: OCR only. OCR needs Screen Recording; hits can only be clicked.",
-			),
+			.describe("auto: AX, then OCR (needs Screen Recording; hits click-only); off: AX only; only: OCR only."),
 	})
-	.describe("Scroll until target appears; returns found_by and pages scrolled.");
+	.describe("Page until target shows; returns found_by, pages.");
 
 const STEP_TYPES = [
 	"click",
@@ -631,11 +630,7 @@ export const compactStepSchema = z
 	.looseObject({
 		type: z.enum(STEP_TYPES),
 		element_index: elementIndexSchema.optional(),
-		target: compactQuerySchema
-			.optional()
-			.describe(
-				"Instead of element_index: resolved right before the step, so it reaches UI an earlier step opened.",
-			),
+		target: compactQuerySchema.optional().describe("Instead of element_index; resolved just before the step."),
 		control: z.string().optional(),
 		target_index: z.number().int().nonnegative().optional(),
 		find: compactFindSchema.optional(),
@@ -643,8 +638,8 @@ export const compactStepSchema = z
 		text: z.string().optional(),
 		keys: z.union([z.string(), z.array(z.unknown())]).optional(),
 		path: z.array(z.string()).optional().describe('Menu path, e.g. ["File","New Tab"].'),
-		url: z.string().optional().describe("open_url: absolute URL, opened in the app in the background."),
-		gone: z.boolean().optional().describe("wait_for: until the target is gone."),
+		url: z.string().optional().describe("open_url: absolute URL, in the background."),
+		gone: z.boolean().optional().describe("wait_for: until gone."),
 		window_title: z.string().optional().describe("wait_for: any part, any case."),
 		timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),
 	})
@@ -664,7 +659,7 @@ const SHORT_STEP_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const SHORT_STEP_NOTE =
-	'Short step [type, ...args]: ["click", el], ["set_value", el, value], ["type_text", text], ["press_keys", keys], ["invoke_menu", ...path], ["wait_for", target or window title, timeout_ms], ["perform_secondary_action", el, action], ["select_text", el, text], ["scroll", el, direction, pages], ["reveal", target]. el is an element id or a target object.';
+	"Short step [type, ...args]: click el; set_value el value; perform_secondary_action el action; select_text el text; scroll el direction pages; type_text text; press_keys keys; invoke_menu ...path; wait_for target|title, timeout_ms; reveal target. el: id or target.";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
