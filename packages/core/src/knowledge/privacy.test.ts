@@ -192,12 +192,23 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 			"Security-code",
 			"One-time login code",
 			"One-time authentication code",
+			"oneTimeCode",
+			"one_time_pin",
+			"One-time pass",
+			"pin_code",
+			"otp_code",
 			"access_token",
 			"비밀 번호",
 		]) {
 			expect([label, isSecureElement(field("AXTextField", label))]).toEqual([label, true]);
 		}
-		for (const label of ["Tokenizer name", "One-time payment", "Country code", "Keyboard"]) {
+		for (const label of [
+			"Tokenizer name",
+			"One-time payment",
+			"One-time shipping",
+			"Shipping address",
+			"Country code",
+		]) {
 			expect([label, isSecureElement(field("AXTextField", label))]).toEqual([label, false]);
 		}
 	});
