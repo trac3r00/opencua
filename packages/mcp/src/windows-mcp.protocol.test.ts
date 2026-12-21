@@ -1198,7 +1198,11 @@ test("current tool windows without a GUID appear only with independent evidence 
 
 test("publishes agent tools without losing the original Windows spellings", async () => {
 	const { client, call } = await connect();
-	const names = (await client.listTools()).tools.map(({ name }) => name);
+	const { tools } = await client.listTools();
+	const names = tools.map(({ name }) => name);
+	const observation = tools.find(({ name }) => name === "get_app_state")?.inputSchema.properties;
+	expect(observation).toHaveProperty("window_id");
+	expect(observation).not.toHaveProperty("action_goal");
 	const capabilities = await call("get_capabilities", {});
 	expect(capabilities["desktop"]).toEqual({ status: "interactive", session_id: 1 });
 	expect(capabilities["tools"]).toEqual(expect.arrayContaining(names));

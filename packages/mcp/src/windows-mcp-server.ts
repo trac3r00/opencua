@@ -265,7 +265,7 @@ export function createWindowsMcpServer(
 		},
 	);
 	const screen = new WindowsScreens(session);
-	const stateSchema = getAppStateSchema.extend({ app });
+	const stateSchema = getAppStateSchema.omit({ action_goal: true }).extend({ app });
 	const observe = async (input: z.infer<typeof stateSchema>) => {
 		if (input.app_only && (input.include_menu_bar === false || input.profile === "visual"))
 			throw new Error("app_only requires a non-visual menu observation");
