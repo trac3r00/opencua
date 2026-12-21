@@ -31,7 +31,7 @@ files_to_rerun() {
 
 run() {
 	# One worker per CPU core: 10 here measured 22-24 s against 25-29 s for 4, interleaved at load 55-70.
-	# The per-test limit only ends a hang. Intel CI runners stall for seconds, and Bun's default of 5 s failed sound tests.
+	# 30 s per test, not Bun's 5: Intel CI runners stall for seconds. slop-ok: constraint of runners we cannot change
 	bun test --parallel --timeout=30000 --reporter=junit --reporter-outfile="$scratch/junit.xml" "$@" 2>&1 | tee "$scratch/log"
 	return "${PIPESTATUS[0]}"
 }
