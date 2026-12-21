@@ -350,16 +350,15 @@ exec /usr/bin/codesign "$@"
 		expect(first.status).toBe(0);
 		const binary = join(home, "probe");
 		writeFileSync(binary, readFileSync("/bin/echo"), { mode: 0o755 });
-		const signed = spawnSync(
-			"/usr/bin/codesign",
-			["--force", "--sign", "opencua dev", "--keychain", keychain(), binary],
-			{
-				encoding: "utf8",
-			},
-		);
-		expect(signed.status).toBe(0);
+		const signed = run("scripts/sign-native.sh", [binary], {
+			OPENCUA_CODESIGN_KEYCHAIN: keychain(),
+			TMPDIR: home,
+		});
+		expect(signed.status, signed.stderr).toBe(0);
 		const requirement = spawnSync("/usr/bin/codesign", ["-d", "-r-", binary], { encoding: "utf8" });
-		expect(requirement.stdout).toContain('certificate root = H"');
+		expect(requirement.status, requirement.stderr).toBe(0);
+		const hash = fingerprint("-sha1").split("=")[1]?.replace(/:/g, "").trim().toLowerCase();
+		expect(requirement.stdout).toContain(`certificate root = H"${hash}"`);
 		expect(readFileSync(join(home, "security-calls"), "utf8")).not.toContain("trust");
 
 		const before = fingerprint();
