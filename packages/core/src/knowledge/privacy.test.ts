@@ -197,6 +197,11 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 			"One-time pass",
 			"pin_code",
 			"otp_code",
+			"Pass-code",
+			"Tokenization key",
+			"인증 코드",
+			"보안코드",
+			"验证码",
 			"access_token",
 			"비밀 번호",
 		]) {
@@ -206,6 +211,8 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 			"Tokenizer name",
 			"One-time payment",
 			"One-time shipping",
+			"One-time passenger",
+			"Spin code",
 			"Shipping address",
 			"Country code",
 		]) {
