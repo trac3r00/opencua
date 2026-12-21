@@ -128,19 +128,16 @@ jobs:
                   echo "uname -m: $(uname -m); node $(node -p 'process.version + " " + process.arch')"
                   test "$(uname -m)" = "$EXPECTED_ARCH"
 
-            - name: Make the local signing identity discoverable on the ephemeral runner
-              run: |
-                  bash scripts/create-signing-identity.sh --if-missing
-                  keychain="$PWD/.signing/opencua-signing.keychain-db"
-                  existing=()
-                  while IFS= read -r path; do
-                    existing+=("$path")
-                  done < <(security list-keychains -d user | sed -E 's/^[[:space:]]*"//;s/"$//')
-                  security list-keychains -d user -s "$keychain" "${existing[@]}"
-                  security find-identity -p codesigning | grep -F '"opencua dev"'
-
             - name: Setup, non-interactive, the way a user runs it
-              run: ./scripts/setup.sh --yes --no-doctor
+              run: |
+                  before="$(security list-keychains -d user)"
+                  ./scripts/setup.sh --yes --no-doctor
+                  test "$(security list-keychains -d user)" = "$before"
+                  app=packages/mcp/dist/opencua-mcp.app
+                  hash="$(openssl x509 -in .signing/opencua-signing.crt -noout -fingerprint -sha1 | cut -d= -f2 | tr -d :)"
+                  for path in "$app" "$app/Contents/Resources/node"; do
+                    codesign -d -r- "$path" | grep -Fi "certificate root = H\"$hash\""
+                  done
 
             # Biome and the typecheck already ran once in preflight; the macOS runners only test.
             - name: Test

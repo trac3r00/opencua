@@ -36,10 +36,21 @@ if [[ "$identity" != "-" ]] && ! security unlock-keychain -p "$keychain_password
 	exit 1
 fi
 
-for path in "$@"; do
-	if [[ "$identity" == "-" ]]; then
-		codesign --force --sign - "$path"
-	else
-		codesign --force --sign "$identity" --keychain "$keychain" "$path"
-	fi
-done
+sign_all() {
+	local path
+	for path in "$@"; do
+		if [[ "$identity" == "-" ]]; then
+			codesign --force --sign - "$path"
+		else
+			codesign --force --sign "$identity" --keychain "$keychain" "$path"
+		fi
+	done
+}
+
+if [[ "$identity" == "opencua dev" || "$identity" == "apple-cua dev" ]]; then
+	# shellcheck source=scripts/signing-keychain.sh
+	source "$repo/scripts/signing-keychain.sh"
+	with_signing_keychain "$keychain" sign_all "$@"
+else
+	sign_all "$@"
+fi

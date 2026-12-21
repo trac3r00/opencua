@@ -53,13 +53,13 @@ if [[ -z "${OPENCUA_SIGN_IDENTITY:-}" && -f "$signing_keychain" ]]; then
 	fi
 fi
 sign_identity="${OPENCUA_SIGN_IDENTITY:--}"
-keychain_args=()
 if [[ "$sign_identity" == "$stable_identity" && -f "$signing_keychain" ]]; then
 	if ! security unlock-keychain -p "$keychain_password" "$signing_keychain"; then
 		echo "$signing_keychain does not unlock, so the helper cannot be signed as \"$stable_identity\" and the working helper was left as it is. Repair the keychain, keeping the same identity and its permission grants: $repo/scripts/create-signing-identity.sh --repair" >&2
 		exit 1
 	fi
-	keychain_args=(--keychain "$signing_keychain")
+else
+	signing_keychain=""
 fi
 minimum_macos="15.0"
 stamp="Contents/Resources/helper-inputs.sha256"
@@ -244,9 +244,18 @@ inputs_digest >"$build/$stamp"
 
 # The bundled Node carries the bundle's identifier and is signed before the bundle, so a grant
 # recorded for the bundle id covers the process that asks and the bundle seal covers it (and the stamp).
-codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} --identifier "$bundle_id" "$build/Contents/Resources/node"
-# Hardened runtime stays off: the executable is Node and needs its JIT pages.
-codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} "$build"
+sign_helper() {
+	codesign --force "$@" --identifier "$bundle_id" "$build/Contents/Resources/node"
+	# Hardened runtime stays off: the executable is Node and needs its JIT pages.
+	codesign --force "$@" "$build"
+}
+if [[ -n "$signing_keychain" ]]; then
+	# shellcheck source=scripts/signing-keychain.sh
+	source "$repo/scripts/signing-keychain.sh"
+	with_signing_keychain "$signing_keychain" sign_helper --sign "$sign_identity" --keychain "$signing_keychain"
+else
+	sign_helper --sign "$sign_identity"
+fi
 codesign --verify --deep --strict "$build"
 retired="$out_dir/.opencua-mcp.app.old-$$"
 if [[ -d "$app" ]]; then mv "$app" "$retired"; fi
