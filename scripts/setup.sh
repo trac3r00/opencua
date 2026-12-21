@@ -921,6 +921,6 @@ case "$doctor_verdict" in
 		;;
 	*)
 		fail "the doctor found problems beyond permissions" \
-			"follow the numbered steps above, then run: $cua doctor"
+			"follow the numbered steps above or run: $cua doctor --fix"
 		;;
 esac

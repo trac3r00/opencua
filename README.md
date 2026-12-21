@@ -63,7 +63,8 @@ Install OpenCUA on this Mac and connect it to the agent I'm using now. Read http
 ```
 
 The [agent instructions](LLM_SETUP.md) require terminal access on the target Mac. The agent handles the
-download, build and client registration. You control the macOS permission switches.
+download, build and registration for supported clients. For other clients it gives you a JSON block
+to paste into your MCP settings. You control the macOS permission switches.
 
 ### Install in Terminal
 

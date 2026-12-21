@@ -180,7 +180,7 @@ if (args[0] === SERVE_FLAG && args[1] !== undefined) {
 	const runs = runsIndex === -1 ? 15 : Number(args[runsIndex + 1]);
 	const builds = args
 		.filter((_arg, index) => runsIndex === -1 || (index !== runsIndex && index !== runsIndex + 1))
-		.map((build) => resolve(build));
+		.map((build) => realpathSync(build));
 	if (!Number.isInteger(runs) || runs < 1 || builds.length < 1 || builds.length > 2) {
 		process.stderr.write("usage: bench-startup.mjs [--runs N] <build> [<build>]\n");
 		process.exit(2);

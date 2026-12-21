@@ -789,16 +789,16 @@ export function formatDoctorReport(report: DoctorReport): string {
 }
 
 function readHeader(path: string): Buffer | undefined {
-	if (!existsSync(path)) {
-		return undefined;
-	}
-	const descriptor = openSync(path, "r");
+	let descriptor: number | undefined;
 	try {
+		descriptor = openSync(path, "r");
 		const header = Buffer.alloc(4096);
 		const length = readSync(descriptor, header, 0, header.length, 0);
 		return header.subarray(0, length);
+	} catch {
+		return undefined;
 	} finally {
-		closeSync(descriptor);
+		if (descriptor !== undefined) closeSync(descriptor);
 	}
 }
 

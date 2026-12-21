@@ -36,7 +36,15 @@ bash "$installer" --yes --defer-permissions --no-doctor --register "$client"
    On success, run these checks in Bash. Read both outputs even when `doctor` exits 1.
 
 ```bash
+set -eu
 cua="${OPENCUA_BIN_DIR:-$HOME/.local/bin}/opencua"
+home="${OPENCUA_HOME:-$HOME/.opencua}"
+if [[ -z "${OPENCUA_HOME:-}" && ! -e "$home" && -d "$HOME/.apple-cua" ]]; then home="$HOME/.apple-cua"; fi
+checkout=$(cd "$home/app" && pwd -P)
+if [[ ! -f "$cua" || ! -x "$cua" || -L "$cua" || "$(sed -n '2p' "$cua")" != "# opencua-launcher checkout=$checkout" ]]; then
+  echo "Launcher missing or owned by another installation. Leave it untouched and rerun setup with a separate OPENCUA_BIN_DIR." >&2
+  exit 1
+fi
 "$cua" --version &&
 "$cua" --json config --show &&
 "$cua" --json doctor

@@ -124,6 +124,12 @@ main() {
 			"$(json_string "$checkout")" "$(json_string "$repo")" "$(json_string "$ref")" >"$home/install.json"
 	fi
 
+	for argument in "$@"; do
+		if [[ "$argument" == --defer-permissions ]] && ! grep -q -- '--defer-permissions)' "$checkout/scripts/setup.sh"; then
+			die "$checkout does not support --defer-permissions" \
+				"update this checkout before retrying, or choose a new OPENCUA_HOME and OPENCUA_BIN_DIR"
+		fi
+	done
 	if ! bash "$checkout/scripts/setup.sh" "$@"; then
 		die "setup did not finish" \
 			"fix what it reported above, then run the installer again (or $checkout/scripts/setup.sh)"

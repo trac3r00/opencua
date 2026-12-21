@@ -67,7 +67,7 @@ describe("set_fields #given observed text fields #when several values change #th
 		closeHarness = harness.close;
 		const token = await observe(harness);
 		harness.computer.onStateCall = (n) => {
-			harness.computer.stateExtras = { windowTitle: n === 4 ? "Saved" : "Editing" };
+			harness.computer.stateExtras = { windowTitle: n >= 4 ? "Saved" : "Editing" };
 		};
 
 		const result = await harness.client.callTool({
