@@ -3633,6 +3633,22 @@ export class GuardedSession {
 		await this.closePromise;
 	}
 
+	private async readWritePlan(pid: number, request: VerifyRequest, windowId?: number) {
+		this.assertOpen();
+		const window = windowId === undefined ? await this.boundWindowOption(pid) : { windowId };
+		this.assertOpen();
+		const state = await this.computer.getAppState(pid, {
+			...STRICT_STATE_OPTIONS,
+			...window,
+			includeScreenshot: false,
+			allowOcrFallback: false,
+			settleMs: 0,
+			probeValueSettable: true,
+		});
+		this.assertOpen();
+		return { state, verification: await this.runChecks(pid, state, request) };
+	}
+
 	verify(token: string, app: string, request: VerifyRequest, onFreshState?: FreshStateCallback): Promise<ToolResult> {
 		return this.enqueue(this.laneForRequestedToken(token), async () => {
 			const active = this.consume(token);
@@ -3641,7 +3657,10 @@ export class GuardedSession {
 				throw new Error("requested app does not match the token observation");
 			}
 			this.taintExpect(request);
-			const { state, verification } = await this.pollVerification(targetPid, request, active.observation.windowId);
+			const { state, verification } =
+				request.probeValueSettable && (request.timeoutMs ?? 0) === 0
+					? await this.readWritePlan(targetPid, request, active.observation.windowId)
+					: await this.pollVerification(targetPid, request, active.observation.windowId);
 			const observation = this.computer.getInputObservation(targetPid);
 			this.noteRead(state, observation);
 			const sameContext =
@@ -3818,7 +3837,6 @@ export class GuardedSession {
 				settleMs: 0,
 				...windowOption,
 				...(probe === true ? { probe } : {}),
-				...(request.probeValueSettable ? { probeValueSettable: true } : {}),
 			});
 			this.assertOpen();
 			const verification = await this.runChecks(targetPid, state, request, budgeted ? deadline : undefined);
