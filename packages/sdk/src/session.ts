@@ -372,7 +372,24 @@ export class AppSession {
 		await this.runScoped(async () => {
 			if (fromTarget.observation !== undefined) this.assertCurrent(fromTarget.observation);
 			if (toTarget.observation !== undefined) this.assertCurrent(toTarget.observation);
-			const viewport = await this.computer.getScreenshotViewport(this.pid);
+			// The host's PID cache may describe a different window read by another session.
+			const state = this.latestObservation?.state;
+			const bounds = state?.windowBounds;
+			const viewport =
+				state &&
+				(state.windowId ?? 0) > 0 &&
+				bounds &&
+				Number.isFinite(bounds.x) &&
+				Number.isFinite(bounds.y) &&
+				[bounds.width, bounds.height, state.screenshotWidth, state.screenshotHeight].every(
+					(size) => Number.isFinite(size) && size > 0,
+				)
+					? {
+							windowBounds: bounds,
+							screenshotWidth: state.screenshotWidth,
+							screenshotHeight: state.screenshotHeight,
+						}
+					: await this.computer.getScreenshotViewport(this.pid);
 			const mapPoint = (point: Point) => (viewport === undefined ? point : screenshotPointToScreen(point, viewport));
 			const fromPoint = mapPoint(fromTarget.point);
 			const toPoint = mapPoint(toTarget.point);
