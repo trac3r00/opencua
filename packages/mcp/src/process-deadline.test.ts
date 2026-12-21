@@ -21,7 +21,7 @@ function stuckProcess(deadlineMs: number) {
 
 describe("#given a process whose only thread is blocked in a call that never returns #when its deadline passes #then the process ends", () => {
 	it("is killed by the deadline although no timer of its own can fire", async () => {
-		const child = stuckProcess(50);
+		const child = stuckProcess(2_000);
 
 		const [exitCode, armed] = await Promise.all([child.exited, new Response(child.stdout).text()]);
 

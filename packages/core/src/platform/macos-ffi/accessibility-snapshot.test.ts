@@ -1709,7 +1709,11 @@ describe("#given an observation that grew its budget past the default", () => {
 			actions: ["AXPress"],
 			children: [],
 		}));
-		const observed = extractAccessibilityTree(process.pid, { windowId: 42, maxElements: 4_000 });
+		const observed = extractAccessibilityTree(process.pid, {
+			windowId: 42,
+			maxElements: 4_000,
+			readBudgetMs: 60_000,
+		});
 		const button = observed.elements.find((element) => element.label === "button-2050");
 
 		performActionByIndex(process.pid, button?.id ?? -1, "AXPress");

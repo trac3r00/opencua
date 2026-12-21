@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -248,6 +248,7 @@ describe("Windows driver targeting", () => {
 	it("keeps a hold out of the pipe when its deadline cannot cover the release", async () => {
 		const { driver, requests } = recordingDriver();
 		Object.defineProperty(driver, "timeoutMs", { value: 100 });
+		using _clock = spyOn(Date, "now").mockReturnValue(Date.now());
 		const held = { vk: 119, extended: false, holdMs: 200 };
 		await runInInputScope({ target: { pid, windowId: 41 } }, async () => {
 			await expect(driver.heldPress(pid, held, [point], "left", 0)).rejects.toThrow(/release/);
