@@ -197,6 +197,8 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 			"One-time pass",
 			"pin_code",
 			"otp_code",
+			"cardPinCode",
+			"userPin",
 			"Pass-code",
 			"Tokenization key",
 			"인증 코드",

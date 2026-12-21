@@ -35,6 +35,11 @@ const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 const SECRET_WORDS =
 	/pass[\s_-]?(?:word|code|phrase)|secret|(?<![a-z])(?:pin|otp|cvv|cvc|ssn)(?![a-z])|(?<![a-z])pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?![a-z])|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
 
+/** Whether a caption names a secret, also when its words are joined by case alone ("cardPinCode"). */
+function namesSecret(caption: string): boolean {
+	return SECRET_WORDS.test(caption) || SECRET_WORDS.test(caption.replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2"));
+}
+
 const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
 
 const CONTROL_ROLES: ReadonlySet<string> = new Set([
@@ -146,7 +151,7 @@ export function isSecureElement(element: {
 	return (
 		element.secure === true ||
 		element.role.includes("Secure") ||
-		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && SECRET_WORDS.test(element.label))
+		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && namesSecret(element.label))
 	);
 }
 
