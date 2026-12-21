@@ -375,11 +375,12 @@ describe("scheduleGoals exhaustive small graphs", () => {
 		[1, 1, 1, 1],
 	];
 	const limits = [1, 2, 6];
+	const graphsPerTest = 4;
 
-	it("matches the reference oracle and invariants for all 4-node DAGs x pid patterns x resource masks x failure masks x limits", async () => {
+	async function checkGraphs(first: number): Promise<void> {
 		let cases = 0;
 		const violations: string[] = [];
-		for (let edgeMask = 0; edgeMask < 1 << pairs.length; edgeMask++) {
+		for (let edgeMask = first; edgeMask < first + graphsPerTest; edgeMask++) {
 			const deps: string[][] = Array.from({ length: N }, () => []);
 			pairs.forEach(([from, to], bit) => {
 				if (edgeMask & (1 << bit)) (deps[to] as string[]).push(`n${from}`);
@@ -440,8 +441,12 @@ describe("scheduleGoals exhaustive small graphs", () => {
 			}
 		}
 		expect(violations.slice(0, 5)).toEqual([]);
-		expect(cases).toBe(64 * 4 * 16 * 16 * 3);
-	});
+		expect(cases).toBe(graphsPerTest * 4 * 16 * 16 * 3);
+	}
+
+	for (let first = 0; first < 1 << pairs.length; first += graphsPerTest) {
+		it(`checks DAG masks ${first} to ${first + graphsPerTest - 1} against the oracle`, () => checkGraphs(first));
+	}
 });
 
 function route(id: string, patch: Partial<RouteCandidate> = {}): RouteCandidate {
