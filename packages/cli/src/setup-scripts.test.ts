@@ -159,6 +159,31 @@ describe("#given setup's permission steps #when they run #then no entry is clear
 		return { result, calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [] };
 	}
 
+	it.each([
+		["cdhash H'1234'", 0, false],
+		["", 0, false],
+		['identifier "dev.opencua.mcp" and anchor apple', 0, true],
+		["cdhash H'1234'", 1, true],
+	] as const)("decides whether to replace a working helper (%s, force=%i)", (requirement, force, rebuild) => {
+		mkdirSync(join(home, "scripts"));
+		writeFileSync(join(home, "scripts/build-tcc-helper.sh"), "echo changed\n");
+		writeFileSync(join(home, "stamp"), "original\n");
+		const { result } = runSetupFunctions(
+			["plan_helper_build"],
+			`
+			repo="$HOME" helper_app="$HOME" helper_stamp="$HOME/stamp" signing_ready=1 rebuild_helper=${force}
+			helper_smoke() { return 0; }
+			helper_requirement() { echo ${JSON.stringify(requirement)}; }
+			plan_helper_build || exit 1
+			[[ -n "$helper_reason" ]] && echo rebuild || echo keep
+			`,
+			false,
+		);
+		expect(result.status).toBe(0);
+		expect(result.stderr).toBe("");
+		expect(result.stdout.trim().split("\n").at(-1)).toBe(rebuild ? "rebuild" : "keep");
+	});
+
 	it("clears the old bundle id's entries only while System Settings is closed", () => {
 		const functions = ["system_settings_running", "clear_legacy_entries"];
 
@@ -295,6 +320,43 @@ describe("#given a Mac without opencua's signing identity #when setup asks for o
 		});
 	}
 	const keychain = () => join(home, "signing/opencua-signing.keychain-db");
+	it("accepts changed code signed by the same identity but rejects an ad-hoc replacement with the same id", () => {
+		expect(identity(["--if-missing"]).status).toBe(0);
+		// codesign derives the identifier from the executable name on each signing.
+		const installed = join(home, "installed", "opencua-mcp");
+		const staged = join(home, "staged", "opencua-mcp");
+		mkdirSync(dirname(installed));
+		mkdirSync(dirname(staged));
+		writeFileSync(installed, readFileSync("/bin/echo"), { mode: 0o755 });
+		writeFileSync(staged, readFileSync("/bin/pwd"), { mode: 0o755 });
+		const sign = (path: string, signer: string) => {
+			const signed = run("scripts/sign-native.sh", [path], {
+				OPENCUA_CODESIGN_KEYCHAIN: keychain(),
+				OPENCUA_CODESIGN_ID: signer,
+				TMPDIR: home,
+			});
+			expect(signed.status, signed.stderr).toBe(0);
+		};
+		const matches = () =>
+			spawnSync("/bin/bash", [
+				"-c",
+				`set -o pipefail
+				eval "$(sed -n '/^matches_installed_signature() {$/,/^}$/p' "$1")"
+				matches_installed_signature "$2" "$3"`,
+				"_",
+				join(repo, "scripts/build-tcc-helper.sh"),
+				installed,
+				staged,
+			]).status;
+		sign(installed, "opencua dev");
+		sign(staged, "opencua dev");
+		expect(matches()).toBe(0);
+		sign(staged, "-");
+		expect(matches()).not.toBe(0);
+		sign(installed, "-");
+		expect(matches()).not.toBe(0);
+	});
+
 	const fingerprint = (algorithm = "-sha256") =>
 		spawnSync(
 			"/usr/bin/openssl",

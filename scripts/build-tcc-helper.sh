@@ -257,6 +257,20 @@ else
 	sign_helper --sign "$sign_identity"
 fi
 codesign --verify --deep --strict "$build"
+# A valid signature alone does not imply continuity: even a keychain with the same name
+# can contain a different certificate. Check the staged app before moving either bundle.
+matches_installed_signature() {
+	local requirement
+	requirement="$(/usr/bin/codesign -d -r- "$1" 2>&1 | sed -n 's/^.*designated => //p')" || return 1
+	[[ -n "$requirement" ]] && /usr/bin/codesign --verify -R="$requirement" "$2"
+}
+if [[ -d "$app" && "${OPENCUA_ALLOW_IDENTITY_CHANGE:-0}" != 1 ]]; then
+	old_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)"
+	if [[ "$old_id" != "$bundle_id" ]] || ! matches_installed_signature "$app" "$build"; then
+		echo "kept $app: the replacement could not prove it preserves macOS permissions. Restore the original signing identity or run ./scripts/setup.sh --rebuild-helper to accept new permission prompts." >&2
+		exit 1
+	fi
+fi
 retired="$out_dir/.opencua-mcp.app.old-$$"
 if [[ -d "$app" ]]; then mv "$app" "$retired"; fi
 if ! mv "$build" "$app"; then

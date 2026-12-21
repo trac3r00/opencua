@@ -15,8 +15,8 @@
 #     (backed up and merged; a client you never registered is not touched).
 #
 # The signed helper app ("opencua-mcp") is built only when it is missing, fails its smoke run, was built from
-# another launcher or Info.plist than this checkout has, or with --rebuild-helper: every build is a new code
-# identity, and macOS then asks for Screen Recording and Accessibility again.
+# another launcher or Info.plist than this checkout has, or with --rebuild-helper. Only --rebuild-helper
+# allows replacing an existing helper with a different code identity.
 #
 # In a terminal (and without --yes) setup asks what only a person can answer: whether to put opencua on PATH, on a
 # first run whether to restrict apps and which MCP clients to register with, and then it walks through macOS's
@@ -99,8 +99,8 @@ Installs, builds and checks opencua in this checkout, and puts the opencua comma
   --toolset <profile>     full (default) or lean
   --rebuild-native        rebuild packages/core/native (default: use the committed universal binaries, rebuilt only
                           when their sources changed or a slice for this Mac is missing)
-  --rebuild-helper        rebuild the signed helper app even if it works; macOS then asks for Screen Recording and
-                          Accessibility again, because the rebuild is a new code identity
+  --rebuild-helper        allow a new helper identity and rebuild even if it works; a changed identity requires
+                          granting Screen Recording and Accessibility again
   -y, --yes               do not ask: download Node.js when needed, skip the first-run questions and the
                           permission walk-through (opencua config and opencua permissions grant do them later).
                           The helper still asks macOS to list "opencua-mcp" under Accessibility and Screen
@@ -688,16 +688,28 @@ if ! signing_output="$(bash "$repo/scripts/create-signing-identity.sh" --if-miss
 	warn "could not make this Mac's signing identity, so a rebuilt helper is signed ad hoc and loses its permission grants"
 fi
 [[ -z "$signing_output" ]] || printf '%s\n' "$signing_output" | sed 's/^/          /'
-helper_reason=""
-if ((rebuild_helper)); then
-	helper_reason="--rebuild-helper was given"
-elif [[ ! -d "$helper_app" ]]; then
-	helper_reason="it does not exist yet"
-elif ! helper_problem="$(helper_smoke)"; then
-	helper_reason="its smoke run failed: $helper_problem"
-elif [[ -f "$helper_stamp" && "$(<"$helper_stamp")" != "$(bash "$repo/scripts/build-tcc-helper.sh" --inputs-digest)" ]]; then
-	helper_reason="this checkout has another launcher or Info.plist than the one it was built from"
-fi
+plan_helper_build() {
+	helper_reason=""
+	previous_requirement=""
+	if [[ -d "$helper_app" ]]; then
+		previous_requirement="$(helper_requirement || true)"
+	fi
+	if ((rebuild_helper)); then
+		helper_reason="--rebuild-helper was given"
+	elif [[ ! -d "$helper_app" ]]; then
+		helper_reason="it does not exist yet"
+	elif ! helper_problem="$(helper_smoke)"; then
+		helper_reason="its smoke run failed: $helper_problem"
+	elif [[ -f "$helper_stamp" && "$(<"$helper_stamp")" != "$(bash "$repo/scripts/build-tcc-helper.sh" --inputs-digest)" ]]; then
+		if [[ -z "$previous_requirement" || "$previous_requirement" == cdhash* ]] || ((!signing_ready)); then
+			warn "kept the working launcher to preserve its macOS permissions; the launcher update was deferred"
+			info "to replace it and grant permissions again, run ./scripts/setup.sh --rebuild-helper"
+		else
+			helper_reason="this checkout has another launcher or Info.plist than the one it was built from"
+		fi
+	fi
+}
+plan_helper_build
 if [[ -z "$helper_reason" ]]; then
 	# Idempotent: System Settings lists the helper, and tccutil finds it, only once LaunchServices knows it.
 	"$lsregister" -f "$helper_app" || warn "LaunchServices did not register $helper_app, so System Settings may not list it"
@@ -708,7 +720,7 @@ else
 		if ((!signing_ready)); then
 			warn "the rebuild is ad-hoc signed, a new code identity: macOS refuses the Accessibility and Screen Recording entries it holds, so both are granted once more"
 			info "to make this the last time, fix what create-signing-identity.sh reported above and re-run setup"
-		elif [[ "$(helper_requirement)" == cdhash* ]]; then
+		elif [[ "$previous_requirement" == cdhash* && "$rebuild_helper" == 1 ]]; then
 			warn "the helper it replaces was signed ad hoc, so macOS refuses its Accessibility and Screen Recording entries: both are granted once more"
 			info "this is the last time: the new helper is signed with this Mac's own identity, and later rebuilds keep its grants"
 		fi
@@ -719,15 +731,15 @@ else
 	fi
 	select_helper_node
 	previous_bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$helper_app/Contents/Info.plist" 2>/dev/null || true)"
-	if [[ "$previous_bundle_id" == "dev.applecua.mcp" && "${OPENCUA_BUNDLE_ID:-dev.opencua.mcp}" != "dev.applecua.mcp" ]]; then
+	if ((rebuild_helper)) && [[ "$previous_bundle_id" == "dev.applecua.mcp" && "${OPENCUA_BUNDLE_ID:-dev.opencua.mcp}" != "dev.applecua.mcp" ]]; then
 		clear_legacy_entries
 	fi
 	# macOS keeps a permission for the code requirement it was granted to. When the rebuild changes that requirement
 	# (an ad-hoc build is pinned to its exact hash), the old entries stay switched on in System Settings while macOS
 	# refuses the new helper. Setup leaves them alone: `opencua permissions grant` clears them, only while System
 	# Settings is closed and once per build, and then asks macOS again.
-	previous_requirement="$(helper_requirement)"
-	if ! OPENCUA_NODE="$helper_node_source" "$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'; then
+	if ! OPENCUA_ALLOW_IDENTITY_CHANGE="$rebuild_helper" OPENCUA_NODE="$helper_node_source" \
+		"$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'; then
 		fail "could not build or sign opencua-mcp" "check the build output above, then re-run ./scripts/setup.sh"
 	fi
 	if ! helper_problem="$(helper_smoke)"; then
