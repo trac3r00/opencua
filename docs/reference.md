@@ -573,9 +573,11 @@ infer an action from a label, clear a group or treat panel closure as proof of d
 **Credential fields.** macOS masks only fields an app marks as secure. A plain text field whose caption names a
 secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
 text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
-diffs, matches, checks and scripts, and for any text nested in that field. An empty field still reads as empty.
+diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
+field. An empty field still reads as empty.
 Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
-under another name, or visible in a screenshot or OCR text, is not hidden.
+under another name, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
+`observation.state` keeps the raw elements for your own code.
 
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
 fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:
@@ -1063,12 +1065,12 @@ and do not send those fields.
 A goal runs as: verify its checks on a fresh read, and if they hold the goal is `satisfied` and nothing is sent;
 otherwise drop routes whose first control is not live exactly once with the action confirmed, pick the least-impact
 route (narrower side-effect scope first, then fewer conflicts, then estimated cost from action count and reliable history, then your order; this is a ranking, not a latency claim), run it under the `run_steps` guards, and check the outcome on the read taken after the last step.
-Goals planned back to back on one app, with nothing sent between them, share one planning read (at most 300 ms old).
+Goals planned back to back on one app, with nothing sent to any app between them, share one planning read (at most 300 ms old).
 Input never relies on it: each step finds its control on its own read.
 
 `fallback: true` allows one more thing: when a route made only of `set_value` steps ran, its checks failed, and a new
-read shows the window exactly as before, the next best listed route runs. A route that repeats a step already sent is
-skipped, and nothing follows a click or a secondary action, because its effect may not show in the window. The reply
+read shows every control as before (text, actions, writability and place), the next best listed route runs. A route
+that repeats an input already sent is skipped, and nothing follows a click or a secondary action, because its effect may not show in the window. The reply
 names the earlier routes in `tried`, and `sent` counts every step. Pass it only when the user approved all the routes
 you list, not just the one a preview selected.
 
