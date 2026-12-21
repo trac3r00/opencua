@@ -1,6 +1,6 @@
 import type { AXTreeElement } from "../accessibility/types.js";
 import { ToolFailure } from "../computer/tool-failure.js";
-import { markSecretContents } from "../knowledge/privacy.js";
+import { markSecretContents, withoutSecret } from "../knowledge/privacy.js";
 import { type NotificationCenter, isNotificationDismiss, notificationCenter } from "./notification-center.js";
 
 /**
@@ -394,6 +394,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 					PANEL_DEPTH,
 				);
 			}
+			read.elements.splice(0, Number.POSITIVE_INFINITY, ...markSecretContents(read.elements));
 			const notifications = notificationCenter(
 				read.elements,
 				process !== undefined,
@@ -412,6 +413,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 		if (process === undefined) return { open: false };
 		const before = read.elements.length;
 		read.collect({ ...process, name: panel.name }, read.rootsOf(process, "children"), classifyPanel, PANEL_DEPTH);
+		read.elements.splice(0, Number.POSITIVE_INFINITY, ...markSecretContents(read.elements));
 		const windows = read.elements.slice(before).filter((element) => element.parent === undefined);
 		return {
 			open: windows.some(
@@ -480,7 +482,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			}
 			const snapshot: SystemUiSnapshot = {
 				target,
-				elements: markSecretContents(read.elements),
+				elements: read.elements,
 				truncated: read.truncated,
 				unanswered: [...new Set(read.unanswered)],
 				...extra,
@@ -544,5 +546,6 @@ function changed(message: string): ToolFailure {
 }
 
 function describe(element: SystemUiElement): string {
-	return `${element.role}${element.label === null ? "" : ` "${element.label}"`} of ${element.owner}`;
+	const { role, label, owner } = withoutSecret(element);
+	return `${role}${label === null ? "" : ` "${label}"`} of ${owner}`;
 }

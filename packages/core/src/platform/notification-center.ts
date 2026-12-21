@@ -1,3 +1,4 @@
+import { withoutSecret } from "../knowledge/privacy.js";
 import type { SystemUiElement } from "./system-ui.js";
 
 interface NotificationAction {
@@ -103,7 +104,8 @@ export function notificationCenter(
 				return;
 			}
 			if (root || node.role === "AXStaticText") {
-				for (const value of [node.label, node.value]) {
+				const shown = withoutSecret(node);
+				for (const value of [shown.label, shown.value]) {
 					if (value?.trim()) text.add(value.trim());
 				}
 			}

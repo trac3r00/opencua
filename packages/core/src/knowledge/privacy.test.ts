@@ -154,12 +154,12 @@ describe("withoutSecret #given a web field that repeats its value inside #when s
 		expect(shown[4]).toEqual(node(4, "AXTextField", "City", "Seoul"));
 	});
 
-	it("hides a part of such a field that is read on its own, and leaves a button in it usable", () => {
+	it("hides a part of such a field that is read on its own, and still names a button in it", () => {
 		const part = [node(0, "AXGroup", null, null, [1, 2]), node(1, "AXStaticText", "abc123", "abc123")];
 		const show = node(2, "AXButton", "Show", null);
 		const shown = markSecretContents([...part, show], true).map(withoutSecret);
 		expect(JSON.stringify(shown)).not.toContain("abc123");
-		expect(shown[2]).toEqual(show);
+		expect(shown[2]).toMatchObject({ ...show, secure: true });
 	});
 
 	it("still shows an empty field as empty", () => {
@@ -190,6 +190,8 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 			"api_key",
 			"apiKey",
 			"Security-code",
+			"One-time login code",
+			"One-time authentication code",
 			"access_token",
 			"비밀 번호",
 		]) {

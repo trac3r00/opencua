@@ -33,7 +33,7 @@ const MAX_DIGITS = 4;
 const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 
 const SECRET_WORDS =
-	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|one[\s_-]?time[\s_-]?(?:code|pass|pin)|token(?!i[sz])|credential|(?:verification|security)[\s_-]?code|\bcvv\b|\bcvc\b|\bssn\b|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|인증\s?번호|패스워드|密码|パスワード/iu;
+	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|one[\s_-]?time\b.{0,24}(?:code|key|\bpin\b)|token(?!i[sz])|credential|(?:verification|security)[\s_-]?code|\bcvv\b|\bcvc\b|\bssn\b|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|인증\s?번호|패스워드|密码|パスワード/iu;
 
 const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
 
@@ -163,16 +163,17 @@ export function withoutSecret<T extends { role: string; label: string | null; va
 ): T {
 	if (!isSecureElement(element)) return element;
 	const hide = (text: string | null): string | null => (text ? HIDDEN_SECRET : text);
-	const isEntry = TEXT_ENTRY_ROLES.has(element.role) || element.role.includes("Secure");
-	return { ...element, label: isEntry ? element.label : hide(element.label), value: hide(element.value) };
+	const namesItself =
+		TEXT_ENTRY_ROLES.has(element.role) || element.role.includes("Secure") || OWN_LABEL_ROLE.test(element.role);
+	return { ...element, label: namesItself ? element.label : hide(element.label), value: hide(element.value) };
 }
 
-/** A control inside a secret field (Show, Clear) names itself, not the secret, and stays usable. */
+/** A control inside a secret field (Show, Clear) names itself, not the secret, so its label is shown. */
 const OWN_LABEL_ROLE = /Button|Image|Menu/;
 
 /**
- * The same tree with the text inside a secret field marked secure, so it is hidden wherever it is shown. `within` says
- * the whole tree is a part of such a field, read on its own.
+ * The same tree with everything inside a secret field marked secure, so its text is hidden wherever it is shown.
+ * `within` says the whole tree is a part of such a field, read on its own.
  */
 export function markSecretContents<
 	T extends { id: number; role: string; label: string | null; children: readonly number[]; secure?: true },
@@ -186,9 +187,7 @@ export function markSecretContents<
 		pending.push(...(byId.get(id)?.children ?? []));
 	}
 	if (inside.size === 0) return elements;
-	return elements.map((element) =>
-		inside.has(element.id) && !OWN_LABEL_ROLE.test(element.role) ? { ...element, secure: true as const } : element,
-	);
+	return elements.map((element) => (inside.has(element.id) ? { ...element, secure: true as const } : element));
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */

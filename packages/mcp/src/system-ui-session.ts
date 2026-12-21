@@ -442,7 +442,8 @@ function centre(frame: SystemUiElement["frame"]): Point {
 }
 
 function describe(element: SystemUiElement): string {
-	return `${element.label === null ? element.role : `"${element.label}"`} (${element.owner})`;
+	const { role, label, owner } = withoutSecret(element);
+	return `${label === null ? role : `"${label}"`} (${owner})`;
 }
 
 function facts(elements: readonly SystemUiElement[]): string {
