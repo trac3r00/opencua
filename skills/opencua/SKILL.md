@@ -26,7 +26,8 @@ Check the live `tools/list` schema first. Use only tools and fields it advertise
    - several fields: `set_fields`
    - a short known path: `run_steps` with `expect` (up to 20 steps)
    - loops, branches or reads: `run_script`; use `app.watch` for timed changes, `waitFor` for a known target
-   - independent apps: `observe_apps` + `run_parallel`. Serialize work sharing a process or resource, even across windows.
+   - independent apps: use `observe_apps` + `run_parallel` when advertised, otherwise one `run_script` with `Promise.all`.
+     Serialize work sharing a process or resource, even across windows.
    - `run_goals` only for explicit routes and checks where you need alternatives, skipping satisfied goals or verified dependencies
 3. **Verify** with `expect` or `verify_state`. Done means verified, not "input was sent".
 4. If the result has no new token, or says `stale_observation`, observe again. Never replay the old call.
@@ -67,8 +68,8 @@ Name the end state, then check whether it already holds. A condition that is alr
   (`target {label, role?}`) and one to four `routes` that you list. The server picks among your routes and invents
   none. Route steps are `set_value`, `click`, `perform_secondary_action` and `wait_for`, naming controls by label. Ids,
   coordinates, typing, keys, clipboard, menus, URLs and a role-only `set_value` are refused.
-- **Execution.** For authorized work pass `execute: true` directly unless you need to inspect the plan.
-  Otherwise omit it to preview (`planned`, `pending`, `satisfied`) without sending input. A
+- **Preview first.** Omit `execute` to inspect the route, impact and rejected alternatives without sending input.
+  Skip preview only when the user has already approved the exact route and target. A
   preview and route options grant no consent; execution stays within the user's authorization and the side-effect
   rules. To execute, resend with `execute: true` and the **new tokens from the preview reply**, not the old tokens.
   Blocked means nothing was sent for that goal, not necessarily for others.

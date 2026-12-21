@@ -1024,7 +1024,8 @@ and hands it to the next one: one JSON file per app in `~/.opencua/knowledge/<bu
 
 Check the live `tools/list` schema for each tool and field before using it. For a short known path, use `run_steps`
 with `expect`. Use `run_script` when the next step depends on a read or a loop. For independent apps, use
-`run_parallel`; serialize work on the same process or a shared resource, even across windows. Use `run_goals` only
+`run_parallel` when advertised. Otherwise use `run_script` with `Promise.all`, including on `standard`.
+Serialize work on the same process or a shared resource, even across windows. Use `run_goals` only
 when you can supply explicit routes and checks and need alternatives, a skip if already satisfied, or dependencies
 that must be verified. It does not infer routes from prose or grant consent.
 
@@ -1044,8 +1045,8 @@ that must be verified. It does not infer routes from prose or grant consent.
   UI, screen or two names for one process) and `goals` (1-20: `id`, `target`, `depends_on?`, `resources?`, `expect`,
   `routes` 1-4 of up to 20 steps). `expect.checks` and steps name a control by exact `target {label, role?}`.
   Steps are `set_value`, `click`, `perform_secondary_action` (an AX action other than `AXPress`) and `wait_for`; the
-  first step is an action. For already authorized work, pass `execute: true` directly unless you need to inspect
-  the plan. Omitting `execute` previews only; `max_parallel` is 1-6. The input is parsed strictly before
+  first step is an action. Omit `execute` to preview the route, impact and rejected alternatives first. Only skip
+  preview if the user already approved that exact route and target. `max_parallel` is 1-6. The input is parsed strictly before
   any read, so a bad later route refuses the call with the token unspent.
 
 The separate Windows server implements neither `action_goal` nor `run_goals`; `run_goals` is reported there as

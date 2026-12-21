@@ -146,7 +146,7 @@ const COMPACT_REPLIES =
 	"Replies are compact: a fact already sent is not sent again. open_app answers with the app's first observation and its token. A tree you already hold comes back as tree_unchanged_since, or as the rows changed since it (rows that only moved are in frames_moved, by how far; diff_only=false sends it whole). An element keeps its id for as long as it is there: an action reply lists what changed, every other id still names its element, and an id that is gone is refused (STALE_REF). A refusal or failure that can be retried carries a fresh observation and observation_token: go on from those without another get_app_state.";
 
 const GOAL_SELECTION =
-	"For an unfamiliar app, action_goal on get_app_state ranks available controls, not permissions. Prefer run_steps with expect for a known sequence and run_script for loops. Choose run_goals instead for explicit alternatives, conditions already met or verified dependencies: give exact checks and routes. Preview sends no input. Use execute=true only for authorized work. Never replay a partial write.";
+	"For an unfamiliar app, action_goal on get_app_state ranks available controls, not permissions. Prefer run_steps with expect for a known sequence and run_script for loops. Choose run_goals instead for explicit alternatives, conditions already met or verified dependencies: give exact checks and routes. Preview first unless the user already approved the exact route and target. Use execute=true only for authorized work. Never replay a partial write.";
 
 /** Server instructions that name only tools the profile registers; a value that names no profile reads as `full`. */
 export function serverInstructionsFor(toolset: ToolsetProfile, replies: ReplyStyle = "verbose"): string {
