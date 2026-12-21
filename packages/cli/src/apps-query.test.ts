@@ -55,6 +55,28 @@ function run(argv: string[], read: ComputerInterface["getAppState"] = async () =
 	});
 }
 
+describe("apps state and find (fake computer) #given a plain text field named for a secret", () => {
+	const key = { ...button, id: 8, role: "AXTextField", label: "API Key", value: "sk-live-93fd" };
+	const after = { ...key, value: "sk-live-94aa" };
+	const read = async (): Promise<AppState> => ({
+		...state,
+		elements: [button, key],
+		axChanges: { added: [], removed: [], changed: [{ before: key, after }] },
+	});
+
+	for (const argv of [
+		["state", "test.editor", "--json"],
+		["state", "test.editor"],
+		["find", "test.editor", "--window-id", "91", "--label", "API Key", "--json"],
+	]) {
+		it(`hides its text in apps ${argv.join(" ")}`, async () => {
+			const { stdout } = await run(argv, read);
+			expect(stdout).toContain("API Key");
+			expect(stdout).not.toContain("sk-live");
+		});
+	}
+});
+
 describe("apps find and wait-for (fake computer)", () => {
 	it("searches only the named window with core semantics and preserves AX ids", async () => {
 		const result = await run(

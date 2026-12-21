@@ -74,10 +74,10 @@ describe("credential fields #given a plain text field named for a secret #when a
 		const { computer, harness, call } = await start();
 		const token = await observe(harness);
 		computer.onStateCall = () => {
-			const key = computer.extraElements[0];
-			if (key !== undefined) key.value = `${SECRET}-2`;
+			computer.extraElements[0] = field(90, "API Key", `${SECRET}-2`);
 		};
 		const wrote = await call("set_value", { observation_token: token, element_index: "20", value: "x" });
+		expect(wrote.text).toContain(HIDDEN_SECRET);
 		expect(wrote.text).not.toContain(SECRET);
 
 		const script = await harness.client.callTool({
@@ -88,6 +88,21 @@ describe("credential fields #given a plain text field named for a secret #when a
 		});
 		expect(JSON.stringify(script)).toContain(HIDDEN_SECRET);
 		expect(JSON.stringify(script)).not.toContain(SECRET);
+	});
+
+	it("in the refusal and the resolved name of a text nested in the field", async () => {
+		const { computer, harness, call } = await start();
+		computer.extraElements.push(
+			field(92, SECRET, SECRET, { role: "AXStaticText", secure: true, actions: ["AXPress"] }),
+		);
+		const steps = async (step: Record<string, unknown>) =>
+			call("run_steps", { observation_token: await observe(harness), steps: [step] });
+		const refused = await steps({ type: "set_value", element_index: "92", value: "x" });
+		expect(refused.text).toContain("holds no editable value");
+		expect(refused.text).not.toContain(SECRET);
+		const pressed = await steps({ type: "click", target: { role: "AXStaticText" } });
+		expect(pressed.text).toContain("resolved_element");
+		expect(pressed.text).not.toContain(SECRET);
 	});
 
 	it("while a write to it is still verified against the real text", async () => {

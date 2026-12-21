@@ -1,4 +1,5 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
+import type { AppState } from "../accessibility/types.js";
 import { isBrowserBundle } from "../permission/url-blocklist.js";
 
 /**
@@ -32,7 +33,7 @@ const MAX_DIGITS = 4;
 const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 
 const SECRET_WORDS =
-	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|one[- ]time|token|credential|verification code|security code|\bcvv\b|\bcvc\b|\bssn\b|api key|private key|암호|비밀번호|인증번호|패스워드|密码|パスワード/iu;
+	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|one[\s_-]?time[\s_-]?(?:code|pass|pin)|token(?!i[sz])|credential|(?:verification|security)[\s_-]?code|\bcvv\b|\bcvc\b|\bssn\b|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|인증\s?번호|패스워드|密码|パスワード/iu;
 
 const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
 
@@ -166,11 +167,17 @@ export function withoutSecret<T extends { role: string; label: string | null; va
 	return { ...element, label: isEntry ? element.label : hide(element.label), value: hide(element.value) };
 }
 
-/** The same tree with everything inside a secret field marked secure, so its text is hidden wherever it is shown. */
+/** A control inside a secret field (Show, Clear) names itself, not the secret, and stays usable. */
+const OWN_LABEL_ROLE = /Button|Image|Menu/;
+
+/**
+ * The same tree with the text inside a secret field marked secure, so it is hidden wherever it is shown. `within` says
+ * the whole tree is a part of such a field, read on its own.
+ */
 export function markSecretContents<
 	T extends { id: number; role: string; label: string | null; children: readonly number[]; secure?: true },
->(elements: T[]): T[] {
-	const inside = new Set<number>();
+>(elements: T[], within = false): T[] {
+	const inside = new Set<number>(within ? elements.map((element) => element.id) : []);
 	const byId = new Map(elements.map((element) => [element.id, element] as const));
 	const pending = elements.filter(isSecureElement).flatMap((element) => element.children);
 	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
@@ -179,7 +186,31 @@ export function markSecretContents<
 		pending.push(...(byId.get(id)?.children ?? []));
 	}
 	if (inside.size === 0) return elements;
-	return elements.map((element) => (inside.has(element.id) ? { ...element, secure: true as const } : element));
+	return elements.map((element) =>
+		inside.has(element.id) && !OWN_LABEL_ROLE.test(element.role) ? { ...element, secure: true as const } : element,
+	);
+}
+
+/** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */
+export function withoutSecrets<T extends Pick<AppState, "elements" | "axChanges">>(state: T): T {
+	const { axChanges } = state;
+	return {
+		...state,
+		elements: state.elements.map(withoutSecret),
+		...(axChanges === undefined
+			? {}
+			: {
+					axChanges: {
+						added: axChanges.added.map(withoutSecret),
+						removed: axChanges.removed.map(withoutSecret),
+						changed: axChanges.changed.map((entry) => ({
+							...entry,
+							before: withoutSecret(entry.before),
+							after: withoutSecret(entry.after),
+						})),
+					},
+				}),
+	};
 }
 
 /**

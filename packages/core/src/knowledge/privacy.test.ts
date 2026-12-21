@@ -154,6 +154,14 @@ describe("withoutSecret #given a web field that repeats its value inside #when s
 		expect(shown[4]).toEqual(node(4, "AXTextField", "City", "Seoul"));
 	});
 
+	it("hides a part of such a field that is read on its own, and leaves a button in it usable", () => {
+		const part = [node(0, "AXGroup", null, null, [1, 2]), node(1, "AXStaticText", "abc123", "abc123")];
+		const show = node(2, "AXButton", "Show", null);
+		const shown = markSecretContents([...part, show], true).map(withoutSecret);
+		expect(JSON.stringify(shown)).not.toContain("abc123");
+		expect(shown[2]).toEqual(show);
+	});
+
 	it("still shows an empty field as empty", () => {
 		expect(withoutSecret(node(1, "AXTextField", "Password", "")).value).toBe("");
 		expect(withoutSecret(node(1, "AXTextField", "Password", null)).value).toBeNull();
@@ -173,6 +181,23 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 		expect(isSecureElement(field("AXTextField", "Password"))).toBe(true);
 		expect(isSecureElement(field("AXTextField", "비밀번호"))).toBe(true);
 		expect(isSecureElement(field("AXTextField", "Verification code"))).toBe(true);
+	});
+
+	it("reads a caption however its words are joined, and not a word that only starts alike", () => {
+		for (const label of [
+			"API-Key",
+			"API\u00a0Key",
+			"api_key",
+			"apiKey",
+			"Security-code",
+			"access_token",
+			"비밀 번호",
+		]) {
+			expect([label, isSecureElement(field("AXTextField", label))]).toEqual([label, true]);
+		}
+		for (const label of ["Tokenizer name", "One-time payment", "Country code", "Keyboard"]) {
+			expect([label, isSecureElement(field("AXTextField", label))]).toEqual([label, false]);
+		}
 	});
 
 	it("leaves an ordinary field and a button that only mentions a password", () => {

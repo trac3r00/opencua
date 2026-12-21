@@ -319,6 +319,48 @@ describe("#given one observation #when the driver resolves its target window and
 		}
 	});
 
+	it("keeps the text inside a credential field marked when only that part is read, again and again", async () => {
+		const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(null, JSON.stringify([app]), "");
+		});
+		const node = (id: number, role: string, label: string | null, children: number[] = []) => ({
+			id,
+			role,
+			label,
+			value: null,
+			frame: WINDOW_BOUNDS,
+			actions: [],
+			children,
+		});
+		const text = "abc123";
+		accessibilityMock.extractAccessibilityTree.mockImplementation(
+			(_pid: number, options: AccessibilityTreeOptions) => ({
+				axAvailable: true,
+				truncated: false,
+				walkKey: `scoped-${options.subtreeOf ?? "window"}`,
+				elements:
+					options.subtreeOf === undefined
+						? [node(0, "AXTextField", "Access token", [1]), node(1, "AXStaticText", text)]
+						: [node(0, "AXStaticText", text)],
+			}),
+		);
+		const computer = new MacOSHostComputer({ delivery: "background", stableElementIds: true });
+		const options = { settleMs: 0, includeScreenshot: false, windowId: 99 };
+		try {
+			const whole = await computer.getAppState(TARGET_PID, options);
+			const inner = whole.elements.find((element) => element.role === "AXStaticText");
+			if (inner === undefined) throw new Error("the nested text was not read");
+			expect(inner.secure).toBe(true);
+			for (let read = 0; read < 2; read += 1) {
+				const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: inner.id });
+				expect(part.elements).toMatchObject([{ role: "AXStaticText", secure: true }]);
+			}
+		} finally {
+			await computer.close();
+		}
+	});
+
 	it("#given a read without an image #when it observes #then the tree is read off this thread", async () => {
 		const computer = new MacOSHostComputer();
 		accessibilityMock.readAccessibilityTree.mockClear();

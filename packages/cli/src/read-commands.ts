@@ -221,14 +221,15 @@ async function appsStateCommand(
 	app: string,
 	options: AppStateCommandOptions,
 ): Promise<CommandResult> {
-	const { getAppStateForApp } = await appActions();
-	const state = await host.withComputer((computer) =>
+	const [{ getAppStateForApp }, { withoutSecrets }] = await Promise.all([appActions(), import("@opencua/core/light")]);
+	const observed = await host.withComputer((computer) =>
 		getAppStateForApp(computer, app, {
 			...(options.maxElements === undefined ? {} : { maxElements: options.maxElements }),
 			...(options.windowId === undefined ? {} : { windowId: options.windowId }),
 			...(options.menuBar === true ? { includeMenuBar: true } : {}),
 		}),
 	);
+	const state = withoutSecrets(observed);
 	// The base64 screenshot dwarfs the AX tree and makes the JSON unusable for
 	// programmatic consumers, so it is dropped unless explicitly requested.
 	// Only the macOS host reports a missing accessibility grant, so only it loads the full core entry for the note.

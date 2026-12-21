@@ -1526,9 +1526,7 @@ function retainedRelocatableElement(pid: number, elementIndex: number): AXUIElem
 			releaseAXElement(child);
 		}
 		if (facts.role !== observed.role || facts.label !== observed.label) {
-			throw new Error(
-				`element ${elementIndex} is now ${facts.role} "${facts.label ?? ""}", not the observed control; observe the app again before acting`,
-			);
+			throw notObservedControl(elementIndex, facts);
 		}
 		return element;
 	} catch (error) {
@@ -4366,8 +4364,14 @@ function assertStillObservedControl(
 	if (facts.role === observed.role && facts.label === observed.label && Math.round(facts.frame.y) === observed.y) {
 		return;
 	}
-	throw new Error(
-		`element ${elementIndex} is now ${facts.role} "${facts.label ?? ""}", not the observed control; observe the app again before acting`,
+	throw notObservedControl(elementIndex, facts);
+}
+
+/** A text's label is what it says, which can be the content of a secret field around it, so only a control is quoted. */
+function notObservedControl(elementIndex: number, facts: Pick<AXElementFacts, "role" | "label">): Error {
+	const name = facts.role === "AXStaticText" ? "" : ` "${facts.label ?? ""}"`;
+	return new Error(
+		`element ${elementIndex} is now ${facts.role}${name}, not the observed control; observe the app again before acting`,
 	);
 }
 

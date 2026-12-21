@@ -51,6 +51,7 @@ export {
 	resolveSpotCacheTtlMs,
 	spotKey,
 	withoutSecret,
+	withoutSecrets,
 } from "./knowledge/index.js";
 export {
 	AX_PRESS_ACTION,

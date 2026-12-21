@@ -1,5 +1,6 @@
 import type { AXTreeElement } from "../accessibility/types.js";
 import { ToolFailure } from "../computer/tool-failure.js";
+import { markSecretContents } from "../knowledge/privacy.js";
 import { type NotificationCenter, isNotificationDismiss, notificationCenter } from "./notification-center.js";
 
 /**
@@ -479,7 +480,7 @@ export function createSystemUiSource<Ref>(access: SystemUiAccess<Ref>): SystemUi
 			}
 			const snapshot: SystemUiSnapshot = {
 				target,
-				elements: read.elements,
+				elements: markSecretContents(read.elements),
 				truncated: read.truncated,
 				unanswered: [...new Set(read.unanswered)],
 				...extra,

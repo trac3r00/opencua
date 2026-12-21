@@ -591,6 +591,7 @@ type ObservedElementIdentity = ReadonlyMap<
 		readonly actions: readonly string[];
 		/** Where it was observed, in the observation's frame space: where the drawn cursor heads before it is pressed. */
 		readonly frame: Rect;
+		readonly secure?: true;
 	}
 >;
 
@@ -649,9 +650,14 @@ function findObservedElement(
 		return element === undefined
 			? { missing: `element ${elementIndex} is not present in the latest observation` }
 			: {
-					missing: `element ${elementIndex} is now ${element.role} "${element.label ?? ""}", not the observed control; re-observe`,
+					missing: `element ${elementIndex} is now ${element.role} "${withoutSecret(element).label ?? ""}", not the observed control; re-observe`,
 				};
 	};
+}
+
+/** The control a step report names. */
+function resolvedAs(element: AXTreeElement): NonNullable<RunStepReport["resolved_element"]> {
+	return { id: element.id, role: element.role, label: withoutSecret(element).label };
 }
 
 /** A step's control as the caller's judge picks it from the read it is resolved in; nothing else is matched. */
@@ -711,7 +717,9 @@ const READ_ONLY_VALUE_ROLES: ReadonlySet<string> = new Set(["AXStaticText", "AXI
  */
 export function notEditableReason(
 	index: number,
-	element: { readonly role: string; readonly label: string | null; readonly value: string | null } | undefined,
+	element:
+		| { readonly role: string; readonly label: string | null; readonly value: string | null; readonly secure?: true }
+		| undefined,
 ): string | undefined {
 	if (
 		element === undefined ||
@@ -719,7 +727,7 @@ export function notEditableReason(
 	) {
 		return undefined;
 	}
-	return `element ${index} is ${element.role} "${element.label ?? ""}", which holds no editable value; nothing was sent`;
+	return `element ${index} is ${element.role} "${withoutSecret(element).label ?? ""}", which holds no editable value; nothing was sent`;
 }
 
 /**
@@ -2263,7 +2271,7 @@ export class GuardedSession {
 						skippedStep(
 							index,
 							update.value,
-							`element ${index} is now ${element.role} "${element.label ?? ""}", not the observed control; re-observe`,
+							`element ${index} is now ${element.role} "${withoutSecret(element).label ?? ""}", not the observed control; re-observe`,
 						),
 					);
 					stoppedEarly = true;
@@ -2547,7 +2555,7 @@ export class GuardedSession {
 						stepElement = element;
 						aimFrame = element.frame;
 						targetActions = element.actions;
-						resolvedElement = { id: element.id, role: element.role, label: element.label };
+						resolvedElement = resolvedAs(element);
 						// A control that does not advertise AXPress (a Finder row's name field) takes no accessibility
 						// press, so its click goes to the centre the search just measured, through the pointer route.
 						const pointerClick =
@@ -2595,7 +2603,7 @@ export class GuardedSession {
 					stepElement = match.element;
 					aimFrame = match.element.frame;
 					targetActions = match.element.actions;
-					resolvedElement = { id: match.element.id, role: match.element.role, label: match.element.label };
+					resolvedElement = resolvedAs(match.element);
 					runnable = driver.resolve(step, match.element.id);
 				}
 
@@ -2626,7 +2634,7 @@ export class GuardedSession {
 					stepElement = located.found;
 					if (located.found.id !== elementIndex) {
 						runnable = driver.resolve(step, located.found.id);
-						resolvedElement = { id: located.found.id, role: located.found.role, label: located.found.label };
+						resolvedElement = resolvedAs(located.found);
 					}
 				}
 
@@ -2751,7 +2759,7 @@ export class GuardedSession {
 							throw error;
 						}
 						const element = located.found.element;
-						resolvedElement = { id: element.id, role: element.role, label: element.label };
+						resolvedElement = resolvedAs(element);
 						dispatch = await send(driver.resolve(step, element.id), element.actions);
 					}
 					if (dispatch.shortcut !== undefined) {
@@ -6101,6 +6109,7 @@ function observedElementIdentity(state: AppState): ObservedElementIdentity | und
 						y: Math.round(element.frame.y),
 						actions: element.actions,
 						frame: element.frame,
+						...(element.secure === true ? { secure: true as const } : {}),
 					},
 				] as const,
 		),

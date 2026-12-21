@@ -23,7 +23,7 @@ import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } 
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
 import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
-import { markSecretContents } from "../knowledge/privacy.js";
+import { isSecureElement, markSecretContents } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
 import type {
@@ -1780,7 +1780,8 @@ export class MacOSHostComputer implements ComputerInterface {
 		} else {
 			this.lastViewportByPid.delete(app.pid);
 		}
-		elements = markSecretContents(normalizeAxTree(elements));
+		const partOf = this.lastAxTreeByPid.get(app.pid)?.elements.find((element) => element.id === options?.subtreeOf);
+		elements = markSecretContents(normalizeAxTree(elements), partOf !== undefined && isSecureElement(partOf));
 		if (this.elementIds !== undefined && tree !== undefined) {
 			const observed = this.elementIds.observe(app.pid, targetWindow?.id, elements, {
 				complete: !tree.truncated,

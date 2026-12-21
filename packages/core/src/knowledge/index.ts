@@ -11,6 +11,7 @@ export {
 	markSecretContents,
 	safeMenuPath,
 	withoutSecret,
+	withoutSecrets,
 } from "./privacy.js";
 export { type LearnableStep, generalizeStep, parseControlName } from "./routes.js";
 export {

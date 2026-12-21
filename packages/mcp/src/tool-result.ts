@@ -11,6 +11,7 @@ import {
 	axUnavailableNote,
 	isPrivateBrowserTitle,
 	withoutSecret,
+	withoutSecrets,
 } from "@opencua/core";
 import { textResult } from "./text-result.js";
 import { UNTRUSTED_CONTENT_NOTE, detectUntrustedContent } from "./untrusted-content.js";
@@ -1434,28 +1435,6 @@ const COORDINATE_SPACE_FIELDS = [
 
 function listsNoChange(changes: AppState["axChanges"]): boolean {
 	return changes === undefined || changes.added.length + changes.removed.length + changes.changed.length === 0;
-}
-
-/** The state as a reply may show it: the text of a secret field is hidden in the tree and in every diff entry. */
-function withoutSecrets(state: AppState): AppState {
-	const { axChanges } = state;
-	return {
-		...state,
-		elements: state.elements.map(withoutSecret),
-		...(axChanges === undefined
-			? {}
-			: {
-					axChanges: {
-						added: axChanges.added.map(withoutSecret),
-						removed: axChanges.removed.map(withoutSecret),
-						changed: axChanges.changed.map((entry) => ({
-							...entry,
-							before: withoutSecret(entry.before),
-							after: withoutSecret(entry.after),
-						})),
-					},
-				}),
-	};
 }
 
 function stateToolResult(
