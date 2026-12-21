@@ -83,6 +83,9 @@ Name the end state, then check whether it already holds. A condition that is alr
   reply: `route`, `impact` and `rejected` (`ranked_lower`, `target_not_live`, `set_value_unconfirmed`,
   `secure_target`). It is a ranking, not a latency claim. Discovery and execution apply to desktop MCP profiles,
   not every host.
+- **Fallback.** `fallback: true` runs the next listed route after `set_value` steps the app ignored, never after a
+  click and never repeating a sent step. Use it only when the user approved every route you list. `tried` names the
+  routes that ran first.
 - **Tokens.** Use the `tokens` in the reply for the next call. A spent or old token gives `blocked` with
   `stale_token`: observe again, never replay.
 - **Delivered is not verified.** `sent` counts steps delivered. Only `verified` and `satisfied` are done;
@@ -91,6 +94,7 @@ Name the end state, then check whether it already holds. A condition that is alr
 - **Fail closed.** A secure, ambiguous, truncated (`incomplete_read`) or unconfirmed control is never written. Blocked
   reasons such as `no_live_route`, `secure_check`, `ambiguous_check` and `context_changed` mean nothing was sent: narrow
   the label or role, observe again, or use the normal loop. Ask the user for secure fields; do not route around it.
+  A value shown as `(hidden: credential field)` is withheld on purpose: do not read it from a screenshot instead.
 - **No such tool?** Check the current read, skip what is met, then use a supported path above.
 
 ## Background by default

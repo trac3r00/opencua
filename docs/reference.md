@@ -570,6 +570,13 @@ and `action` pair to `perform_secondary_action` with the latest token. Never cli
 infer an action from a label, clear a group or treat panel closure as proof of dismissal.
 `notification_effect` distinguishes `no_longer_observed` from `unverifiable`.
 
+**Credential fields.** macOS masks only fields an app marks as secure. A plain text field whose caption names a
+secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
+text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
+diffs, matches, checks and scripts, and for any text nested in that field. An empty field still reads as empty.
+Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
+under another name, or visible in a screenshot or OCR text, is not hidden.
+
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
 fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:
 `["click", "9"]`, `["set_value", {"label": "Name"}, "draft"]`, `["press_keys", "cmd+s"]`,
@@ -1055,7 +1062,16 @@ and do not send those fields.
 
 A goal runs as: verify its checks on a fresh read, and if they hold the goal is `satisfied` and nothing is sent;
 otherwise drop routes whose first control is not live exactly once with the action confirmed, pick the least-impact
-route (narrower side-effect scope first, then fewer conflicts, then estimated cost from action count and reliable history, then your order; this is a ranking, not a latency claim), run it under the `run_steps` guards, and verify again.
+route (narrower side-effect scope first, then fewer conflicts, then estimated cost from action count and reliable history, then your order; this is a ranking, not a latency claim), run it under the `run_steps` guards, and check the outcome on the read taken after the last step.
+Goals planned back to back on one app, with nothing sent between them, share one planning read (at most 300 ms old).
+Input never relies on it: each step finds its control on its own read.
+
+`fallback: true` allows one more thing: when a route made only of `set_value` steps ran, its checks failed, and a new
+read shows the window exactly as before, the next best listed route runs. A route that repeats a step already sent is
+skipped, and nothing follows a click or a secondary action, because its effect may not show in the window. The reply
+names the earlier routes in `tried`, and `sent` counts every step. Pass it only when the user approved all the routes
+you list, not just the one a preview selected.
+
 A step is judged on the read it is sent on, and a later control that is absent is allowed only after a click or
 secondary action. Dependents start only after `verified` or `satisfied`. Goals on different background apps overlap
 (up to `max_parallel`); goals on one app or sharing a `resources` name run one at a time. Ordinary writes to the same
@@ -1103,7 +1119,7 @@ unverified run, read back the state. Never retry an unsafe write or one whose de
 | `blocked` `incomplete_read`, `ambiguous_check`, `secure_check` | The check cannot be trusted (truncated tree, two matches, secure field). Narrow `label`/`role`, or ask the user. |
 | `blocked` `no_live_route`, with `rejected` reasons `target_not_live`, `ambiguous_target`, `secure_target`, `set_value_unconfirmed`, `action_not_advertised` | No listed route is live and supported. Nothing is guessed from a role or a menu. |
 | `failed` `partial_run` with `error.code`, `sent: N` | A later step was refused on its own read (the control became secure, ambiguous or unsupported). The first N steps stay sent; there is no rollback. Observe before choosing again. |
-| `unverified` `outcome_not_met` | The route ran but the checks failed. Dependents stay `blocked`; independent goals still run. |
+| `unverified` `outcome_not_met` | The route ran but the checks failed. Some controls report a value as writable and then ignore the write. Dependents stay `blocked`; independent goals still run. |
 | `pending` | A preview only: its dependency is `planned`, not done. |
 
 Limits: labels match exactly (no substrings, indexes or window titles); a guarded `set_value` may type into a date
