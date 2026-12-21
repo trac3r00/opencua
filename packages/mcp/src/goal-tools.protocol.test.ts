@@ -165,6 +165,128 @@ describe("run_goals execute #given an already met goal #when executed #then it i
 	});
 });
 
+describe("run_goals reads #given goals on one app #when run #then each read answers all it can", () => {
+	it("plans two goals on one read and judges the write on the read run_steps ended with", async () => {
+		const harness = await start();
+		const reads = () => harness.computer.stateCalls;
+		const goals = [
+			goal("note", [{ target: NOTE, value: "draft" }], [setNote("draft")]),
+			goal("status", [{ target: STATUS, value: "done" }], [{ id: "s", steps: [["set_value", STATUS, "done"]] }], {
+				depends_on: ["note"],
+			}),
+		];
+		const token = await observe(harness);
+		const beforePreview = reads();
+		const preview = await runGoals(harness, { targets: [{ app: "Finder", observation_token: token }], goals });
+		expect(reads() - beforePreview).toBe(1);
+		expect([...preview.goals.values()].map((row) => row.status)).toEqual(["satisfied", "planned"]);
+
+		const beforeRun = reads();
+		const run = await runGoals(harness, {
+			targets: [{ app: "Finder", observation_token: tokenFor(preview.payload) }],
+			goals,
+			execute: true,
+		});
+		expect([...run.goals.values()].map((row) => row.status)).toEqual(["satisfied", "verified"]);
+		expect(reads() - beforeRun).toBe(3);
+		expect(inputEffects(harness)).toEqual([{ kind: "setValue", pid: 1234, id: 21, value: "done" }]);
+		expect(await verifyValues(harness, tokenFor(run.payload), { Note: "draft", Status: "done" })).toBe(true);
+	});
+
+	it("reads again for a goal planned after a write on the same app", async () => {
+		const harness = await start();
+		const { goals } = await runGoals(harness, {
+			targets: [{ app: "Finder", observation_token: await observe(harness) }],
+			goals: [
+				goal("write", [{ target: NOTE, value: "new" }], [setNote("new")]),
+				goal("old", [{ target: NOTE, value: "new" }], [setNote("other")], { depends_on: ["write"] }),
+			],
+			execute: true,
+		});
+		expect(goals.get("write")?.status).toBe("verified");
+		expect(goals.get("old")?.status).toBe("satisfied");
+		expect(inputEffects(harness)).toHaveLength(1);
+	});
+});
+
+describe("run_goals fallback #given a first route whose write the app ignores #when executed #then only a safe next route follows", () => {
+	const press = { id: "press", steps: [{ type: "click", target: { label: "Open" } }] };
+	const viaPress = { id: "again", steps: [...press.steps, ...setNote("hello").steps] };
+
+	class IgnoresWrites extends FakeGuardedComputer {
+		override valueWriteEffect: "apply" | "ignore" = "ignore";
+		override async performAction(pid: number, observedId: number, action: string): Promise<void> {
+			await super.performAction(pid, observedId, action);
+			this.fieldValues.set(20, "hello");
+		}
+	}
+
+	async function runNote(
+		computer: FakeGuardedComputer,
+		routes: Parameters<typeof goal>[2],
+		fallback: Record<string, unknown> = { fallback: true },
+	) {
+		const harness = await start(computer);
+		const run = await runGoals(harness, {
+			targets: [{ app: "Finder", observation_token: await observe(harness) }],
+			goals: [goal("note", [{ target: NOTE, value: "hello" }], routes)],
+			execute: true,
+			...fallback,
+		});
+		return { kinds: inputEffects(harness).map((effect) => effect.kind), note: run.goals.get("note"), ...run };
+	}
+
+	it("runs the next listed route once and reports what was tried", async () => {
+		const { kinds, note, payload } = await runNote(new IgnoresWrites(), [setNote("hello"), press]);
+		expect(note).toMatchObject({ status: "verified", route: "press", tried: ["direct"], sent: 2 });
+		expect(kinds).toEqual(["setValue", "performAction"]);
+		expect(tokenFor(payload)).toEqual(expect.any(String));
+	});
+
+	it("stays with one route unless the call asks for a fallback", async () => {
+		const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), press], {});
+		expect(note).toMatchObject({ status: "unverified", route: "direct", sent: 1 });
+		expect(note).not.toHaveProperty("tried");
+		expect(kinds).toEqual(["setValue"]);
+	});
+
+	it("never resends a write through another route", async () => {
+		const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), viaPress]);
+		expect(note).toMatchObject({ status: "unverified", route: "direct", sent: 1 });
+		expect(kinds).toEqual(["setValue"]);
+	});
+
+	it("does not follow a press, whose effect the window may not show", async () => {
+		const { kinds, note } = await runNote(new FakeGuardedComputer(), [press]);
+		const both = await runNote(new FakeGuardedComputer(), [
+			press,
+			{ id: "longer", steps: [{ type: "set_value", target: STATUS, value: "a" }, setNote("hello").steps[0]] },
+		]);
+		expect(note).toMatchObject({ status: "unverified", route: "press" });
+		expect(kinds).toEqual(["performAction"]);
+		expect(both.note).toMatchObject({ status: "unverified", route: "press", sent: 1 });
+		expect(both.kinds).toEqual(["performAction"]);
+	});
+
+	it("stops when the first write changed anything in the window", async () => {
+		const { kinds, note } = await runNote(new FakeGuardedComputer(), [
+			{ id: "wrong", steps: [{ type: "set_value", target: NOTE, value: "hullo" }] },
+			press,
+		]);
+		expect(note).toMatchObject({ status: "unverified", route: "wrong", sent: 1 });
+		expect(kinds).toEqual(["setValue"]);
+	});
+
+	it("keeps the first route's report when no other route can run", async () => {
+		const { kinds, note } = await runNote(new IgnoresWrites(), [
+			setNote("hello"),
+			{ id: "gone", steps: [{ type: "click", target: { label: "Missing" } }] },
+		]);
+		expect(note).toMatchObject({ status: "unverified", reason: "outcome_not_met", route: "direct", sent: 1 });
+		expect(kinds).toEqual(["setValue"]);
+	});
+});
+
 describe("run_goals route choice #given a stale, a longer and an unsupported route #when executed #then the live direct route runs", () => {
 	for (const writable of [true, false]) {
 		it(`requires current AXValue evidence through dispatch (still writable: ${writable})`, async () => {

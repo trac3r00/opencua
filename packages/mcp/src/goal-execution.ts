@@ -21,6 +21,7 @@ import {
 	scheduleGoals,
 } from "./goal-scheduler.js";
 import type {
+	FreshStateCallback,
 	GuardedSession,
 	RunStepDriver,
 	StepAdmission,
@@ -76,12 +77,14 @@ export interface GoalPlan {
 	readonly targets: readonly { readonly app: string; readonly token: string }[];
 	readonly goals: readonly GoalSpec[];
 	readonly execute: boolean;
+	/** After a route of value writes that changed nothing, run the goal's next best route (see {@link leftNoTrace}). */
+	readonly fallback?: boolean;
 	readonly concurrency: number;
 	readonly pids: ReadonlyMap<string, number>;
 }
 
 export interface GoalRunDeps {
-	readonly session: Pick<GuardedSession, "verify" | "runSteps">;
+	readonly session: Pick<GuardedSession, "verify" | "runSteps" | "taintExpect">;
 	readonly driver: RunStepDriver;
 	/** Runs one goal in its app's own cursor lane (see withCursorIdentity). */
 	readonly inCursorLane: <T>(pid: number, run: () => Promise<T>) => Promise<T>;
@@ -122,6 +125,8 @@ export interface GoalReport {
 	readonly why?: readonly string[];
 	readonly impact?: { readonly actions: number; readonly scope: SideEffectScope; readonly risk?: readonly string[] };
 	readonly rejected?: readonly GoalRouteSummary[];
+	/** Routes that ran before `route` and changed nothing, in order. `sent` counts their steps too. */
+	readonly tried?: readonly string[];
 	/** The last check read: whether it held and how many checks it ran; never the values it read. */
 	readonly checks?: { readonly verified: boolean; readonly count: number };
 	/** Steps that reported input dispatched (an unknown dispatch counts as sent). */
@@ -508,16 +513,66 @@ interface FreshRead {
 	readonly recall: KnowledgeRecall | undefined;
 }
 
+/** How long one goal's planning read may answer the next goal on that app, while nothing was sent in between. */
+const PLAN_READ_REUSE_MILLISECONDS = 300;
+
+/** Whether every check holds on a read {@link assessChecks} accepted, compared as verify_state compares them. */
+function checksHold(state: AppState, checks: readonly GoalCheck[]): boolean {
+	return checks.every((check) => {
+		const element = matchElements(state.elements, queryOf(check.target))[0]?.element;
+		if (check.exists === false) return element === undefined;
+		return (
+			element !== undefined &&
+			(check.value === undefined || element.value === check.value) &&
+			(check.label === undefined || element.label === check.label)
+		);
+	});
+}
+
+/** How many entries verify_state reports for these checks: a value and a label asked of one control are two. */
+function checkCount(checks: readonly GoalCheck[]): number {
+	return checks.reduce(
+		(count, check) => count + Math.max(1, Number(check.value !== undefined) + Number(check.label !== undefined)),
+		0,
+	);
+}
+
+/**
+ * Whether a route that ran left the window as it was, so the next route starts from the state it was planned on. Only
+ * value writes can be judged this way: a press may have worked where the window does not show it (a message sent), and
+ * another route after it could do the same thing twice.
+ */
+export function leftNoTrace(steps: readonly GoalStep[], before: AppState, after: AppState): boolean {
+	const facts = (state: AppState): string =>
+		JSON.stringify(state.elements.map(({ role, label, value, selected }) => [role, label, value, selected === true]));
+	return (
+		steps.every((step) => step.type === "set_value" || step.type === "wait_for") &&
+		before.windowId === after.windowId &&
+		facts(before) === facts(after)
+	);
+}
+
+/** A step by what it would do, so a write that was already sent is never sent again by another route. */
+function stepIdentity(step: GoalStep): string {
+	return JSON.stringify(toRunStep(step));
+}
+
 /**
  * Plans and, with execute, runs the goals: each goal is read fresh through the guarded verify on its target's newest
  * token, skipped when met, given the best live caller route, run through run_steps with its expect and every
- * ordinary guard, and re-verified before a dependent may start. The scheduler orders dependencies and keeps goals on
+ * ordinary guard, and verified on the read after it before a dependent may start. The scheduler orders dependencies and keeps goals on
  * one process or one named resource apart; nothing here sends input except run_steps.
  */
 export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<GoalsReport> {
 	const tokens = new Map<string, string>(plan.targets.map((entry) => [entry.app, entry.token]));
 	const reports = new Map<string, GoalReport>();
 	const byId = new Map(plan.goals.map((goal) => [goal.id, goal]));
+	const planned = new Map<string, { readonly read: FreshRead; readonly at: number }>();
+	const writes = new Set(
+		plan.goals
+			.filter((goal) => goal.routes.some((route) => route.steps.some((step) => step.type === "set_value")))
+			.map((goal) => goal.target),
+	);
 	const takeToken = (app: string): string | undefined => {
 		const token = tokens.get(app);
 		tokens.delete(app);
@@ -528,7 +583,11 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		if (typeof next === "string" && next.length > 0) tokens.set(app, next);
 	};
 
-	/** One guarded read of the goal's checks on the target's newest token; the token it issues replaces the old. */
+	/**
+	 * One guarded read of the goal's checks on the target's newest token; the token it issues replaces the old. Goals
+	 * planned one after another on an app, with nothing sent in between, share one planning read. Input never relies on
+	 * it: run_steps resolves each control on a read of its own.
+	 */
 	const freshCheck = async (
 		goal: GoalSpec,
 		phase: "plan" | "confirm",
@@ -536,6 +595,19 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		| { readonly read: FreshRead; readonly verified: boolean; readonly count: number }
 		| { readonly blocked: string; readonly error?: { readonly code?: string; readonly message: string } }
 	> => {
+		const recent = planned.get(goal.target);
+		planned.delete(goal.target);
+		if (
+			phase === "plan" &&
+			recent !== undefined &&
+			tokens.has(goal.target) &&
+			Date.now() - recent.at <= PLAN_READ_REUSE_MILLISECONDS
+		) {
+			planned.set(goal.target, recent);
+			deps.session.taintExpect(verifyRequest(goal, 0));
+			const { read } = recent;
+			return { read, verified: checksHold(read.state, goal.checks), count: checkCount(goal.checks) };
+		}
 		const token = takeToken(goal.target);
 		if (token === undefined) {
 			return { blocked: "no_current_token" };
@@ -543,9 +615,10 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		let read: FreshRead | undefined;
 		let result: ToolResult;
 		try {
-			const probeValueSettable =
-				phase === "plan" && goal.routes.some((route) => route.steps.some((step) => step.type === "set_value"));
-			const request = { ...verifyRequest(goal, 0), probeValueSettable };
+			const request = {
+				...verifyRequest(goal, 0),
+				probeValueSettable: phase === "plan" && writes.has(goal.target),
+			};
 			result = await deps.session.verify(token, goal.target, request, (state, recall) => {
 				read = { state, recall };
 			});
@@ -561,11 +634,17 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		if (read === undefined) {
 			return { blocked: "no_fresh_evidence" };
 		}
+		if (phase === "plan") planned.set(goal.target, { read, at: Date.now() });
 		const checks = Array.isArray(payload["checks"]) ? payload["checks"].length : 0;
 		return { read, verified: payload["verified"] === true, count: checks };
 	};
 
-	const runOne = async (goal: GoalSpec, signal: AbortSignal | undefined): Promise<GoalReport> => {
+	/** One pass over a goal: its checks on a fresh read, then its best route. `ran` is what a next pass is judged by. */
+	const attempt = async (
+		goal: GoalSpec,
+		signal: AbortSignal | undefined,
+		ran: (steps: readonly GoalStep[], before: AppState) => void,
+	): Promise<GoalReport> => {
 		if (isAborted(signal)) return { id: goal.id, status: "cancelled" };
 		const before = await freshCheck(goal, "plan");
 		if ("blocked" in before) {
@@ -626,7 +705,12 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		}
 		const route = goal.routes.find((entry) => entry.id === selected.id);
 		const goalSteps = route?.steps ?? [];
+		planned.delete(goal.target);
 		let refusedAtDispatch: string | undefined;
+		let outcome: FreshRead | undefined;
+		const onOutcome: FreshStateCallback = (state, recall) => {
+			outcome = { state, recall };
+		};
 		const admit = goalStepAdmission(goalSteps, (refused) => {
 			refusedAtDispatch = refused;
 		});
@@ -639,7 +723,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				verifyRequest(goal, goal.timeoutMs ?? 0),
 				deps.driver,
 				{},
-				signal === undefined ? { admit } : { signal, admit },
+				signal === undefined ? { admit, onOutcome } : { signal, admit, onOutcome },
 			);
 		} catch (error: unknown) {
 			return {
@@ -684,6 +768,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		}
 		const verification = record(payload["verification"]);
 		if (verification?.["verified"] !== true) {
+			ran(goalSteps, before.read.state);
 			return {
 				id: goal.id,
 				status: "unverified",
@@ -696,7 +781,10 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...shown,
 			};
 		}
-		const after = await freshCheck(goal, "confirm");
+		const after =
+			outcome === undefined
+				? await freshCheck(goal, "confirm")
+				: { read: outcome, verified: true, count: checkCount(goal.checks) };
 		if ("blocked" in after) {
 			return {
 				id: goal.id,
@@ -717,6 +805,37 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 			checks: { verified: confirmed, count: after.count },
 			...shown,
 		};
+	};
+
+	/**
+	 * Runs a goal and, when the plan allows a fallback, its next listed route after one that a fresh read shows changed
+	 * nothing. A route holding a step already sent is dropped. When no later route sends anything, the report stays the
+	 * one of the route that did, so `blocked` keeps meaning that nothing went out.
+	 */
+	const runOne = async (goal: GoalSpec, signal: AbortSignal | undefined): Promise<GoalReport> => {
+		const tried: string[] = [];
+		const sentSteps = new Set<string>();
+		let routes = goal.routes;
+		let last: GoalReport | undefined;
+		for (;;) {
+			const trace: { ran?: { readonly steps: readonly GoalStep[]; readonly before: AppState } } = {};
+			const report = await attempt({ ...goal, routes }, signal, (steps, before) => {
+				trace.ran = { steps, before };
+			});
+			if (last !== undefined && (report.sent ?? 0) === 0) return last;
+			const shown: GoalReport =
+				last === undefined ? report : { ...report, sent: (last.sent ?? 0) + (report.sent ?? 0), tried: [...tried] };
+			const { ran } = trace;
+			if (plan.fallback !== true || ran === undefined || report.route === undefined || isAborted(signal))
+				return shown;
+			for (const step of ran.steps) sentSteps.add(stepIdentity(step));
+			routes = routes.filter((route) => !route.steps.some((step) => sentSteps.has(stepIdentity(step))));
+			if (routes.length === 0) return shown;
+			const now = await freshCheck(goal, "plan");
+			if ("blocked" in now || !leftNoTrace(ran.steps, ran.before, now.read.state)) return shown;
+			tried.push(report.route);
+			last = shown;
+		}
 	};
 
 	const nodes: GoalNode[] = plan.goals.map((goal) => ({

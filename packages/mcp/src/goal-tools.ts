@@ -52,6 +52,7 @@ export const runGoalsSchema = z.strictObject({
 			.partial(),
 	),
 	execute: z.boolean().optional(),
+	fallback: z.boolean().optional(),
 	max_parallel: z.number().optional(),
 });
 
@@ -272,12 +273,13 @@ export function parseGoalsInput(input: RunGoalsInput): Omit<GoalPlan, "pids"> {
 		targets: targets.map((target) => ({ app: target.app, token: target.observation_token })),
 		goals,
 		execute: input.execute === true,
+		fallback: input.fallback === true,
 		concurrency,
 	};
 }
 
 const RUN_GOALS_DESCRIPTION =
-	"goal.target is a targets[].app; checks and steps name controls by target {label, role?}; steps: set_value, click, perform_secondary_action, wait_for. Met goals send nothing; else the live, supported, least-impact route runs under run_steps guards and is re-verified; dependents wait for verified. Preview unless execute=true. Returns next tokens.";
+	"goal.target is a targets[].app; checks and steps name controls by target {label, role?}; steps: set_value, click, perform_secondary_action, wait_for. Met goals send nothing; else the live, least-impact route runs under run_steps guards, verified; dependents wait. Preview unless execute=true. fallback=true: if a write changed nothing, tries the next route. Returns next tokens.";
 
 /** run_goals: opt-in, verified goal execution over the guarded batch. Registered for standard and full. */
 export function registerGoalTools(
