@@ -33,7 +33,7 @@ const MAX_DIGITS = 4;
 const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 
 const SECRET_WORDS =
-	/pass[\s_-]?(?:word|code|phrase)|secret|(?<![a-z])(?:pin|otp|cvv|cvc|ssn)(?![a-z])|(?<!\bs)pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?![a-z])|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
+	/pass[\s_-]?(?:word|wd|code|phrase)|secret|(?<![a-z])(?:pin|otp|cvv|cvc|ssn|pwd)(?![a-z])|(?<!\bs)pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?!enger)|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
 
 /** Whether a caption names a secret, also when its words are joined by case alone ("cardPinCode", "ATMPinCode"). */
 function namesSecret(caption: string): boolean {
