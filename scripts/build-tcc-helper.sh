@@ -53,26 +53,26 @@ if [[ -z "${OPENCUA_SIGN_IDENTITY:-}" && -f "$signing_keychain" ]]; then
 	fi
 fi
 sign_identity="${OPENCUA_SIGN_IDENTITY:--}"
-keychain_args=()
 if [[ "$sign_identity" == "$stable_identity" && -f "$signing_keychain" ]]; then
 	if ! security unlock-keychain -p "$keychain_password" "$signing_keychain"; then
 		echo "$signing_keychain does not unlock, so the helper cannot be signed as \"$stable_identity\" and the working helper was left as it is. Repair the keychain, keeping the same identity and its permission grants: $repo/scripts/create-signing-identity.sh --repair" >&2
 		exit 1
 	fi
-	keychain_args=(--keychain "$signing_keychain")
+else
+	signing_keychain=""
 fi
 minimum_macos="15.0"
 stamp="Contents/Resources/helper-inputs.sha256"
 lsregister="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
+bundle_id="dev.opencua.mcp"
 if [[ -n "${OPENCUA_BUNDLE_ID:-}" ]]; then
 	bundle_id="$OPENCUA_BUNDLE_ID"
-else
-	bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null || true)"
-	# Helpers built before the OpenCUA rename carry dev.applecua.mcp; move them to the OpenCUA id.
-	if [[ -z "$bundle_id" || "$bundle_id" == "dev.applecua.mcp" ]]; then
-		bundle_id="dev.opencua.mcp"
-	fi
+# macOS 15 plutil can write errors to stdout. Older builds may even have saved one as the ID.
+elif [[ -f "$app/Contents/Info.plist" ]] &&
+	previous_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$app/Contents/Info.plist" 2>/dev/null)" &&
+	[[ "$previous_id" =~ ^[A-Za-z0-9.-]+$ && "$previous_id" != "dev.applecua.mcp" ]]; then
+	bundle_id="$previous_id"
 fi
 # This Mac's CPU, also from a shell that runs under Rosetta, where uname -m says x86_64.
 if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
@@ -244,9 +244,18 @@ inputs_digest >"$build/$stamp"
 
 # The bundled Node carries the bundle's identifier and is signed before the bundle, so a grant
 # recorded for the bundle id covers the process that asks and the bundle seal covers it (and the stamp).
-codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} --identifier "$bundle_id" "$build/Contents/Resources/node"
-# Hardened runtime stays off: the executable is Node and needs its JIT pages.
-codesign --force --sign "$sign_identity" ${keychain_args[@]+"${keychain_args[@]}"} "$build"
+sign_helper() {
+	codesign --force "$@" --identifier "$bundle_id" "$build/Contents/Resources/node"
+	# Hardened runtime stays off: the executable is Node and needs its JIT pages.
+	codesign --force "$@" "$build"
+}
+if [[ -n "$signing_keychain" ]]; then
+	# shellcheck source=scripts/signing-keychain.sh
+	source "$repo/scripts/signing-keychain.sh"
+	with_signing_keychain "$signing_keychain" sign_helper --sign "$sign_identity" --keychain "$signing_keychain"
+else
+	sign_helper --sign "$sign_identity"
+fi
 codesign --verify --deep --strict "$build"
 retired="$out_dir/.opencua-mcp.app.old-$$"
 if [[ -d "$app" ]]; then mv "$app" "$retired"; fi

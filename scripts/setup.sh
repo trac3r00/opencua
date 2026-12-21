@@ -727,7 +727,9 @@ else
 	# refuses the new helper. Setup leaves them alone: `opencua permissions grant` clears them, only while System
 	# Settings is closed and once per build, and then asks macOS again.
 	previous_requirement="$(helper_requirement)"
-	OPENCUA_NODE="$helper_node_source" "$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'
+	if ! OPENCUA_NODE="$helper_node_source" "$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'; then
+		fail "could not build or sign opencua-mcp" "check the build output above, then re-run ./scripts/setup.sh"
+	fi
 	if ! helper_problem="$(helper_smoke)"; then
 		fail "the freshly built helper failed its smoke run: $helper_problem" \
 			"re-run with --rebuild-helper; if it fails again, set OPENCUA_NODE to a node from https://nodejs.org"

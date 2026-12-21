@@ -383,6 +383,105 @@ describe("OpenCUA SDK", () => {
 		]);
 	});
 
+	it("maps a whole drag in one window viewport and refreshes it for the next stroke", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const notes = await createOpenCUA({ computer: fake }).app(101, { windowId: 1010 });
+		let origin = -500;
+		fake.getScreenshotViewport = async () => {
+			expect(currentInputScope()?.target).toEqual({ pid: 101, windowId: 1010 });
+			const x = origin;
+			origin += 100;
+			return { windowBounds: { x, y: 20, width: 500, height: 350 }, screenshotWidth: 1000, screenshotHeight: 700 };
+		};
+		for (const x of [-500, -400]) {
+			await notes.drag({ x: 10, y: 20 }, { x: 90, y: 80 }, { waypoints: [{ x: 40, y: 60 }] });
+			expect(fake.calls.at(-1)).toMatchObject({
+				method: "drag",
+				scopedWindowId: 1010,
+				args: [{ from: { x: x + 5, y: 30 }, waypoints: [{ x: x + 20, y: 50 }], to: { x: x + 45, y: 60 } }],
+			});
+		}
+	});
+
+	it("uses fresh drag geometry after another session reads a different window of the same PID", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const client = createOpenCUA({ computer: fake });
+		const first = await client.app(101, { windowId: 1010 });
+		const second = await client.app(101, { windowId: 1011 });
+		const left = {
+			...makeAppState(101, [], "left"),
+			windowBounds: { x: -500, y: 20, width: 500, height: 350 },
+		};
+		const right = {
+			...makeAppState(101, [], "right"),
+			windowId: 1011,
+			windowBounds: { x: 800, y: 100, width: 1000, height: 700 },
+		};
+		const moved = {
+			...left,
+			observationKey: "moved",
+			screenshotWidth: 500,
+			screenshotHeight: 350,
+			windowBounds: { ...left.windowBounds, x: -400, y: 50 },
+		};
+		fake.setStates(101, [left, right, moved, right]);
+		let reads = 0;
+		fake.getScreenshotViewport = async () => {
+			reads++;
+			return [left, right, moved].find((state) => state.observationKey === fake.currentKeyByPid.get(101));
+		};
+		const stroke = async () => {
+			await first.observe();
+			await second.observe();
+			const waypoints = [
+				{ x: 40, y: 60 },
+				{ x: 70, y: 30 },
+			];
+			await first.drag({ x: 10, y: 20 }, { x: 90, y: 80 }, { waypoints });
+		};
+
+		await stroke();
+		await stroke();
+		const drags = fake.calls.filter((call) => call.method === "drag");
+		expect(drags.map((call) => call.scopedWindowId)).toEqual([1010, 1010]);
+		expect(drags.map((call) => call.args[0])).toEqual([
+			{
+				from: { x: -495, y: 30 },
+				waypoints: [
+					{ x: -480, y: 50 },
+					{ x: -465, y: 35 },
+				],
+				to: { x: -455, y: 60 },
+			},
+			{
+				from: { x: -390, y: 70 },
+				waypoints: [
+					{ x: -360, y: 110 },
+					{ x: -330, y: 80 },
+				],
+				to: { x: -310, y: 130 },
+			},
+		]);
+		expect(reads).toBe(0);
+	});
+
+	it("refuses either stale drag endpoint and cancelled strokes with observed geometry", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		fake.setStates(101, [
+			{ ...makeAppState(101, BASE_ELEMENTS), windowBounds: { x: 10, y: 20, width: 500, height: 350 } },
+		]);
+		const notes = await createOpenCUA({ computer: fake }).app(101);
+		await notes.observe();
+		const point = { x: 30, y: 40 };
+		await runInInputScope({ interruption: () => "cancelled" }, async () => {
+			await expect(notes.drag(1, 3)).rejects.toThrow(InputInterrupted);
+		});
+		fake.currentKeyByPid.set(101, "new");
+		await expect(notes.drag(1, point)).rejects.toThrow(/Stale observationKey/);
+		await expect(notes.drag(point, 3)).rejects.toThrow(/Stale observationKey/);
+		expect(fake.calls.filter((call) => call.method === "drag")).toEqual([]);
+	});
+
 	it("cannot replace a pinned observation with another document or accept a substituted window", async () => {
 		const fake = new FakeComputer(SAMPLE_APPS);
 		const other = { ...makeAppState(101, BASE_ELEMENTS), windowId: 90 };
@@ -463,6 +562,8 @@ describe("OpenCUA SDK", () => {
 			await expect(notes.hover({ x: 1, y: 2 })).rejects.toThrow(InputInterrupted);
 			cancelled = false;
 			await expect(notes.pinch(2, { target: { x: 1, y: 2 } })).rejects.toThrow(InputInterrupted);
+			cancelled = false;
+			await expect(notes.drag({ x: 1, y: 2 }, { x: 3, y: 4 })).rejects.toThrow(InputInterrupted);
 		});
 		const failure = new Error("driver refused gesture");
 		fake.pinch = async () => {

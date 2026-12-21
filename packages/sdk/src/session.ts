@@ -25,6 +25,7 @@ import {
 	pressKeySequence,
 	resolveScreenPoint,
 	runInInputScope,
+	screenshotPointToScreen,
 	setElementValue,
 	withCursorIdentity,
 	withTargetedApp,
@@ -369,15 +370,31 @@ export class AppSession {
 		const fromTarget = await this.locate(from);
 		const toTarget = await this.locate(to);
 		await this.runScoped(async () => {
-			const fromPoint = await this.toScreen(fromTarget);
-			const toPoint = await this.toScreen(toTarget);
-			let waypoints: Point[] | undefined;
-			if (options?.waypoints !== undefined) {
-				waypoints = [];
-				for (const wp of options.waypoints) {
-					waypoints.push(await resolveScreenPoint(this.computer, this.pid, wp));
-				}
-			}
+			if (fromTarget.observation !== undefined) this.assertCurrent(fromTarget.observation);
+			if (toTarget.observation !== undefined) this.assertCurrent(toTarget.observation);
+			// The host's PID cache may describe a different window read by another session.
+			const state = this.latestObservation?.state;
+			const bounds = state?.windowBounds;
+			const viewport =
+				state &&
+				(state.windowId ?? 0) > 0 &&
+				bounds &&
+				Number.isFinite(bounds.x) &&
+				Number.isFinite(bounds.y) &&
+				[bounds.width, bounds.height, state.screenshotWidth, state.screenshotHeight].every(
+					(size) => Number.isFinite(size) && size > 0,
+				)
+					? {
+							windowBounds: bounds,
+							screenshotWidth: state.screenshotWidth,
+							screenshotHeight: state.screenshotHeight,
+						}
+					: await this.computer.getScreenshotViewport(this.pid);
+			const mapPoint = (point: Point) => (viewport === undefined ? point : screenshotPointToScreen(point, viewport));
+			const fromPoint = mapPoint(fromTarget.point);
+			const toPoint = mapPoint(toTarget.point);
+			const waypoints = options?.waypoints?.map(mapPoint);
+			this.assertGestureReady();
 			await this.computer.drag({
 				from: fromPoint,
 				to: toPoint,

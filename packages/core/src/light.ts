@@ -117,6 +117,7 @@ export {
 	type ComputerUseMouseButton,
 } from "./computer/actions.js";
 export { resolveScreenPoint } from "./computer/coordinate.js";
+export { screenshotPointToScreen } from "./computer/viewport.js";
 export {
 	type CursorOwner,
 	currentCursorIdentity,
