@@ -366,7 +366,7 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 						? "unconfirmed"
 						: "no_action";
 			const risk = [
-				...(live !== undefined && !control.secure && can.includes("set_value") && (element.value ?? "").length > 0
+				...(!control.secure && can.includes("set_value") && (element.value ?? "").length > 0
 					? (["overwrites_value"] as const)
 					: []),
 				...effectRisks(did),

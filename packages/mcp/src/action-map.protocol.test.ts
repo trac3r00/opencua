@@ -335,7 +335,7 @@ describe("action map #given a live read and what earlier runs learned #when a go
 });
 
 describe("action map #given controls a name alone cannot use #when a goal names them #then each says why", () => {
-	it("ranks by private labels without recall, ignoring values and never returning either", async () => {
+	it("ranks by label without recall, preserving overwrite risk without revealing or ranking values", async () => {
 		const state = await readWith([
 			{ ...textField(1, "Private memo", ["AXSetValue"]), value: "Quartz" },
 			textField(2, "Quartz address", ["AXSetValue"]),
@@ -344,7 +344,7 @@ describe("action map #given controls a name alone cannot use #when a goal names 
 
 		expect(map.controls).toEqual([
 			{ id: 2, role: "textfield", can: ["set_value"], status: "usable", m: 100 },
-			{ id: 1, role: "textfield", can: ["set_value"], status: "usable", m: 0 },
+			{ id: 1, role: "textfield", can: ["set_value"], status: "usable", m: 0, risk: ["overwrites_value"] },
 		]);
 		expect(map.matched).toBe(1);
 		expect(JSON.stringify(map).toLowerCase()).not.toContain("quartz");
