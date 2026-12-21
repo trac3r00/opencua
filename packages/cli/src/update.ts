@@ -1,15 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { HELPER_INPUTS_STAMP } from "./doctor.js";
+import { HELPER_INPUTS_STAMP, NATIVE_INPUTS_FILE, nativeOutputNames } from "./doctor.js";
 import { type Environment, type InstallMarker, type Layout, canonicalPath } from "./layout.js";
 
-/** Build outputs setup regenerates. Rebuilding them locally is not a local change, and an update restores them. */
-const DERIVED_PATHS: readonly string[] = [
-	"packages/core/native/libsckit.dylib",
-	"packages/core/native/cursor-overlay",
-	"packages/core/native/build-inputs.sha256",
-];
+/** Inventory membership alone never authorizes discarding a local change. */
+const RESTORABLE_BINARIES = new Set(["libsckit.dylib", "cursor-overlay"]);
 
 export interface GitResult {
 	readonly status: number;
@@ -33,14 +29,19 @@ export function gitIn(checkout: string, env: Environment): Git {
 
 /** `git status --porcelain=v1` split into changes that block an update and rebuilt outputs that do not. */
 export function classifyLocalChanges(porcelain: string): { blocking: string[]; derived: string[] } {
+	const restorable = new Set(
+		[...nativeOutputNames().filter((name) => RESTORABLE_BINARIES.has(name)), NATIVE_INPUTS_FILE].map(
+			(name) => `packages/core/native/${name}`,
+		),
+	);
 	const blocking: string[] = [];
 	const derived: string[] = [];
 	for (const line of porcelain.split("\n")) {
 		if (line.trim() === "") {
 			continue;
 		}
-		const path = (line.slice(3).split(" -> ").pop() ?? "").replace(/^"(.*)"$/, "$1");
-		if (!line.startsWith("??") && DERIVED_PATHS.includes(path)) {
+		const path = line.slice(3);
+		if (line.startsWith(" M ") && restorable.has(path)) {
 			derived.push(path);
 		} else {
 			blocking.push(line);

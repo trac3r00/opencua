@@ -1324,6 +1324,10 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 	}
 
+	watchVerificationChanges(pid: number): ReturnType<typeof watchAxEvents> {
+		return watchAxEvents(pid);
+	}
+
 	async getAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState> {
 		const progress = { reading: false };
 		try {

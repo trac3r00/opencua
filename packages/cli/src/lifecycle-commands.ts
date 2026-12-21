@@ -12,7 +12,7 @@ import {
 	isBrowserBundle,
 	parseCursorMotion,
 } from "@opencua/core/light";
-import type { Command } from "commander";
+import { type Command, Option } from "commander";
 import { syncSkillLinks } from "./client-skills.js";
 import {
 	CLIENT_LABELS,
@@ -274,6 +274,7 @@ export interface ConfigCommandOptions {
 	readonly apply?: boolean;
 	readonly show?: boolean;
 	readonly detect?: boolean;
+	readonly quick?: boolean;
 }
 
 /** The motion a config run asks for: a config enables or replaces it, null disables it, undefined leaves it. */
@@ -367,6 +368,7 @@ export async function askForChanges(
 	ask: Ask,
 	say: Say,
 	installed: readonly ClientName[] = [],
+	firstRun = false,
 ): Promise<SettingsChange> {
 	say(`App restriction: ${settings.allowedApps.join(", ") || "none (any explicitly named app)"}`);
 	const allow = (await ask("  Restrict to apps (names or bundle ids; comma-separated; Enter skips): ")).trim();
@@ -374,8 +376,13 @@ export async function askForChanges(
 		settings.allowedApps.length === 0
 			? ""
 			: (await ask('  Remove apps (comma-separated, "all" empties the list; Enter skips): ')).trim();
-	const delivery = await askChoice(ask, say, "Delivery", ["background", "attended"] as const, settings.delivery);
-	const toolset = await askChoice(ask, say, "Toolset", ["standard", "full", "lean"] as const, settings.toolset);
+	let { delivery, toolset } = settings;
+	if (firstRun) {
+		say(`Using ${delivery} control and the ${toolset} toolset. Change these later with opencua config.`);
+	} else {
+		delivery = await askChoice(ask, say, "Delivery", ["background", "attended"] as const, delivery);
+		toolset = await askChoice(ask, say, "Toolset", ["standard", "full", "lean"] as const, toolset);
+	}
 	say(`MCP clients: ${CLIENT_NAMES.join(", ")}; registered with: ${settings.clients.join(", ") || "none yet"}`);
 	const suggested = settings.clients.length === 0 ? installed : [];
 	const register = await askClients(
@@ -422,7 +429,7 @@ function formatSettings(
 		`Registrations of ${show(layout.checkout)}:`,
 	];
 	if (registrations.length === 0) {
-		lines.push(`  none yet: opencua config --register ${CLIENT_NAMES.join("|")}`);
+		lines.push("  none yet: opencua config --detect");
 	}
 	for (const inspection of registrations) {
 		const where = inspection.path === undefined ? "" : `${show(inspection.path)}: `;
@@ -515,8 +522,11 @@ async function runConfig(options: ConfigCommandOptions, json: boolean): Promise<
 	}
 	const apply = options.apply === true;
 	if (options.show === true || (change === undefined && !apply && (json || !isInteractive()))) {
-		const desired = plannedRegistration(layout, current);
-		const registrations = current.clients.map((client) => inspectClient(client, desired, context));
+		const registrations: ClientInspection[] = [];
+		if (current.clients.length > 0) {
+			const desired = plannedRegistration(layout, current);
+			for (const client of current.clients) registrations.push(inspectClient(client, desired, context));
+		}
 		const status = {
 			configPath: layout.configPath,
 			saved: loaded.saved,
@@ -541,11 +551,12 @@ async function runConfig(options: ConfigCommandOptions, json: boolean): Promise<
 				ask,
 				tell,
 				detectClients(context).map((found) => found.client),
+				options.quick === true && !loaded.saved && !adopted,
 			);
 		});
 	}
 	if (change === undefined && !loaded.saved && !adopted) {
-		say(`No MCP client is registered yet. Register one with: opencua config --register ${CLIENT_NAMES.join("|")}`);
+		say("No MCP client is registered yet. Find installed clients with: opencua config --detect");
 		if (json) {
 			print(JSON.stringify({ ok: true, settings: current, changes: [], failures: [] }));
 		}
@@ -633,7 +644,7 @@ async function runConfig(options: ConfigCommandOptions, json: boolean): Promise<
 		}
 	}
 	if (next.clients.length === 0) {
-		print(`No MCP client is registered yet. Register one with: opencua config --register ${CLIENT_NAMES.join("|")}`);
+		print("No MCP client is registered yet. Find installed clients with: opencua config --detect");
 	}
 	if (changes.some((item) => item.action === "added" || item.action === "updated" || item.action === "removed")) {
 		print("Restart your MCP clients so they pick up the change.");
@@ -947,6 +958,7 @@ function reapplyRegistrations(layout: Layout, say: Say, includePrinted = false):
 }
 
 interface DoctorCommandOptions {
+	readonly setupStatus?: boolean;
 	readonly fix?: boolean;
 	readonly rebuildHelper?: boolean;
 	readonly open: boolean;
@@ -985,6 +997,7 @@ async function runDoctorCommand(options: DoctorCommandOptions, json: boolean): P
 	if (options.fix !== true) {
 		const report = evaluateDoctor(gatherAndNote(layout));
 		print(json ? JSON.stringify(report) : formatDoctorReport(report));
+		if (options.setupStatus && report.onlyManualStepsRemain) return 20;
 		return report.ready ? 0 : 1;
 	}
 	const say = json ? quiet : print;
@@ -1212,6 +1225,7 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 		});
 	program
 		.command("config")
+		.option("--quick", "on first setup, ask only about app access and which clients to connect")
 		.description(
 			"Choose the apps agents may use and the MCP clients opencua is registered with; asks when run in a terminal without flags. Settings live in ~/.opencua/config.json and apply to every registered client",
 		)
@@ -1273,6 +1287,7 @@ export function registerLifecycleCommands(program: Command, options: LifecycleCo
 
 	program
 		.command("doctor")
+		.addOption(new Option("--setup-status").hideHelp())
 		.description(
 			'Check this Mac, the native binaries, the signed helper, the permissions of "opencua-mcp" and the MCP client registrations without raising a permission prompt; exits 0 when ready, 1 otherwise',
 		)

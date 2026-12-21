@@ -26,6 +26,14 @@ function run(script: string, args: readonly string[], env: Readonly<Record<strin
 }
 
 describe("#given a Mac older than macOS 15 #when setup or the installer runs #then it refuses before changing anything", () => {
+	it("accepts the CLI's standard profile but rejects unknown profiles before setup", () => {
+		expect(run("scripts/setup.sh", ["--toolset", "standard", "--help"]).status).toBe(0);
+		expect(run("scripts/setup.sh", ["--toolset=unknown", "--help"]).status).toBe(2);
+		expect(run("scripts/setup.sh", ["--register=", "--help"]).status).toBe(2);
+		expect(run("scripts/setup.sh", ["--register=omo,", "--help"]).status).toBe(2);
+		expect(readdirSync(home)).toEqual([]);
+	});
+
 	it.each(["scripts/setup.sh", "install.sh"])(
 		"%s refuses macOS 14.7 and says how to update",
 		(script) => {
@@ -205,6 +213,30 @@ describe("#given setup's permission steps #when they run #then no entry is clear
 
 		expect(commands).toHaveLength(1);
 		expect(commands[0]).toMatch(/^elif \S+ reset All dev\.applecua\.mcp /);
+	});
+
+	it("does not invoke the permission helper during agent setup", () => {
+		const deferred = runSetupFunctions(
+			["grant_permissions"],
+			"assume_yes=1; defer_permissions=1; grant_permissions",
+			false,
+		);
+		expect(deferred.result.status).toBe(0);
+		expect(deferred.calls).toEqual([]);
+	});
+
+	it.each([
+		[0, "ready"],
+		[20, "manual"],
+		[1, "blocked"],
+		[127, "blocked"],
+	] as const)("uses a single doctor result for setup status %i", (status, expected) => {
+		const { result } = runSetupFunctions(
+			["check_setup"],
+			`calls=0; node() { ((calls+=1)); return ${status}; }; check_setup; echo "$calls:$doctor_verdict"`,
+			false,
+		);
+		expect(result.stdout.trim()).toBe(`1:${expected}`);
 	});
 
 	it("has the helper ask macOS without waiting under --yes, and runs the walk-through without it", () => {

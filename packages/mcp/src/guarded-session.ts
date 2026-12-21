@@ -153,12 +153,12 @@ import {
 } from "./tool-result.js";
 import { elementQueryFromInput, keySequenceEntries } from "./tool-schemas.js";
 import type { ElementQueryInput, RunStep } from "./tool-schemas.js";
+import { pollVerification, waitForVerificationChange } from "./verification-poll.js";
 import { VM_NOTE, vmListing } from "./vm-report.js";
 import { explainBlockedRead, unlistedOccluders } from "./window-occlusion.js";
 import { windowRef } from "./window-refs.js";
 import { appOwnedByWorker } from "./worker-registry.js";
 
-const VERIFY_POLL_INTERVAL_MILLISECONDS = 150;
 /** How long the vision lane waits for the refresher's next frame before a live capture. */
 const HOT_FRAME_WAIT_BUDGET_MS = 250;
 /** A refresher that has not delivered its first frame yet is starting a worker and its first capture. */
@@ -3606,7 +3606,7 @@ export class GuardedSession {
 			if (!firstObservation && !signal?.aborted) {
 				const remaining = deadline - Date.now();
 				if (remaining > 0) {
-					await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, remaining));
+					await waitForVerificationChange(this.computer, targetPid, deadline);
 					this.assertOpen();
 				}
 			}
@@ -3690,59 +3690,16 @@ export class GuardedSession {
 		},
 		{ probe }: { readonly probe?: boolean } = {},
 	): Promise<{ readonly state: AppState; readonly verification: Verification }> {
-		const deadline = (initial?.startedAt ?? Date.now()) + (request.timeoutMs ?? 0);
-		// An absent or zero timeout keeps its single-pass meaning; only a positive budget gates whether work may start.
-		const budgeted = request.timeoutMs !== undefined && request.timeoutMs > 0;
-		let firstObservation = initial === undefined;
-		let lastState: AppState | undefined = initial?.state;
-		let lastVerification: Verification | undefined = initial?.verification;
-		if (initial !== undefined) {
-			if (initial.verification.verified || Date.now() >= deadline) {
-				return { state: initial.state, verification: initial.verification };
-			}
-			this.assertOpen();
-			const remaining = deadline - Date.now();
-			if (remaining > 0) {
-				await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, remaining));
-			}
-		}
-		for (;;) {
-			this.assertOpen();
-			if (!firstObservation && deadline - Date.now() <= 0) {
-				if (lastState === undefined || lastVerification === undefined) {
-					throw new Error("verification deadline expired before an initial observation");
-				}
-				return { state: lastState, verification: lastVerification };
-			}
-			// Resolving the bound window probes the window list, so the budget is checked on both sides of it.
-			const windowOption = windowId === undefined ? await this.boundWindowOption(targetPid) : { windowId };
-			if (budgeted && deadline - Date.now() <= 0) {
-				if (lastState === undefined || lastVerification === undefined) {
-					throw new Error("verification deadline expired before an initial observation");
-				}
-				return { state: lastState, verification: lastVerification };
-			}
-			firstObservation = false;
-			const state = await this.computer.getAppState(targetPid, {
-				...STRICT_STATE_OPTIONS,
-				includeScreenshot: false,
-				allowOcrFallback: false,
-				settleMs: 0,
-				...windowOption,
-				...(probe === true ? { probe } : {}),
-			});
-			this.assertOpen();
-			const verification = await this.runChecks(targetPid, state, request, budgeted ? deadline : undefined);
-			lastState = state;
-			lastVerification = verification;
-			if (verification.verified || Date.now() >= deadline) {
-				return { state, verification };
-			}
-			const remaining = deadline - Date.now();
-			if (remaining > 0) {
-				await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, Math.max(0, remaining)));
-			}
-		}
+		return pollVerification({
+			computer: this.computer,
+			pid: targetPid,
+			initial,
+			timeoutMs: request.timeoutMs ?? 0,
+			probe: probe === true,
+			assertOpen: () => this.assertOpen(),
+			window: async () => (windowId === undefined ? this.boundWindowOption(targetPid) : { windowId }),
+			check: (state, deadline) => this.runChecks(targetPid, state, request, deadline),
+		});
 	}
 
 	private async runChecks(
@@ -3752,7 +3709,7 @@ export class GuardedSession {
 		deadline?: number,
 	): Promise<Verification> {
 		const byId = new Map<number, AXTreeElement>();
-		if (request.checks?.length) {
+		if (request.checks?.some((check) => check.target === undefined)) {
 			for (const element of state.elements) byId.set(element.id, element);
 		}
 		const checks: VerificationCheck[] = [];

@@ -155,6 +155,38 @@ describe("apps find and wait-for (fake computer)", () => {
 		expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, status: "gone", windowId: 91, matches: [] });
 	});
 
+	it("stops scanning at the first match while waiting for disappearance and rejects a partial miss", async () => {
+		let reads = 0;
+		let extraVisits = 0;
+		const tail = {
+			...other,
+			get role() {
+				extraVisits++;
+				return other.role;
+			},
+		};
+		const result = await run(["wait-for", "42", "--role", "Button", "--gone", "--json"], async () =>
+			++reads === 1
+				? { ...state, elements: [button, tail] }
+				: { ...state, elements: [other], elementsTruncated: true },
+		);
+		expect(extraVisits).toBe(0);
+		expect(result.exitCode).toBe(1);
+		expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, status: "unknown" });
+	});
+
+	it("points a complete find miss at the observed window without printing its contents", async () => {
+		const miss = await run(["find", "Editor", "--text", "absent"], async () => ({
+			...state,
+			windowId: 137,
+			windowTitle: "Private document",
+		}));
+		expect(miss.exitCode).toBe(1);
+		expect(miss.stdout).toContain("opencua apps state 42 --window-id 137");
+		expect(miss.stdout).not.toContain("Private document");
+		expect(miss.stdout).not.toContain("Draft");
+	});
+
 	it("reports a complete miss and marks positive matches from a partial tree", async () => {
 		const miss = await run(["find", "Editor", "--text", "absent", "--json"]);
 		expect(miss.exitCode).toBe(1);

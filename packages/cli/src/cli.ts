@@ -6,20 +6,9 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ComputerInterface, KeyOptions, PointerMode, ScrollOptions } from "@opencua/core";
-import { StopSwitch, resolveStateDir } from "@opencua/core/light";
 import { Command } from "commander";
-import { assertAppsInputMode, registerAppsInputCommands } from "./apps-input.js";
-import { registerBuddyActionCommand } from "./buddy-action.js";
-import { registerBuddyCommands } from "./buddy-commands.js";
-import { registerDaemonCommands } from "./daemon-commands.js";
-import { forwardToDaemon } from "./daemon.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
-import { approvalFromEnv, createHostComputer, deliveryFromEnv, resolveTargetPid } from "./host-computer.js";
-import { registerHudCommands } from "./hud-commands.js";
-import { registerKnowledgeCommands } from "./knowledge-commands.js";
 import { resolveLayout } from "./layout.js";
-import { registerLeaseCommands } from "./lease-commands.js";
-import { registerLifecycleCommands, resolveCursorMotion, runBuddyPermissionsGrant } from "./lifecycle-commands.js";
 import { registerPhoneCommands } from "./phone-commands.js";
 import {
 	type GlobalOptions,
@@ -33,8 +22,6 @@ import {
 	registerWindowsListCommand,
 } from "./read-commands.js";
 import { registerSkillsCommands } from "./skills-command.js";
-import { registerSpaceCommands } from "./space-commands.js";
-import { commandPathOf, isInputCommand, stopRefusalFor } from "./stop-gate.js";
 import { appActions, hostPermissions, hostWindows } from "./windows-routing.js";
 
 // Every CLI run is a fresh process that compiles @opencua/core again; Node's on-disk compile cache keeps that
@@ -142,6 +129,40 @@ program
 		"--background",
 		"deliver input without changing the frontmost app or moving the cursor (the default; kept for scripts that pass it)",
 	);
+
+if (process.argv.length === 3 && (process.argv[2] === "--version" || process.argv[2] === "-V")) {
+	await program.parseAsync().catch(handleError);
+}
+
+const [
+	{ StopSwitch, resolveStateDir },
+	{ assertAppsInputMode, registerAppsInputCommands },
+	{ registerBuddyActionCommand },
+	{ registerBuddyCommands },
+	{ registerDaemonCommands },
+	{ forwardToDaemon },
+	{ approvalFromEnv, createHostComputer, deliveryFromEnv, resolveTargetPid },
+	{ registerHudCommands },
+	{ registerKnowledgeCommands },
+	{ registerLeaseCommands },
+	{ registerLifecycleCommands, resolveCursorMotion, runBuddyPermissionsGrant },
+	{ registerSpaceCommands },
+	{ commandPathOf, isInputCommand, stopRefusalFor },
+] = await Promise.all([
+	import("@opencua/core/light"),
+	import("./apps-input.js"),
+	import("./buddy-action.js"),
+	import("./buddy-commands.js"),
+	import("./daemon-commands.js"),
+	import("./daemon.js"),
+	import("./host-computer.js"),
+	import("./hud-commands.js"),
+	import("./knowledge-commands.js"),
+	import("./lease-commands.js"),
+	import("./lifecycle-commands.js"),
+	import("./space-commands.js"),
+	import("./stop-gate.js"),
+]);
 
 // The read commands are defined once (read-commands.ts) and shared with the daemon, so both print the same output.
 const inProcessReads: ReadCommandHost = {

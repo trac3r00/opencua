@@ -25,6 +25,7 @@ import type { DockGuardSession } from "./dock-session.js";
 import type { ExtrasGuardSession } from "./extras-session.js";
 import type { GuardedSession, RunPace, RunStepDriver, VerifyCheckRequest, VerifyRequest } from "./guarded-session.js";
 import { handsChunksFrom } from "./hands-tools.js";
+import { isRecord, pick } from "./payload.js";
 import type {
 	CallError,
 	HostMessage,
@@ -181,14 +182,6 @@ interface RunOptions {
 	 * ends, so no other agent's input cuts into the script's sequence on that app.
 	 */
 	readonly turns: InputTurnKeeper | undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function pick(source: unknown, key: string): unknown {
-	return isRecord(source) ? source[key] : undefined;
 }
 
 function errorMessage(error: unknown): string {
