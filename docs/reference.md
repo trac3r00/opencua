@@ -1022,13 +1022,19 @@ and hands it to the next one: one JSON file per app in `~/.opencua/knowledge/<bu
 
 #### Goal-aware actions
 
-Two opt-in surfaces let an agent skip work that is already done and choose among routes it listed. Nothing here
-understands a free-form goal, runs on its own or grants consent.
+Check the live `tools/list` schema for each tool and field before using it. For a short known path, use `run_steps`
+with `expect`. Use `run_script` when the next step depends on a read or a loop. For independent apps, use
+`run_parallel`; serialize work on the same process or a shared resource, even across windows. Use `run_goals` only
+when you can supply explicit routes and checks and need alternatives, a skip if already satisfied, or dependencies
+that must be verified. It does not infer routes from prose or grant consent.
 
-- **`get_app_state` with `action_goal`** (1-200 characters; all three profiles of the macOS server) adds a bounded `action_map` (4 KB) to the same
-  read and token. It holds up to 12 `controls` (`id`, `role`, `can`, `status`: `usable`, `unconfirmed`, `secure` or
-  `no_action`), 4 `combos`, 6 `menus` and 6 `hints`, plus `omitted` counts. `can` lists only actions the read shows
-  (`set_value` needs `AXSetValue`; a text role alone is `unconfirmed`). `m` (0-100) is a literal word match to the
+- **`get_app_state` with `action_goal`** (1-200 characters; all three macOS toolsets) adds a bounded `action_map`
+  (4 KB) to an app accessibility read. Use `profile: "fast"` or `"full"` for a token. The `"visual"` profile
+  returns only an image by default, **no token**. The map holds up to 12 `controls` (`id`, `role`, `can`, `status`: `usable`, `unconfirmed`, `secure` or
+  `no_action`), 4 `combos`, 6 `menus` and 6 `hints`, plus `omitted` counts. `can` lists only confirmed actions.
+  For text controls, the native `AXValue` settable check takes precedence, even when it says no. Without that
+  check, `set_value` requires an advertised `AXSetValue`. A role alone leaves writability unknown and the goal
+  write is denied. `m` (0-100) is a literal word match to the
   goal. The goal text, values and secure labels are never echoed. A learned route is `ready` only when its first step is
   live in this read; a chain of learned effects is never `verified`. `stale` and `not_in_read` are said only after a
   complete read, and a menu path is live only when the read includes the menu bar. Nothing is replayed from history,
@@ -1038,7 +1044,8 @@ understands a free-form goal, runs on its own or grants consent.
   UI, screen or two names for one process) and `goals` (1-20: `id`, `target`, `depends_on?`, `resources?`, `expect`,
   `routes` 1-4 of up to 20 steps). `expect.checks` and steps name a control by exact `target {label, role?}`.
   Steps are `set_value`, `click`, `perform_secondary_action` (an AX action other than `AXPress`) and `wait_for`; the
-  first step is an action. Discovery (`action_goal`) and execution apply to desktop MCP profiles, not every host. `execute` defaults to preview; `max_parallel` is 1-6. The input is parsed strictly before
+  first step is an action. For already authorized work, pass `execute: true` directly unless you need to inspect
+  the plan. Omitting `execute` previews only; `max_parallel` is 1-6. The input is parsed strictly before
   any read, so a bad later route refuses the call with the token unspent.
 
 The separate Windows server implements neither `action_goal` nor `run_goals`; `run_goals` is reported there as
@@ -1086,7 +1093,8 @@ fixture, one `run_steps` batch of two `set_value` steps sent two writes where `r
 already held its value (the 2-to-1 count came with 4 to 6 reads). That is a count on one fake, not a speed or
 general efficiency claim.
 
-**Limits and failure cases.** Replies carry fixed codes only, never values or step text.
+**Limits and failure cases.** Replies carry fixed codes only, never values or step text. After a partial or
+unverified run, read back the state. Never retry an unsafe write or one whose delivery is uncertain.
 
 | Reply | Meaning and next move |
 |---|---|

@@ -365,7 +365,7 @@ export function createMcpServer(
 		"verify_state",
 		{
 			description:
-				"Fresh AX checks, no image; needs latest token: existence, value/label or window_title; timeout_ms waits. Returns verified and actual values.",
+				"Fresh AX checks, no image; needs latest token. Verify existence, value/label or window_title. timeout_ms waits; returns verified and actual values.",
 			inputSchema: verifyStateSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
@@ -392,7 +392,7 @@ export function createMcpServer(
 		"open_app",
 		{
 			description:
-				"Opens an app, or an absolute file (Finder: folder) in it; waits until observable. Background never activates and leaves a running app alone unless given file; attended may. Returns pid, bundle id, file's window. quit=true quits, unactivated, an app this session opened. Authorizes no input.",
+				"Opens an app, or file (absolute path; a folder for Finder) in it, and waits until observable. Background never activates and leaves a running app alone unless given file; attended may. Returns pid, bundle id, file's window. quit=true quits an app this session opened, unactivated. Authorizes no input.",
 			inputSchema: openAppSchema,
 			annotations: MUTATION_ANNOTATIONS,
 		},
@@ -409,7 +409,7 @@ export function createMcpServer(
 		"list_windows",
 		{
 			description:
-				"Windows on every Space: id, pid, app, title, bounds, space (current|other), display; drawn ones add z (0=front), occluded_by ({app: [ids]} in front, any layer), visible_fraction (uncovered), frontmost. Authorizes no input.",
+				"Windows on every Space: id, pid, app, title, bounds, space (current|other), display. Drawn: z (0=front), occluded_by ({app: [window_id, ...]} in front, any layer), visible_fraction (on-screen, uncovered), frontmost. app filters. Authorizes no input.",
 			inputSchema: listWindowsSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},
@@ -503,7 +503,7 @@ export function createMcpServer(
 		"find_elements",
 		{
 			description:
-				"Ranked ids/scoped refs and a one-use token. All query fields match; role ignores AX/case, label whitespace, text case. Misses return near misses; pixels opt-in.",
+				"Find ranked ids/scoped refs and one-use token. All query fields match; role ignores AX/case, label normalizes whitespace, text ignores case. Misses return near misses; pixels opt-in.",
 			inputSchema: findElementsSchema,
 			annotations: READ_ONLY_ANNOTATIONS,
 		},

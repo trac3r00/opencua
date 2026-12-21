@@ -32,7 +32,7 @@ export const runAppleScriptSchema = z.object({
 });
 
 export const listWindowsSchema = z.object({
-	app: appSchema.optional().describe("Name, bundle id or pid; omit for every app."),
+	app: appSchema.optional().describe("Only this app's windows: name, bundle id or pid. Omit to list every app's."),
 });
 
 const directions = z.enum(["up", "down", "left", "right"]);
@@ -463,7 +463,7 @@ const findSchema = z
 				"auto (default): accessibility, then window-capture OCR when it has no match; off: accessibility only; only: OCR only. OCR needs Screen Recording and a text-bearing target (skipped with the reason otherwise); OCR hits can only be clicked.",
 			),
 	})
-	.describe("Page-scroll until target appears; returns found_by, pages, and scrolled_into_view.");
+	.describe("Page-scroll until target appears; returns found_by, pages_scrolled, and scrolled_into_view.");
 
 const stepTargetFields = {
 	target: elementQuerySchema.optional(),
@@ -575,7 +575,7 @@ const paceSchema = z
 	.enum(["verified", "fast"])
 	.optional()
 	.describe(
-		"verified (default) reads before each element step; fast resolves known targets from one read, guards between steps, intermediate states unread.",
+		"verified (default) reads before each element step; fast resolves known targets from one read, with cheap guards between steps. Unknown targets and wait_for still read; intermediate states are not read.",
 	);
 
 /** Published shape of `find`: field names and enums only; the strict {@link findSchema} does the real validation. */
@@ -597,7 +597,7 @@ const compactFindSchema = z
 			.optional()
 			.describe("auto: AX, then OCR (needs Screen Recording; hits click-only); off: AX only; only: OCR only."),
 	})
-	.describe("Page until target shows; returns found_by, pages.");
+	.describe("Page until target shows; returns found_by, pages_scrolled.");
 
 const STEP_TYPES = [
 	"click",

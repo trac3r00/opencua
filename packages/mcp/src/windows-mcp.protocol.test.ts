@@ -1253,6 +1253,7 @@ test("run_goals is rejected on Windows without input while run_steps still write
 		},
 	});
 	expect(rejected.isError).toBe(true);
+	expect(rejected.content).toContainEqual({ type: "text", text: expect.stringContaining("Tool run_goals not found") });
 	expect(driver.writes).toEqual([]);
 	expect([...driver.fields.values()]).toEqual(fieldsBefore);
 	await call("verify_state", { app: "Editor", window_id: 11, observation_token: issued });

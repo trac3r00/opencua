@@ -51,7 +51,7 @@ import {
 } from "./tool-schemas.js";
 
 /** The fuller contract (full_state, include_screenshot, the no-token case) is stated once in the server instructions. */
-export const MUTATION_CONTRACT = "Needs latest observation_token; returns changes, next token.";
+export const MUTATION_CONTRACT = "Latest token in; changes + next token out.";
 
 export function elementQueryFromInput(input: {
 	readonly role?: string | undefined;
@@ -320,7 +320,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Prevalidates up to 20 steps; stops on failure, timeout or cancel. Each step rechecks element_index or resolves target. progressToken streams status (step_notes). pace=fast keeps guards. Dispatch isn't success: verify with expect.",
+				"Prevalidates up to 20 ordered steps; stops on failure, timeout or cancel. Rechecks element_index or resolves target. wait_for waits for target or window_title. progressToken streams status (step_notes). Dispatch isn't success: verify with expect.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
