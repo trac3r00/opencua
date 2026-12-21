@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AXTreeElement, AppState } from "../accessibility/types.js";
@@ -1107,6 +1107,18 @@ describe("AppKnowledge.recall #given a read and a record #when recalled #then it
 		expect(recalled?.history).toBeUndefined();
 		expect(recalled?.live?.controls.size).toBe(3);
 		expect(existsSync(join(empty, "knowledge"))).toBe(false);
+	});
+
+	it("does not recall a credential field from an older knowledge file", () => {
+		const first = session();
+		first.knowledge.observe(state(), state());
+		const legacy = fileText(first.dir).replaceAll("Title", "API Key");
+		writeFileSync(join(first.dir, "knowledge", FILE), legacy);
+		expect(Object.values(stored(first.dir).controls).some((control) => control.label === "API Key")).toBe(true);
+
+		const history = session(first.dir).knowledge.recall(state())?.history;
+		expect(history?.controls.map((control) => control.label)).toContain("Share");
+		expect(JSON.stringify(history)).not.toContain("API Key");
 	});
 
 	it("drops a live or learned label the agent has since typed", () => {

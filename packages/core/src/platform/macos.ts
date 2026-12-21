@@ -1589,6 +1589,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			...(targetWindow === undefined ? {} : { windowId: targetWindow.id, helperWindowHost }),
 			...(options?.subtreeOf === undefined ? {} : { subtreeOf: this.walkElementId(app.pid, options.subtreeOf) }),
 			...(options?.visibleOnly === true ? { visibleOnly: true } : {}),
+			...(options?.probeValueSettable === true ? { probeValueSettable: true } : {}),
 		};
 		// Scope the screenshot to the target window at its own aspect ratio (capped),
 		// so the model sees an undistorted window image and coordinates invert cleanly.
@@ -1695,6 +1696,7 @@ export class MacOSHostComputer implements ComputerInterface {
 									? {}
 									: { subtreeOf: this.walkElementId(app.pid, options.subtreeOf) }),
 								...(options?.visibleOnly === true ? { visibleOnly: true } : {}),
+								...(options?.probeValueSettable === true ? { probeValueSettable: true } : {}),
 							}
 						: undefined,
 					screenshot: undefined,

@@ -32,7 +32,7 @@ const MAX_DIGITS = 4;
 const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 
 const SECRET_WORDS =
-	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|token|credential|verification code|security code|\bcvv\b|\bcvc\b|\bssn\b|api key|private key|\uC554\uD638|\uBE44\uBC00\uBC88\uD638|\uC778\uC99D\uBC88\uD638/i;
+	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|one[- ]time|token|credential|verification code|security code|\bcvv\b|\bcvc\b|\bssn\b|api key|private key|암호|비밀번호|인증번호|패스워드|密码|パスワード/iu;
 
 const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
 

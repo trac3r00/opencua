@@ -280,6 +280,45 @@ describe("#given one observation #when the driver resolves its target window and
 		expect(state.overlays).toEqual([{ elementId: 0, role: "AXSheet", title: "Save", frame: sheet.frame }]);
 	});
 
+	it("asks for AXValue evidence only on the requested observation of the same window", async () => {
+		const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(null, JSON.stringify([app]), "");
+		});
+		accessibilityMock.extractAccessibilityTree.mockImplementation(
+			(_pid: number, options: AccessibilityTreeOptions) => ({
+				axAvailable: true,
+				truncated: false,
+				walkKey: "scoped-window-99",
+				elements: [
+					{
+						id: 0,
+						role: "AXTextField",
+						label: "Name",
+						value: "",
+						frame: WINDOW_BOUNDS,
+						actions: [],
+						children: [],
+						...(options.probeValueSettable === true ? { valueSettable: false } : {}),
+					},
+				],
+			}),
+		);
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		const options = { settleMs: 0, includeScreenshot: false, windowId: 99 };
+		try {
+			const first = await computer.getAppState(TARGET_PID, options);
+			const probed = await computer.getAppState(TARGET_PID, { ...options, probeValueSettable: true });
+			const last = await computer.getAppState(TARGET_PID, options);
+
+			expect(first.elements[0]).not.toHaveProperty("valueSettable");
+			expect(probed.elements[0]).toMatchObject({ role: "AXTextField", valueSettable: false });
+			expect(last.elements[0]).not.toHaveProperty("valueSettable");
+		} finally {
+			await computer.close();
+		}
+	});
+
 	it("#given a read without an image #when it observes #then the tree is read off this thread", async () => {
 		const computer = new MacOSHostComputer();
 		accessibilityMock.readAccessibilityTree.mockClear();

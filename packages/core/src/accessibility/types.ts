@@ -10,6 +10,8 @@ export interface AXTreeElement {
 	role: string;
 	label: string | null;
 	value: string | null;
+	/** macOS confirmed AXValue is writable (true) or read-only (false) on this text control. Absent if unknown. */
+	valueSettable?: boolean;
 	/**
 	 * Element bounds. When the screenshot is scoped to a single window
 	 * ({@link AppState.windowBounds} is set), the frame is in that window

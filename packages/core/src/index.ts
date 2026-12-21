@@ -43,6 +43,7 @@ export {
 	type SpotCacheOptions,
 	type SpotCacheStats,
 	type SpotQuery,
+	isSecureElement,
 	learningEnabled,
 	locateControl,
 	parseControlName,

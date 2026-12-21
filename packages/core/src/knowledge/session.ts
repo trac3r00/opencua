@@ -2,7 +2,15 @@ import { normalizeText } from "../accessibility/normalize-text.js";
 import type { AXTreeElement, AppState } from "../accessibility/types.js";
 import { type ActionOutcome, dialogKind, effectsOf, openedKind } from "./effects.js";
 import { type KnownSection, activeControls, buildKnown, controlsNamed, nameOfControl } from "./known.js";
-import { type PrivacyScope, Taint, chromeTitle, looksLikeBrowser, safeMenuPath, scopedLabel } from "./privacy.js";
+import {
+	type PrivacyScope,
+	Taint,
+	chromeTitle,
+	isSecureElement,
+	looksLikeBrowser,
+	safeMenuPath,
+	scopedLabel,
+} from "./privacy.js";
 import { type LearnableStep, generalizeStep, routeId, routeSpent, stepLiterals } from "./routes.js";
 import { type ResolvedSpot, SpotCache, type SpotCacheStats, type SpotQuery } from "./spot-cache.js";
 import { KnowledgeStore } from "./store.js";
@@ -937,7 +945,7 @@ export class AppKnowledge {
 function historyOf(record: AppKnowledgeRecord, scope: PrivacyScope): RecalledHistory {
 	const byKey = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
 	const controls = activeControls(record)
-		.filter((control) => scopedLabel(control.label, scope) !== undefined)
+		.filter((control) => !isSecureElement(control) && scopedLabel(control.label, scope) !== undefined)
 		.sort((left, right) => byKey(controlKey(left), controlKey(right)));
 	const kept = new Set(controls.map(controlKey));
 	const named = (step: RouteStep): boolean =>
