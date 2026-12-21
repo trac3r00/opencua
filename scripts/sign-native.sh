@@ -9,7 +9,7 @@
 #   scripts/sign-native.sh <path> [more paths...]
 #
 # Env:
-#   OPENCUA_CODESIGN_ID          identity name (default: "opencua dev")
+#   OPENCUA_CODESIGN_ID          identity name or fingerprint (default: "opencua dev")
 #   OPENCUA_CODESIGN_KEYCHAIN    keychain path (default: <repo>/.signing/opencua-signing.keychain-db)
 set -euo pipefail
 
@@ -47,7 +47,9 @@ sign_all() {
 	done
 }
 
-if [[ "$identity" == "opencua dev" || "$identity" == "apple-cua dev" ]]; then
+# Dedicated keychains can live in any signing directory. External chains may need user trust roots.
+keychain_name="${keychain##*/}"
+if [[ "$identity" != "-" && ( "$keychain_name" == "opencua-signing.keychain-db" || "$keychain_name" == "apple-cua-signing.keychain-db" ) ]]; then
 	# shellcheck source=scripts/signing-keychain.sh
 	source "$repo/scripts/signing-keychain.sh"
 	with_signing_keychain "$keychain" sign_all "$@"

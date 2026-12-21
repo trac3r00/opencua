@@ -304,7 +304,7 @@ describe("#given a Mac without opencua's signing identity #when setup asks for o
 			},
 		).stdout;
 
-	it("makes the dedicated identity searchable only while signing, even if signing fails", () => {
+	it("makes the dedicated identity searchable only while signing by name or fingerprint, even if signing fails", () => {
 		mkdirSync(join(home, "Library/Preferences"), { recursive: true });
 		expect(identity(["--if-missing"]).status).toBe(0);
 		const bin = join(home, "bin");
@@ -316,7 +316,7 @@ if ! security find-identity -p codesigning | grep -Fq '"opencua dev"'; then
 	echo 'opencua dev: no identity found' >&2
 	exit 1
 fi
-exec /usr/bin/codesign "$@"
+exec /usr/bin/codesign "$@" 2>"${join(home, "codesign-stderr")}"
 `,
 			{ mode: 0o755 },
 		);
@@ -333,15 +333,20 @@ exec /usr/bin/codesign "$@"
 		const before = list();
 		expect(before).not.toContain(keychain());
 		const binary = join(home, "probe");
-		writeFileSync(binary, readFileSync("/bin/echo"), { mode: 0o755 });
-		const signed = run("scripts/sign-native.sh", [binary], env);
-		expect(signed.status, signed.stderr).toBe(0);
-		const requirement = spawnSync("/usr/bin/codesign", ["-d", "-r-", binary], { encoding: "utf8" });
-		const hash = fingerprint("-sha1").split("=")[1]?.replace(/:/g, "").trim().toLowerCase();
-		expect(requirement.stdout).toContain(`certificate root = H"${hash}"`);
-		expect(list()).toBe(before);
-		expect(run("scripts/sign-native.sh", [join(home, "missing")], env).status).not.toBe(0);
-		expect(list()).toBe(before);
+		const missing = join(home, "missing");
+		const hash = fingerprint("-sha1").split("=")[1]?.replace(/:/g, "").trim().toLowerCase() ?? "";
+		expect(hash).toMatch(/^[0-9a-f]{40}$/);
+		for (const signingEnv of [env, { ...env, OPENCUA_CODESIGN_ID: hash }]) {
+			writeFileSync(binary, readFileSync("/bin/echo"), { mode: 0o755 });
+			const signed = run("scripts/sign-native.sh", [binary], signingEnv);
+			expect(signed.status, signed.stderr).toBe(0);
+			const requirement = spawnSync("/usr/bin/codesign", ["-d", "-r-", binary], { encoding: "utf8" });
+			expect(requirement.stdout).toContain(`certificate root = H"${hash}"`);
+			expect(list()).toBe(before);
+			expect(run("scripts/sign-native.sh", [missing], signingEnv).status).not.toBe(0);
+			expect(readFileSync(join(home, "codesign-stderr"), "utf8")).toContain(missing);
+			expect(list()).toBe(before);
+		}
 	});
 
 	it("signs with a requirement every rebuild keeps, never touching the trust settings, and keeps the identity on a second run", () => {
