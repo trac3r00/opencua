@@ -198,6 +198,8 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 			"pin_code",
 			"otp_code",
 			"cardPinCode",
+			"ATMPinCode",
+			"SIMPINCode",
 			"userPin",
 			"Pass-code",
 			"Tokenization key",
