@@ -10,6 +10,8 @@ import {
 	type ToolFailureFields,
 	axUnavailableNote,
 	isPrivateBrowserTitle,
+	withoutSecret,
+	withoutSecrets,
 } from "@opencua/core";
 import { textResult } from "./text-result.js";
 import { UNTRUSTED_CONTENT_NOTE, detectUntrustedContent } from "./untrusted-content.js";
@@ -456,7 +458,8 @@ export function verificationResult(verification: Verification, state: AppState, 
 }
 
 export function describeElement(element: AXTreeElement): string {
-	return `${element.role} ${JSON.stringify(element.label ?? element.value ?? "")}`;
+	const shown = withoutSecret(element);
+	return `${shown.role} ${JSON.stringify(shown.label ?? shown.value ?? "")}`;
 }
 
 const REFUSAL_ESCALATIONS: Readonly<Record<string, ActionEscalation>> = {
@@ -1435,7 +1438,7 @@ function listsNoChange(changes: AppState["axChanges"]): boolean {
 }
 
 function stateToolResult(
-	state: AppState,
+	observed: AppState,
 	extra: Record<string, unknown>,
 	options: {
 		/** An action's answer: its diff is bounded, and what only an observation needs is left out. */
@@ -1447,6 +1450,7 @@ function stateToolResult(
 	} = {},
 	extraImages: readonly ToolContent[] = [],
 ): ToolResult {
+	const state = withoutSecrets(observed);
 	// An action's tree is the table an observation's is: one JSON object per element was five times the size.
 	const format: ElementFormat = options.elementFormat ?? (options.boundDiff === true ? "table" : "json");
 	const imageAvailable = state.screenshotBase64.length > 0;
@@ -1752,11 +1756,12 @@ export interface CompactElementMatch extends CompactElement {
 }
 
 export function compactElement(element: AXTreeElement): CompactElement {
+	const shown = withoutSecret(element);
 	return {
 		element_index: String(element.id),
 		role: element.role,
-		label: element.label,
-		value: element.value,
+		label: shown.label,
+		value: shown.value,
 		frame: element.frame,
 		actions: element.actions,
 	};
@@ -1786,7 +1791,7 @@ export function targetStateResult(
 		...extra,
 		...(options.token === undefined ? {} : { observation_token: options.token }),
 		...(options.includeElements === true
-			? { element_columns: ELEMENT_TABLE_COLUMNS, element_rows: state.elements.map(elementRow) }
+			? { element_columns: ELEMENT_TABLE_COLUMNS, element_rows: state.elements.map(withoutSecret).map(elementRow) }
 			: {}),
 	};
 	// Matches, near misses and alternatives quote the observed elements, so the whole observation is checked.

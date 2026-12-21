@@ -1,4 +1,5 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
+import type { AppState } from "../accessibility/types.js";
 import { isBrowserBundle } from "../permission/url-blocklist.js";
 
 /**
@@ -32,7 +33,15 @@ const MAX_DIGITS = 4;
 const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 
 const SECRET_WORDS =
-	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|token|credential|verification code|security code|\bcvv\b|\bcvc\b|\bssn\b|api key|private key|\uC554\uD638|\uBE44\uBC00\uBC88\uD638|\uC778\uC99D\uBC88\uD638/i;
+	/pass[\s_-]?(?:word|wd|code|phrase)|secret|(?<![a-z])(?:(?:atm|sim|sms|2fa|mfa|vpn)?(?:pin|otp)|totp|cvv|cvc|ssn|pwd)(?![a-z])|(?<!\bs)pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?!enger)|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
+
+/** Whether a caption names a secret, also when its words are joined by case alone ("cardPinCode", "ATMPinCode"). */
+function namesSecret(caption: string): boolean {
+	return (
+		SECRET_WORDS.test(caption) ||
+		SECRET_WORDS.test(caption.replace(/(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/gu, " "))
+	);
+}
 
 const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
 
@@ -145,8 +154,70 @@ export function isSecureElement(element: {
 	return (
 		element.secure === true ||
 		element.role.includes("Secure") ||
-		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && SECRET_WORDS.test(element.label))
+		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && namesSecret(element.label))
 	);
+}
+
+/** What a reply shows in place of a secret field's text. An empty field still reads as empty. */
+export const HIDDEN_SECRET = "(hidden: credential field)";
+
+/**
+ * The element as a reply may show it: a secret field keeps its caption and place but not what it holds. A text inside
+ * one (a web field repeats its value as a static text) hides its label too, since that label is the text. Checks and
+ * write read-backs compare the element itself, never this copy.
+ */
+export function withoutSecret<T extends { role: string; label: string | null; value: string | null; secure?: true }>(
+	element: T,
+): T {
+	if (!isSecureElement(element)) return element;
+	const hide = (text: string | null): string | null => (text ? HIDDEN_SECRET : text);
+	const namesItself =
+		TEXT_ENTRY_ROLES.has(element.role) || element.role.includes("Secure") || OWN_LABEL_ROLE.test(element.role);
+	return { ...element, label: namesItself ? element.label : hide(element.label), value: hide(element.value) };
+}
+
+/** A control inside a secret field (Show, Clear) names itself, not the secret, so its label is shown. */
+const OWN_LABEL_ROLE = /Button|Image|Menu/;
+
+/**
+ * The same tree with everything inside a secret field marked secure, so its text is hidden wherever it is shown.
+ * `within` says the whole tree is a part of such a field, read on its own.
+ */
+export function markSecretContents<
+	T extends { id: number; role: string; label: string | null; children: readonly number[]; secure?: true },
+>(elements: T[], within = false): T[] {
+	const inside = new Set<number>(within ? elements.map((element) => element.id) : []);
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const pending = elements.filter(isSecureElement).flatMap((element) => element.children);
+	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+		if (inside.has(id)) continue;
+		inside.add(id);
+		pending.push(...(byId.get(id)?.children ?? []));
+	}
+	if (inside.size === 0) return elements;
+	return elements.map((element) => (inside.has(element.id) ? { ...element, secure: true as const } : element));
+}
+
+/** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */
+export function withoutSecrets<T extends Pick<AppState, "elements" | "axChanges">>(state: T): T {
+	const { axChanges } = state;
+	return {
+		...state,
+		elements: state.elements.map(withoutSecret),
+		...(axChanges === undefined
+			? {}
+			: {
+					axChanges: {
+						added: axChanges.added.map(withoutSecret),
+						removed: axChanges.removed.map(withoutSecret),
+						changed: axChanges.changed.map((entry) => ({
+							...entry,
+							before: withoutSecret(entry.before),
+							after: withoutSecret(entry.after),
+						})),
+					},
+				}),
+	};
 }
 
 /**

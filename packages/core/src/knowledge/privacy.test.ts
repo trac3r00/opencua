@@ -1,13 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import {
+	HIDDEN_SECRET,
 	Taint,
 	chromeLabel,
 	chromeTitle,
 	isContentContainerRole,
 	isControlRole,
 	isSecureElement,
+	markSecretContents,
 	safeMenuPath,
 	scopedLabel,
+	withoutSecret,
 } from "./privacy.js";
 
 const scope = (titles: readonly string[], taint = new Taint(), appName = "Notes") => ({ appName, titles, taint });
@@ -128,6 +131,43 @@ describe("Taint #given text the agent typed or a file it named #when a label car
 	});
 });
 
+describe("withoutSecret #given a web field that repeats its value inside #when shown #then neither copy is", () => {
+	const node = (id: number, role: string, label: string | null, value: string | null, children: number[] = []) => ({
+		id,
+		role,
+		label,
+		value,
+		children,
+	});
+
+	it("hides the text of the field and of everything inside it, and nothing beside it", () => {
+		const tree = [
+			node(0, "AXGroup", null, null, [1, 4]),
+			node(1, "AXTextField", "Access token", "abc123", [2]),
+			node(2, "AXGroup", null, null, [3]),
+			node(3, "AXStaticText", "abc123", "abc123"),
+			node(4, "AXTextField", "City", "Seoul"),
+		];
+		const shown = markSecretContents(tree).map(withoutSecret);
+		expect(JSON.stringify(shown)).not.toContain("abc123");
+		expect(shown[1]).toMatchObject({ label: "Access token", value: HIDDEN_SECRET });
+		expect(shown[4]).toEqual(node(4, "AXTextField", "City", "Seoul"));
+	});
+
+	it("hides a part of such a field that is read on its own, and still names a button in it", () => {
+		const part = [node(0, "AXGroup", null, null, [1, 2]), node(1, "AXStaticText", "abc123", "abc123")];
+		const show = node(2, "AXButton", "Show", null);
+		const shown = markSecretContents([...part, show], true).map(withoutSecret);
+		expect(JSON.stringify(shown)).not.toContain("abc123");
+		expect(shown[2]).toMatchObject({ ...show, secure: true });
+	});
+
+	it("still shows an empty field as empty", () => {
+		expect(withoutSecret(node(1, "AXTextField", "Password", "")).value).toBe("");
+		expect(withoutSecret(node(1, "AXTextField", "Password", null)).value).toBeNull();
+	});
+});
+
 describe("isSecureElement #given a field that holds a secret #when classified #then it is secure whatever it is called", () => {
 	const field = (role: string, label: string | null, secure?: true) => ({
 		role,
@@ -143,10 +183,64 @@ describe("isSecureElement #given a field that holds a secret #when classified #t
 		expect(isSecureElement(field("AXTextField", "Verification code"))).toBe(true);
 	});
 
+	it("reads a caption however its words are joined, and not a word that only starts alike", () => {
+		for (const label of [
+			"API-Key",
+			"API\u00a0Key",
+			"api_key",
+			"apiKey",
+			"Security-code",
+			"One-time login code",
+			"One-time authentication code",
+			"oneTimeCode",
+			"one_time_pin",
+			"One-time pass",
+			"pin_code",
+			"otp_code",
+			"cardPinCode",
+			"one_time_passwd",
+			"passwd",
+			"db_pwd",
+			"ATMPinCode",
+			"SIMPINCode",
+			"ATMPIN",
+			"SMSOTP",
+			"TOTP",
+			"userPin",
+			"Pass-code",
+			"Tokenization key",
+			"인증 코드",
+			"보안코드",
+			"验证码",
+			"access_token",
+			"비밀 번호",
+		]) {
+			expect([label, isSecureElement(field("AXTextField", label))]).toEqual([label, true]);
+		}
+		for (const label of [
+			"Tokenizer name",
+			"One-time payment",
+			"One-time shipping",
+			"One-time passenger",
+			"Spin code",
+			"Shipping address",
+			"Country code",
+		]) {
+			expect([label, isSecureElement(field("AXTextField", label))]).toEqual([label, false]);
+		}
+	});
+
 	it("leaves an ordinary field and a button that only mentions a password", () => {
 		expect(isSecureElement(field("AXTextField", "Search"))).toBe(false);
+		expect(isSecureElement(field("AXTextField", "Meeting time"))).toBe(false);
 		expect(isSecureElement(field("AXButton", "Show Password"))).toBe(false);
 	});
+
+	for (const label of ["One-time code", "One time code", "패스워드", "密码", "パスワード"]) {
+		it(`recognizes the credential label ${label} on a plain text field`, () => {
+			expect(isSecureElement(field("AXTextField", label))).toBe(true);
+		});
+	}
 });
 
 describe("roles #given an element's role #when classified #then controls and content holders are told apart", () => {

@@ -7,6 +7,8 @@ interface AxNode {
 	readonly kind: "ax";
 	readonly name: string;
 	readonly role: string;
+	subrole?: string;
+	settableReply?: { code: number; byte: number } | "throw";
 	children: AxNode[];
 	windowId: number | undefined;
 	windows: AxNode[] | undefined;
@@ -38,6 +40,8 @@ interface FakeState {
 	mostInFlight: number;
 	/** Calls that ran on an element nothing held any more. */
 	ranOnReleased: number;
+	valueQueries: string[];
+	offThreadValueQueries: number;
 }
 
 const NULL_REF: NullRef = { kind: "null" };
@@ -85,6 +89,8 @@ const fake: FakeState = {
 	inFlight: 0,
 	mostInFlight: 0,
 	ranOnReleased: 0,
+	valueQueries: [],
+	offThreadValueQueries: 0,
 };
 
 function bump(map: Map<Ref, number>, ref: Ref | null): void {
@@ -104,6 +110,8 @@ function attributeOf(element: AxNode, name: string): Ref | null {
 	switch (name) {
 		case "AXRole":
 			return { kind: "str", value: element.role };
+		case "AXSubrole":
+			return element.subrole === undefined ? null : { kind: "str", value: element.subrole };
 		case "AXTitle":
 			return { kind: "str", value: element.name };
 		case "AXChildren":
@@ -164,6 +172,14 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 	AXValueGetValue: () => false,
 	AXUIElementPerformAction: () => 0,
 	AXUIElementSetAttributeValue: () => 0,
+	AXUIElementIsAttributeSettable: (element: AxNode, attribute: StrRef, out: Uint8Array) => {
+		fake.valueQueries.push(element.name);
+		const reply = element.settableReply;
+		if (attribute.value !== "AXValue" || reply === undefined) return -25205;
+		if (reply === "throw") throw new Error("AX query failed");
+		out[0] = reply.byte;
+		return reply.code;
+	},
 	AXUIElementSetMessagingTimeout: () => 0,
 	AXUIElementCopyAttributeValue: (element: AxNode, attribute: StrRef, out: Array<Ref | null>) => {
 		const name = attribute.value;
@@ -191,7 +207,7 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 				fake.timeouts += 1;
 				return AX_CANNOT_COMPLETE;
 			}
-			if (fake.op === "single") return -25205;
+			if (fake.op === "single" || fake.op === "unbatched") return -25205;
 		}
 		out[0] = { kind: "arr", items: FACT_ORDER.map((name) => attributeOf(element, name) ?? NULL_REF) };
 		return 0;
@@ -221,6 +237,7 @@ function lookup(path: string, name: string | number): (...args: never[]) => unkn
 			: {};
 	const native = table[key] ?? (() => 0);
 	const offThread = withOffThreadForm((...args: never[]) => {
+		if (key === "AXUIElementIsAttributeSettable") fake.offThreadValueQueries += 1;
 		const [element] = args as readonly unknown[] as readonly (Ref | undefined)[];
 		if (element?.kind === "ax" && (fake.retains.get(element) ?? 0) <= (fake.releases.get(element) ?? 0)) {
 			fake.ranOnReleased += 1;
@@ -306,6 +323,8 @@ function install(world: World): void {
 	fake.inFlight = 0;
 	fake.mostInFlight = 0;
 	fake.ranOnReleased = 0;
+	fake.valueQueries = [];
+	fake.offThreadValueQueries = 0;
 }
 
 function assertBalanced(world: World): void {
@@ -337,6 +356,84 @@ const finiteFrame: Gen<AXElementFrame> = gen.record({
 });
 const maybe = (frame: Gen<AXElementFrame>): Gen<AXElementFrame | undefined> =>
 	gen.oneOf<AXElementFrame | undefined>(gen.constant(undefined), frame);
+
+describe("AXValue writability evidence", () => {
+	for (const [mode, walk] of [
+		["sync", ax.extractAccessibilityTree],
+		["async", ax.readAccessibilityTree],
+	] as const) {
+		it(`${mode} walks text fields without a writability call by default`, async () => {
+			const all: AxNode[] = [];
+			const field = makeNode(all, "AXTextField");
+			field.settableReply = { code: 0, byte: 1 };
+			const app = makeNode(all, "AXApplication", [field]);
+			install({ app, all, target: field });
+
+			const tree = await walk(PID);
+			ax.releaseAccessibilitySnapshot(PID);
+
+			expect(tree.elements[1]?.role).toBe("AXTextField");
+			expect(tree.elements[1]).not.toHaveProperty("valueSettable");
+			expect(fake.valueQueries).toEqual([]);
+		});
+
+		it(`${mode} keeps only explicit answers, including after falling back to individual attributes`, async () => {
+			const all: AxNode[] = [];
+			const writable = makeNode(all, "AXTextField");
+			writable.settableReply = { code: 0, byte: 1 };
+			const readOnly = makeNode(all, "AXTextArea");
+			readOnly.settableReply = { code: 0, byte: 0 };
+			const unsupported = makeNode(all, "AXComboBox");
+			unsupported.settableReply = { code: -25205, byte: 1 };
+			const failed = makeNode(all, "AXTextField");
+			failed.settableReply = "throw";
+			const search = makeNode(all, "AXSearchField");
+			search.settableReply = { code: 0, byte: 1 };
+			const timeout = makeNode(all, "AXTextField");
+			timeout.settableReply = { code: AX_CANNOT_COMPLETE, byte: 0 };
+			const password = makeNode(all, "AXTextField");
+			password.subrole = "AXSecureTextField";
+			const fields = [writable, readOnly, unsupported, failed, search, timeout];
+			const window = makeNode(all, "AXWindow", [...fields, password, makeNode(all, "AXStaticText")], 41);
+			const app = makeNode(all, "AXApplication", [window]);
+			app.windows = [window];
+			const world = { app, all, target: search };
+			install(world);
+			fake.op = "unbatched";
+			fake.target = search;
+
+			const tree = await walk(PID, { windowId: 41, readBudgetMs: BUDGET, probeValueSettable: true });
+			ax.releaseAccessibilitySnapshot(PID);
+
+			expect(tree.truncated).toBe(false);
+			const labels = [window, ...window.children].map((node) => node.name);
+			expect(tree.elements.map((element) => element.label)).toEqual(labels);
+			const evidence = tree.elements.filter((element) => "valueSettable" in element);
+			expect(evidence.map((element) => [element.label, element.valueSettable])).toEqual([
+				[writable.name, true],
+				[readOnly.name, false],
+				[search.name, true],
+			]);
+			expect(tree.elements.find((e) => e.label === password.name)?.secure).toBe(true);
+			expect(fake.valueQueries).toEqual(fields.map((field) => field.name));
+			expect(fake.offThreadValueQueries).toBe(mode === "async" ? fields.length : 0);
+			expect(fake.ranOnReleased).toBe(0);
+			assertBalanced(world);
+		});
+	}
+
+	it("does not spend AX calls on writability during a settle poll", () => {
+		const all: AxNode[] = [];
+		const field = makeNode(all, "AXTextField");
+		const app = makeNode(all, "AXApplication", [field]);
+		install({ app, all, target: field });
+
+		const poll = ax.extractAccessibilityTree(PID, { signatureOnly: true, probeValueSettable: true });
+
+		expect(poll.elements.map((element) => element.label)).toContain(field.name);
+		expect(fake.valueQueries).toEqual([]);
+	});
+});
 
 describe("accessibility properties", () => {
 	it("#given a fake AX tree and one read that keeps timing out #when extractAccessibilityTree walks it #then a slow scope aborts after one call, a slow control costs two, and every retain is balanced (fix 7568b07)", () => {

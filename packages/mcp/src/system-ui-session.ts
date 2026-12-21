@@ -22,6 +22,7 @@ import {
 	suggestNearMisses,
 	systemUiActionShows,
 	userPresentWouldRaise,
+	withoutSecret,
 } from "@opencua/core";
 import { staleRef } from "./snapshot-refs.js";
 import type { ToolResult } from "./tool-result.js";
@@ -76,7 +77,7 @@ export interface SystemUiClick {
 
 function compact(element: SystemUiElement): Record<string, unknown> {
 	const { id, role, label, value, kind, owner, actions, frame, subrole, identifier, parent, running, disabled } =
-		element;
+		withoutSecret(element);
 	return {
 		id,
 		role,
@@ -441,7 +442,8 @@ function centre(frame: SystemUiElement["frame"]): Point {
 }
 
 function describe(element: SystemUiElement): string {
-	return `${element.label === null ? element.role : `"${element.label}"`} (${element.owner})`;
+	const { role, label, owner } = withoutSecret(element);
+	return `${label === null ? role : `"${label}"`} (${owner})`;
 }
 
 function facts(elements: readonly SystemUiElement[]): string {

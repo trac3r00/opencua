@@ -6,6 +6,7 @@ import {
 	incompleteWindowTree,
 	matchElements,
 	resolveAppPid,
+	withoutSecret,
 } from "@opencua/core/light";
 import { AX_PERMISSION_EXIT_CODE, type CommandResult, type ReadCommandHost, output } from "./read-commands.js";
 
@@ -51,8 +52,8 @@ function queryResult(
 	const matches = (waitingForGone ? [] : matchElements(state.elements, query)).map(({ element }) => ({
 		id: element.id,
 		role: element.role,
-		label: element.label,
-		value: element.secure ? null : element.value,
+		label: withoutSecret(element).label,
+		value: element.secure ? null : withoutSecret(element).value,
 		frame: element.frame,
 	}));
 	const partial = incompleteWindowTree(state) !== undefined;

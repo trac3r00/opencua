@@ -40,6 +40,7 @@ import {
 	userPresentWouldRaise,
 	windowLeased,
 	withCursorPurpose,
+	withoutSecret,
 } from "@opencua/core";
 import type {
 	AXTreeElement,
@@ -74,6 +75,7 @@ import type {
 	WindowClaims,
 	WindowProbe,
 } from "@opencua/core";
+import { type KnowledgeRecall, buildActionMap } from "./action-map.js";
 import { cleanupDeps, cleanupLedger } from "./cleanup-ledger.js";
 import { settleDeferredOutcome } from "./deferred-settle.js";
 import {
@@ -213,6 +215,11 @@ const MIN_NEW_WINDOW_EDGE = 50;
 // A baseline read only needs element facts; capturing the window image here cost a screen grab
 // per element step for pixels nothing looked at.
 const FIELD_VERIFY_STATE_OPTIONS = { requireWindow: true, settleMs: 80, includeScreenshot: false } as const;
+/**
+ * The element maps that came from a read of the target window's whole tree (no truncation, skipped subtree, timeout
+ * or unavailable content): only such a read can prove a control is the one of its kind.
+ */
+const WHOLE_TREES = new WeakSet<ReadonlyMap<number, AXTreeElement>>();
 /** The outcome is only a token/diff, so cap the walk well below the full-tree budget. */
 const FAST_OUTCOME_MAX_ELEMENTS = 250;
 /**
@@ -334,7 +341,15 @@ export interface ObserveRequest extends ObservationOptions {
 	 * (File > New, Open…, the app menu), so no token is ever taken from a window the person or another agent works in.
 	 */
 	readonly appOnly?: boolean;
+	/** Answer with an action map ranked for this goal as well (see action-map.ts); nothing more is read for it. */
+	readonly actionGoal?: string;
 }
+
+/**
+ * Called with a verify_state's final read, only when its app, token and window checks held and a next token is issued
+ * for it; `recall` is that read's privacy-filtered live facts and, apart from them, what earlier runs learned.
+ */
+export type FreshStateCallback = (state: AppState, recall?: KnowledgeRecall) => void;
 
 /** One expectation about an element, named by its observed id or by a description (see verifyCheckSchema). */
 export interface VerifyCheckRequest {
@@ -346,6 +361,7 @@ export interface VerifyCheckRequest {
 }
 
 export interface VerifyRequest {
+	readonly probeValueSettable?: boolean;
 	readonly checks?: readonly VerifyCheckRequest[] | undefined;
 	readonly windowTitle?: string | undefined;
 	readonly timeoutMs?: number | undefined;
@@ -435,7 +451,32 @@ export interface RunControl {
 	 * for its app instead of taking and letting go of one of its own.
 	 */
 	readonly turns?: InputTurnKeeper;
+	/**
+	 * Set by a caller that must prove each step's control on the read it is sent on (run_goals): every described target,
+	 * including the re-match after a stale control, is resolved by this judge alone, on that read, right before input.
+	 * A refusal stops the batch at that step with nothing sent for it. A step that names no described target (an id, a
+	 * point, a search) is refused, and the batch reads at verified pace.
+	 */
+	readonly admit?: StepAdmission;
+	/**
+	 * Told the whole read `expect` was judged on, when it is of the window the batch acted in and earned the next token.
+	 * A caller with checks of its own then needs no second read of the same state.
+	 */
+	readonly onOutcome?: FreshStateCallback;
 }
+
+/** The read a run_steps step resolves its control in: its elements and whether it covered the whole window tree. */
+export interface StepAdmissionRead {
+	readonly elements: readonly AXTreeElement[];
+	readonly whole: boolean;
+}
+
+/** The one element a step may act on in that read, or a fixed code saying why none may be. */
+export type StepAdmission = (
+	step: RunStep,
+	position: number,
+	read: StepAdmissionRead,
+) => { readonly element: AXTreeElement } | { readonly refused: string };
 
 export interface RunHandsVisionOptions {
 	readonly includeScreenshot?: boolean;
@@ -550,6 +591,7 @@ type ObservedElementIdentity = ReadonlyMap<
 		readonly actions: readonly string[];
 		/** Where it was observed, in the observation's frame space: where the drawn cursor heads before it is pressed. */
 		readonly frame: Rect;
+		readonly secure?: true;
 	}
 >;
 
@@ -608,8 +650,25 @@ function findObservedElement(
 		return element === undefined
 			? { missing: `element ${elementIndex} is not present in the latest observation` }
 			: {
-					missing: `element ${elementIndex} is now ${element.role} "${element.label ?? ""}", not the observed control; re-observe`,
+					missing: `element ${elementIndex} is now ${element.role} "${withoutSecret(element).label ?? ""}", not the observed control; re-observe`,
 				};
+	};
+}
+
+/** The control a step report names. */
+function resolvedAs(element: AXTreeElement): NonNullable<RunStepReport["resolved_element"]> {
+	return { id: element.id, role: element.role, label: withoutSecret(element).label };
+}
+
+/** A step's control as the caller's judge picks it from the read it is resolved in; nothing else is matched. */
+function findAdmittedTarget(admit: StepAdmission, step: RunStep, position: number): ElementFinder<ElementMatch> {
+	return (elements) => {
+		const verdict = admit(step, position, { elements: [...elements.values()], whole: WHOLE_TREES.has(elements) });
+		return "refused" in verdict
+			? {
+					missing: `the control this step names was refused on the read before input (${verdict.refused}); nothing was sent for it`,
+				}
+			: { found: { element: verdict.element, score: 0, matchedBy: ["admitted"] } };
 	};
 }
 
@@ -658,7 +717,9 @@ const READ_ONLY_VALUE_ROLES: ReadonlySet<string> = new Set(["AXStaticText", "AXI
  */
 export function notEditableReason(
 	index: number,
-	element: { readonly role: string; readonly label: string | null; readonly value: string | null } | undefined,
+	element:
+		| { readonly role: string; readonly label: string | null; readonly value: string | null; readonly secure?: true }
+		| undefined,
 ): string | undefined {
 	if (
 		element === undefined ||
@@ -666,7 +727,7 @@ export function notEditableReason(
 	) {
 		return undefined;
 	}
-	return `element ${index} is ${element.role} "${element.label ?? ""}", which holds no editable value; nothing was sent`;
+	return `element ${index} is ${element.role} "${withoutSecret(element).label ?? ""}", which holds no editable value; nothing was sent`;
 }
 
 /**
@@ -1100,6 +1161,7 @@ export class GuardedSession {
 			const startedAt = timingEnabled() ? performance.now() : undefined;
 			const stateOptions = {
 				...(request.diffOnly ? STRICT_DIFF_STATE_OPTIONS : STRICT_STATE_OPTIONS),
+				...(request.actionGoal === undefined ? {} : { probeValueSettable: true }),
 				...(request.appOnly === true ? { appOnly: true } : {}),
 				...(request.includeScreenshot === undefined ? {} : { includeScreenshot: request.includeScreenshot }),
 				...(request.includeAccessibilityTree === undefined
@@ -1151,7 +1213,7 @@ export class GuardedSession {
 			) {
 				this.rememberRead(targetPid, observation, state);
 			}
-			const result = stateResult(
+			const observed = stateResult(
 				state,
 				token,
 				request.elementFormat,
@@ -1159,6 +1221,20 @@ export class GuardedSession {
 				request.maxElements === undefined && request.subtreeOf === undefined,
 				this.knowledge?.observe(state, observation),
 			);
+			const result =
+				request.actionGoal === undefined
+					? observed
+					: withAnswerFields(observed, {
+							action_map: buildActionMap({
+								goal: request.actionGoal,
+								state,
+								recall: this.knowledge?.recall(state, observation),
+								partial:
+									request.maxElements !== undefined ||
+									request.subtreeOf !== undefined ||
+									request.visibleOnly === true,
+							}),
+						});
 			const handoffChange = stopped ? undefined : this.takeHandoffChange(targetPid, state, observation?.windowId);
 			return handoffChange === undefined
 				? result
@@ -1836,7 +1912,7 @@ export class GuardedSession {
 	}
 
 	/** Text a verification expects to read back is the person's content: no label that repeats it is learned. */
-	private taintExpect(expect: VerifyRequest | undefined): void {
+	taintExpect(expect: VerifyRequest | undefined): void {
 		const knowledge = this.knowledge;
 		if (knowledge === undefined || expect === undefined) {
 			return;
@@ -2195,7 +2271,7 @@ export class GuardedSession {
 						skippedStep(
 							index,
 							update.value,
-							`element ${index} is now ${element.role} "${element.label ?? ""}", not the observed control; re-observe`,
+							`element ${index} is now ${element.role} "${withoutSecret(element).label ?? ""}", not the observed control; re-observe`,
 						),
 					);
 					stoppedEarly = true;
@@ -2234,7 +2310,7 @@ export class GuardedSession {
 					index,
 					written === undefined ? undefined : { ...written, y: Math.round(written.frame.y) },
 				);
-				const observedValue = readBack?.value ?? null;
+				const observedValue = readBack === undefined ? null : withoutSecret(readBack).value;
 				const verified = readsBackAs(readBack, update.value);
 				steps.push({
 					element_index: index,
@@ -2344,6 +2420,7 @@ export class GuardedSession {
 			// batch waits or dispatches: from then on the UI is what the batch itself made of it.
 			let canReuseRead = true;
 			let treeReads = 0;
+			const probeWrites = control.admit !== undefined && steps.some((step) => step.type === "set_value");
 			// The last tree this batch read, kept so the cursor can head for a step's target before its fresh read.
 			let lastSeen: Awaited<ReturnType<GuardedSession["readFieldBaseline"]>>["elements"] | undefined;
 			const readBaseline = async (): ReturnType<GuardedSession["readFieldBaseline"]> => {
@@ -2354,7 +2431,7 @@ export class GuardedSession {
 					return { elements: reusable, changed: false };
 				}
 				treeReads += 1;
-				const read = await this.readFieldBaseline(expected.pid);
+				const read = await this.readFieldBaseline(expected.pid, probeWrites);
 				lastSeen = read.elements;
 				return read;
 			};
@@ -2362,6 +2439,7 @@ export class GuardedSession {
 			// guard before every step once something has run: a verified read of the tree proves the element, not that
 			// the window, its bounds or the app's approval still hold.
 			const fast =
+				control.admit === undefined &&
 				(control.pace ?? this.appRules?.({ name: app, bundleId: expected.observation.bundleId }).pace) === "fast";
 			const chain: ChainTree = {
 				keep: fast,
@@ -2445,6 +2523,13 @@ export class GuardedSession {
 				let stepElement: AXTreeElement | undefined;
 				let findTarget: ElementFinder<ElementMatch> | undefined;
 				const target = driver.target(step);
+				if (control.admit !== undefined && (target === undefined || target.find !== undefined)) {
+					reports.push(
+						skippedRunStep(position, step.type, "this step names no described control to prove before input"),
+					);
+					stoppedEarly = true;
+					break;
+				}
 				// Eyes and hand together: while this step's fresh read runs, the cursor already heads for where its
 				// target was in the last read, and turns if the fresh read finds it elsewhere.
 				if (step.type === "click" && lastSeen !== undefined && target?.find === undefined) {
@@ -2470,7 +2555,7 @@ export class GuardedSession {
 						stepElement = element;
 						aimFrame = element.frame;
 						targetActions = element.actions;
-						resolvedElement = { id: element.id, role: element.role, label: element.label };
+						resolvedElement = resolvedAs(element);
 						// A control that does not advertise AXPress (a Finder row's name field) takes no accessibility
 						// press, so its click goes to the centre the search just measured, through the pointer route.
 						const pointerClick =
@@ -2496,7 +2581,12 @@ export class GuardedSession {
 					// A step that names a known control is matched by what was learned of it, and waits for it when its window
 					// has to open first; a name knowledge does not hold is matched as the description it is.
 					const known = this.knownControl(expected.pid, target);
-					findTarget = known === undefined ? findQueryTarget(target) : findKnownControl(target, known);
+					findTarget =
+						control.admit !== undefined
+							? findAdmittedTarget(control.admit, step, position)
+							: known === undefined
+								? findQueryTarget(target)
+								: findKnownControl(target, known);
 					let located = await this.resolveStepTarget(chain, findTarget);
 					if ("missing" in located && known !== undefined && known.patienceMs > 0) {
 						located = await this.awaitControl(chain, findTarget, known.patienceMs, control.signal);
@@ -2513,7 +2603,7 @@ export class GuardedSession {
 					stepElement = match.element;
 					aimFrame = match.element.frame;
 					targetActions = match.element.actions;
-					resolvedElement = { id: match.element.id, role: match.element.role, label: match.element.label };
+					resolvedElement = resolvedAs(match.element);
 					runnable = driver.resolve(step, match.element.id);
 				}
 
@@ -2544,7 +2634,7 @@ export class GuardedSession {
 					stepElement = located.found;
 					if (located.found.id !== elementIndex) {
 						runnable = driver.resolve(step, located.found.id);
-						resolvedElement = { id: located.found.id, role: located.found.role, label: located.found.label };
+						resolvedElement = resolvedAs(located.found);
 					}
 				}
 
@@ -2669,7 +2759,7 @@ export class GuardedSession {
 							throw error;
 						}
 						const element = located.found.element;
-						resolvedElement = { id: element.id, role: element.role, label: element.label };
+						resolvedElement = resolvedAs(element);
 						dispatch = await send(driver.resolve(step, element.id), element.actions);
 					}
 					if (dispatch.shortcut !== undefined) {
@@ -2902,6 +2992,15 @@ export class GuardedSession {
 						windowEvents,
 						options.includeScreenshot === true,
 					)) ?? finalOutcome;
+				if (
+					verification !== undefined &&
+					shown === finalOutcome &&
+					finalOutcome.contextUnchanged &&
+					finalOutcome.nextToken !== undefined
+				) {
+					const read = { ...finalOutcome.state, elements: [...finalOutcome.elements] };
+					control.onOutcome?.(read, this.knowledge?.recall(read));
+				}
 				return observedRunStepsResult(
 					shown.state,
 					renameReturned
@@ -3557,7 +3656,23 @@ export class GuardedSession {
 		await this.closePromise;
 	}
 
-	verify(token: string, app: string, request: VerifyRequest): Promise<ToolResult> {
+	private async readWritePlan(pid: number, request: VerifyRequest, windowId?: number) {
+		this.assertOpen();
+		const window = windowId === undefined ? await this.boundWindowOption(pid) : { windowId };
+		this.assertOpen();
+		const state = await this.computer.getAppState(pid, {
+			...STRICT_STATE_OPTIONS,
+			...window,
+			includeScreenshot: false,
+			allowOcrFallback: false,
+			settleMs: 0,
+			probeValueSettable: true,
+		});
+		this.assertOpen();
+		return { state, verification: await this.runChecks(pid, state, request) };
+	}
+
+	verify(token: string, app: string, request: VerifyRequest, onFreshState?: FreshStateCallback): Promise<ToolResult> {
 		return this.enqueue(this.laneForRequestedToken(token), async () => {
 			const active = this.consume(token);
 			const targetPid = await this.resolvePidForToken(app, active.observation.pid);
@@ -3565,20 +3680,35 @@ export class GuardedSession {
 				throw new Error("requested app does not match the token observation");
 			}
 			this.taintExpect(request);
-			const { state, verification } = await this.pollVerification(targetPid, request, active.observation.windowId);
+			const { state, verification } =
+				request.probeValueSettable && (request.timeoutMs ?? 0) === 0
+					? await this.readWritePlan(targetPid, request, active.observation.windowId)
+					: await this.pollVerification(targetPid, request, active.observation.windowId);
 			const observation = this.computer.getInputObservation(targetPid);
 			this.noteRead(state, observation);
+			const sameContext =
+				observation !== undefined &&
+				observation.pid === active.observation.pid &&
+				observation.bundleId === active.observation.bundleId &&
+				observation.windowId === active.observation.windowId &&
+				state.pid === active.observation.pid &&
+				state.bundleId === active.observation.bundleId;
+			if (onFreshState !== undefined && !sameContext) {
+				throw new Error("the app context changed during verification; observe the app again");
+			}
 			const verifiedApp = verification.verified ? this.knownApps.get(targetPid) : undefined;
 			if (verifiedApp !== undefined) {
 				this.knowledge?.verified(verifiedApp);
 			}
 			// The checks are a read and stand either way; the next token is for a window this session still holds.
-			const nextToken =
+			const issuable =
 				observation !== undefined &&
 				observationMatchesState(observation, state) &&
-				this.claimOwn(targetPid, observation.windowId, "observed")
-					? this.issue(observation, observedElementIdentity(state))
-					: undefined;
+				this.claimOwn(targetPid, observation.windowId, "observed");
+			if (issuable && sameContext && onFreshState !== undefined) {
+				onFreshState(structuredClone(state), this.knowledge?.recall(state, observation));
+			}
+			const nextToken = issuable ? this.issue(observation, observedElementIdentity(state)) : undefined;
 			return verificationResult(verification, state, nextToken);
 		});
 	}
@@ -3736,14 +3866,14 @@ export class GuardedSession {
 				checks.push({
 					check: `${subject} value is ${JSON.stringify(check.value)}`,
 					verified: element.value === check.value,
-					actual: found(`value ${JSON.stringify(element.value)}`),
+					actual: found(`value ${JSON.stringify(withoutSecret(element).value)}`),
 				});
 			}
 			if (check.label !== undefined) {
 				checks.push({
 					check: `${subject} label is ${JSON.stringify(check.label)}`,
 					verified: element.label === check.label,
-					actual: found(`label ${JSON.stringify(element.label)}`),
+					actual: found(`label ${JSON.stringify(withoutSecret(element).label)}`),
 				});
 			}
 			if (check.value === undefined && check.label === undefined) {
@@ -4364,7 +4494,7 @@ export class GuardedSession {
 						setValue: {
 							element_index: check.elementIndex,
 							requested_value: check.value,
-							observed_value: element?.value ?? null,
+							observed_value: element === undefined ? null : withoutSecret(element).value,
 							verified:
 								contextUnchanged &&
 								element !== undefined &&
@@ -4416,7 +4546,10 @@ export class GuardedSession {
 		};
 	}
 
-	private async readFieldBaseline(targetPid: number): Promise<{
+	private async readFieldBaseline(
+		targetPid: number,
+		probeValueSettable = false,
+	): Promise<{
 		readonly elements: ReadonlyMap<number, AXTreeElement>;
 		readonly changed: boolean;
 		readonly partial?: PartialRead;
@@ -4424,12 +4557,20 @@ export class GuardedSession {
 		this.assertOpen();
 		const bound = await this.boundWindowOption(targetPid);
 		const state = await timed("readFieldBaseline.getAppState", () =>
-			this.computer.getAppState(targetPid, { ...FIELD_VERIFY_STATE_OPTIONS, ...bound }),
+			this.computer.getAppState(targetPid, {
+				...FIELD_VERIFY_STATE_OPTIONS,
+				...bound,
+				...(probeValueSettable ? { probeValueSettable: true } : {}),
+			}),
 		);
 		this.assertOpen();
 		const cut = partialRead(state);
+		const elements = new Map(state.elements.map((element) => [element.id, element] as const));
+		if (incompleteWindowTree(state) === undefined) {
+			WHOLE_TREES.add(elements);
+		}
 		return {
-			elements: new Map(state.elements.map((element) => [element.id, element] as const)),
+			elements,
 			changed: hasAxChange(state),
 			...(cut === undefined ? {} : { partial: cut }),
 		};
@@ -5406,6 +5547,9 @@ export class GuardedSession {
 			return;
 		}
 		const elements = elementMap(state.elements);
+		if (incompleteWindowTree(state) === undefined) {
+			WHOLE_TREES.add(elements);
+		}
 		const now = Date.now();
 		// Cursors on a shared surface each leave a read behind; one past its reuse window is never taken again.
 		for (const [key, read] of this.reusableReads) {
@@ -5922,6 +6066,7 @@ function observedElementIdentity(state: AppState): ObservedElementIdentity | und
 						y: Math.round(element.frame.y),
 						actions: element.actions,
 						frame: element.frame,
+						...(element.secure === true ? { secure: true as const } : {}),
 					},
 				] as const,
 		),

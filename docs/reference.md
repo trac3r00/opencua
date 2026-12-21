@@ -504,9 +504,9 @@ default lists only what one agent drives apps with:
 
 | Profile | Tools | tools/list |
 |---|---|---|
-| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `pinch`, `type_text`, `press_keys`, `invoke_menu`) and `run_steps` | 22.8 KB |
-| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window`, `run_applescript` and `phone` | 37.1 KB |
-| `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8.8 KB |
+| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `pinch`, `type_text`, `press_keys`, `invoke_menu`), `run_steps` and `run_goals` | 23,868 bytes |
+| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window`, `run_applescript` and `phone` | 38,316 bytes |
+| `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8,710 bytes |
 
 An installation saved before `standard` existed keeps `full` until `opencua config --toolset standard`.
 
@@ -569,6 +569,15 @@ Only an unambiguous item in an open list can offer a dismissal. Pass one adverti
 and `action` pair to `perform_secondary_action` with the latest token. Never click coordinates,
 infer an action from a label, clear a group or treat panel closure as proof of dismissal.
 `notification_effect` distinguishes `no_longer_observed` from `unverifiable`.
+
+**Credential fields.** macOS masks only fields an app marks as secure. A plain text field whose caption names a
+secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
+text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
+diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
+field. An empty field still reads as empty.
+Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
+under another name, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
+`observation.state` keeps the raw elements for your own code.
 
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
 fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:
@@ -1019,6 +1028,106 @@ and hands it to the next one: one JSON file per app in `~/.opencua/knowledge/<bu
 - **Control:** `OPENCUA_LEARNING=off` turns reading and writing off. `opencua knowledge list` names the apps,
   `opencua knowledge show <app>` prints one app's file, `opencua knowledge forget <app>` and
   `opencua knowledge forget --all` delete it.
+
+#### Goal-aware actions
+
+Check the live `tools/list` schema for each tool and field before using it. For a short known path, use `run_steps`
+with `expect`. Use `run_script` when the next step depends on a read or a loop. For independent apps, use
+`run_parallel` when advertised. Otherwise use `run_script` with `Promise.all`, including on `standard`.
+Serialize work on the same process or a shared resource, even across windows. Use `run_goals` only
+when you can supply explicit routes and checks and need alternatives, a skip if already satisfied, or dependencies
+that must be verified. It does not infer routes from prose or grant consent.
+
+- **`get_app_state` with `action_goal`** (1-200 characters; all three macOS toolsets) adds a bounded `action_map`
+  (4 KB) to an app accessibility read. Use `profile: "fast"` or `"full"` for a token. The `"visual"` profile
+  returns only an image by default, **no token**. The map holds up to 12 `controls` (`id`, `role`, `can`, `status`: `usable`, `unconfirmed`, `secure` or
+  `no_action`), 4 `combos`, 6 `menus` and 6 `hints`, plus `omitted` counts. `can` lists only confirmed actions.
+  For text controls, the native `AXValue` settable check takes precedence, even when it says no. Without that
+  check, `set_value` requires an advertised `AXSetValue`. A role alone leaves writability unknown and the goal
+  write is denied. `m` (0-100) is a literal word match to the
+  goal. The goal text, values and secure labels are never echoed. A learned route is `ready` only when its first step is
+  live in this read; a chain of learned effects is never `verified`. `stale` and `not_in_read` are said only after a
+  complete read, and a menu path is live only when the read includes the menu bar. Nothing is replayed from history,
+  and with `OPENCUA_LEARNING=off` the map has live facts only. System UI and screen targets answer
+  `unsupported_target`.
+- **`run_goals`** (macOS server `standard` and `full`; not in `lean`) takes `targets` (1-6, one newest token per app, no system
+  UI, screen or two names for one process) and `goals` (1-20: `id`, `target`, `depends_on?`, `resources?`, `expect`,
+  `routes` 1-4 of up to 20 steps). `expect.checks` and steps name a control by exact `target {label, role?}`.
+  Steps are `set_value`, `click`, `perform_secondary_action` (an AX action other than `AXPress`) and `wait_for`; the
+  first step is an action. Omit `execute` to preview the route, impact and rejected alternatives first. Only skip
+  preview if the user already approved that exact route and target. `max_parallel` is 1-6. The input is parsed strictly before
+  any read, so a bad later route refuses the call with the token unspent.
+
+The separate Windows server implements neither `action_goal` nor `run_goals`; `run_goals` is reported there as
+`unavailable`. On Windows use the supported guarded `verify_state` and `run_steps`, or a script suited to that host,
+and do not send those fields.
+
+A goal runs as: verify its checks on a fresh read, and if they hold the goal is `satisfied` and nothing is sent;
+otherwise drop routes whose first control is not live exactly once with the action confirmed, pick the least-impact
+route (narrower side-effect scope first, then fewer conflicts, then estimated cost from action count and reliable history, then your order; this is a ranking, not a latency claim), run it under the `run_steps` guards, and check the outcome on the read taken after the last step.
+Goals planned back to back on one app, with nothing sent to any app between them, share one planning read (at most 300 ms old).
+Input never relies on it: each step finds its control on its own read.
+
+`fallback: true` allows one more thing: when a route made only of `set_value` steps ran, its checks failed, and a new
+read shows every control as before (text, actions, writability and place), the next best listed route runs. A route
+that repeats an input already sent is skipped, and nothing follows a click or a secondary action, because its effect may not show in the window. The reply
+names the earlier routes in `tried`, and `sent` counts every step. Pass it only when the user approved all the routes
+you list, not just the one a preview selected.
+
+A step is judged on the read it is sent on, and a later control that is absent is allowed only after a click or
+secondary action. Dependents start only after `verified` or `satisfied`. Goals on different background apps overlap
+(up to `max_parallel`); goals on one app or sharing a `resources` name run one at a time. Ordinary writes to the same
+window are never simultaneous.
+
+**One goal already met.** In this example the test app has a `Note` field. Ask for the map:
+
+```json
+{"app":"Finder","profile":"fast","action_goal":"set the note to draft"}
+```
+
+Then preview `run_goals` with that token in place of `<token>`. Leave out `execute`:
+
+```json
+{"targets":[{"app":"Finder","observation_token":"<token>"}],"goals":[{"id":"note","target":"Finder","expect":{"checks":[{"target":{"label":"Note","role":"textfield"},"value":"draft"}]},"routes":[{"id":"direct","steps":[{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"draft"}]}]}]}
+```
+
+If the field already reads `draft`, the goal is `satisfied`. If only its value has changed, the preview
+reports `planned` on route `direct`. Neither result writes to the field. Both return a fresh `tokens.Finder`.
+
+**Alternatives and a dependency across two apps.** `note` has a longer and a direct route, and `status` in another app
+waits for it. Omit `execute` to preview:
+
+```json
+{"targets":[{"app":"Finder","observation_token":"<finder token>"},{"app":"Other","observation_token":"<other token>"}],"goals":[{"id":"note","target":"Finder","expect":{"checks":[{"target":{"label":"Note","role":"textfield"},"value":"hello"}]},"routes":[{"id":"long","steps":[{"type":"click","target":{"label":"Open"}},{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"hello"}]},{"id":"direct","steps":[{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"hello"}]}]},{"id":"status","target":"Other","depends_on":["note"],"expect":{"checks":[{"target":{"label":"Status"},"value":"queued"}]},"routes":[{"id":"s","steps":[{"type":"set_value","target":{"label":"Status"},"value":"queued"}]}]}]}
+```
+
+If neither value is set yet, the preview reports `note` as `planned` on route `direct` (`impact: {actions: 1, scope:
+"window", risk: ["overwrites_value"]}`, `rejected: [{id: "long", reasons: ["ranked_lower"]}]`) and `status` as
+`pending` after `note`, with nothing sent; a goal whose check already holds is `satisfied` instead. A preview and the route options grant no consent; actual execution stays within what the user
+authorized and the side-effect rules. To execute, send a new request with `"execute":true` and the **new tokens from the
+preview reply**, never the old (spent) tokens. It sends one `set_value` for each unmet goal; each is `verified` only
+when its re-read matches, and `status` runs only after `note` is `verified`, else it stays `blocked`. Blocked means nothing was sent for that goal, not necessarily for the others. `Finder`, `Other`,
+`Note` and `Status` here are fake fixture fields, not real Finder controls. In the suite's
+fixture, one `run_steps` batch of two `set_value` steps sent two writes where `run_goals` sent one, because one field
+already held its value (the 2-to-1 count came with 4 to 6 reads). That is a count on one fake, not a speed or
+general efficiency claim.
+
+**Limits and failure cases.** Replies carry fixed codes only, never values or step text. After a partial or
+unverified run, read back the state. Never retry an unsafe write or one whose delivery is uncertain.
+
+| Reply | Meaning and next move |
+|---|---|
+| `blocked` `no_current_token`, `stale_token`, `context_changed`, `refused` | Nothing was sent. Observe the app again. A window or bundle that changed, or an app a worker owns, is not retried blindly. |
+| `blocked` `incomplete_read`, `ambiguous_check`, `secure_check` | The check cannot be trusted (truncated tree, two matches, secure field). Narrow `label`/`role`, or ask the user. |
+| `blocked` `no_live_route`, with `rejected` reasons `target_not_live`, `ambiguous_target`, `secure_target`, `set_value_unconfirmed`, `action_not_advertised` | No listed route is live and supported. Nothing is guessed from a role or a menu. |
+| `failed` `partial_run` with `error.code`, `sent: N` | A later step was refused on its own read (the control became secure, ambiguous or unsupported). The first N steps stay sent; there is no rollback. Observe before choosing again. |
+| `unverified` `outcome_not_met` | The route ran but the checks failed. Some controls report a value as writable and then ignore the write. Dependents stay `blocked`; independent goals still run. |
+| `pending` | A preview only: its dependency is `planned`, not done. |
+
+Limits: labels match exactly (no substrings, indexes or window titles); a guarded `set_value` may type into a date
+picker as `set_value` does; a goal costs two guarded reads plus the batch's own, and a judged batch reads at
+verified pace; a started goal is not interrupted, only halted between steps; route ranking weights are not
+calibrated; and no live run on a real app has been made, only the fake computer.
 
 #### Rules profile
 

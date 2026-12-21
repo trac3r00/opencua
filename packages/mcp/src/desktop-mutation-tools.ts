@@ -51,7 +51,7 @@ import {
 } from "./tool-schemas.js";
 
 /** The fuller contract (full_state, include_screenshot, the no-token case) is stated once in the server instructions. */
-export const MUTATION_CONTRACT = "Takes the latest observation_token; answers what changed and the next token.";
+export const MUTATION_CONTRACT = "Latest token in; changes + next token out.";
 
 export function elementQueryFromInput(input: {
 	readonly role?: string | undefined;
@@ -182,7 +182,7 @@ export function registerDesktopMutationTools(
 		"click",
 		{
 			description: mutationDescription(
-				"Click an observed element id or screenshot coordinates x,y. A single unmodified right click uses advertised AXShowMenu or pointer input, never AXPress. modifiers are held during the click; modified element clicks use the pointer at the element centre, not AXPress.",
+				"Click an observed element id or screenshot x,y. Unmodified right click: advertised AXShowMenu or pointer, never AXPress. With modifiers (held), an element click is a pointer click at its centre.",
 			),
 			inputSchema: clickSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -219,7 +219,7 @@ export function registerDesktopMutationTools(
 		"click_target",
 		{
 			description: mutationDescription(
-				"Observe and resolve a described element, optionally wait up to timeout_ms and hover first, then use AXPress when advertised or click its centre. A single right click uses AXShowMenu unless press=pointer, never AXPress. found=false means no input; near misses and the token are returned.",
+				"Resolve a described element on a fresh read (wait up to timeout_ms, optional hover), then AXPress if advertised, else click its centre; right click: AXShowMenu unless press=pointer, never AXPress. found=false: nothing sent; near misses, token returned.",
 			),
 			inputSchema: clickTargetSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -251,7 +251,7 @@ export function registerDesktopMutationTools(
 		"perform_secondary_action",
 		{
 			description: mutationDescription(
-				"Invoke an advertised secondary action (e.g. AXShowMenu) of an observed element; on a table/outline row, select or select_add (multi-select) sets the selection.",
+				"Invoke an observed element's advertised secondary action (e.g. AXShowMenu); on a table/outline row, select or select_add (multi) selects.",
 			),
 			inputSchema: performSecondaryActionSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -279,7 +279,7 @@ export function registerDesktopMutationTools(
 		"set_value",
 		{
 			description: mutationDescription(
-				"Set an observed editable element's value. Answers setValue (requested_value, observed_value, verified) from a fresh read. Use set_fields to change several fields in one verified call.",
+				"Set an observed editable element's value; setValue gives requested_value, observed_value, verified from a fresh read. set_fields sets several.",
 			),
 			inputSchema: setValueSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -307,7 +307,7 @@ export function registerDesktopMutationTools(
 		"set_fields",
 		{
 			description: mutationDescription(
-				"Set up to 10 observed fields in order. Each is checked before dispatch and read back; returns per-field status and counts. Stops at the first unverifiable field.",
+				"Set up to 10 observed fields in order, each checked before dispatch and read back (per-field status, counts); stops at the first unverifiable one.",
 			),
 			inputSchema: setFieldsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -320,7 +320,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Prevalidate up to 20 steps; stop on failure or timeout. Recheck element_index or resolve target per step. wait_for: target or window_title. Cancel between steps. progressToken streams status with optional step_notes. pace=fast keeps guards. Dispatch isn't success: verify with expect.",
+				"Prevalidates up to 20 ordered steps; stops on failure, timeout or cancel. Rechecks element_index or resolves target. wait_for waits for target or window_title. progressToken streams status (step_notes). Dispatch isn't success: verify with expect.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -365,7 +365,7 @@ export function registerDesktopMutationTools(
 		"drag",
 		{
 			description: mutationDescription(
-				"Drag between screenshot coordinates, optionally through screenshot-local waypoints; modifiers are held throughout.",
+				"Drag between screenshot points, optionally via waypoints (same space); modifiers held throughout.",
 			),
 			inputSchema: dragSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -384,7 +384,7 @@ export function registerDesktopMutationTools(
 		"scroll",
 		{
 			description: mutationDescription(
-				"Page-scroll an observed scrollable element over accessibility; on app screen, the one at x,y. Modifiers are refused, nothing sent. To scroll until something shows, use run_steps target and find.",
+				"Page-scroll an observed scrollable element over accessibility (app screen: the one at x,y). To scroll until something shows: run_steps target with find.",
 			),
 			inputSchema: scrollSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -421,7 +421,7 @@ export function registerDesktopMutationTools(
 		"pinch",
 		{
 			description: mutationDescription(
-				"Send a trackpad magnify gesture at an observed element, screenshot coordinates x,y, or window centre. Use scale > 1 for zoom in or 0 < scale < 1 for zoom out. Driver support does not prove the app zoomed; verify the zoom level or inspect the resulting screenshot.",
+				"Trackpad magnify at an observed element, screenshot x,y or window centre; scale > 1 zooms in, < 1 out. Sent is not zoomed: verify the level or the screenshot.",
 			),
 			inputSchema: macosPinchSchema,
 			annotations: MUTATION_ANNOTATIONS,

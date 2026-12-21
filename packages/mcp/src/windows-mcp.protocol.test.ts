@@ -1198,11 +1198,15 @@ test("current tool windows without a GUID appear only with independent evidence 
 
 test("publishes agent tools without losing the original Windows spellings", async () => {
 	const { client, call } = await connect();
-	const names = (await client.listTools()).tools.map(({ name }) => name);
+	const { tools } = await client.listTools();
+	const names = tools.map(({ name }) => name);
+	const observation = tools.find(({ name }) => name === "get_app_state")?.inputSchema.properties;
+	expect(observation).toHaveProperty("window_id");
+	expect(observation).not.toHaveProperty("action_goal");
 	const capabilities = await call("get_capabilities", {});
 	expect(capabilities["desktop"]).toEqual({ status: "interactive", session_id: 1 });
 	expect(capabilities["tools"]).toEqual(expect.arrayContaining(names));
-	expect(TOOL_NAMES.filter((name) => !names.includes(name))).toEqual(["virtual_space"]);
+	expect(TOOL_NAMES.filter((name) => !names.includes(name))).toEqual(["run_goals", "virtual_space"]);
 	expect(capabilities["run_applescript"]).toMatchObject({ mode: "window-queries-only", native_runtime: false });
 	expect(capabilities["find"]).toMatchObject({
 		auto: "accessibility-then-window-ocr",
@@ -1212,13 +1216,56 @@ test("publishes agent tools without losing the original Windows spellings", asyn
 	expect(names).toEqual(
 		expect.arrayContaining([
 			...LEAN_TOOL_NAMES,
-			...STANDARD_ONLY_TOOL_NAMES,
+			...STANDARD_ONLY_TOOL_NAMES.filter((name) => name !== "run_goals"),
 			"type",
 			"press_key",
 			"read_clipboard",
 			"write_clipboard",
 		]),
 	);
+	expect(names).not.toContain("run_goals");
+});
+
+test("run_goals is rejected on Windows without input while run_steps still writes on a fresh target", async () => {
+	const { client, call, driver, observe } = await connect();
+	const target = { label: "Title" };
+	const issued = await observe(11);
+	expect(typeof issued).toBe("string");
+	const listed = (await client.listTools()).tools.map(({ name }) => name);
+	expect(listed).not.toContain("run_goals");
+	const capabilities = await call("get_capabilities", {});
+	expect(capabilities["unavailable"]).toContain("run_goals");
+	expect(capabilities["tools"]).not.toContain("run_goals");
+	const fieldsBefore = [...driver.fields.values()];
+	const rejected = await client.callTool({
+		name: "run_goals",
+		arguments: {
+			targets: [{ app: "Editor", observation_token: issued }],
+			goals: [
+				{
+					id: "g",
+					target: "Editor",
+					expect: { checks: [{ target, value: "goal" }] },
+					routes: [{ id: "direct", steps: [{ type: "set_value", target, value: "goal" }] }],
+				},
+			],
+			execute: true,
+		},
+	});
+	expect(rejected.isError).toBe(true);
+	expect(rejected.content).toContainEqual({ type: "text", text: expect.stringContaining("Tool run_goals not found") });
+	expect(driver.writes).toEqual([]);
+	expect([...driver.fields.values()]).toEqual(fieldsBefore);
+	await call("verify_state", { app: "Editor", window_id: 11, observation_token: issued });
+	const fresh = await observe(11);
+	const changed = await call("run_steps", {
+		app: "Editor",
+		observation_token: fresh,
+		steps: [["set_value", target, "한글"]],
+		expect: { checks: [{ target, value: "한글" }] },
+	});
+	expect(changed["verified"]).toBe(true);
+	expect([...driver.fields.values()]).toEqual(["one", "한글"]);
 });
 
 async function pagedEditor(replace = false) {

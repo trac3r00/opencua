@@ -305,15 +305,16 @@ let isAttributeSettableBinding:
 	| KoffiFunc<(element: AXUIElementRef, attribute: CFStringRef, settable: Uint8Array) => number>
 	| undefined;
 
-/**
- * Whether the element takes a write of `attribute`. An element that cannot say takes none. Bound on first use: only
- * a date picker is asked.
- */
-function isAttributeSettable(element: AXUIElementRef, attribute: string): boolean {
+function attributeSettableFunction(): NonNullable<typeof isAttributeSettableBinding> {
 	isAttributeSettableBinding ??= applicationServices.func(
 		"int32_t AXUIElementIsAttributeSettable(void *element, void *attribute, _Out_ uint8_t *settable)",
 	) as NonNullable<typeof isAttributeSettableBinding>;
-	const ask = isAttributeSettableBinding;
+	return isAttributeSettableBinding;
+}
+
+/** A picker that cannot say whether it takes a write of `attribute` takes none. */
+function isAttributeSettable(element: AXUIElementRef, attribute: string): boolean {
+	const ask = attributeSettableFunction();
 	const settable = new Uint8Array(1);
 	const error = withCFString(attribute, (attributeReference) => ask(element, attributeReference, settable));
 	if (error === AX_ERROR_CANNOT_COMPLETE) {
@@ -1525,9 +1526,7 @@ function retainedRelocatableElement(pid: number, elementIndex: number): AXUIElem
 			releaseAXElement(child);
 		}
 		if (facts.role !== observed.role || facts.label !== observed.label) {
-			throw new Error(
-				`element ${elementIndex} is now ${facts.role} "${facts.label ?? ""}", not the observed control; observe the app again before acting`,
-			);
+			throw notObservedControl(elementIndex, facts);
 		}
 		return element;
 	} catch (error) {
@@ -1619,6 +1618,8 @@ export interface AccessibilityTreeOptions {
 	 * real observation (including a `subtreeOf` anchor) keep resolving. Settle polls use this.
 	 */
 	readonly signatureOnly?: boolean;
+	/** Opt in to AXValue writability evidence for non-secure text controls. Never queried on signature-only walks. */
+	readonly probeValueSettable?: boolean;
 	/**
 	 * Walk only the subtree rooted at this element index from the previous observation of
 	 * the same app, instead of the window or whole application. Ids restart at 0 inside the
@@ -1652,6 +1653,9 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 		let read: WalkedElement | undefined;
 		try {
 			read = readWalkedElementPatiently(element, depth, state);
+			if (needsValueProbe(options, read, state)) {
+				probeValueSettable(element, read);
+			}
 		} catch (error) {
 			// Raised where the walk waits for this read, so the walk lets go of everything it holds.
 			step = walk.throw(error);
@@ -1680,6 +1684,9 @@ export async function readAccessibilityTree(
 			let read: WalkedElement | undefined;
 			try {
 				read = await ahead.read(step.value);
+				if (needsValueProbe(options, read, step.value.state)) {
+					await probeValueSettableAsync(step.value.element, read);
+				}
 			} catch (error) {
 				step = walk.throw(error);
 				continue;
@@ -3772,6 +3779,7 @@ function* appendAXElement(
 			role: facts.role,
 			label: facts.label,
 			value: facts.value,
+			...(read.valueSettable === undefined ? {} : { valueSettable: read.valueSettable }),
 			frame: facts.frame,
 			actions: read.actions,
 			children: [],
@@ -3826,11 +3834,68 @@ const SLOW_AX_REPLY_MS = 100;
 
 interface WalkedElement {
 	readonly facts: AXElementFacts;
+	valueSettable?: boolean;
 	/** Retained children to walk; the caller releases each one. */
 	readonly children: readonly AXUIElementRef[];
 	readonly actions: string[];
 	/** The role the element is reported under as an overlay, or undefined when it is not one. */
 	readonly overlay: string | undefined;
+}
+
+/** Only probe fields the walk actually took, never speculative reads, password fields or an exhausted budget. */
+function needsValueProbe(
+	options: AccessibilityTreeOptions,
+	read: WalkedElement | undefined,
+	state: WalkState,
+): read is WalkedElement {
+	return (
+		options.probeValueSettable === true &&
+		!options.signatureOnly &&
+		read !== undefined &&
+		TEXT_ENTRY_ROLES.has(read.facts.role) &&
+		read.facts.subrole !== SECURE_TEXT_FIELD_SUBROLE &&
+		Date.now() < state.deadline
+	);
+}
+
+/** Only a successful answer is evidence. An unsupported attribute is not a read-only field. */
+function recordValueSettable(read: WalkedElement, error: number, result: Uint8Array): void {
+	if (error === AX_SUCCESS && (result[0] === 0 || result[0] === 1)) {
+		read.valueSettable = result[0] === 1;
+	}
+}
+
+function probeValueSettable(element: AXUIElementRef, read: WalkedElement): void {
+	try {
+		const ask = attributeSettableFunction();
+		const result = Uint8Array.of(255);
+		const error = withCFString(K_AX_VALUE_ATTRIBUTE, (attribute) => ask(element, attribute, result));
+		recordValueSettable(read, error, result);
+	} catch {
+		return;
+	}
+}
+
+/** The walk holds the element until it resumes. Keep the attribute alive until the off-thread call returns too. */
+async function probeValueSettableAsync(element: AXUIElementRef, read: WalkedElement): Promise<void> {
+	let attribute: CFStringRef | null = null;
+	try {
+		const ask = attributeSettableFunction();
+		const result = Uint8Array.of(255);
+		const name = toCFString(K_AX_VALUE_ATTRIBUTE);
+		attribute = name;
+		const error = await new Promise<number>((resolve, reject) => {
+			ask.async(element, name, result, (failure: unknown, code: number) => {
+				if (failure !== null && failure !== undefined) reject(failure);
+				else resolve(code);
+			});
+		});
+		recordValueSettable(read, error, result);
+	} catch {
+		return;
+	} finally {
+		cfRelease(attribute);
+	}
 }
 
 /**
@@ -4299,8 +4364,14 @@ function assertStillObservedControl(
 	if (facts.role === observed.role && facts.label === observed.label && Math.round(facts.frame.y) === observed.y) {
 		return;
 	}
-	throw new Error(
-		`element ${elementIndex} is now ${facts.role} "${facts.label ?? ""}", not the observed control; observe the app again before acting`,
+	throw notObservedControl(elementIndex, facts);
+}
+
+/** A text's label is what it says, which can be the content of a secret field around it, so only a control is quoted. */
+function notObservedControl(elementIndex: number, facts: Pick<AXElementFacts, "role" | "label">): Error {
+	const name = facts.role === "AXStaticText" ? "" : ` "${facts.label ?? ""}"`;
+	return new Error(
+		`element ${elementIndex} is now ${facts.role}${name}, not the observed control; observe the app again before acting`,
 	);
 }
 

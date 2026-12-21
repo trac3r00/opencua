@@ -468,6 +468,25 @@ describe("notificationcenter #given a fake Notification Center accessibility tre
 		expect(performed).toEqual([{ node: second, action: custom }]);
 	});
 
+	it("hides the text a credential field in a notification repeats inside it, and still closes that notification", async () => {
+		const reply = {
+			role: "AXTextField",
+			label: "Verification code",
+			children: [{ role: "AXStaticText", value: "481516" }],
+		};
+		const asked = item("Enter the code");
+		const { source, performed } = center([
+			dialog([{ ...asked, children: [...(asked.children ?? []), reply] } as FakeNode]),
+		]);
+		const snapshot = await source.read("notificationcenter");
+		expect(snapshot.notifications?.items[0]?.text).toContain("Enter the code");
+		expect(JSON.stringify(snapshot.notifications)).not.toContain("481516");
+		const action = snapshot.notifications?.items[0]?.actions[0];
+		if (action === undefined) throw new Error("the notification offered no Close");
+		await source.act(snapshot, Number(action.element_index), action.action);
+		expect(performed).toHaveLength(1);
+	});
+
 	it("performs only the selected item's observed Close, releasing both walks", async () => {
 		const button = close();
 		const { source, performed, released } = center([dialog([item("First"), item("Second", button)])]);

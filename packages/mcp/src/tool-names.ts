@@ -24,6 +24,7 @@ export const APP_MUTATION_TOOL_NAMES = [
 	"set_value",
 	"set_fields",
 	"run_steps",
+	"run_goals",
 	"select_text",
 	"drag",
 	"scroll",

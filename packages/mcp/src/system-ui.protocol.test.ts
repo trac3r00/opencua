@@ -177,6 +177,27 @@ describe("get_app_state #given a system UI target as app #when observed #then it
 		expect(s.harness.computer.effects).toEqual([]);
 	});
 
+	it("hides the text of a panel's credential field in an observation and in a search", async () => {
+		const source: SystemUiSource = {
+			read: async (target) => ({
+				target,
+				elements: [element(0, "control", "AXTextField", "Verification code", [], { value: "481516" })],
+				truncated: false,
+				unanswered: [],
+				open: true,
+			}),
+			act: async () => undefined,
+			close: () => undefined,
+		};
+		const s = await setup({ source });
+		const seen = await call(s, "get_app_state", { app: "controlcenter" });
+		const found = await call(s, "find_elements", { app: "controlcenter", query: { label: "Verification code" } });
+		for (const reply of [seen, found]) {
+			expect(JSON.stringify(reply)).toContain("Verification code");
+			expect(JSON.stringify(reply)).not.toContain("481516");
+		}
+	});
+
 	it("answers the menu bar with the front app, the apps that did not answer, and each element's owner", async () => {
 		const s = await setup();
 

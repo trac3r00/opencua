@@ -29,6 +29,7 @@ import {
 	setElementValue,
 	withCursorIdentity,
 	withTargetedApp,
+	withoutSecret,
 } from "@opencua/core/light";
 import { SdkError } from "./errors.js";
 import { LiveStream, type LiveStreamOptions } from "./live.js";
@@ -626,6 +627,7 @@ export class AppSession {
 		if (match === undefined) {
 			const near = observation
 				.nearMisses(target, 3)
+				.map(withoutSecret)
 				.map((el) => `${el.role}(${el.label ?? el.value ?? `#${el.id}`})`)
 				.join(", ");
 			throw new SdkError(
