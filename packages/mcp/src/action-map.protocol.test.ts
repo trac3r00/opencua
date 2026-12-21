@@ -2,8 +2,14 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AppKnowledge, type AppState, KnowledgeStore } from "@opencua/core";
-import { ACTION_MAP_MAX_BYTES, type ActionMap, type KnowledgeRecall, buildActionMap } from "./action-map.js";
+import { type AXTreeElement, AppKnowledge, type AppState, KnowledgeStore } from "@opencua/core";
+import {
+	ACTION_MAP_MAX_BYTES,
+	type ActionMap,
+	type KnowledgeRecall,
+	buildActionMap,
+	unsupportedActionMap,
+} from "./action-map.js";
 import { GuardedSession } from "./guarded-session.js";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -71,6 +77,31 @@ function tokenOf(reply: Record<string, unknown>): string {
 
 function inputs(computer: FakeGuardedComputer): unknown[] {
 	return computer.effects.filter((effect) => effect.kind !== "close");
+}
+
+async function readWith(elements: AXTreeElement[]): Promise<AppState> {
+	const session = new GuardedSession(new FakeGuardedComputer());
+	const token = tokenOf(jsonPayload(await session.observe({ app: "Finder", diffOnly: false })));
+	let read: AppState | undefined;
+	await session.verify(token, "Finder", { checks: [{ element_index: String(OPEN), exists: true }] }, (state) => {
+		read = { ...state, elements };
+	});
+	if (read === undefined) {
+		throw new Error("no fresh state");
+	}
+	return read;
+}
+
+function textField(id: number, label: string, actions: string[] = []) {
+	return {
+		id,
+		role: "AXTextField",
+		label,
+		value: "",
+		frame: { x: 200, y: id, width: 120, height: 24 },
+		actions,
+		children: [],
+	};
 }
 
 function knowledgeFile(dir: string): string | undefined {
@@ -143,7 +174,9 @@ describe("action map #given no action_goal #when an app is observed #then the re
 		const before = harness.computer.stateCalls;
 		const plain = await call(harness, "get_app_state", {});
 		const plainReads = harness.computer.stateCalls - before;
+		expect(harness.computer.stateOptions.at(-1)?.probeValueSettable).toBeUndefined();
 		const goal = await call(harness, "get_app_state", { action_goal: "open" });
+		expect(harness.computer.stateOptions.at(-1)?.probeValueSettable).toBe(true);
 
 		expect(plain["action_map"]).toBeUndefined();
 		expect(Object.keys(goal).filter((key) => key !== "action_map")).toEqual(
@@ -302,6 +335,34 @@ describe("action map #given a live read and what earlier runs learned #when a go
 });
 
 describe("action map #given controls a name alone cannot use #when a goal names them #then each says why", () => {
+	it("ranks by private labels without recall, ignoring values and never returning either", async () => {
+		const state = await readWith([
+			{ ...textField(1, "Private memo", ["AXSetValue"]), value: "Quartz" },
+			textField(2, "Quartz address", ["AXSetValue"]),
+		]);
+		const map = buildActionMap({ state, goal: "quartz" });
+
+		expect(map.controls).toEqual([
+			{ id: 2, role: "textfield", can: ["set_value"], status: "usable", m: 100 },
+			{ id: 1, role: "textfield", can: ["set_value"], status: "usable", m: 0 },
+		]);
+		expect(map.matched).toBe(1);
+		expect(JSON.stringify(map).toLowerCase()).not.toContain("quartz");
+	});
+
+	it("withholds credentials even when the field reports writable", async () => {
+		const labels = ["API Key", "비밀번호", "密码", "パスワード", "One-time code"];
+		const fields = labels.map((label, index) => ({
+			...textField(index, label, ["AXPress", "AXSetValue"]),
+			valueSettable: true,
+		}));
+		const map = buildActionMap({ state: await readWith(fields), goal: labels.join(" ") });
+
+		expect(map.controls).toEqual(
+			fields.map(({ id }) => ({ id, role: "textfield", can: [], status: "secure", m: 0 })),
+		);
+	});
+
 	it("marks two same-named buttons ambiguous, a button with no action, and a secure field without its label", async () => {
 		const computer = new FakeGuardedComputer();
 		const button = (id: number, label: string, actions: string[]) => ({
@@ -386,6 +447,27 @@ describe("action map #given controls a name alone cannot use #when a goal names 
 		expect(map.controls.some((control) => control.status === "usable" && control.can.includes("set_value"))).toBe(
 			true,
 		);
+	});
+
+	it("prefers explicit text writability over actions and only guesses when both are missing", async () => {
+		const state = await readWith([
+			{ ...textField(1, "Body"), role: "AXTextArea", valueSettable: true },
+			{ ...textField(2, "Query", ["AXSetValue"]), role: "AXSearchField", valueSettable: false },
+			{ ...textField(3, "City", ["AXPress"]), role: "AXComboBox", valueSettable: false },
+			textField(4, "Name", ["AXSetValue"]),
+			textField(5, "Memo"),
+			{ ...textField(6, "Open", ["AXPress"]), role: "AXButton", valueSettable: true },
+		]);
+		const map = buildActionMap({ state, goal: "edit" });
+		const byId = new Map(map.controls.map((control) => [control.id, control]));
+
+		expect(byId.get(1)).toMatchObject({ can: ["set_value"], status: "usable" });
+		expect(byId.get(2)).toMatchObject({ can: [], status: "no_action" });
+		expect(byId.get(3)).toMatchObject({ can: ["click"], status: "usable" });
+		expect(byId.get(4)).toMatchObject({ can: ["set_value"], status: "usable" });
+		expect(byId.get(5)).toMatchObject({ can: [], status: "unconfirmed", unconfirmed: ["set_value"] });
+		expect(byId.get(6)).toMatchObject({ can: ["click"], status: "usable" });
+		expect(map.controls.filter((entry) => entry.unconfirmed).map((entry) => entry.id)).toEqual([5]);
 	});
 
 	it("detects secure fields by role and credential label with no knowledge attached, listing no action or label", async () => {
@@ -476,6 +558,21 @@ describe("action map #given a learned route #when its first action is not live i
 		expect(await routeStatus(dir, computer)).toMatchObject({ status: "unconfirmed", ids: [72, 72, null] });
 	});
 
+	it("checks the same writability evidence before calling a set_value route ready", async () => {
+		for (const valueSettable of [true, false]) {
+			const dir = freshDir();
+			learn(dir, [{ type: "set_value", control: "Name", value: "<text>" }]);
+			const computer = new FakeGuardedComputer();
+			const field = textField(72, "Name", valueSettable ? [] : ["AXSetValue"]);
+			computer.extraElements.push({ ...field, valueSettable });
+
+			expect(await routeStatus(dir, computer)).toMatchObject({
+				status: valueSettable ? "ready" : "unconfirmed",
+				ids: [72, 72, null],
+			});
+		}
+	});
+
 	it("is unconfirmed when it starts with keys, typing or the clipboard, which no read can show", async () => {
 		for (const first of [
 			{ type: "press_keys", keys: ["cmd+n"] },
@@ -544,6 +641,36 @@ describe("action map #given text the agent wrote #when a goal repeats it #then n
 });
 
 describe("action map #given many controls or a goal in another script #when ranked #then it stays bounded and matches literally", () => {
+	it("bounds even a multibyte reason on an unsupported target", () => {
+		const map = unsupportedActionMap("open", "가".repeat(1500));
+		expect(map.read).toBe("none");
+		expect(Buffer.byteLength(JSON.stringify(map))).toBeLessThanOrEqual(4096);
+	});
+
+	it("fits exactly 4096 bytes with omission counts and drops another entry if one byte over", async () => {
+		const state = await readWith([]);
+		const padded = (padding: number) => {
+			const actions = [`AXShow${"X".repeat(padding)}`];
+			const elements = [textField(1, "Memo", actions), textField(2, "Memo", actions)];
+			return buildActionMap({ state: { ...state, elements }, goal: "memo" });
+		};
+		const small = padded(0);
+		const one = { ...small, controls: small.controls.slice(0, 1), matched: 1, omitted: { controls: 1 } };
+		const room = 4096 - Buffer.byteLength(JSON.stringify(one));
+
+		const exact = padded(room);
+		expect(Buffer.byteLength(JSON.stringify(exact))).toBe(4096);
+		expect(exact.controls.map((control) => control.id)).toEqual([1]);
+		expect(exact.omitted).toEqual({ controls: 1 });
+		expect(exact.matched).toBe(1);
+
+		const over = padded(room + 1);
+		expect(Buffer.byteLength(JSON.stringify(over))).toBeLessThanOrEqual(4096);
+		expect(over.controls).toEqual([]);
+		expect(over.omitted).toEqual({ controls: 2 });
+		expect(over.matched).toBe(0);
+	});
+
 	it("keeps at most twelve controls within the byte cap and counts the rest", async () => {
 		const computer = new FakeGuardedComputer();
 		for (let index = 0; index < 300; index += 1) {
@@ -625,6 +752,30 @@ describe("GuardedSession.verify #given a fresh-state callback #when the check's 
 		session.useKnowledge(new AppKnowledge({ stateDir: dir, versionOf: () => "1.0", enabled: () => true }));
 		return { session, computer };
 	}
+
+	it("rejects an apparently writable field when only its resolved live label names a credential", async () => {
+		const { session } = await sessionWith(freshDir());
+		const token = tokenOf(jsonPayload(await session.observe({ app: "Finder", diffOnly: false })));
+		const maps: ActionMap[] = [];
+		const checks = { checks: [{ element_index: String(NOTE), exists: true }] };
+		await session.verify(token, "Finder", checks, (state, recall) => {
+			const live = recall?.live;
+			const note = live?.controls.get(NOTE);
+			if (live === undefined || note === undefined) {
+				throw new Error("missing live Note field");
+			}
+			const controls = new Map(live.controls);
+			controls.set(NOTE, { ...note, label: "암호" });
+			maps.push(buildActionMap({ state, goal: "암호", recall: { ...recall, live: { ...live, controls } } }));
+		});
+		expect(maps[0]?.controls.find((control) => control.id === NOTE)).toEqual({
+			id: NOTE,
+			role: "textfield",
+			can: [],
+			status: "secure",
+			m: 0,
+		});
+	});
 
 	it("hands over the final read and recall for a valid token, which a pure action map ranks, and never the token", async () => {
 		const dir = freshDir();

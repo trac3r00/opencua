@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
-import { type GuardedComputerInterface, resolveAppPid, systemUiTargetOf, withCursorIdentity } from "@opencua/core";
+import {
+	type GuardedComputerInterface,
+	parseControlName,
+	resolveAppPid,
+	systemUiTargetOf,
+	withCursorIdentity,
+} from "@opencua/core";
 import { z } from "zod/v4";
 import { type GoalPlan, type GoalSpec, type GoalStep, runGoals } from "./goal-execution.js";
 import { DEFAULT_CONCURRENCY, GoalGraphError, MAX_CONCURRENCY, validateGoalGraph } from "./goal-scheduler.js";
@@ -164,7 +170,7 @@ function parseGoalStep(step: RunStep, where: string): GoalStep {
 	if ((target === undefined) === (control === undefined)) {
 		throw invalid(`${where} (${type}): name the control by exactly one of target {label, role?} or control`);
 	}
-	const named = target ?? { label: control ?? "" };
+	const named = target ?? strictly(namedTargetSchema, parseControlName(control ?? ""), `${where}.control`);
 	if (step.type === "set_value") {
 		return { type: "set_value", target: named, value: step.value, ...(control === undefined ? {} : { control }) };
 	}

@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AXTreeElement, PreflightResult } from "@opencua/core";
+import type { AXTreeElement, AppStateOptions, PreflightResult } from "@opencua/core";
 import { vi } from "@opencua/test-support";
 import { createHarness, jsonPayload, jsonText, observe } from "./protocol-client-harness.js";
 import { Deferred, type Effect, FakeGuardedComputer } from "./protocol-test-harness.js";
@@ -166,6 +166,57 @@ describe("run_goals execute #given an already met goal #when executed #then it i
 });
 
 describe("run_goals route choice #given a stale, a longer and an unsupported route #when executed #then the live direct route runs", () => {
+	for (const writable of [true, false]) {
+		it(`requires current AXValue evidence through dispatch (still writable: ${writable})`, async () => {
+			class AttributeComputer extends FakeGuardedComputer {
+				private probed = false;
+
+				override async getAppState(pid?: number, options?: AppStateOptions) {
+					const state = await super.getAppState(pid, options);
+					const evidence = options?.probeValueSettable ? { valueSettable: !this.probed || writable } : {};
+					if (options?.probeValueSettable) this.probed = true;
+					return {
+						...state,
+						elements: state.elements.map((element) =>
+							element.id === 20 ? { ...element, actions: [], ...evidence } : element,
+						),
+					};
+				}
+			}
+			const computer = new AttributeComputer();
+			const harness = await start(computer);
+			const token = await observe(harness);
+			expect(computer.stateOptions[0]?.probeValueSettable).toBeUndefined();
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Finder", observation_token: token }],
+				goals: [goal("note", [{ target: NOTE, value: "edit" }], [setNote("edit")])],
+				execute: true,
+			});
+			if (writable) {
+				expect(goals.get("note")?.status).toBe("verified");
+				expect(computer.fieldValues.get(20)).toBe("edit");
+				expect(computer.stateOptions.at(-1)?.probeValueSettable).toBeUndefined();
+			} else {
+				expect(goals.get("note")?.["error"]).toMatchObject({ code: "action_not_advertised" });
+				expect(inputEffects(harness)).toEqual([]);
+			}
+		});
+	}
+
+	it("resolves a role-qualified control without writing to its same-label sibling", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.extraElements.push(extraField(72, "AXButton", "Note", ["AXPress"]));
+		const harness = await start(computer);
+		const step = { type: "set_value", control: "Note|textfield", value: "edited" };
+		const { goals } = await runGoals(harness, {
+			targets: [{ app: "Finder", observation_token: await observe(harness) }],
+			goals: [goal("note", [{ target: NOTE, value: "edited" }], [{ id: "named", steps: [step] }])],
+			execute: true,
+		});
+		expect(goals.get("note")?.status).toBe("verified");
+		expect(inputEffects(harness)).toEqual([{ kind: "setValue", pid: 1234, id: 20, value: "edited" }]);
+	});
+
 	it("rejects the stale and unconfirmed routes, ranks the longer one lower and sends only the direct write", async () => {
 		const computer = new FakeGuardedComputer();
 		computer.extraElements.push(extraField(72, "AXTextField", "Memo", []));
@@ -894,6 +945,22 @@ const UNSAFE_LATE: readonly (readonly [string, string, (computer: FakeGuardedCom
 	];
 
 describe("run_goals dispatch admission #given a later control that shows up only after a click #when executed #then a goal step acts only on one exact, supported, non-secure control of the read it resolved in", () => {
+	for (const label of ["API Key", "Token", "인증번호", "Verification code"]) {
+		it(`refuses the newly revealed ${label} before writing to it`, async () => {
+			const computer = new FakeGuardedComputer();
+			onceInputWent(computer, () =>
+				computer.extraElements.push(lateControl(90, ["AXSetValue"], {}, "AXTextField", label)),
+			);
+			const steps = [
+				{ type: "click", target: { label: "Open" } },
+				{ type: "set_value", target: { label, role: "AXTextField" }, value: "ana" },
+			];
+			const { harness, goals } = await runLate(computer, "compact", [fillAfterOpen(steps, { label: "Open" })]);
+			expect(inputEffects(harness)).toEqual([OPENED]);
+			expect(goals.get("send")).toMatchObject({ sent: 1, error: { code: "secure_target" } });
+		});
+	}
+
 	for (const replies of ["compact", "verbose"] as const) {
 		for (const [name, code, appear, steps] of UNSAFE_LATE) {
 			it(`keeps the first click but sends nothing to ${name} (${replies})`, async () => {

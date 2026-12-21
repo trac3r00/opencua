@@ -360,6 +360,7 @@ export interface VerifyCheckRequest {
 }
 
 export interface VerifyRequest {
+	readonly probeValueSettable?: boolean;
 	readonly checks?: readonly VerifyCheckRequest[] | undefined;
 	readonly windowTitle?: string | undefined;
 	readonly timeoutMs?: number | undefined;
@@ -1146,6 +1147,7 @@ export class GuardedSession {
 			const startedAt = timingEnabled() ? performance.now() : undefined;
 			const stateOptions = {
 				...(request.diffOnly ? STRICT_DIFF_STATE_OPTIONS : STRICT_STATE_OPTIONS),
+				...(request.actionGoal === undefined ? {} : { probeValueSettable: true }),
 				...(request.appOnly === true ? { appOnly: true } : {}),
 				...(request.includeScreenshot === undefined ? {} : { includeScreenshot: request.includeScreenshot }),
 				...(request.includeAccessibilityTree === undefined
@@ -2404,6 +2406,7 @@ export class GuardedSession {
 			// batch waits or dispatches: from then on the UI is what the batch itself made of it.
 			let canReuseRead = true;
 			let treeReads = 0;
+			const probeWrites = control.admit !== undefined && steps.some((step) => step.type === "set_value");
 			// The last tree this batch read, kept so the cursor can head for a step's target before its fresh read.
 			let lastSeen: Awaited<ReturnType<GuardedSession["readFieldBaseline"]>>["elements"] | undefined;
 			const readBaseline = async (): ReturnType<GuardedSession["readFieldBaseline"]> => {
@@ -2414,7 +2417,7 @@ export class GuardedSession {
 					return { elements: reusable, changed: false };
 				}
 				treeReads += 1;
-				const read = await this.readFieldBaseline(expected.pid);
+				const read = await this.readFieldBaseline(expected.pid, probeWrites);
 				lastSeen = read.elements;
 				return read;
 			};
@@ -3815,6 +3818,7 @@ export class GuardedSession {
 				settleMs: 0,
 				...windowOption,
 				...(probe === true ? { probe } : {}),
+				...(request.probeValueSettable ? { probeValueSettable: true } : {}),
 			});
 			this.assertOpen();
 			const verification = await this.runChecks(targetPid, state, request, budgeted ? deadline : undefined);
@@ -4544,7 +4548,10 @@ export class GuardedSession {
 		};
 	}
 
-	private async readFieldBaseline(targetPid: number): Promise<{
+	private async readFieldBaseline(
+		targetPid: number,
+		probeValueSettable = false,
+	): Promise<{
 		readonly elements: ReadonlyMap<number, AXTreeElement>;
 		readonly changed: boolean;
 		readonly partial?: PartialRead;
@@ -4552,7 +4559,11 @@ export class GuardedSession {
 		this.assertOpen();
 		const bound = await this.boundWindowOption(targetPid);
 		const state = await timed("readFieldBaseline.getAppState", () =>
-			this.computer.getAppState(targetPid, { ...FIELD_VERIFY_STATE_OPTIONS, ...bound }),
+			this.computer.getAppState(targetPid, {
+				...FIELD_VERIFY_STATE_OPTIONS,
+				...bound,
+				...(probeValueSettable ? { probeValueSettable: true } : {}),
+			}),
 		);
 		this.assertOpen();
 		const cut = partialRead(state);

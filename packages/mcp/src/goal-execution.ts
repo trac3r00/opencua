@@ -3,6 +3,7 @@ import {
 	type AppState,
 	type ElementQuery,
 	incompleteWindowTree,
+	isSecureElement,
 	matchElements,
 	normalizeText,
 	parseControlName,
@@ -178,12 +179,7 @@ export function toRunStep(step: GoalStep): RunStep {
 }
 
 function isSecure(element: AXTreeElement, recall: KnowledgeRecall | undefined, control?: ActionMapControl): boolean {
-	return (
-		element.secure === true ||
-		element.role === "AXSecureTextField" ||
-		recall?.live?.secure.has(element.id) === true ||
-		control?.status === "secure"
-	);
+	return isSecureElement(element) || recall?.live?.secure.has(element.id) === true || control?.status === "secure";
 }
 
 type CheckAssessment = { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -253,11 +249,12 @@ function readOfOnly(element: AXTreeElement): AppState {
 function refusalFor(
 	step: ActionStep,
 	element: AXTreeElement,
-	recall: KnowledgeRecall | undefined,
-	mapped: ActionMapControl | undefined,
+	recall?: KnowledgeRecall,
+	mapped?: ActionMapControl,
 ): string | undefined {
+	if (isSecure(element, recall, mapped)) return "secure_target";
 	const alone = buildActionMap({ goal: "", state: readOfOnly(element) }).controls[0];
-	if (isSecure(element, recall, mapped) || alone?.status === "secure") {
+	if (alone?.status === "secure") {
 		return "secure_target";
 	}
 	const need = neededCan(step);
@@ -301,7 +298,7 @@ function admitGoalStep(
 	if (matches.length > 1) {
 		return { refused: "ambiguous_target" };
 	}
-	const refused = refusalFor(step, element, undefined, undefined);
+	const refused = refusalFor(step, element);
 	return refused === undefined ? { element } : { refused };
 }
 
@@ -534,7 +531,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 	/** One guarded read of the goal's checks on the target's newest token; the token it issues replaces the old. */
 	const freshCheck = async (
 		goal: GoalSpec,
-		timeoutMs: number,
+		phase: "plan" | "confirm",
 	): Promise<
 		| { readonly read: FreshRead; readonly verified: boolean; readonly count: number }
 		| { readonly blocked: string; readonly error?: { readonly code?: string; readonly message: string } }
@@ -546,7 +543,10 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		let read: FreshRead | undefined;
 		let result: ToolResult;
 		try {
-			result = await deps.session.verify(token, goal.target, verifyRequest(goal, timeoutMs), (state, recall) => {
+			const probeValueSettable =
+				phase === "plan" && goal.routes.some((route) => route.steps.some((step) => step.type === "set_value"));
+			const request = { ...verifyRequest(goal, 0), probeValueSettable };
+			result = await deps.session.verify(token, goal.target, request, (state, recall) => {
 				read = { state, recall };
 			});
 		} catch (error: unknown) {
@@ -567,7 +567,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 
 	const runOne = async (goal: GoalSpec, signal: AbortSignal | undefined): Promise<GoalReport> => {
 		if (isAborted(signal)) return { id: goal.id, status: "cancelled" };
-		const before = await freshCheck(goal, 0);
+		const before = await freshCheck(goal, "plan");
 		if ("blocked" in before) {
 			return {
 				id: goal.id,
@@ -696,7 +696,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...shown,
 			};
 		}
-		const after = await freshCheck(goal, 0);
+		const after = await freshCheck(goal, "confirm");
 		if ("blocked" in after) {
 			return {
 				id: goal.id,

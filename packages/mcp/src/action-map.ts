@@ -1,4 +1,11 @@
-import { type AXTreeElement, type AppKnowledge, type AppState, normalizeText, parseControlName } from "@opencua/core";
+import {
+	type AXTreeElement,
+	type AppKnowledge,
+	type AppState,
+	isSecureElement,
+	normalizeText,
+	parseControlName,
+} from "@opencua/core";
 import { ACTION_GOAL_MAX_LENGTH } from "./tool-schemas.js";
 
 /**
@@ -38,14 +45,11 @@ const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set([
 	"AXSecureTextField",
 ]);
 const UNTOLD_EFFECTS: ReadonlySet<string> = new Set(["none", "changes"]);
-/** A text field named for a credential is treated as secure when nothing else says so. */
-const SECURE_LABEL =
-	/pass(?:word|code|phrase)|\bpin\b|secret|credential|\botp\b|one[- ]time|\bcvv\b|\bcvc\b|\bssn\b|비밀번호|암호|패스워드|密码|パスワード/iu;
 const ASCII_WORD = /^[\x20-\x7e]*$/;
 const WORD = /[\p{L}\p{N}]+/gu;
 
 const USE_NOTE =
-	"Ranked for action_goal. id: this read's element, act with its token. can: run_steps step types the read shows the element supports (secondary:X = perform_secondary_action X). unconfirmed: a text field that shows no AXSetValue, so set_value is only a guess to verify. did/ends: effects seen in earlier runs, not promises. hints and combos with verified:false are history, not shown live. m: goal-word match 0-100.";
+	"Ranked for action_goal. id: this read's element, act with its token. can: run_steps step types the read shows the element supports (secondary:X = perform_secondary_action X). unconfirmed: text field writability unknown, verify before set_value. did/ends: effects seen in earlier runs, not promises. hints and combos with verified:false are history, not shown live. m: goal-word match 0-100.";
 
 export type ActionMapRead = "complete" | "partial" | "diff_only" | "none";
 export type ActionRisk = "overwrites_value" | "app_wide" | "opens_window" | "closes_window";
@@ -56,7 +60,7 @@ export interface ActionMapControl {
 	/** Absent for a secure field, and when the label did not pass the privacy filter. */
 	readonly label?: string;
 	readonly can: readonly string[];
-	/** Actions the read does not confirm but the role suggests (a text field without AXSetValue): a guess, never `can`. */
+	/** Actions the read does not confirm but the role suggests: a guess, never `can`. */
 	readonly unconfirmed?: readonly string[];
 	/** `no_action`: the read shows no action on it (disabled, or display only); a pointer click is unproven. `unconfirmed`: only a guess. */
 	readonly status: "usable" | "secure" | "unconfirmed" | "no_action";
@@ -188,13 +192,22 @@ function shortRole(role: string): string {
 	return role.replace(/^AX/, "").toLowerCase();
 }
 
+/** For text, an explicit AXValue writability check outranks the legacy action list. */
+function supportsSetValue(element: AXTreeElement): boolean | undefined {
+	const advertised = element.actions.includes(SET_VALUE);
+	if (!TEXT_ENTRY_ROLES.has(element.role)) {
+		return advertised;
+	}
+	return element.valueSettable ?? (advertised ? true : undefined);
+}
+
 function canOf(element: AXTreeElement): string[] {
 	const actions = element.actions.filter((action) => AX_NAME.test(action));
 	const can: string[] = [];
 	if (actions.includes(PRESS)) {
 		can.push("click");
 	}
-	if (actions.includes(SET_VALUE)) {
+	if (supportsSetValue(element)) {
 		can.push("set_value");
 	}
 	const secondary = [...new Set(actions.filter((action) => !NOT_SECONDARY.has(action)))]
@@ -203,18 +216,14 @@ function canOf(element: AXTreeElement): string[] {
 	return [...can, ...secondary.map((action) => `secondary:${action}`)];
 }
 
-/** What a text role suggests but the read does not confirm: AXValue is usually an attribute, not an AXSetValue action. */
-function unconfirmedOf(element: AXTreeElement): string[] {
-	return TEXT_ENTRY_ROLES.has(element.role) && !element.actions.includes(SET_VALUE) ? ["set_value"] : [];
+function isCandidate(element: AXTreeElement): boolean {
+	return TEXT_ENTRY_ROLES.has(element.role) || canOf(element).length > 0;
 }
 
-function looksSecure(element: AXTreeElement, label: string | undefined): boolean {
-	if (element.secure === true || element.role === "AXSecureTextField") {
-		return true;
-	}
+function looksSecure(element: AXTreeElement, label?: string): boolean {
 	return (
-		TEXT_ENTRY_ROLES.has(element.role) &&
-		[label, element.label].some((text) => text !== undefined && text !== null && SECURE_LABEL.test(text))
+		isSecureElement(element) ||
+		(label !== undefined && label !== element.label && isSecureElement({ ...element, label }))
 	);
 }
 
@@ -296,9 +305,10 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 	type LiveControl = { element: AXTreeElement; label?: string; key?: string; in?: string; secure: boolean };
 	const named: LiveControl[] = [];
 	if (live !== undefined) {
+		const secureIds = new Set(live.secure);
 		for (const [id, control] of live.controls) {
 			const element = byId.get(id);
-			if (element === undefined) {
+			if (element === undefined || secureIds.has(id)) {
 				continue;
 			}
 			if (looksSecure(element, control.label)) {
@@ -307,10 +317,9 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 				named.push({ element, label: control.label, key: control.key, in: control.in, secure: false });
 			}
 		}
-		const secureShown = new Set(named.filter((control) => control.secure).map((control) => control.element.id));
-		for (const id of live.secure) {
+		for (const id of secureIds) {
 			const element = byId.get(id);
-			if (element !== undefined && !secureShown.has(id)) {
+			if (element !== undefined) {
 				named.push({ element, secure: true });
 			}
 		}
@@ -318,16 +327,14 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 			...named.map((control) => control.element.id),
 			...live.menus.map((menu) => menu.elementId),
 		]);
-		const unnamed = elements.filter(
-			(element) => !listed.has(element.id) && (canOf(element).length > 0 || unconfirmedOf(element).length > 0),
-		).length;
+		const unnamed = elements.filter((element) => !listed.has(element.id) && isCandidate(element)).length;
 		if (unnamed > 0) {
 			omitted["unnamed"] = unnamed;
 		}
 	} else {
 		for (const element of elements) {
-			if (element.role !== "AXMenuItem" && (canOf(element).length > 0 || unconfirmedOf(element).length > 0)) {
-				named.push({ element, secure: looksSecure(element, undefined) });
+			if (element.role !== "AXMenuItem" && isCandidate(element)) {
+				named.push({ element, secure: looksSecure(element) });
 			}
 		}
 	}
@@ -345,11 +352,12 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 		named.map((control): Ranked<ActionMapControl> => {
 			const { element } = control;
 			const can = control.secure ? [] : canOf(element);
-			const guess = control.secure ? [] : unconfirmedOf(element);
+			const guess = !control.secure && supportsSetValue(element) === undefined ? ["set_value"] : [];
 			const known = control.key === undefined ? undefined : learned.get(control.key);
 			const did = tellingEffects(known?.effects);
 			const role = shortRole(element.role);
-			const m = goalMatch(control.secure ? [role] : [control.label ?? role, ...did], terms);
+			const labelForRanking = live === undefined && !control.secure ? element.label : control.label;
+			const m = goalMatch(control.secure ? [role] : [labelForRanking ?? role, ...did], terms);
 			const status = control.secure
 				? "secure"
 				: can.length > 0
@@ -358,7 +366,7 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 						? "unconfirmed"
 						: "no_action";
 			const risk = [
-				...(!control.secure && can.includes("set_value") && (element.value ?? "").length > 0
+				...(live !== undefined && !control.secure && can.includes("set_value") && (element.value ?? "").length > 0
 					? (["overwrites_value"] as const)
 					: []),
 				...effectRisks(did),
@@ -416,14 +424,17 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 		if (!("control" in step)) {
 			return step.type === "invoke_menu";
 		}
-		const actions = liveById.get(id)?.actions ?? [];
+		const element = liveById.get(id);
+		if (element === undefined) {
+			return false;
+		}
 		if (step.type === "click") {
-			return actions.includes(PRESS);
+			return element.actions.includes(PRESS);
 		}
 		if (step.type === "set_value") {
-			return actions.includes(SET_VALUE);
+			return supportsSetValue(element) === true;
 		}
-		return actions.includes(step.action);
+		return element.actions.includes(step.action) && (step.action !== SET_VALUE || supportsSetValue(element) === true);
 	};
 	const menuKey = (path: readonly string[]): string => path.map(normalizeText).join(" > ");
 	const liveMenuIds = new Map((live?.menus ?? []).map((menu) => [menuKey(menu.path), menu.elementId] as const));
@@ -615,33 +626,50 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 
 type Lists = Pick<ActionMap, "controls" | "combos" | "menus" | "hints">;
 
+function fits(map: ActionMap): boolean {
+	return Buffer.byteLength(JSON.stringify(map)) <= ACTION_MAP_MAX_BYTES;
+}
+
 function fitBestOfEachFirst(base: ActionMap, lists: Lists, omitted: Record<string, number>): ActionMap {
 	const kept: { [K in keyof Lists]: Lists[K][number][] } = { controls: [], combos: [], menus: [], hints: [] };
+	const keys = ["controls", "combos", "menus", "hints"] as const;
 	const queue: { list: keyof Lists; value: Lists[keyof Lists][number] }[] = [];
 	const longest = Math.max(...Object.values(lists).map((list) => list.length));
 	for (let index = 0; index < longest; index += 1) {
-		for (const list of ["controls", "combos", "menus", "hints"] as const) {
+		for (const list of keys) {
 			const value = lists[list][index];
 			if (value !== undefined) {
 				queue.push({ list, value });
 			}
 		}
 	}
+	const { v, ...fixed } = base;
+	let version = v;
 	const assembled = (): ActionMap => {
 		const all = [...kept.controls, ...kept.combos, ...kept.menus, ...kept.hints];
+		const counts = { ...omitted };
+		for (const key of keys) {
+			const left = lists[key].length - kept[key].length;
+			if (left > 0) {
+				counts[key] = (counts[key] ?? 0) + left;
+			}
+		}
 		return {
-			...base,
+			...fixed,
+			...(version === undefined ? {} : { v: version }),
 			matched: all.filter((entry) => entry.m > 0).length,
 			...kept,
-			...(Object.keys(omitted).length === 0 ? {} : { omitted: { ...omitted } }),
+			...(Object.keys(counts).length === 0 ? {} : { omitted: counts }),
 		};
 	};
+	if (version !== undefined && !fits(assembled())) {
+		version = undefined;
+	}
 	for (const entry of queue) {
 		const list: unknown[] = kept[entry.list];
 		list.push(entry.value);
-		if (Buffer.byteLength(JSON.stringify(assembled())) > ACTION_MAP_MAX_BYTES) {
+		if (!fits(assembled())) {
 			list.pop();
-			omitted[entry.list] = (omitted[entry.list] ?? 0) + 1;
 		}
 	}
 	return assembled();
@@ -649,7 +677,7 @@ function fitBestOfEachFirst(base: ActionMap, lists: Lists, omitted: Record<strin
 
 /** The map for a target that has no app read to rank (system UI, a whole display): it says so instead of guessing. */
 export function unsupportedActionMap(goal: string, reason: string): ActionMap {
-	return {
+	const map: ActionMap = {
 		read: "none",
 		reason,
 		terms: goalTerms(goal).length,
@@ -661,4 +689,5 @@ export function unsupportedActionMap(goal: string, reason: string): ActionMap {
 		reversible: "unknown",
 		use: USE_NOTE,
 	};
+	return fits(map) ? map : { ...map, reason: "unsupported" };
 }
