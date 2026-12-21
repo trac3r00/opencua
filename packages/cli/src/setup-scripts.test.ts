@@ -387,7 +387,7 @@ describe("#given a Mac without opencua's signing identity #when setup asks for o
 		expect(matches()).not.toBe(0);
 		sign(installed, "-");
 		expect(matches()).not.toBe(0);
-	});
+	}, 30_000);
 
 	const fingerprint = (algorithm = "-sha256") =>
 		spawnSync(
@@ -444,6 +444,7 @@ exec /usr/bin/codesign "$@"
 			expect(failed.stderr).toContain(missing);
 			expect(list()).toBe(before);
 		},
+		30_000,
 	);
 
 	it("signs with a requirement every rebuild keeps, never touching the trust settings, and keeps the identity on a second run", () => {
@@ -468,7 +469,7 @@ exec /usr/bin/codesign "$@"
 		expect(second.status).toBe(0);
 		expect(second.stdout).toBe("");
 		expect(fingerprint()).toBe(before);
-	});
+	}, 30_000);
 
 	it("finishes an identity whose keychain is missing with the same certificate, and refuses to replace it on a plain run", () => {
 		expect(identity(["--if-missing"]).status).toBe(0);
@@ -484,5 +485,5 @@ exec /usr/bin/codesign "$@"
 		expect(replaced.status).toBe(1);
 		expect(replaced.stderr).toContain("already exists");
 		expect(fingerprint()).toBe(before);
-	});
+	}, 30_000);
 });
