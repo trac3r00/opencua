@@ -22,6 +22,7 @@ export {
 	type AppKnowledgeOptions,
 	type AppKnowledgeRecord,
 	type CachedSpot,
+	HIDDEN_SECRET,
 	KNOWN_MAX_BYTES,
 	type KnowledgeApp,
 	type KnowledgeListing,
@@ -49,6 +50,7 @@ export {
 	parseControlName,
 	resolveSpotCacheTtlMs,
 	spotKey,
+	withoutSecret,
 } from "./knowledge/index.js";
 export {
 	AX_PRESS_ACTION,

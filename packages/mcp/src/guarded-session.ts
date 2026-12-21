@@ -40,6 +40,7 @@ import {
 	userPresentWouldRaise,
 	windowLeased,
 	withCursorPurpose,
+	withoutSecret,
 } from "@opencua/core";
 import type {
 	AXTreeElement,
@@ -457,6 +458,11 @@ export interface RunControl {
 	 * point, a search) is refused, and the batch reads at verified pace.
 	 */
 	readonly admit?: StepAdmission;
+	/**
+	 * Told the whole read `expect` was judged on, when it is of the window the batch acted in and earned the next token.
+	 * A caller with checks of its own then needs no second read of the same state.
+	 */
+	readonly onOutcome?: FreshStateCallback;
 }
 
 /** The read a run_steps step resolves its control in: its elements and whether it covered the whole window tree. */
@@ -1898,7 +1904,7 @@ export class GuardedSession {
 	}
 
 	/** Text a verification expects to read back is the person's content: no label that repeats it is learned. */
-	private taintExpect(expect: VerifyRequest | undefined): void {
+	taintExpect(expect: VerifyRequest | undefined): void {
 		const knowledge = this.knowledge;
 		if (knowledge === undefined || expect === undefined) {
 			return;
@@ -2296,7 +2302,7 @@ export class GuardedSession {
 					index,
 					written === undefined ? undefined : { ...written, y: Math.round(written.frame.y) },
 				);
-				const observedValue = readBack?.value ?? null;
+				const observedValue = readBack === undefined ? null : withoutSecret(readBack).value;
 				const verified = readsBackAs(readBack, update.value);
 				steps.push({
 					element_index: index,
@@ -2978,6 +2984,15 @@ export class GuardedSession {
 						windowEvents,
 						options.includeScreenshot === true,
 					)) ?? finalOutcome;
+				if (
+					verification !== undefined &&
+					shown === finalOutcome &&
+					finalOutcome.contextUnchanged &&
+					finalOutcome.nextToken !== undefined
+				) {
+					const read = { ...finalOutcome.state, elements: [...finalOutcome.elements] };
+					control.onOutcome?.(read, this.knowledge?.recall(read));
+				}
 				return observedRunStepsResult(
 					shown.state,
 					renameReturned
@@ -3886,14 +3901,14 @@ export class GuardedSession {
 				checks.push({
 					check: `${subject} value is ${JSON.stringify(check.value)}`,
 					verified: element.value === check.value,
-					actual: found(`value ${JSON.stringify(element.value)}`),
+					actual: found(`value ${JSON.stringify(withoutSecret(element).value)}`),
 				});
 			}
 			if (check.label !== undefined) {
 				checks.push({
 					check: `${subject} label is ${JSON.stringify(check.label)}`,
 					verified: element.label === check.label,
-					actual: found(`label ${JSON.stringify(element.label)}`),
+					actual: found(`label ${JSON.stringify(withoutSecret(element).label)}`),
 				});
 			}
 			if (check.value === undefined && check.label === undefined) {
@@ -4514,7 +4529,7 @@ export class GuardedSession {
 						setValue: {
 							element_index: check.elementIndex,
 							requested_value: check.value,
-							observed_value: element?.value ?? null,
+							observed_value: element === undefined ? null : withoutSecret(element).value,
 							verified:
 								contextUnchanged &&
 								element !== undefined &&

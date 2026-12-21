@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { AppState, ElementQuery } from "@opencua/core";
-import { describeQuery, incompleteWindowTree, matchElements, resolveAppPid } from "@opencua/core/light";
+import { describeQuery, incompleteWindowTree, matchElements, resolveAppPid, withoutSecret } from "@opencua/core/light";
 import { AX_PERMISSION_EXIT_CODE, type CommandResult, type ReadCommandHost, output } from "./read-commands.js";
 
 export type AppsQueryOptions = ElementQuery & {
@@ -43,8 +43,8 @@ function queryResult(
 	const matches = matchElements(state.elements, query).map(({ element }) => ({
 		id: element.id,
 		role: element.role,
-		label: element.label,
-		value: element.secure ? null : element.value,
+		label: withoutSecret(element).label,
+		value: element.secure ? null : withoutSecret(element).value,
 		frame: element.frame,
 	}));
 	const partial = incompleteWindowTree(state) !== undefined;

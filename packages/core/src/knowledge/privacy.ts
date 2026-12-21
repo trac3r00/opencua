@@ -149,6 +149,39 @@ export function isSecureElement(element: {
 	);
 }
 
+/** What a reply shows in place of a secret field's text. An empty field still reads as empty. */
+export const HIDDEN_SECRET = "(hidden: credential field)";
+
+/**
+ * The element as a reply may show it: a secret field keeps its caption and place but not what it holds. A text inside
+ * one (a web field repeats its value as a static text) hides its label too, since that label is the text. Checks and
+ * write read-backs compare the element itself, never this copy.
+ */
+export function withoutSecret<T extends { role: string; label: string | null; value: string | null; secure?: true }>(
+	element: T,
+): T {
+	if (!isSecureElement(element)) return element;
+	const hide = (text: string | null): string | null => (text ? HIDDEN_SECRET : text);
+	const isEntry = TEXT_ENTRY_ROLES.has(element.role) || element.role.includes("Secure");
+	return { ...element, label: isEntry ? element.label : hide(element.label), value: hide(element.value) };
+}
+
+/** The same tree with everything inside a secret field marked secure, so its text is hidden wherever it is shown. */
+export function markSecretContents<
+	T extends { id: number; role: string; label: string | null; children: readonly number[]; secure?: true },
+>(elements: T[]): T[] {
+	const inside = new Set<number>();
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const pending = elements.filter(isSecureElement).flatMap((element) => element.children);
+	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+		if (inside.has(id)) continue;
+		inside.add(id);
+		pending.push(...(byId.get(id)?.children ?? []));
+	}
+	if (inside.size === 0) return elements;
+	return elements.map((element) => (inside.has(element.id) ? { ...element, secure: true as const } : element));
+}
+
 /**
  * The menu path as it may be stored, or undefined: every title must be a chrome label, and no title above the last may
  * name a menu that lists a person's things (Open Recent, History, Window).

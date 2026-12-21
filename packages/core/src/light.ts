@@ -29,6 +29,7 @@ export {
 	learningEnabled,
 	resolveSpotCacheTtlMs,
 	spotKey,
+	withoutSecret,
 } from "./knowledge/index.js";
 export { AppApprovalStore } from "./permission/app-approval.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";

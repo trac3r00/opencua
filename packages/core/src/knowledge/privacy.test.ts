@@ -1,13 +1,16 @@
 import { describe, expect, it } from "bun:test";
 import {
+	HIDDEN_SECRET,
 	Taint,
 	chromeLabel,
 	chromeTitle,
 	isContentContainerRole,
 	isControlRole,
 	isSecureElement,
+	markSecretContents,
 	safeMenuPath,
 	scopedLabel,
+	withoutSecret,
 } from "./privacy.js";
 
 const scope = (titles: readonly string[], taint = new Taint(), appName = "Notes") => ({ appName, titles, taint });
@@ -125,6 +128,35 @@ describe("Taint #given text the agent typed or a file it named #when a label car
 		taint.add("Operation Bluebird");
 
 		expect(scopedLabel("Operation Bluebird", scope([], taint))).toBeUndefined();
+	});
+});
+
+describe("withoutSecret #given a web field that repeats its value inside #when shown #then neither copy is", () => {
+	const node = (id: number, role: string, label: string | null, value: string | null, children: number[] = []) => ({
+		id,
+		role,
+		label,
+		value,
+		children,
+	});
+
+	it("hides the text of the field and of everything inside it, and nothing beside it", () => {
+		const tree = [
+			node(0, "AXGroup", null, null, [1, 4]),
+			node(1, "AXTextField", "Access token", "abc123", [2]),
+			node(2, "AXGroup", null, null, [3]),
+			node(3, "AXStaticText", "abc123", "abc123"),
+			node(4, "AXTextField", "City", "Seoul"),
+		];
+		const shown = markSecretContents(tree).map(withoutSecret);
+		expect(JSON.stringify(shown)).not.toContain("abc123");
+		expect(shown[1]).toMatchObject({ label: "Access token", value: HIDDEN_SECRET });
+		expect(shown[4]).toEqual(node(4, "AXTextField", "City", "Seoul"));
+	});
+
+	it("still shows an empty field as empty", () => {
+		expect(withoutSecret(node(1, "AXTextField", "Password", "")).value).toBe("");
+		expect(withoutSecret(node(1, "AXTextField", "Password", null)).value).toBeNull();
 	});
 });
 

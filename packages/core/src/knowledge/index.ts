@@ -1,13 +1,16 @@
 export { type ActionOutcome, describeEffect, effectsOf } from "./effects.js";
 export { KNOWN_MAX_BYTES, type KnownSection, type LiveView, buildKnown } from "./known.js";
 export {
+	HIDDEN_SECRET,
 	Taint,
 	chromeLabel,
 	chromeTitle,
 	isContentContainerRole,
 	isControlRole,
 	isSecureElement,
+	markSecretContents,
 	safeMenuPath,
+	withoutSecret,
 } from "./privacy.js";
 export { type LearnableStep, generalizeStep, parseControlName } from "./routes.js";
 export {
