@@ -375,3 +375,58 @@ check<Overlay>("overlay", {
 	cover: ["retry", "short budget", "exhausted", "timeout", "poll again", "late reply", "mode matches"],
 	mutations: { extraTry: "ThreeAttempts", sleepAtLimit: "RetryHasBudget", acceptLate: "TimelyAck" },
 });
+
+type GoalPhase = "pending" | "running" | "verified" | "failed";
+type Schedule = {
+	readonly pc: "dispatch" | "aborted" | "done";
+	readonly conflict: "pid" | "resource" | "none";
+	readonly a: GoalPhase;
+	readonly b: GoalPhase;
+	readonly c: GoalPhase;
+};
+check<Schedule>("goal scheduler", {
+	Init: (["pid", "resource", "none"] as const).map((conflict) => ({
+		pc: "dispatch",
+		conflict,
+		a: "pending",
+		b: "pending",
+		c: "pending",
+	})),
+	Next(s, bug, emit) {
+		if (s.pc === "done") return;
+		if (s.pc === "dispatch") emit("abort", { ...s, pc: "aborted" });
+		if (s.pc === "dispatch" || bug === "ignoreAbort") {
+			if (s.a === "pending") return emit("start A", { ...s, a: "running" });
+			if (s.b === "pending" && (s.a === "verified" || (bug === "acceptFailure" && s.a === "failed"))) {
+				return emit("start B", { ...s, b: "running" });
+			}
+			const busy = s.a === "running" && s.conflict !== "none";
+			if (s.c === "pending" && (!busy || bug === `ignore:${s.conflict}`)) {
+				return emit(s.a === "running" ? "overlap A/C" : "start C", { ...s, c: "running" });
+			}
+		}
+		const running = (["a", "b", "c"] as const).filter((id) => s[id] === "running");
+		if (!running.length || (s.pc === "aborted" && bug === "skipDrain")) emit("finish", { ...s, pc: "done" });
+		for (const id of running) {
+			emit(s.pc === "aborted" ? "drain" : `verify ${id}`, { ...s, [id]: "verified" });
+			emit(`fail ${id}`, { ...s, [id]: "failed" });
+		}
+	},
+	invariant(s, n) {
+		if (n.b === "running" && s.a !== "verified") return "VerifiedPredecessor";
+		if (n.a === "running" && n.c === "running" && n.conflict !== "none") return `Exclusive:${n.conflict}`;
+		for (const id of ["a", "b", "c"] as const) {
+			if (s.pc === "aborted" && s[id] === "pending" && n[id] === "running") return "NoStartAfterAbort";
+			if (n.pc === "done" && s[id] === "running") return "DrainRunning";
+		}
+		return undefined;
+	},
+	cover: ["start B", "fail a", "start C", "overlap A/C", "abort", "drain"],
+	mutations: {
+		acceptFailure: "VerifiedPredecessor",
+		"ignore:pid": "Exclusive:pid",
+		"ignore:resource": "Exclusive:resource",
+		ignoreAbort: "NoStartAfterAbort",
+		skipDrain: "DrainRunning",
+	},
+});
