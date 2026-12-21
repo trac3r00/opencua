@@ -10,7 +10,9 @@ import {
 	formatDoctorReport,
 	machOArchitectures,
 	macosSupported,
+	nativeOutputNames,
 	parseSelfCheckOutput,
+	readNativeBinaries,
 	readNativeInputs,
 	readRtk,
 	rtkVersionOutput,
@@ -93,12 +95,34 @@ describe("#given Mach-O headers #when their architectures are read #then every s
 		expect(machOArchitectures(Buffer.alloc(4))).toBeUndefined();
 	});
 
+	it("ships the inventory and every helper that doctor checks", () => {
+		const { files } = JSON.parse(readFileSync(join(nativeDir, "../package.json"), "utf8"));
+		expect(files).toContain("native/outputs.txt");
+		for (const name of nativeOutputNames()) {
+			expect(files).toContain(`native/${name}`);
+		}
+	});
+
 	it("finds both an Apple Silicon and an Intel slice in the committed native binaries, built from the sources beside them", () => {
-		for (const name of ["libsckit.dylib", "cursor-overlay"]) {
-			const architectures = machOArchitectures(readFileSync(join(nativeDir, name)).subarray(0, 4096));
+		const binaries = readNativeBinaries(nativeDir);
+		expect(binaries.map(({ name }) => name)).toEqual(nativeOutputNames());
+		for (const { architectures } of binaries) {
 			expect(architectures).toEqual(expect.arrayContaining(["arm64", "x86_64"]));
 		}
 		expect(readNativeInputs(nativeDir)).toEqual({ matches: true, detail: "build-inputs.sha256 matches" });
+	});
+
+	it("fails readiness for a missing helper and a helper with only the wrong slice", () => {
+		const dir = mkdtempSync(join(tmpdir(), "opencua-doctor-native-"));
+		try {
+			writeFileSync(join(dir, "voice-input"), thinHeader(X86_64));
+			const facts = { ...readyFacts(), natives: readNativeBinaries(dir) };
+			expect(statusOf(facts, "native:voice-input")).toBe("fail");
+			expect(statusOf(facts, "native:virtual-space")).toBe("fail");
+			expect(evaluateDoctor(facts).ready).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
 

@@ -66,12 +66,16 @@ describe("set_fields #given observed text fields #when several values change #th
 		const harness = await createHarness();
 		closeHarness = harness.close;
 		const token = await observe(harness);
+		harness.computer.onStateCall = (n) => {
+			harness.computer.stateExtras = { windowTitle: n === 4 ? "Saved" : "Editing" };
+		};
 
-		await harness.client.callTool({
+		const result = await harness.client.callTool({
 			name: "set_fields",
 			arguments: { app: "Finder", observation_token: token, updates: [{ element_index: "20", value: "alpha" }] },
 		});
 
+		expect(jsonPayload(result)).toMatchObject({ windowTitle: "Saved", observation_token: expect.any(String) });
 		const verifyReads = harness.computer.stateOptions.filter(
 			(options) => options?.settleMs !== undefined && options.requireWindow === true,
 		);

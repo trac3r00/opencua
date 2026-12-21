@@ -31,7 +31,19 @@
 	"engines": {
 		"node": ">=20.0.0"
 	},
-	"files": ["dist", "!dist/opencua-mcp.app", "!dist/appicon.iconset", "assets", "skills", "README.md", "LICENSE"],
+	"files": [
+		"dist",
+		"!dist/opencua-mcp.app",
+		"!dist/appicon.iconset",
+		"!dist/protocol-app-fixtures.*",
+		"!dist/protocol-client-harness.*",
+		"!dist/protocol-test-harness.*",
+		"!dist/protocol-walk-order-computer.*",
+		"assets",
+		"skills",
+		"README.md",
+		"LICENSE"
+	],
 	"publishConfig": {
 		"access": "public"
 	}

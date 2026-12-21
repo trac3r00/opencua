@@ -52,8 +52,23 @@ removes the old entries so Privacy & Security lists it only once.
 
 ## Quickstart
 
+Choose **one** of these paths on your Mac.
+
+### Install with an AI agent
+
+Paste this into your agent, not Terminal:
+
+```text
+Install OpenCUA on this Mac and connect it to the agent I'm using now. Read https://raw.githubusercontent.com/trac3r00/opencua/main/LLM_SETUP.md and follow its installation and verification steps. Run the commands yourself. Leave macOS permission switches to me. Tell me what was verified and what I still need to do.
+```
+
+The [agent instructions](LLM_SETUP.md) require terminal access on the target Mac. The agent handles the
+download, build and client registration. You control the macOS permission switches.
+
+### Install in Terminal
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash)
 ```
 
 That one line clones OpenCUA into `~/.opencua/app`, builds it, installs the `opencua` command into
@@ -108,15 +123,19 @@ backed up before it changes.
 
 **1 · Install**
 
-Run the [one-liner](#quickstart). Setup builds everything, including a small signed helper app,
+Run the [one-liner](#install-in-terminal). Setup builds everything, including a small signed helper app,
 **opencua-mcp**. macOS ties its privacy permissions to that helper, so one grant covers every agent client.
 
 **2 · Connect your agent**
 
-Setup asks which installed clients to connect. To change that later:
+On a fresh interactive installation, setup runs `opencua config --quick` and asks two questions:
+which apps to restrict access to, then which installed
+clients to connect. Enter leaves app access unrestricted and accepts the listed clients. Type `none` at the
+client prompt to skip registration. Background control and the standard toolset are the defaults.
+To change those settings later, run `opencua config`.
 
 ```bash
-opencua config --detect          # which clients are installed
+opencua config --detect          # find clients and offer to connect new ones
 opencua config --register claude # or omo, codex, gemini, cursor, ...
 ```
 
@@ -142,10 +161,9 @@ earlier build ([details](docs/reference.md#permissions)).
 
 **4 · Verify**
 
-```bash
-opencua doctor        # read-only; exit 0 when ready
-opencua doctor --fix  # repair what is safe, ask before the rest
-```
+Setup runs `opencua doctor` for you. When it reports ready, try `opencua apps list` to see running
+apps without sending input. If setup reports a problem beyond permissions, use `opencua doctor --fix`
+to repair what is safe and ask before the rest.
 
 Restart the agent client so its server picks up the new permissions (a running server does not see a Screen
 Recording grant), then ask it to use an app by name.

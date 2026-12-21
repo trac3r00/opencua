@@ -1,4 +1,5 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { isRecord } from "./payload.js";
 import { NO_CHANGE_LIST_NOTE, OMITTED_ELEMENTS_NOTE, idList } from "./tool-result.js";
 
 /**
@@ -117,10 +118,6 @@ export class ReplyLedger {
 		this.facts.set(key, { value: now, at: this.replies });
 		return true;
 	}
-}
-
-function isRecord(value: unknown): value is Payload {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function drop(payload: Payload, keys: readonly string[]): void {
@@ -291,6 +288,21 @@ function isRows(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every((row) => typeof row === "string");
 }
 
+/** Compare against rows.join("\n") without building another tree-sized string on an unchanged read. */
+function sameRows(rows: readonly string[], snapshot: string): boolean {
+	let offset = 0;
+	for (let index = 0; index < rows.length; index++) {
+		if (index !== 0) {
+			if (snapshot[offset] !== "\n") return false;
+			offset += 1;
+		}
+		const row = rows[index] ?? "";
+		if (!snapshot.startsWith(row, offset)) return false;
+		offset += row.length;
+	}
+	return offset === snapshot.length;
+}
+
 /** Whether the caller asked for a part of the tree, or for all of it in its own words: then every row is sent. */
 function namesItsOwnRead(call: ReplyCall): boolean {
 	return ["subtree_of", "max_elements", "element_format"].some((key) => call.args[key] !== undefined);
@@ -316,15 +328,14 @@ function compactTree(ledger: ReplyLedger, call: ReplyCall, state: Payload, out: 
 		return;
 	}
 	const scope = `${String(state["pid"])}:${String(state["windowId"] ?? "app")}${state["appOnly"] === true ? ":menu" : ""}`;
+	const sent = call.args["diff_only"] === false ? undefined : ledger.trees.get(scope);
+	if (sent !== undefined && sameRows(rows, sent.last.rows)) {
+		drop(out, ["element_rows", "element_columns"]);
+		out["tree_unchanged_since"] = sent.last.token;
+		return;
+	}
 	const joined = rows.join("\n");
-	const sent = ledger.trees.get(scope);
-	if (sent !== undefined && call.args["diff_only"] !== false) {
-		if (sent.last.rows === joined) {
-			// The token named is the reply that listed rows, never one that itself only said "unchanged".
-			drop(out, ["element_rows", "element_columns"]);
-			out["tree_unchanged_since"] = sent.last.token;
-			return;
-		}
+	if (sent !== undefined) {
 		const current = new Set<string>();
 		const changed: string[] = [];
 		const moved = new Map<string, number[]>();

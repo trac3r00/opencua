@@ -33,6 +33,38 @@ afterEach(async () => {
 });
 
 describe("#given a wait condition that never appears #when its deadline expires #then elapsed time stays bounded", () => {
+	it.each([true, false])("rechecks on AX activity and trusts only fresh evidence (ready=%s)", async (ready) => {
+		let releases = 0;
+		class ChangingComputer extends FakeGuardedComputer {
+			watchVerificationChanges(pid: number) {
+				expect(pid).toBe(1234);
+				return {
+					drain: (ms: number) => {
+						expect(ms).toBe(0);
+						if (releases !== 0) return 0;
+						if (ready) this.stateExtras = { windowTitle: "Ready" };
+						return 1;
+					},
+					release: () => {
+						releases++;
+					},
+				};
+			}
+		}
+		const computer = new ChangingComputer();
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		useAdvancingClock();
+		const result = await harness.client.callTool({
+			name: "verify_state",
+			arguments: { app: "Finder", observation_token: token, window_title: "Ready", timeout_ms: 100 },
+		});
+		expect(jsonPayload(result)["verified"]).toBe(ready);
+		expect(computer.stateOptions).toHaveLength(3);
+		expect(releases).toBe(ready ? 1 : 2);
+	});
+
 	it("returns within the timeout plus one polling interval", async () => {
 		const harness = await createHarness(new FakeGuardedComputer(), async () => []);
 		closeHarness = harness.close;

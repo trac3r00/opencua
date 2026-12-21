@@ -64,6 +64,8 @@ export interface PreflightOptions {
 }
 
 export interface GuardedComputerInterface extends ComputerInterface {
+	/** Optional wake-up hint only. A notification never verifies the action. */
+	watchVerificationChanges?(pid: number): { drain(milliseconds: number): number; release(): void } | null;
 	getInputObservation(targetPid: number): InputObservation | undefined;
 	preflightInput(expected: InputObservation, options?: PreflightOptions): Promise<PreflightResult>;
 	/**
