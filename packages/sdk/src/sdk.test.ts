@@ -383,6 +383,26 @@ describe("OpenCUA SDK", () => {
 		]);
 	});
 
+	it("maps a whole drag in one window viewport and refreshes it for the next stroke", async () => {
+		const fake = new FakeComputer(SAMPLE_APPS);
+		const notes = await createOpenCUA({ computer: fake }).app(101, { windowId: 1010 });
+		let origin = -500;
+		fake.getScreenshotViewport = async () => {
+			expect(currentInputScope()?.target).toEqual({ pid: 101, windowId: 1010 });
+			const x = origin;
+			origin += 100;
+			return { windowBounds: { x, y: 20, width: 500, height: 350 }, screenshotWidth: 1000, screenshotHeight: 700 };
+		};
+		for (const x of [-500, -400]) {
+			await notes.drag({ x: 10, y: 20 }, { x: 90, y: 80 }, { waypoints: [{ x: 40, y: 60 }] });
+			expect(fake.calls.at(-1)).toMatchObject({
+				method: "drag",
+				scopedWindowId: 1010,
+				args: [{ from: { x: x + 5, y: 30 }, waypoints: [{ x: x + 20, y: 50 }], to: { x: x + 45, y: 60 } }],
+			});
+		}
+	});
+
 	it("cannot replace a pinned observation with another document or accept a substituted window", async () => {
 		const fake = new FakeComputer(SAMPLE_APPS);
 		const other = { ...makeAppState(101, BASE_ELEMENTS), windowId: 90 };
@@ -463,6 +483,8 @@ describe("OpenCUA SDK", () => {
 			await expect(notes.hover({ x: 1, y: 2 })).rejects.toThrow(InputInterrupted);
 			cancelled = false;
 			await expect(notes.pinch(2, { target: { x: 1, y: 2 } })).rejects.toThrow(InputInterrupted);
+			cancelled = false;
+			await expect(notes.drag({ x: 1, y: 2 }, { x: 3, y: 4 })).rejects.toThrow(InputInterrupted);
 		});
 		const failure = new Error("driver refused gesture");
 		fake.pinch = async () => {
