@@ -145,6 +145,7 @@ import {
 	partialReadMiss,
 	postActionErrorResult,
 	refusalResult,
+	setFieldsDelivery,
 	stateResult,
 	targetStateResult,
 	textResult,
@@ -2218,7 +2219,7 @@ export class GuardedSession {
 					steps.push({
 						element_index: index,
 						requested_value: update.value,
-						input_dispatched: false,
+						...failedDelivery(error, {}),
 						status: "unverified",
 						reason: error instanceof Error ? error.message : String(error),
 					});
@@ -2227,7 +2228,19 @@ export class GuardedSession {
 				}
 
 				const written = baseline.elements.get(index);
-				baseline = await this.readFieldBaseline(expected.pid);
+				try {
+					baseline = await this.readFieldBaseline(expected.pid);
+				} catch (error: unknown) {
+					steps.push({
+						element_index: index,
+						requested_value: update.value,
+						input_dispatched: true,
+						status: "unverified",
+						reason: "the value was written, but the field could not be read back",
+					});
+					this.clearTokenFor(expected.pid);
+					return postActionErrorResult(error, { setFields: summarize(steps, updates.length, true, uiChanged) });
+				}
 				uiChanged = uiChanged || baseline.changed;
 				const readBack = relocatedElement(
 					baseline.elements.values(),
@@ -2283,7 +2296,7 @@ export class GuardedSession {
 				);
 			} catch (error: unknown) {
 				this.clearTokenFor(expected.pid);
-				return postActionErrorResult(error, { setFields: report });
+				return postActionErrorResult(error, { ...setFieldsDelivery(report), setFields: report });
 			}
 		});
 	}
@@ -5672,10 +5685,16 @@ export class GuardedSession {
 
 type HandsLaneSnapshot = HandsRunResult<unknown>["lanes"][number];
 
-/** A failed post can have delivered events. Preserve uncertainty rather than authorizing a blind retry. */
-function failedDelivery(error: unknown): Pick<RunStepReport, "input_dispatched" | "failure"> {
+/**
+ * A failed post can have delivered events. Preserve uncertainty rather than authorizing a blind retry. `untyped` is
+ * what an error that does not say how far it got means for the caller: nothing sent by default, unknown for a write.
+ */
+function failedDelivery(
+	error: unknown,
+	untyped: Pick<RunStepReport, "input_dispatched"> = { input_dispatched: false },
+): Pick<RunStepReport, "input_dispatched" | "failure"> {
 	const failure = error instanceof InputInterrupted ? error.failure : failurePayload(error).failure;
-	if (!failure) return { input_dispatched: false };
+	if (!failure) return untyped;
 	return {
 		failure,
 		...(failure.delivery === "unknown" ? {} : { input_dispatched: failure.delivery === "sent" }),
