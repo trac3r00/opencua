@@ -1,7 +1,15 @@
 import { describe, expect, it } from "bun:test";
 import type { KnowledgeRecall } from "./action-map.js";
-import { type GoalSpec, assessChecks, assessRoutes } from "./goal-execution.js";
-import { FakeGuardedComputer } from "./protocol-test-harness.js";
+import {
+	type GoalPlan,
+	type GoalRunDeps,
+	type GoalSpec,
+	assessChecks,
+	assessRoutes,
+	runGoals,
+} from "./goal-execution.js";
+import { Deferred, FakeGuardedComputer } from "./protocol-test-harness.js";
+import { createRunStepDriver } from "./step-actions.js";
 
 const goal: GoalSpec = {
 	id: "g",
@@ -130,6 +138,145 @@ describe("assessRoutes #given two one-click routes #when earlier runs saw one of
 		expect(closes.choice.selected).toBe("apply");
 		expect(unknown.choice.selected).toBe("open");
 		expect(quiet.choice.selected).toBe("open");
+	});
+});
+
+describe("runGoals #given a session whose reads and batches are held at chosen moments #when goals run #then no stale read or lost input is reported", () => {
+	const text = (payload: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(payload) }] });
+	const note = (value: string) => [{ target: { label: "Note", role: "textfield" }, value }];
+	const write = (id: string, label: string, value: string) => ({
+		id,
+		steps: [{ type: "set_value" as const, target: { label }, value }],
+	});
+	const press = { id: "press", steps: [{ type: "click" as const, target: { label: "Open" } }] };
+	const spec = (id: string, target: string, value: string, more: Partial<GoalSpec>): GoalSpec => ({
+		id,
+		target,
+		dependsOn: [],
+		resources: [],
+		checks: note(value),
+		routes: [write("w", "Note", value)],
+		...more,
+	});
+
+	async function run(
+		goals: readonly GoalSpec[],
+		hooks: {
+			readonly read?: (app: string, count: number) => Promise<void>;
+			readonly batch: (app: string, control: Parameters<GoalRunDeps["session"]["runSteps"]>[6]) => Promise<unknown>;
+		},
+		computer = new FakeGuardedComputer(),
+	) {
+		let issued = 0;
+		const reads = new Map<string, number>();
+		const next = () => `t${++issued}`;
+		const apps = [...new Set(goals.map((entry) => entry.target))];
+		const plan: GoalPlan = {
+			targets: apps.map((app) => ({ app, token: next() })),
+			goals,
+			execute: true,
+			fallback: true,
+			concurrency: 2,
+			pids: new Map(apps.map((app, index) => [app, 1234 + index])),
+		};
+		const report = await runGoals(plan, {
+			driver: createRunStepDriver(computer),
+			inCursorLane: (_pid, lane) => lane(),
+			session: {
+				taintExpect: () => undefined,
+				verify: async (_token, app, request, onFreshState) => {
+					const state = await computer.getAppState(1234);
+					const count = (reads.get(app) ?? 0) + 1;
+					reads.set(app, count);
+					await hooks.read?.(app, count);
+					onFreshState?.(state);
+					const value = state.elements.find((element) => element.id === 20)?.value;
+					const checks = request.checks ?? [];
+					return text({
+						observation_token: next(),
+						checks,
+						verified: checks.every((check) => check.value === value),
+					});
+				},
+				runSteps: async (_token, app, steps, _expect, _driver, _options, control) => {
+					const reply = await hooks.batch(app, control);
+					return text(
+						reply ?? {
+							observation_token: next(),
+							runSteps: { requested: steps.length, completed: steps.length, steps: steps.map(() => ({})) },
+							verification: { verified: computer.fieldValues.get(20) === "new", checks: [] },
+						},
+					);
+				},
+			},
+		});
+		return { byId: new Map(report.goals.map((entry) => [entry.id, entry])), reads };
+	}
+
+	it("does not reuse a read that began while another app's batch ran and answered after it", async () => {
+		const computer = new FakeGuardedComputer();
+		const batchBegan = new Deferred<void>();
+		const readBegan = new Deferred<void>();
+		const batchDone = new Deferred<void>();
+		const { byId, reads } = await run(
+			[
+				spec("b", "B", "new", {}),
+				spec("a0", "A", "draft", {}),
+				spec("a1", "A", "draft", { dependsOn: ["a0"] }),
+				spec("a2", "A", "draft", { dependsOn: ["a1", "b"], routes: [write("w", "Missing", "x")] }),
+			],
+			{
+				read: async (app, count) => {
+					if (app !== "A" || count > 2) return;
+					if (count === 1) return batchBegan.promise;
+					readBegan.resolve();
+					await batchDone.promise;
+					await new Promise((resolve) => setImmediate(resolve));
+				},
+				batch: async () => {
+					batchBegan.resolve();
+					await readBegan.promise;
+					computer.fieldValues.set(20, "new");
+					batchDone.resolve();
+					return undefined;
+				},
+			},
+			computer,
+		);
+		expect(byId.get("b")?.status).toBe("verified");
+		expect(reads.get("A")).toBe(3);
+		expect(byId.get("a2")?.status).toBe("blocked");
+	});
+
+	it("plans a fallback only on a read that itself shows nothing changed", async () => {
+		const computer = new FakeGuardedComputer();
+		const batches: string[] = [];
+		const { byId } = await run(
+			[spec("g", "A", "new", { routes: [write("w", "Note", "new"), press] })],
+			{
+				batch: async (app) => {
+					batches.push(app);
+					computer.fieldValues.set(21, "changed by the write");
+					return undefined;
+				},
+			},
+			computer,
+		);
+		expect(batches).toEqual(["A"]);
+		expect(byId.get("g")).toMatchObject({ status: "unverified", route: "w", sent: 1 });
+	});
+
+	it("counts an input a fallback sent before the batch was refused", async () => {
+		let batches = 0;
+		const longer = { id: "longer", steps: [...press.steps, ...write("s", "Status", "a").steps] };
+		const { byId } = await run([spec("g", "A", "new", { routes: [write("w", "Note", "new"), longer] })], {
+			batch: async (_app, control) => {
+				batches += 1;
+				control?.onProgress?.(1, 1, "dispatched");
+				return batches === 1 ? undefined : { paused: true, reason: "screen-locked" };
+			},
+		});
+		expect(byId.get("g")).toMatchObject({ status: "failed", route: "longer", tried: ["w"], sent: 2 });
 	});
 });
 

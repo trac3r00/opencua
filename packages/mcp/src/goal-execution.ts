@@ -586,7 +586,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 	const reports = new Map<string, GoalReport>();
 	const byId = new Map(plan.goals.map((goal) => [goal.id, goal]));
 	const planned = new Map<string, { readonly read: FreshRead; readonly at: number }>();
-	/** Batches started, and those still running, on any app: apps can show the same data, so a write to one ends them all. */
+	/** Batches started or ended, and those running, on any app: apps can show the same data, so a write to one ends all reads. */
 	let batches = 0;
 	let running = 0;
 	const writes = new Set(
@@ -663,11 +663,15 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		return { read, verified: payload["verified"] === true, count: checks };
 	};
 
-	/** One pass over a goal: its checks on a fresh read, then its best route. `ran` is what a next pass is judged by. */
+	/**
+	 * One pass over a goal: its checks on a fresh read, then its best route. `ran` is told a route whose checks failed,
+	 * and `mayFollow` judges, on the very read a next pass plans with, whether that pass may send anything.
+	 */
 	const attempt = async (
 		goal: GoalSpec,
 		signal: AbortSignal | undefined,
 		ran: (steps: readonly GoalStep[], before: AppState) => void,
+		mayFollow: (now: AppState) => boolean,
 	): Promise<GoalReport> => {
 		if (isAborted(signal)) return { id: goal.id, status: "cancelled" };
 		const before = await freshCheck(goal, "plan");
@@ -679,6 +683,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...(before.error ? { error: before.error } : {}),
 			};
 		}
+		if (!mayFollow(before.read.state)) return { id: goal.id, status: "blocked", reason: "context_changed" };
 		const assessed = assessChecks(before.read.state, before.read.recall, goal.checks);
 		if (!assessed.ok) {
 			return { id: goal.id, status: "blocked", reason: assessed.reason };
@@ -768,16 +773,18 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...shown,
 			};
 		} finally {
+			batches += 1;
 			running -= 1;
 		}
 		const payload = payloadOf(result);
 		keepToken(goal.target, payload);
 		const report = record(payload["runSteps"]);
 		const stepReports = Array.isArray(report?.["steps"]) ? report["steps"].map(record) : [];
-		const sent = stepReports.filter(
+		const reported = stepReports.filter(
 			(step) =>
 				step?.["input_dispatched"] !== false && step?.["status"] !== "skipped" && step?.["status"] !== "satisfied",
 		).length;
+		const sent = Math.max(reported, inputs);
 		if (result.isError === true || report === undefined) {
 			return {
 				id: goal.id,
@@ -850,11 +857,17 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		const sentInputs = new Set<string>();
 		let routes = goal.routes;
 		let last: GoalReport | undefined;
+		let mayFollow = (_now: AppState): boolean => true;
 		for (;;) {
 			const trace: { ran?: { readonly steps: readonly GoalStep[]; readonly before: AppState } } = {};
-			const report = await attempt({ ...goal, routes }, signal, (steps, before) => {
-				trace.ran = { steps, before };
-			});
+			const report = await attempt(
+				{ ...goal, routes },
+				signal,
+				(steps, before) => {
+					trace.ran = { steps, before };
+				},
+				mayFollow,
+			);
 			if (last !== undefined && (report.sent ?? 0) === 0) return last;
 			const shown: GoalReport =
 				last === undefined ? report : { ...report, sent: (last.sent ?? 0) + (report.sent ?? 0), tried: [...tried] };
@@ -864,8 +877,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 			for (const input of inputIdentities(ran.steps)) sentInputs.add(input);
 			routes = routes.filter((route) => !inputIdentities(route.steps).some((input) => sentInputs.has(input)));
 			if (routes.length === 0) return shown;
-			const now = await freshCheck(goal, "plan");
-			if ("blocked" in now || !leftNoTrace(ran.steps, ran.before, now.read.state)) return shown;
+			mayFollow = (now) => leftNoTrace(ran.steps, ran.before, now);
 			tried.push(report.route);
 			last = shown;
 		}
