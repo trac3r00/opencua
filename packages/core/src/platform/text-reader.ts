@@ -4,9 +4,11 @@ import type { OcrTextObservation } from "./macos-ffi/vision.js";
 
 const WORKER_PATH = fileURLToPath(new URL("./text-reader-worker.js", import.meta.url));
 const IDLE_STOP_MILLISECONDS = 60_000;
+/** An image not read by then never will be: its process is ended, and the next image starts another. */
+const HUNG_STOP_MILLISECONDS = 300_000;
 
 export interface TextReaderWorker {
-	send(message: unknown): void;
+	send(message: unknown, onFailure: () => void): void;
 	on(event: "message", listener: (message: unknown) => void): void;
 	on(event: "error" | "exit", listener: () => void): void;
 	kill(): void;
@@ -17,7 +19,10 @@ function startProcess(): TextReaderWorker {
 	child.unref();
 	child.channel?.unref();
 	return {
-		send: (message) => void child.send(message as object, () => undefined),
+		send: (message, onFailure) =>
+			void child.send(message as object, (error) => {
+				if (error !== null) onFailure();
+			}),
 		on: (event: string, listener: (message?: unknown) => void) => void child.on(event, listener),
 		kill: () => void child.kill("SIGKILL"),
 	};
@@ -38,23 +43,24 @@ export class TextReader {
 	private worker: TextReaderWorker | undefined;
 	private waiting: { readonly id: number; settle(texts: TextReaderReply["texts"]): void } | undefined;
 	private nextId = 1;
-	private idleTimer: ReturnType<typeof setTimeout> | undefined;
+	private stopTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(private readonly spawn: () => TextReaderWorker = startProcess) {}
 
 	/** The texts, or undefined when they are not there within the budget, also because an earlier image is still read. */
 	async read(image: Buffer, budgetMs: number): Promise<TextReaderReply["texts"]> {
 		if (this.waiting !== undefined) return undefined;
-		clearTimeout(this.idleTimer);
+		this.stopAfter(HUNG_STOP_MILLISECONDS);
 		const id = this.nextId++;
 		const answer = new Promise<TextReaderReply["texts"]>((resolve) => {
 			this.waiting = { id, settle: resolve };
 		});
 		try {
-			this.worker ??= this.start();
-			this.worker.send({ id, image: new Uint8Array(image) });
+			const worker = this.worker ?? this.start();
+			this.worker = worker;
+			worker.send({ id, image: new Uint8Array(image) }, () => this.end(worker));
 		} catch {
-			this.drop(this.worker);
+			this.close();
 		}
 		let budget: ReturnType<typeof setTimeout> | undefined;
 		const late = new Promise<undefined>((resolve) => {
@@ -68,9 +74,19 @@ export class TextReader {
 	}
 
 	close(): void {
-		clearTimeout(this.idleTimer);
-		this.worker?.kill();
-		this.drop(this.worker);
+		clearTimeout(this.stopTimer);
+		this.end(this.worker);
+	}
+
+	private end(worker: TextReaderWorker | undefined): void {
+		worker?.kill();
+		this.drop(worker);
+	}
+
+	private stopAfter(milliseconds: number): void {
+		clearTimeout(this.stopTimer);
+		this.stopTimer = setTimeout(() => this.close(), milliseconds);
+		this.stopTimer.unref?.();
 	}
 
 	private start(): TextReaderWorker {
@@ -88,8 +104,7 @@ export class TextReader {
 		const { waiting } = this;
 		this.waiting = undefined;
 		waiting?.settle(texts);
-		this.idleTimer = setTimeout(() => this.close(), IDLE_STOP_MILLISECONDS);
-		this.idleTimer.unref?.();
+		this.stopAfter(IDLE_STOP_MILLISECONDS);
 	}
 
 	private drop(worker: TextReaderWorker | undefined): void {

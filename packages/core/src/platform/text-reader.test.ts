@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { vi } from "@opencua/test-support";
 import { TextReader, type TextReaderWorker } from "./text-reader.js";
 
 const LONG = 60_000;
@@ -10,8 +11,11 @@ class FakeWorker implements TextReaderWorker {
 	killed = false;
 	private readonly listeners = new Map<string, (message?: unknown) => void>();
 
-	send(message: unknown): void {
+	failSend: (() => void) | undefined;
+
+	send(message: unknown, onFailure: () => void): void {
 		this.sent.push(message);
+		this.failSend = onFailure;
 	}
 
 	kill(): void {
@@ -60,6 +64,29 @@ describe("reading the text of an image in another process", () => {
 		workers[0]?.emit("message", { id: 2, texts });
 		expect(await next).toEqual(texts);
 		reader.close();
+	});
+
+	it("ends a worker the image did not reach, and one that never answers, so the next image is read", async () => {
+		vi.useFakeTimers();
+		try {
+			const { reader, workers } = readerWithWorkers();
+			const lost = reader.read(image, LONG);
+			workers[0]?.failSend?.();
+			expect(await lost).toBeUndefined();
+			expect(workers[0]?.killed).toBe(true);
+			const hung = reader.read(image, 1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(await hung).toBeUndefined();
+			expect(workers[1]?.killed).toBe(false);
+			await vi.advanceTimersByTimeAsync(300_000);
+			expect(workers[1]?.killed).toBe(true);
+			const next = reader.read(image, LONG);
+			workers[2]?.emit("message", { id: 3, texts });
+			expect(await next).toEqual(texts);
+			reader.close();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("answers nothing when the worker dies or cannot start, and starts another for the next image", async () => {

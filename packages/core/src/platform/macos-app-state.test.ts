@@ -451,6 +451,9 @@ describe("#given one observation #when the driver resolves its target window and
 				const city = { ...field, label: "City", value: "Seoul" };
 				expect(await look(undefined, [city, button])).toEqual(["given", undefined]);
 				expect(await look([line("Welcome", 400)])).toEqual(["given", undefined]);
+				expect(await look([])).toEqual(["given", undefined]);
+				expect(await look([line("Open", 200)])).toEqual(["given", undefined]);
+				expect(await look([line("Password abc123", 400)])).toEqual(["none", "credentials-not-covered"]);
 				const page = { ...element(3, "AXWebArea", "Form", null, 0), children: [1] };
 				expect(await look([line("API key abc123", 80)], [page, field, button])).toEqual(["given", undefined]);
 				expect(screenshotMock.coverImageRegions).toHaveBeenCalledTimes(1);

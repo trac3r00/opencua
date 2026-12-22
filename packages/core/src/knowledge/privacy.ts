@@ -311,26 +311,34 @@ export function tellsOfContent(elements: readonly Placed[]): boolean {
 	);
 }
 
-/** The texts an image shows that no element of the window accounts for: half of such a text at least lies outside them. */
-export function unreadTexts<S extends SeenText>(
-	seen: readonly S[],
-	elements: readonly (Placed & { readonly children: readonly number[] })[],
-): S[] {
-	const read = elements.filter(
-		(element) => writtenOn(element) !== "" && (element.children.length === 0 || TEXT_ENTRY_ROLES.has(element.role)),
-	);
+/** Points along a line of text at which it is looked up among the elements. */
+const LINE_SAMPLES = 20;
+
+/**
+ * The texts an image shows that no element of the window accounts for: less than half the line lies on a text, a field
+ * or a control. A window, a page or a group is no account of what is drawn in it.
+ */
+export function unreadTexts<S extends SeenText>(seen: readonly S[], elements: readonly Placed[]): S[] {
+	const read = elements.flatMap((element) => {
+		const { role, frame } = element;
+		const isContent = role === "AXStaticText" || TEXT_ENTRY_ROLES.has(role) || isControlRole(role);
+		return isContent && frame !== undefined && writtenOn(element) !== "" ? [frame] : [];
+	});
 	const title = normalizeText(elements.find(({ role }) => role === "AXWindow")?.label);
 	return seen.filter(({ text, box }) => {
 		if (normalizeText(text) === title) return false;
-		const accounted = read.reduce((area, { frame }) => area + (frame === undefined ? 0 : overlapArea(box, frame)), 0);
-		return accounted * 2 < box.width * box.height;
+		const y = box.y + box.height / 2;
+		const accounted = Array.from(
+			{ length: LINE_SAMPLES },
+			(_, index) => box.x + ((index + 0.5) * box.width) / LINE_SAMPLES,
+		);
+		const found = accounted.filter((x) =>
+			read.some(
+				(frame) => x >= frame.x && x <= frame.x + frame.width && y >= frame.y && y <= frame.y + frame.height,
+			),
+		);
+		return found.length * 2 < LINE_SAMPLES;
 	});
-}
-
-function overlapArea(one: Rect, other: Rect): number {
-	const width = Math.min(one.x + one.width, other.x + other.width) - Math.max(one.x, other.x);
-	const height = Math.min(one.y + one.height, other.y + other.height) - Math.max(one.y, other.y);
-	return width > 0 && height > 0 ? width * height : 0;
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */

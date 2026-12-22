@@ -831,4 +831,17 @@ describe("texts an image shows that the window's elements do not account for", (
 		];
 		expect(unreadTexts(seen, elements).map(({ text }) => text)).toEqual(["Password"]);
 	});
+
+	it("takes neither an empty page, a cut-off window nor a button over a corner, however often read, for the text", () => {
+		const seen = [line("Password abc123", 20, 60, 200)];
+		const button = at("AXButton", "Show", null, [20, 56, 50, 24]);
+		for (const elements of [
+			[at("AXWebArea", "Sign in", null, [0, 0, 600, 400])],
+			[at("AXWindow", "Sign in", null, [0, 0, 600, 400])],
+			[at("AXGroup", "Form", null, [0, 40, 600, 360])],
+			[button, button, button],
+		]) {
+			expect(unreadTexts(seen, elements)).toEqual(seen);
+		}
+	});
 });

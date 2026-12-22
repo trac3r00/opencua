@@ -2261,8 +2261,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	/**
 	 * Whether an image of a window whose page did not reach accessibility shows the name of a secret no element accounts
 	 * for: the field beside it cannot be found, so the image is not given out. When its text is not read in time, that
-	 * goes for a window accessibility tells no text or field of. A window whose elements account for every
-	 * text has no such page, and is not checked again.
+	 * goes for a window accessibility tells no text or field of. It is checked anew each time, since a
+	 * page can still be drawn, until the page is there.
 	 */
 	private async showsUnreadSecret(
 		image: WindowImage,
@@ -2277,9 +2277,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		);
 		const seen = await this.textReader.read(image.data, TEXT_CHECK_MILLISECONDS);
 		if (seen === undefined) return !tellsOfContent(elements);
-		const unread = unreadTexts(seen, elements);
-		if (unread.length === 0) this.picturedWindows.add(window.id);
-		return unread.some(({ text }) => namesSecret(text));
+		return unreadTexts(seen, elements).some(({ text }) => namesSecret(text));
 	}
 
 	/**

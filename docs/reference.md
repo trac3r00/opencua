@@ -598,8 +598,8 @@ An image asked for without the tree, or with a part of it, reads the window besi
 That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands. The first image of a
 window in an app with a WebKit page open waits for that page to reach accessibility, polling for up to 1.5 s.
 A page that has not by then (seen on a Mac under very heavy load) is checked by the text its image shows: when that
-names a credential no element accounts for, the reply has no image and says so. Observe again in a moment. When that
-text is not read within 2 s, only a window accessibility tells some text or field of keeps its image. What a window too
+names a credential no element accounts for, the reply has no image and says so. Observe again in a moment. This is
+done for every image until the page is there. When that text is not read within 2 s, only a window accessibility tells some text or field of keeps its image. What a window too
 large to be read in 1.5 s leaves out is shown as captured.
 
 Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
