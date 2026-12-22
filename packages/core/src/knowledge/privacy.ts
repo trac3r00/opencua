@@ -186,17 +186,19 @@ interface Placed {
 	readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 }
 
-/** How far a caption may stand from its field, in heights of the caption's own line. */
-const CAPTION_REACH = { left: 16, above: 1.5 };
+/** How far a caption may stand from its field, and a code's next box from the last, in heights of the caption's line. */
+const CAPTION_REACH = { left: 16, above: 1.5, nextBox: 1.5 };
 
 /**
  * The text that captions a field without a label of its own, as a person reads a form: the nearest one to its left on
- * its first line, else the nearest one right above it. A text without a letter (a currency sign, an asterisk) is none.
+ * its first line, else the nearest one right above it. A text with another field between belongs to that field, unless
+ * this one follows it closely and has no caption above either (the boxes of a code). A text without a letter (a currency
+ * sign, an asterisk) is none.
  */
-function captionOf(field: Placed, texts: readonly Placed[]): Placed | undefined {
+function captionOf(field: Placed, texts: readonly Placed[], entries: readonly Placed[]): Placed | undefined {
 	const at = field.frame;
 	if (at === undefined || at.width <= 0 || at.height <= 0) return undefined;
-	let left: { text: Placed; gap: number } | undefined;
+	let left: { text: Placed; gap: number; line: number } | undefined;
 	let above: { text: Placed; gap: number } | undefined;
 	for (const text of texts) {
 		const frame = text.frame;
@@ -207,7 +209,7 @@ function captionOf(field: Placed, texts: readonly Placed[]): Placed | undefined 
 		const toLeft = at.x - (frame.x + frame.width);
 		const firstLine = at.y + Math.min(at.height, line * 2);
 		if (middle >= at.y && middle <= firstLine && toLeft >= -slack && toLeft <= line * CAPTION_REACH.left) {
-			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft };
+			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft, line };
 			continue;
 		}
 		const upwards = at.y - (frame.y + line);
@@ -216,12 +218,21 @@ function captionOf(field: Placed, texts: readonly Placed[]): Placed | undefined 
 			if (above === undefined || upwards < above.gap) above = { text, gap: upwards };
 		}
 	}
-	return (left ?? above)?.text;
+	if (left === undefined) return above?.text;
+	const between = entries
+		.map((entry) => entry.frame)
+		.filter((frame) => frame !== undefined)
+		.filter((frame) => frame.y < at.y + at.height && frame.y + frame.height > at.y)
+		.map((frame) => at.x - (frame.x + frame.width))
+		.filter((gap) => gap >= -left.line / 2 && gap < left.gap);
+	if (between.length === 0) return left.text;
+	return above?.text ?? (Math.min(...between) <= left.line * CAPTION_REACH.nextBox ? left.text : undefined);
 }
 
 /** The ids of fields without a label that stand beside or under a caption naming a secret. */
 function captionedSecrets<T extends Placed & { readonly id: number }>(elements: readonly T[]): ReadonlySet<number> {
-	const fields = elements.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
+	const entries = elements.filter(({ role }) => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure"));
+	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
 	if (fields.length === 0) return new Set();
 	const written = ({ label, value }: Placed): string => `${label ?? ""} ${value ?? ""}`;
 	const texts = elements.filter((element) => element.role === "AXStaticText" && /\p{L}/u.test(written(element)));
@@ -230,7 +241,7 @@ function captionedSecrets<T extends Placed & { readonly id: number }>(elements: 
 	return new Set(
 		fields
 			.filter((field) => {
-				const caption = captionOf(field, texts);
+				const caption = captionOf(field, texts, entries);
 				return caption !== undefined && naming.has(caption);
 			})
 			.map((field) => field.id),

@@ -228,6 +228,37 @@ describe("markSecretContents #given fields without a label beside loose captions
 		expect(hidden([heading, text(1, "*", [20, 24, 8, 16]), field(2, "abc123", [32, 20, 200, 24])])).toEqual([2]);
 	});
 
+	it("never takes the caption of the next column's field, however the rows line up", () => {
+		for (let drift = -14; drift <= 14; drift += 1) {
+			expect([
+				drift,
+				hidden([
+					text(0, "City", [20, 110 + drift, 110, 17]),
+					field(1, "Seoul", [140, 106 + drift, 170, 24]),
+					text(2, "비밀번호", [340, 73, 110, 17]),
+					field(3, "abc123", [340, 94, 170, 24]),
+				]),
+			]).toEqual([drift, [3]]);
+			expect([
+				drift,
+				hidden([
+					text(0, "Password", [20, 110 + drift, 110, 17]),
+					field(1, "abc123", [140, 106 + drift, 170, 24]),
+					text(2, "City", [340, 73, 110, 17]),
+					field(3, "Seoul", [340, 94, 170, 24]),
+					field(4, "lone", [340, 106 + drift + 60, 170, 24]),
+				]),
+			]).toEqual([drift, [1]]);
+		}
+		expect(
+			hidden([
+				text(0, "Password", [20, 24, 60, 16]),
+				field(1, "abc123", [90, 20, 170, 24]),
+				field(2, "search", [320, 20, 170, 24]),
+			]),
+		).toEqual([1]);
+	});
+
 	it("hides every box of a code typed one digit at a time", () => {
 		const boxes = [0, 1, 2, 3].map((index) => field(index + 1, String(index), [150 + index * 40, 20, 32, 24]));
 		expect(hidden([text(0, "Verification code", [20, 24, 120, 16]), ...boxes])).toEqual([1, 2, 3, 4]);
