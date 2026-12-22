@@ -128,6 +128,7 @@ import {
 } from "./macos-ffi/select-text.js";
 import type { SkyLightTargetWindow } from "./macos-ffi/skylight.js";
 import { recognizeTextInImage } from "./macos-ffi/vision.js";
+import { hostsWebPages } from "./macos-ffi/web-content.js";
 import { refreshWindowListSnapshot, withWindowListSnapshot } from "./macos-ffi/window-list-snapshot.js";
 import {
 	selectedListItemNames,
@@ -341,6 +342,8 @@ export class MacOSHostComputer implements ComputerInterface {
 		readonly walkScopeKey?: string;
 	}>(hasCursorLanes);
 	/** What each app's latest walk showed, a probe's included: the ids a read of one part is chosen by are its ids. */
+	/** Windows an image was taken of, whose web content has by now been asked for (see lateWindowTree). */
+	private readonly picturedWindows = new Set<number>();
 	private readonly latestElementsByPid = new CursorKeyedObservations<readonly AXTreeElement[]>(hasCursorLanes);
 	/** The element whose edit the latest value write to each app began, until it is asked for (see takeBegunEdit). */
 	private readonly begunEdits = new Map<number, number>();
@@ -1628,7 +1631,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			screenshot:
 				options?.includeScreenshot === false || screenshotUnavailable !== undefined || windowless
 					? undefined
-					: { size, windowId: targetWindow?.id },
+					: { size, window: targetWindow },
 		}).catch(async (error: unknown) => {
 			// An app that does not answer for its window on another Space is not busy loading: macOS keeps that window from it.
 			if (
@@ -1689,7 +1692,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					screenshot:
 						options?.includeScreenshot === false || screenshotUnavailable !== undefined
 							? undefined
-							: { size, windowId: targetWindow.id },
+							: { size, window: targetWindow },
 				});
 				tree = captured.tree;
 			} else {
@@ -1997,7 +2000,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			const hidden =
 				search === undefined
 					? []
-					: secretFramesOf(readWindowTree(search.pid, window.id), {
+					: secretFramesOf(readWindowTree(search.pid, window), {
 							windowBounds: window.bounds,
 							screenshotWidth: captured.width,
 							screenshotHeight: captured.height,
@@ -2137,7 +2140,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		const image =
 			screenshot === undefined
 				? undefined
-				: this.captureAllowedScreenshot({ targetSize: screenshot.size, format: "jpeg" }, screenshot.windowId);
+				: this.captureAllowedScreenshot({ targetSize: screenshot.size, format: "jpeg" }, screenshot.window?.id);
 		let tree: ReturnType<typeof extractAccessibilityTree> | undefined;
 		let windowTree: ReturnType<typeof extractAccessibilityTree> | undefined;
 		try {
@@ -2153,8 +2156,8 @@ export class MacOSHostComputer implements ComputerInterface {
 				tree = await this.awaitSurfacePage(request.pid, request.walkOptions, tree);
 			}
 			const wholeWindow = tree !== undefined && !tree.truncated && request.walkOptions?.subtreeOf === undefined;
-			if (screenshot?.windowId !== undefined && !wholeWindow) {
-				windowTree = readWindowTree(request.pid, screenshot.windowId);
+			if (screenshot?.window !== undefined && !wholeWindow) {
+				windowTree = readWindowTree(request.pid, screenshot.window);
 			}
 		} catch (error) {
 			// The tree's failure is the one this observation reports; the capture still finishes before it does.
@@ -2165,7 +2168,9 @@ export class MacOSHostComputer implements ComputerInterface {
 			return { screenshot: undefined, tree };
 		}
 		try {
-			return { screenshot: await image, tree, ...(windowTree === undefined ? {} : { windowTree }) };
+			const captured = await image;
+			windowTree = (await this.lateWindowTree(request, tree ?? windowTree)) ?? windowTree;
+			return { screenshot: captured, tree, ...(windowTree === undefined ? {} : { windowTree }) };
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
 				return { screenshot: undefined, tree, masked: true };
@@ -2177,6 +2182,30 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * A window read again after its first image. WebKit builds a page's accessibility tree only once a client has asked
+	 * for it, so the first walk misses a page the image already shows. The wait for it is bounded, and only for an app
+	 * with a page open somewhere.
+	 */
+	private async lateWindowTree(
+		{ pid, screenshot }: ObservationCaptureRequest,
+		first: ReturnType<typeof extractAccessibilityTree> | undefined,
+	): Promise<ReturnType<typeof extractAccessibilityTree> | undefined> {
+		const window = screenshot?.window;
+		if (window === undefined || this.picturedWindows.has(window.id)) return undefined;
+		this.picturedWindows.add(window.id);
+		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree>): boolean =>
+			tree.elements.some(({ role, children }) => role === "AXWebArea" && children.length > 0);
+		if (first === undefined || showsPage(first) || !hostsWebPages(pid)) return undefined;
+		const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
+		let tree = readWindowTree(pid, window);
+		while (tree !== undefined && !showsPage(tree) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
+			tree = readWindowTree(pid, window);
+		}
+		return tree;
 	}
 
 	/**
@@ -3228,10 +3257,21 @@ async function settledWindowBounds(read: () => Promise<Rect | undefined>): Promi
 	return previous;
 }
 
-/** The window's elements, leaving the ids of the last read as they are; undefined when the app does not answer. */
-function readWindowTree(pid: number, windowId: number): ReturnType<typeof extractAccessibilityTree> | undefined {
+/** More elements than a read lists by default: what the window shows can come after thousands that are scrolled away. */
+const DRAWN_MAX_ELEMENTS = 10_000;
+
+/** What the window shows, leaving the ids of the last read as they are; undefined when the app does not answer. */
+function readWindowTree(
+	pid: number,
+	{ id, bounds }: Pick<SkyLightTargetWindow, "id" | "bounds">,
+): ReturnType<typeof extractAccessibilityTree> | undefined {
 	try {
-		return extractAccessibilityTree(pid, { windowId, signatureOnly: true });
+		return extractAccessibilityTree(pid, {
+			windowId: id,
+			signatureOnly: true,
+			drawnIn: bounds,
+			maxElements: DRAWN_MAX_ELEMENTS,
+		});
 	} catch {
 		return undefined;
 	}
@@ -3262,7 +3302,10 @@ interface ObservationCaptureRequest {
 	readonly walkOptions: AccessibilityTreeOptions | undefined;
 	/** Undefined when the observation carries no image. */
 	readonly screenshot:
-		| { readonly size: { readonly width: number; readonly height: number }; readonly windowId: number | undefined }
+		| {
+				readonly size: { readonly width: number; readonly height: number };
+				readonly window: SkyLightTargetWindow | undefined;
+		  }
 		| undefined;
 }
 

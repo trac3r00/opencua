@@ -588,9 +588,12 @@ A caption names one field, or the fields side by side under it. A field hidden i
 part that leaves its caption out.
 
 An image of a window, and the text recognized in one, has the area of each such field painted gray. The image keeps its
-size, so coordinates do not change. When the area cannot be painted, the reply says the
-window capture failed and keeps its elements. An image asked for without the tree reads the
-window beside the capture to find these fields; an app that does not answer accessibility is shown as captured.
+size, so coordinates do not change. When the area cannot be painted, the reply says the window capture failed and keeps
+its elements. An app that does not answer accessibility is shown as captured.
+
+An image asked for without the tree, or with a part of it, reads the window beside the capture to find these fields.
+That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands. The first image of a
+window in an app with a WebKit page open waits up to 1.5 s for that page to reach accessibility.
 
 Not hidden: a secret under a name that is not one of these or whose caption a truncated read left out, a field that
 first appears while a `run_hands` call is running, and images that are not of one window (`app:"screen"`,

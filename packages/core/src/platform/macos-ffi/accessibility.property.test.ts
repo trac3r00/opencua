@@ -8,6 +8,7 @@ interface AxNode {
 	readonly name: string;
 	readonly role: string;
 	subrole?: string;
+	frame?: AXElementFrame;
 	settableReply?: { code: number; byte: number } | "throw";
 	children: AxNode[];
 	windowId: number | undefined;
@@ -26,7 +27,13 @@ interface ArrRef {
 interface NullRef {
 	readonly kind: "null";
 }
-type Ref = AxNode | StrRef | ArrRef | NullRef;
+interface PairRef {
+	readonly kind: "pair";
+	/** 1 for a point, 2 for a size, as AXValueGetType names them. */
+	readonly type: 1 | 2;
+	readonly pair: readonly [number, number];
+}
+type Ref = AxNode | StrRef | ArrRef | NullRef | PairRef;
 
 interface FakeState {
 	app: AxNode;
@@ -103,6 +110,7 @@ function typeIdOf(ref: Ref): number {
 	if (ref.kind === "ax") return 4;
 	if (ref.kind === "str") return 1;
 	if (ref.kind === "arr") return 6;
+	if (ref.kind === "pair") return 5;
 	return 7;
 }
 
@@ -116,6 +124,14 @@ function attributeOf(element: AxNode, name: string): Ref | null {
 			return { kind: "str", value: element.name };
 		case "AXChildren":
 			return { kind: "arr", items: element.children };
+		case "AXPosition":
+			return element.frame === undefined
+				? null
+				: { kind: "pair", type: 1, pair: [element.frame.x, element.frame.y] };
+		case "AXSize":
+			return element.frame === undefined
+				? null
+				: { kind: "pair", type: 2, pair: [element.frame.width, element.frame.height] };
 		case "AXWindows":
 			return element.windows === undefined ? null : { kind: "arr", items: element.windows };
 		case "AXVisibleRows":
@@ -168,8 +184,13 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 	AXUIElementGetPid: () => -25205,
 	AXUIElementGetTypeID: () => 4,
 	AXValueGetTypeID: () => 5,
-	AXValueGetType: () => 0,
-	AXValueGetValue: () => false,
+	AXValueGetType: (ref: Ref) => (ref.kind === "pair" ? ref.type : 0),
+	AXValueGetValue: (ref: Ref, _type: number, out: Buffer) => {
+		if (ref.kind !== "pair") return false;
+		out.writeDoubleLE(ref.pair[0], 0);
+		out.writeDoubleLE(ref.pair[1], 8);
+		return true;
+	},
 	AXUIElementPerformAction: () => 0,
 	AXUIElementSetAttributeValue: () => 0,
 	AXUIElementIsAttributeSettable: (element: AxNode, attribute: StrRef, out: Uint8Array) => {
@@ -421,6 +442,33 @@ describe("AXValue writability evidence", () => {
 			assertBalanced(world);
 		});
 	}
+
+	it("lists what is outside the area an image shows without entering it, except a landmark or a box without a size", () => {
+		const all: AxNode[] = [];
+		const placed = (role: string, y: number, height: number, children: AxNode[] = []): AxNode =>
+			Object.assign(makeNode(all, role, children), { frame: { x: 0, y, width: 100, height } });
+		const shown = placed("AXGroup", 10, 20, [placed("AXTextField", 12, 10)]);
+		const edge = placed("AXGroup", 90, 20, [placed("AXTextField", 95, 10)]);
+		const past = placed("AXGroup", 100, 20, [placed("AXTextField", 105, 10)]);
+		const above = placed("AXGroup", -40, 20, [placed("AXTextField", -35, 10)]);
+		const header = placed("AXGroup", -200, 20, [placed("AXTextField", 50, 10)]);
+		header.subrole = "AXLandmarkBanner";
+		const portal = placed("AXGroup", 400, 0, [placed("AXTextField", 60, 10)]);
+		const window = makeNode(all, "AXWindow", [shown, edge, past, above, header, portal], 41);
+		window.frame = { x: 0, y: 0, width: 100, height: 100 };
+		const app = makeNode(all, "AXApplication", [window]);
+		app.windows = [window];
+		const world = { app, all, target: window };
+		install(world);
+
+		const tree = ax.extractAccessibilityTree(PID, { windowId: 41, signatureOnly: true, drawnIn: window.frame });
+
+		const entered = [shown, edge, header, portal].flatMap((node) => node.children.map(({ name }) => name));
+		expect(tree.elements.filter(({ role }) => role === "AXTextField").map(({ label }) => label)).toEqual(entered);
+		expect(tree.elements.filter(({ role }) => role === "AXGroup")).toHaveLength(6);
+		expect(tree.elements.flatMap(({ actions }) => actions)).toEqual([]);
+		assertBalanced(world);
+	});
 
 	it("does not spend AX calls on writability during a settle poll", () => {
 		const all: AxNode[] = [];

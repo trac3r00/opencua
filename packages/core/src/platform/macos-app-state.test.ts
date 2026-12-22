@@ -85,6 +85,8 @@ const screenshotMock = vi.hoisted(() => ({
 vi.mock("./macos-ffi/screenshot.js", () => screenshotMock);
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
+const webContentMock = vi.hoisted(() => ({ hostsWebPages: vi.fn(() => false) }));
+vi.mock("./macos-ffi/web-content.js", () => webContentMock);
 const hitTestMock = vi.hoisted(() => ({ elementHitAtPoint: vi.fn() }));
 vi.mock("./macos-ffi/ax-hit-test.js", () => hitTestMock);
 interface FakeWatch {
@@ -352,6 +354,29 @@ describe("#given one observation #when the driver resolves its target window and
 			expect(screenshotMock.coverImageRegions.mock.calls.map((call) => call[1])).toEqual([[area]]);
 			expect(state.screenshotBase64).toBe(covered.toString("base64"));
 			expect([state.screenshotWidth, state.screenshotHeight]).toEqual([2560, 1600]);
+		});
+
+		it("covers a secret on a page that reaches accessibility only after the first walk asked for it", async () => {
+			const window = element(0, "AXWindow", "Form", null, 0);
+			const page = { ...element(3, "AXWebArea", "Form", null, 0), children: [1] };
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			for (const late of [1, 3]) {
+				screenshotMock.coverImageRegions.mockClear();
+				let walked = 0;
+				accessibilityMock.extractAccessibilityTree.mockImplementation(() => {
+					walked += 1;
+					return {
+						axAvailable: true,
+						truncated: false,
+						walkKey: "scoped-window-99",
+						elements: walked > late ? [window, page, field] : [window],
+					};
+				});
+				const state = await read({});
+				expect(screenshotMock.coverImageRegions.mock.calls.map((call) => call[1])).toEqual([[area]]);
+				expect(state.screenshotBase64).toBe(covered.toString("base64"));
+			}
+			webContentMock.hostsWebPages.mockReturnValue(false);
 		});
 
 		it("leaves the image as captured when no field is secret or the secret one is empty", async () => {

@@ -1639,6 +1639,12 @@ export interface AccessibilityTreeOptions {
 	 */
 	readonly visibleOnly?: boolean;
 	/**
+	 * Read what is drawn inside this area (global points), for a signature-only walk: an element outside it is listed but
+	 * not entered, and no element is asked for its actions. A landmark is entered wherever it is, since a page can draw
+	 * a dialog on screen from inside a header that is scrolled away.
+	 */
+	readonly drawnIn?: AXElementFrame;
+	/**
 	 * Milliseconds the read may take. An app that answers slowly stops the walk there, and the elements read so far
 	 * come back marked truncated and timedOut; ids number the same walk order, so each still means the control a full
 	 * walk would give it. A walk that ran out because the app replied slowly (a reply of SLOW_AX_REPLY_MS or a messaging
@@ -1785,6 +1791,7 @@ function* treeWalk(pid: number, options: AccessibilityTreeOptions): TreeWalk<Acc
 			descriptor.visibleOnly,
 			deadline,
 			extensionMs,
+			options.drawnIn,
 		);
 		composePickerValues(elements);
 		const contentUnavailable =
@@ -2192,6 +2199,7 @@ function* walkElements(
 	visibleOnly: boolean,
 	deadline: number,
 	extensionMs: number,
+	drawnIn?: AXElementFrame,
 ): TreeWalk<{
 	skippedApplications: number;
 	depthTruncated: boolean;
@@ -2205,6 +2213,7 @@ function* walkElements(
 		skippedApplications: 0,
 		depthTruncated: false,
 		visibleOnly,
+		...(drawnIn === undefined ? {} : { drawnIn }),
 		deadline,
 		extensionMs,
 		slowReply: false,
@@ -2250,6 +2259,8 @@ interface WalkState {
 	timedOut: boolean;
 	depthTruncated: boolean;
 	readonly visibleOnly: boolean;
+	/** The only area read, and without actions; see AccessibilityTreeOptions.drawnIn. */
+	readonly drawnIn?: AXElementFrame;
 	/** Sheets, popovers, dialogs and modal windows walked so far, read from facts the walk already fetched. */
 	readonly overlays: AXOverlay[];
 }
@@ -3938,6 +3949,16 @@ function readWalkedElement(element: AXUIElementRef, depth: number, state: WalkSt
 	return walkedElement(element, depth, state, copyElementFacts(element, state), () => copyActionNames(element));
 }
 
+function isOutside({ frame, subrole }: AXElementFacts, area: AXElementFrame): boolean {
+	if (frame.width <= 0 || frame.height <= 0 || subrole?.startsWith("AXLandmark") === true) return false;
+	return (
+		frame.x >= area.x + area.width ||
+		frame.y >= area.y + area.height ||
+		frame.x + frame.width <= area.x ||
+		frame.y + frame.height <= area.y
+	);
+}
+
 /** What the walk keeps of an element whose facts are read; `actionNames` is asked only for a role that can act. */
 function walkedElement(
 	element: AXUIElementRef,
@@ -3950,14 +3971,15 @@ function walkedElement(
 	if (depth > 0 && facts.role === "AXApplication") {
 		return { facts, children: facts.children, actions: [], overlay: undefined };
 	}
-	const children = isTitleBarButton(facts)
-		? releasedChildren(facts.children)
-		: depth === 0 && facts.role === "AXApplication"
-			? menuBarLast(walkChildren(element, facts, state.visibleOnly))
-			: walkChildren(element, facts, state.visibleOnly);
+	const children =
+		isTitleBarButton(facts) || (state.drawnIn !== undefined && isOutside(facts, state.drawnIn))
+			? releasedChildren(facts.children)
+			: depth === 0 && facts.role === "AXApplication"
+				? menuBarLast(walkChildren(element, facts, state.visibleOnly))
+				: walkChildren(element, facts, state.visibleOnly);
 	try {
 		// A role that cannot act has no action list worth a round trip.
-		const actions = NON_ACTIONABLE_ROLES.has(facts.role) ? [] : actionNames();
+		const actions = NON_ACTIONABLE_ROLES.has(facts.role) || state.drawnIn !== undefined ? [] : actionNames();
 		const overlay = overlayRole(facts);
 		return {
 			facts,
