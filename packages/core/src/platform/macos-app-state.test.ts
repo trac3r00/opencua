@@ -361,6 +361,52 @@ describe("#given one observation #when the driver resolves its target window and
 		}
 	});
 
+	it("keeps a field hidden when it is read again without the caption beside it", async () => {
+		const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(null, JSON.stringify([app]), "");
+		});
+		const { x, y } = WINDOW_BOUNDS;
+		const node = (id: number, role: string, value: string | null, left: number, children: number[] = []) => ({
+			id,
+			role,
+			label: null,
+			value,
+			frame: { x: x + left, y: y + 20, width: 60, height: 20 },
+			actions: [],
+			children,
+		});
+		accessibilityMock.extractAccessibilityTree.mockImplementation(
+			(_pid: number, options: AccessibilityTreeOptions) => ({
+				axAvailable: true,
+				truncated: false,
+				walkKey: `scoped-${options.subtreeOf ?? "window"}`,
+				elements:
+					options.subtreeOf === undefined
+						? [
+								node(0, "AXStaticText", "API Key", 0),
+								node(1, "AXGroup", null, 70, [2]),
+								node(2, "AXTextField", "abc123", 70),
+							]
+						: [node(0, "AXGroup", null, 70, [1]), node(1, "AXTextField", "abc123", 70)],
+			}),
+		);
+		const computer = new MacOSHostComputer({ delivery: "background", stableElementIds: true });
+		const options = { settleMs: 0, includeScreenshot: false, windowId: 99 };
+		try {
+			const whole = await computer.getAppState(TARGET_PID, options);
+			const group = whole.elements.find((element) => element.role === "AXGroup");
+			if (group === undefined) throw new Error("the group was not read");
+			for (let read = 0; read < 2; read += 1) {
+				const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: group.id });
+				expect(part.elements).toMatchObject([{ role: "AXGroup" }, { role: "AXTextField", secure: true }]);
+				expect(part.elements[0]).not.toHaveProperty("secure");
+			}
+		} finally {
+			await computer.close();
+		}
+	});
+
 	it("#given a read without an image #when it observes #then the tree is read off this thread", async () => {
 		const computer = new MacOSHostComputer();
 		accessibilityMock.readAccessibilityTree.mockClear();

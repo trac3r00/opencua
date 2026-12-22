@@ -574,9 +574,10 @@ infer an action from a label, clear a group or treat panel closure as proof of d
 secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
 text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
 diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
-field. An empty field still reads as empty.
+field. An empty field still reads as empty. A text field without a label of its own goes by the text a person would read
+as its caption: the nearest one to its left on the same line, else the nearest one right above it.
 Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
-under another name, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
+under another name, beside a caption placed elsewhere (to the right, below) or cut from a partial read, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
 `observation.state` keeps the raw elements for your own code.
 
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other

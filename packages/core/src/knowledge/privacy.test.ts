@@ -168,6 +168,91 @@ describe("withoutSecret #given a web field that repeats its value inside #when s
 	});
 });
 
+describe("markSecretContents #given fields without a label beside loose captions #when marked #then only the field its own caption names a secret is hidden", () => {
+	type Box = readonly [x: number, y: number, width: number, height: number];
+	const at = (id: number, role: string, label: string | null, value: string | null, [x, y, width, height]: Box) => ({
+		id,
+		role,
+		label,
+		value,
+		frame: { x, y, width, height },
+		children: [] as number[],
+	});
+	const text = (id: number, value: string, box: Box) => at(id, "AXStaticText", null, value, box);
+	const field = (id: number, value: string, box: Box, label: string | null = null) =>
+		at(id, "AXTextField", label, value, box);
+	const hidden = (elements: ReturnType<typeof at>[]) =>
+		markSecretContents(elements)
+			.map(withoutSecret)
+			.filter((element) => element.value === HIDDEN_SECRET)
+			.map((element) => element.id);
+
+	it("reads captions to the left, row by row, at any scale", () => {
+		for (const scale of [1, 2]) {
+			const box = (x: number, y: number, width: number, height: number): Box => [
+				x * scale,
+				y * scale,
+				width * scale,
+				height * scale,
+			];
+			expect(
+				hidden([
+					text(0, "Account", box(20, 22, 60, 16)),
+					field(1, "ana", box(160, 18, 200, 24)),
+					text(2, "API Key:", box(20, 54, 60, 16)),
+					field(3, "abc123", box(160, 50, 200, 24)),
+					text(4, "City", box(20, 86, 60, 16)),
+					field(5, "Seoul", box(160, 82, 200, 24)),
+				]),
+			).toEqual([3]);
+		}
+	});
+
+	it("reads captions right above, in one column and in two", () => {
+		expect(
+			hidden([
+				text(0, "사용자", [20, 10, 60, 16]),
+				field(1, "ana", [20, 30, 200, 24]),
+				text(2, "비밀번호", [20, 64, 60, 16]),
+				field(3, "abc123", [20, 84, 200, 24]),
+				text(4, "Token", [240, 10, 60, 16]),
+				field(5, "t-1", [240, 30, 200, 24]),
+				field(6, "note", [240, 84, 200, 24]),
+			]),
+		).toEqual([3, 5]);
+	});
+
+	it("takes the caption on the field's line over a heading above it, and a sign without a letter for none", () => {
+		const heading = text(0, "Password settings", [20, 0, 200, 16]);
+		expect(hidden([heading, text(1, "User", [20, 24, 40, 16]), field(2, "ana", [70, 20, 200, 24])])).toEqual([]);
+		expect(hidden([heading, text(1, "*", [20, 24, 8, 16]), field(2, "abc123", [32, 20, 200, 24])])).toEqual([2]);
+	});
+
+	it("hides every box of a code typed one digit at a time", () => {
+		const boxes = [0, 1, 2, 3].map((index) => field(index + 1, String(index), [150 + index * 40, 20, 32, 24]));
+		expect(hidden([text(0, "Verification code", [20, 24, 120, 16]), ...boxes])).toEqual([1, 2, 3, 4]);
+	});
+
+	it("leaves a field with a label of its own, a far one and a document that mentions a password", () => {
+		expect(
+			hidden([
+				text(0, "Password", [20, 24, 60, 16]),
+				field(1, "Seoul", [90, 20, 200, 24], "City"),
+				field(2, "far", [900, 20, 200, 24]),
+				field(3, "below", [20, 200, 200, 24]),
+				at(4, "AXTextArea", null, "my password list", [0, 300, 600, 400]),
+				text(5, "password", [10, 310, 60, 16]),
+			]),
+		).toEqual([]);
+	});
+
+	it("hides what a captioned field repeats inside it", () => {
+		const outer = { ...field(1, "abc123", [90, 20, 200, 24]), children: [2] };
+		const tree = [text(0, "Password", [20, 24, 60, 16]), outer, text(2, "abc123", [94, 24, 60, 16])];
+		expect(JSON.stringify(markSecretContents(tree).map(withoutSecret))).not.toContain("abc123");
+	});
+});
+
 describe("isSecureElement #given a field that holds a secret #when classified #then it is secure whatever it is called", () => {
 	const field = (role: string, label: string | null, secure?: true) => ({
 		role,

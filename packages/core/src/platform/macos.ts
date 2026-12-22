@@ -23,7 +23,7 @@ import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } 
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
 import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
-import { isSecureElement, markSecretContents } from "../knowledge/privacy.js";
+import { isSecureElement, keepSecretMarks, markSecretContents } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
 import type {
@@ -1792,6 +1792,8 @@ export class MacOSHostComputer implements ComputerInterface {
 				subtreeOf: options?.subtreeOf,
 			});
 			elements = observed.elements;
+			if (options?.subtreeOf !== undefined)
+				elements = keepSecretMarks(this.lastAxTreeByPid.get(app.pid)?.elements, elements);
 			// An overlay whose element the tree does not list has no id to be named by.
 			overlays = overlays?.flatMap((overlay) => {
 				const elementId = observed.stableId(overlay.elementId);

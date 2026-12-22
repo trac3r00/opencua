@@ -179,16 +179,78 @@ export function withoutSecret<T extends { role: string; label: string | null; va
 /** A control inside a secret field (Show, Clear) names itself, not the secret, so its label is shown. */
 const OWN_LABEL_ROLE = /Button|Image|Menu/;
 
+interface Placed {
+	readonly role: string;
+	readonly label: string | null;
+	readonly value?: string | null;
+	readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+}
+
+/** How far a caption may stand from its field, in heights of the caption's own line. */
+const CAPTION_REACH = { left: 16, above: 1.5 };
+
 /**
- * The same tree with everything inside a secret field marked secure, so its text is hidden wherever it is shown.
- * `within` says the whole tree is a part of such a field, read on its own.
+ * The text that captions a field without a label of its own, as a person reads a form: the nearest one to its left on
+ * its first line, else the nearest one right above it. A text without a letter (a currency sign, an asterisk) is none.
  */
-export function markSecretContents<
-	T extends { id: number; role: string; label: string | null; children: readonly number[]; secure?: true },
->(elements: T[], within = false): T[] {
-	const inside = new Set<number>(within ? elements.map((element) => element.id) : []);
+function captionOf(field: Placed, texts: readonly Placed[]): Placed | undefined {
+	const at = field.frame;
+	if (at === undefined || at.width <= 0 || at.height <= 0) return undefined;
+	let left: { text: Placed; gap: number } | undefined;
+	let above: { text: Placed; gap: number } | undefined;
+	for (const text of texts) {
+		const frame = text.frame;
+		if (frame === undefined || frame.width <= 0 || frame.height <= 0) continue;
+		const line = frame.height;
+		const slack = line / 2;
+		const middle = frame.y + line / 2;
+		const toLeft = at.x - (frame.x + frame.width);
+		const firstLine = at.y + Math.min(at.height, line * 2);
+		if (middle >= at.y && middle <= firstLine && toLeft >= -slack && toLeft <= line * CAPTION_REACH.left) {
+			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft };
+			continue;
+		}
+		const upwards = at.y - (frame.y + line);
+		const overlaps = frame.x < at.x + at.width && frame.x + frame.width > at.x;
+		if (overlaps && upwards >= -slack && upwards <= line * CAPTION_REACH.above) {
+			if (above === undefined || upwards < above.gap) above = { text, gap: upwards };
+		}
+	}
+	return (left ?? above)?.text;
+}
+
+/** The ids of fields without a label that stand beside or under a caption naming a secret. */
+function captionedSecrets<T extends Placed & { readonly id: number }>(elements: readonly T[]): ReadonlySet<number> {
+	const fields = elements.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
+	if (fields.length === 0) return new Set();
+	const written = ({ label, value }: Placed): string => `${label ?? ""} ${value ?? ""}`;
+	const texts = elements.filter((element) => element.role === "AXStaticText" && /\p{L}/u.test(written(element)));
+	const naming = new Set<Placed>(texts.filter((text) => namesSecret(written(text))));
+	if (naming.size === 0) return new Set();
+	return new Set(
+		fields
+			.filter((field) => {
+				const caption = captionOf(field, texts);
+				return caption !== undefined && naming.has(caption);
+			})
+			.map((field) => field.id),
+	);
+}
+
+/**
+ * The same tree with every field captioned as a secret, and everything inside a secret field, marked secure, so its text
+ * is hidden wherever it is shown. `within` says the whole tree is a part of such a field, read on its own.
+ */
+export function markSecretContents<T extends Placed & { id: number; children: readonly number[]; secure?: true }>(
+	elements: T[],
+	within = false,
+): T[] {
+	const captioned = captionedSecrets(elements);
+	const inside = new Set<number>(within ? elements.map((element) => element.id) : captioned);
 	const byId = new Map(elements.map((element) => [element.id, element] as const));
-	const pending = elements.filter(isSecureElement).flatMap((element) => element.children);
+	const pending = elements
+		.filter((element) => isSecureElement(element) || captioned.has(element.id))
+		.flatMap((element) => element.children);
 	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
 		if (inside.has(id)) continue;
 		inside.add(id);
@@ -196,6 +258,20 @@ export function markSecretContents<
 	}
 	if (inside.size === 0) return elements;
 	return elements.map((element) => (inside.has(element.id) ? { ...element, secure: true as const } : element));
+}
+
+/**
+ * `elements` with the marks their ids carried in `before`, an earlier read of the same window: a read of one part can
+ * leave out the caption that marked a field in it.
+ */
+export function keepSecretMarks<T extends { id: number; secure?: true }>(
+	before: readonly T[] | undefined,
+	elements: T[],
+): T[] {
+	const marked = new Set(before?.filter(({ secure }) => secure === true).map(({ id }) => id));
+	return marked.size === 0
+		? elements
+		: elements.map((element) => (marked.has(element.id) ? { ...element, secure: true as const } : element));
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */
