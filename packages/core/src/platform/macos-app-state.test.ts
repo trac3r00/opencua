@@ -398,7 +398,7 @@ describe("#given one observation #when the driver resolves its target window and
 					return {
 						axAvailable: true,
 						truncated: false,
-						walkKey: `scoped-${options.subtreeOf ?? "window"}`,
+						walkKey: `scoped-${options.subtreeAskedAs ?? options.subtreeOf ?? "window"}`,
 						elements: numberedByLastWalk.map((index, id) => {
 							const [role, value, left, children] = form[index] ?? (["AXGroup", null, 0, []] as const);
 							return {

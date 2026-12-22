@@ -1329,6 +1329,33 @@ describe("#given a subtree observation #when an element index from the previous 
 		expect(subtree.elements.map((element) => element.role)).toEqual(["AXWindow", "AXTextField", "AXButton"]);
 	});
 
+	it("walks a subtree again from its own root as the same scope, unless the second walk ran out of time", async () => {
+		const { extractAccessibilityTree } = await import("./accessibility.js");
+		koffiMock.windowElement.children = [
+			{ type: "ax", attributes: { AXRole: "AXButton", AXTitle: "Before" }, children: [] },
+			{
+				type: "ax",
+				attributes: { AXRole: "AXGroup", AXTitle: "Form" },
+				children: [koffiMock.textField, koffiMock.targetButton],
+			},
+		];
+		const form = extractAccessibilityTree(process.pid, { windowId: 42 }).elements.find(
+			({ label }) => label === "Form",
+		);
+		if (form === undefined) throw new Error("the form was not observed");
+
+		const first = extractAccessibilityTree(process.pid, { windowId: 42, subtreeOf: form.id });
+		const askedAs = { windowId: 42, subtreeOf: 0, subtreeAskedAs: form.id };
+		const again = extractAccessibilityTree(process.pid, askedAs);
+		const cut = extractAccessibilityTree(process.pid, { ...askedAs, readBudgetMs: 0 });
+
+		expect(first.elements).toHaveLength(3);
+		expect(again).toEqual(first);
+		expect(cut).toMatchObject({ truncated: true, timedOut: true });
+		expect(cut.walkKey).not.toBe(first.walkKey);
+		expect(cut.walkScopeKey).toBeUndefined();
+	});
+
 	it("re-anchors element ids so a later action resolves inside the subtree", async () => {
 		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
 		extractAccessibilityTree(process.pid, { windowId: 42 });
