@@ -96,6 +96,42 @@ describe("#given an engaged hot frame source #when a vision call needs pixels #t
 		hotFrames.dispose();
 	});
 
+	it("captures anew, never from the warm frame, when the observed window shows a secret", async () => {
+		const worker = fakeWorker();
+		const hotFrames = new HotFrameSource({ spawnWorker: () => worker, maxAgeMs: 60_000 });
+		hotFrames.start(1234, 71, { width: 1000, height: 800 });
+		const jpeg = Buffer.from("warm-jpeg-bytes");
+		const frame = { type: "frame", bytes: new Uint8Array(jpeg), width: 1000, height: 800, hash: "warm-frame" };
+		worker.deliver(frame);
+		hotFrames.drop = () => undefined;
+		const computer = new FakeGuardedComputer();
+		computer.delivery = "background";
+		const observed = computer.getInputObservation.bind(computer);
+		computer.getInputObservation = (pid) => {
+			const observation = observed(pid);
+			return observation === undefined ? undefined : { ...observation, mayShowSecrets: true };
+		};
+		const harness = await createHarness(computer, undefined, undefined, {
+			serverOptions: { hotFramesSource: hotFrames },
+		});
+		closeHarness = harness.close;
+		const state = jsonPayload(
+			await harness.client.callTool({ name: "get_app_state", arguments: { app: "Finder", window_id: 71 } }),
+		);
+		const result = await harness.client.callTool({
+			name: "run_hands",
+			arguments: {
+				app: "Finder",
+				observation_token: state["observation_token"],
+				vision: { include_screenshot: true },
+				outcome: "live",
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({ hands: { vision: { captured: true, source: "live" } } });
+		expect(JSON.stringify(result.content)).not.toContain(jpeg.toString("base64"));
+		hotFrames.dispose();
+	});
+
 	it("falls back to the live capture when no warm frame exists", async () => {
 		const hotFrames = new HotFrameSource({ spawnWorker: () => fakeWorker() });
 		const computer = new FakeGuardedComputer();

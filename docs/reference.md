@@ -574,12 +574,43 @@ infer an action from a label, clear a group or treat panel closure as proof of d
 secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
 text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
 diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
-field. An empty field still reads as empty. A text field without a label of its own goes by the text a person would read
-as its caption: the nearest one to its left on the same line with no other field between, else the nearest one right above it. The boxes
-of a code, side by side, share the caption of the first. A field hidden in one read stays hidden in a read of a part that leaves its caption out.
-Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
-under another name, beside a caption placed elsewhere (to the right, below) or left out of a truncated read, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
-`observation.state` keeps the raw elements for your own code.
+field. An empty field still reads as empty. Checks and write read-backs compare the real text, so `verified` stays
+correct. The SDK hides it in formatted tables, while `observation.state` keeps the raw elements for your own code.
+
+A text field without a label of its own goes by the text a person would read as its caption, looked for in this order:
+
+1. the nearest text to its left on the same line, with no other field between;
+2. the nearest one right above it;
+3. what the box before it goes by, for the boxes of a code side by side;
+4. a short text to its right, or right below it. A link, a button's text, a question or an instruction there is a hint,
+   not a name.
+
+A short text to the right or below that is nearer than the one above counts as well, since that one can be a heading.
+A caption names one field, or the fields side by side under it. One between two fields belongs to the nearer, and to
+both when the other has no name at all or nothing tells which one it names. A field hidden in one read stays hidden in
+a read of a part that leaves its caption out.
+
+An image of a window, and the text recognized in one, has the area of each such field that holds a text painted gray.
+The image keeps its size, so coordinates do not change. When the area cannot be painted, the reply says the credential
+could not be covered, has no image and keeps its elements.
+
+An image asked for without the tree, or with a part of it, reads the window beside the capture to find these fields.
+That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands.
+
+Accessibility does not always tell of all an image shows: a window can be too large to be read in 1.5 s, an app can fail
+to answer, and WebKit can take a while to tell of a page, very long on a Mac under heavy load. Such an image is checked
+by its visible text. When that names a credential no element accounts for, the reply has no image and says so;
+observe again in a moment. macOS can take a minute to start reading text. When it does not answer within 2 s, the image
+is kept only if accessibility tells of some text or field in the window. In an app with a WebKit page open, the first image of a window without a
+page in its tree waits up to 1.5 s for one first. A window accessibility reads in full but that draws text
+without telling of it, as a game or a remote screen does, is shown as captured.
+
+Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
+not depend on it.
+
+Not hidden: a secret under a name that is not one of these or whose caption a truncated read left out, a field that
+first appears while a `run_hands` call is running, and images that are not of one window (`app:"screen"`,
+`opencua screenshot`, recordings, a Buddy selection). The Windows server does none of this.
 
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
 fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:
@@ -1180,9 +1211,9 @@ any alternatives travel back on the state, and input is validated against that s
 
 The knobs that keep this tunable, all per call: `include_screenshot: false` skips the image
 and returns only element ids and geometry, which is the cheapest way to re-index before an
-element action; `include_accessibility_tree: false` is the mirror image — skip the accessibility
-walk and its settle wait and get the window image with no elements and no observation token, the
-cheapest way to look at pixels; `settle_ms` caps the pre-capture UI settle wait (0 skips it);
+element action; `include_accessibility_tree: false` is the mirror image — skip the
+settle wait and get the window image with no elements and no observation token (the window is still read
+to cover credential fields in the image); `settle_ms` caps the pre-capture UI settle wait (0 skips it);
 `max_elements` caps a very large tree, `subtree_of` re-observes just one branch under the ids its
 elements already have, and `include_menu_bar` adds application menus when they are part of the task.
 When a tree is capped the answer says so in `elementsTruncated`, and a walk at a different budget
@@ -1207,7 +1238,7 @@ accessibility request for that app). `list_displays` (full toolset) answers ever
 there is no window) and `windowDisplayAmbiguous` marks a window split within 10% between two displays; `space`
 (`ids`, `current: false`) says the window is on a Space no display shows, and `spaceUnknown` that the WindowServer
 could not place it.
-When any window is on another Space the answer adds `space_note`, which says what reaches such a window. Drilling in with `subtree_of` costs what the branch costs:
+When any window is on another Space the answer adds `space_note`, which says what reaches such a window. Drilling in with `subtree_of`, without an image, costs what the branch costs:
 on a Finder window whose full tree is 718 elements, re-observing a row returned 10 elements in
 165 ms instead of roughly 810 ms for the window.
 

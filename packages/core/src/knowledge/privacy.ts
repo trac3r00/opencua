@@ -1,6 +1,8 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
 import type { AppState } from "../accessibility/types.js";
 import { isBrowserBundle } from "../permission/url-blocklist.js";
+import type { Rect } from "../types/index.js";
+import { type Placed, captionsOf, writtenOn } from "./captions.js";
 
 /**
  * The hard privacy filter of the knowledge store. A label is kept only when it reads as the app's own wording for a
@@ -36,7 +38,7 @@ const SECRET_WORDS =
 	/pass[\s_-]?(?:word|wd|code|phrase)|secret|(?<![a-z])(?:(?:atm|sim|sms|2fa|mfa|vpn)?(?:pin|otp)|totp|cvv|cvc|ssn|pwd)(?![a-z])|(?<!\bs)pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?!enger)|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
 
 /** Whether a caption names a secret, also when its words are joined by case alone ("cardPinCode", "ATMPinCode"). */
-function namesSecret(caption: string): boolean {
+export function namesSecret(caption: string): boolean {
 	return (
 		SECRET_WORDS.test(caption) ||
 		SECRET_WORDS.test(caption.replace(/(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/gu, " "))
@@ -179,20 +181,16 @@ export function withoutSecret<T extends { role: string; label: string | null; va
 /** A control inside a secret field (Show, Clear) names itself, not the secret, so its label is shown. */
 const OWN_LABEL_ROLE = /Button|Image|Menu/;
 
-interface Placed {
-	readonly role: string;
-	readonly label: string | null;
-	readonly value?: string | null;
-	readonly secure?: true;
-	readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
-}
+type Entry = Placed & { readonly id: number; readonly children: readonly number[]; readonly secure?: true };
 
-type Entry = Placed & { readonly id: number; readonly children: readonly number[] };
-
-/** How far a caption may stand from its field, in heights of the caption's own line. */
-const CAPTION_REACH = { left: 16, above: 1.5 };
-/** A box of a code: no wider than this many of its heights, and no further from the last box than one of them. */
-const CODE_BOX_WIDTH = 4;
+/** A text on one of these is what pressing it does ("Forgot password?"), not the name of a field near it. */
+const PRESSED_ROLES: ReadonlySet<string> = new Set([
+	"AXLink",
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+]);
 
 function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySet<number> {
 	const inside = new Set<number>();
@@ -206,94 +204,57 @@ function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySe
 	return inside;
 }
 
-function visibleFrame({ frame }: Placed): Placed["frame"] {
-	return frame !== undefined && frame.width > 0 && frame.height > 0 ? frame : undefined;
+function isEntryRole(role: string): boolean {
+	return TEXT_ENTRY_ROLES.has(role) || role.includes("Secure");
+}
+
+function captionTexts(elements: readonly Entry[]): Entry[] {
+	const held = within(
+		elements,
+		elements.filter(({ role }) => isEntryRole(role) || PRESSED_ROLES.has(role)),
+	);
+	return elements.filter(
+		(element) => element.role === "AXStaticText" && !held.has(element.id) && /\p{L}/u.test(writtenOn(element)),
+	);
+}
+
+/** What the marked fields of an earlier read stood under or beside: a heading among it is no new name for one of them. */
+function captionsOfMarked(before: readonly Entry[]): ReadonlySet<string> {
+	const captions = captionsOf(
+		before.filter(({ role }) => isEntryRole(role)),
+		captionTexts(before),
+	);
+	return new Set(
+		[...captions].flatMap(([field, { texts }]) =>
+			field.secure ? texts.map((text) => normalizeText(writtenOn(text))) : [],
+		),
+	);
 }
 
 /**
- * The text that captions a field without a label of its own, as a person reads a form: the nearest one to its left on
- * its first line with no other field between, else the nearest one right above it. A text without a letter (a currency
- * sign, an asterisk) is none.
- */
-function captionOf(field: Placed, texts: readonly Placed[], entries: readonly Placed[]): Placed | undefined {
-	const at = visibleFrame(field);
-	if (at === undefined) return undefined;
-	let left: { text: Placed; gap: number; slack: number } | undefined;
-	let above: { text: Placed; gap: number } | undefined;
-	for (const text of texts) {
-		const frame = visibleFrame(text);
-		if (frame === undefined) continue;
-		const line = frame.height;
-		const slack = line / 2;
-		const middle = frame.y + line / 2;
-		const toLeft = at.x - (frame.x + frame.width);
-		const firstLine = at.y + Math.min(at.height, line * 2);
-		if (middle >= at.y && middle <= firstLine && toLeft >= -slack && toLeft <= line * CAPTION_REACH.left) {
-			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft, slack };
-			continue;
-		}
-		const upwards = at.y - (frame.y + line);
-		const overlaps = frame.x < at.x + at.width && frame.x + frame.width > at.x;
-		if (overlaps && upwards >= -slack && upwards <= line * CAPTION_REACH.above) {
-			if (above === undefined || upwards < above.gap) above = { text, gap: upwards };
-		}
-	}
-	if (left === undefined) return above?.text;
-	const { gap: reach, slack } = left;
-	const taken = entries.some((entry) => {
-		const frame = entry === field ? undefined : visibleFrame(entry);
-		if (frame === undefined || frame.y >= at.y + at.height || frame.y + frame.height <= at.y) return false;
-		const gap = at.x - (frame.x + frame.width);
-		return gap >= -slack && gap < reach;
-	});
-	return taken ? above?.text : left.text;
-}
-
-/** The box right before this one in a row of like-sized boxes a code is typed into, one part each. */
-function previousBox(field: Entry, entries: readonly Entry[]): Entry | undefined {
-	const at = visibleFrame(field);
-	if (at === undefined || at.width > at.height * CODE_BOX_WIDTH) return undefined;
-	return entries.find((entry) => {
-		const frame = visibleFrame(entry);
-		if (entry === field || frame === undefined) return false;
-		const gap = at.x - (frame.x + frame.width);
-		const alike = Math.abs(frame.width - at.width) + Math.abs(frame.height - at.height) <= at.height / 4;
-		return alike && Math.abs(frame.y - at.y) <= at.height / 4 && gap >= -at.width / 4 && gap <= at.height;
-	});
-}
-
-/**
- * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show
- * keeps what `wasHidden` says an earlier read made of it.
+ * The ids of fields without a label that go by a caption naming a secret. One keeps what `earlier` made of it when this
+ * read does not show its caption, or shows only a hint or a text it was marked beside.
  */
 function captionedSecrets(
 	elements: readonly Entry[],
-	wasHidden: ((id: number) => boolean) | undefined,
+	earlier: { readonly wasHidden: (id: number) => boolean; readonly before: readonly Entry[] } | undefined,
 ): ReadonlySet<number> {
-	const entries = elements.filter(({ role }) => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure"));
+	const entries = elements.filter(({ role }) => isEntryRole(role));
 	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
 	if (fields.length === 0) return new Set();
-	const written = ({ label, value }: Placed): string => `${label ?? ""} ${value ?? ""}`;
-	const typed = within(elements, entries);
-	const texts = elements.filter(
-		(element) => element.role === "AXStaticText" && !typed.has(element.id) && /\p{L}/u.test(written(element)),
-	);
-	if (wasHidden === undefined && !texts.some((text) => namesSecret(written(text))) && !entries.some(isSecureElement)) {
+	const texts = captionTexts(elements);
+	if (earlier === undefined && !texts.some((text) => namesSecret(writtenOn(text))) && !entries.some(isSecureElement)) {
 		return new Set();
 	}
-	const verdicts = new Map<Entry, boolean | undefined>();
-	const isSecret = (field: Entry): boolean | undefined => {
-		if (verdicts.has(field)) return verdicts.get(field);
-		if (isSecureElement(field)) return true;
-		if (normalizeText(field.label) !== "") return false;
-		const caption = captionOf(field, texts, entries);
-		const box = caption === undefined ? previousBox(field, entries) : undefined;
-		const verdict =
-			caption !== undefined ? namesSecret(written(caption)) : box !== undefined ? isSecret(box) : undefined;
-		verdicts.set(field, verdict);
-		return verdict;
+	const captions = captionsOf(entries, texts);
+	const known = earlier === undefined ? undefined : captionsOfMarked(earlier.before);
+	const isSecret = (field: Entry): boolean => {
+		const caption = captions.get(field);
+		if (caption?.texts.some((text) => isSecureElement(text) || namesSecret(writtenOn(text)))) return true;
+		if (earlier?.wasHidden(field.id) !== true) return false;
+		return caption?.certain !== true || caption.texts.every((text) => known?.has(normalizeText(writtenOn(text))));
 	};
-	return new Set(fields.filter((field) => isSecret(field) ?? wasHidden?.(field.id) === true).map((field) => field.id));
+	return new Set(fields.filter(isSecret).map(({ id }) => id));
 }
 
 /**
@@ -312,8 +273,11 @@ export function markSecretContents<T extends Entry>(
 	const marked = new Set(part?.before.filter(({ secure }) => secure === true).map(({ id }) => id));
 	const anyMarked =
 		part !== undefined && root !== undefined && [...within(part.before, [root])].some((id) => marked.has(id));
-	const wasHidden = marked.size === 0 ? undefined : (id: number) => (part?.sameIds ? marked.has(id) : anyMarked);
-	const captioned = captionedSecrets(elements, wasHidden);
+	const wasHidden = (id: number): boolean => (part?.sameIds ? marked.has(id) : anyMarked);
+	const captioned = captionedSecrets(
+		elements,
+		part === undefined || marked.size === 0 ? undefined : { wasHidden, before: part.before },
+	);
 	const contents = within(
 		elements,
 		elements.filter((element) => isSecureElement(element) || captioned.has(element.id)),
@@ -322,6 +286,57 @@ export function markSecretContents<T extends Entry>(
 	return elements.map((element) =>
 		inside || captioned.has(element.id) || contents.has(element.id) ? { ...element, secure: true as const } : element,
 	);
+}
+
+/** Where the tree, already marked, draws the text of secret fields: what an image of it must not show. */
+export function secretFrames(elements: readonly (Placed & { readonly secure?: true })[]): Rect[] {
+	return elements.flatMap((element) => {
+		const { role, value, frame } = element;
+		const written = TEXT_ENTRY_ROLES.has(role) || role.includes("Secure") ? value !== "" : role === "AXStaticText";
+		const drawn = frame !== undefined && frame.width > 0 && frame.height > 0;
+		return written && drawn && isSecureElement(element) ? [{ ...frame }] : [];
+	});
+}
+
+interface SeenText {
+	readonly text: string;
+	/** Where it is drawn, in the space of the element frames. */
+	readonly box: Rect;
+}
+
+/** Whether accessibility tells of any text or field in the window, rather than of its frame and buttons alone. */
+export function tellsOfContent(elements: readonly Placed[]): boolean {
+	return elements.some(
+		(element) => TEXT_ENTRY_ROLES.has(element.role) || (element.role === "AXStaticText" && writtenOn(element) !== ""),
+	);
+}
+
+/** Points along a line of text at which it is looked up among the elements. */
+const LINE_SAMPLES = 20;
+
+/**
+ * The texts an image shows that no element of the window accounts for: less than half the line lies on a text, a field
+ * or a control. A window, a page or a group is no account of what is drawn in it.
+ */
+export function unreadTexts<S extends SeenText>(seen: readonly S[], elements: readonly Placed[]): S[] {
+	const read = elements.flatMap((element) => {
+		const { role, frame } = element;
+		const isContent = role === "AXStaticText" || TEXT_ENTRY_ROLES.has(role) || isControlRole(role);
+		return isContent && frame !== undefined && writtenOn(element) !== "" ? [frame] : [];
+	});
+	return seen.filter(({ box }) => {
+		const y = box.y + box.height / 2;
+		const accounted = Array.from(
+			{ length: LINE_SAMPLES },
+			(_, index) => box.x + ((index + 0.5) * box.width) / LINE_SAMPLES,
+		);
+		const found = accounted.filter((x) =>
+			read.some(
+				(frame) => x >= frame.x && x <= frame.x + frame.width && y >= frame.y && y <= frame.y + frame.height,
+			),
+		);
+		return found.length * 2 < LINE_SAMPLES;
+	});
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */

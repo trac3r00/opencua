@@ -1638,6 +1638,8 @@ export interface AccessibilityTreeOptions {
 	 * Ids number the walk that was made, and an action on one re-walks the same way.
 	 */
 	readonly visibleOnly?: boolean;
+	/** Ask no element for its action names, for a read that only looks: half the requests of a walk. */
+	readonly withoutActions?: boolean;
 	/**
 	 * Milliseconds the read may take. An app that answers slowly stops the walk there, and the elements read so far
 	 * come back marked truncated and timedOut; ids number the same walk order, so each still means the control a full
@@ -1682,7 +1684,7 @@ export async function readAccessibilityTree(
 	options: AccessibilityTreeOptions = {},
 ): Promise<AccessibilityTreeResult> {
 	const walk = treeWalk(pid, options);
-	const ahead = new ElementReadAhead();
+	const ahead = new ElementReadAhead(options.withoutActions === true);
 	try {
 		let step = walk.next();
 		while (step.done !== true) {
@@ -1785,6 +1787,7 @@ function* treeWalk(pid: number, options: AccessibilityTreeOptions): TreeWalk<Acc
 			descriptor.visibleOnly,
 			deadline,
 			extensionMs,
+			options.withoutActions === true,
 		);
 		composePickerValues(elements);
 		const contentUnavailable =
@@ -2192,6 +2195,7 @@ function* walkElements(
 	visibleOnly: boolean,
 	deadline: number,
 	extensionMs: number,
+	withoutActions = false,
 ): TreeWalk<{
 	skippedApplications: number;
 	depthTruncated: boolean;
@@ -2205,6 +2209,7 @@ function* walkElements(
 		skippedApplications: 0,
 		depthTruncated: false,
 		visibleOnly,
+		withoutActions,
 		deadline,
 		extensionMs,
 		slowReply: false,
@@ -2250,6 +2255,7 @@ interface WalkState {
 	timedOut: boolean;
 	depthTruncated: boolean;
 	readonly visibleOnly: boolean;
+	readonly withoutActions?: boolean;
 	/** Sheets, popovers, dialogs and modal windows walked so far, read from facts the walk already fetched. */
 	readonly overlays: AXOverlay[];
 }
@@ -3957,7 +3963,7 @@ function walkedElement(
 			: walkChildren(element, facts, state.visibleOnly);
 	try {
 		// A role that cannot act has no action list worth a round trip.
-		const actions = NON_ACTIONABLE_ROLES.has(facts.role) ? [] : actionNames();
+		const actions = NON_ACTIONABLE_ROLES.has(facts.role) || state.withoutActions === true ? [] : actionNames();
 		const overlay = overlayRole(facts);
 		return {
 			facts,
@@ -4018,6 +4024,8 @@ class ElementReadAhead {
 	private readonly upcoming: { readonly element: AXUIElementRef; readonly held: AXUIElementRef }[] = [];
 	private inFlight = 0;
 	private settled = false;
+
+	constructor(private readonly withoutActions: boolean) {}
 
 	async read({ element, depth, descends, state }: WalkRequest): Promise<WalkedElement | undefined> {
 		if (!state.useMultipleAttributes) {
@@ -4103,7 +4111,10 @@ class ElementReadAhead {
 		this.asked.add(element);
 		this.inFlight += 1;
 		const startedAt = Date.now();
-		const [facts, actions] = await Promise.all([askElementFacts(held, factAttributes()), askActionNames(held)]);
+		const [facts, actions] = await Promise.all([
+			askElementFacts(held, factAttributes()),
+			this.withoutActions ? NO_ACTIONS : askActionNames(held),
+		]);
 		releaseAXElement(held);
 		this.inFlight -= 1;
 		this.fill();
@@ -4167,6 +4178,8 @@ function askElementFacts(
 }
 
 /** The action names of copyActionNames, off this thread; like askElementFacts it never rejects. */
+const NO_ACTIONS: Pick<ElementReplies, "actions" | "actionsError"> = { actions: [], actionsError: AX_SUCCESS };
+
 function askActionNames(element: AXUIElementRef): Promise<Pick<ElementReplies, "actions" | "actionsError">> {
 	return new Promise((resolve) => {
 		const outActions: Array<CFArrayRef | null> = [null];

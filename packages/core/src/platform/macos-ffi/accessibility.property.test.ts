@@ -8,6 +8,7 @@ interface AxNode {
 	readonly name: string;
 	readonly role: string;
 	subrole?: string;
+	frame?: AXElementFrame;
 	settableReply?: { code: number; byte: number } | "throw";
 	children: AxNode[];
 	windowId: number | undefined;
@@ -26,7 +27,13 @@ interface ArrRef {
 interface NullRef {
 	readonly kind: "null";
 }
-type Ref = AxNode | StrRef | ArrRef | NullRef;
+interface PairRef {
+	readonly kind: "pair";
+	/** 1 for a point, 2 for a size, as AXValueGetType names them. */
+	readonly type: 1 | 2;
+	readonly pair: readonly [number, number];
+}
+type Ref = AxNode | StrRef | ArrRef | NullRef | PairRef;
 
 interface FakeState {
 	app: AxNode;
@@ -42,6 +49,7 @@ interface FakeState {
 	ranOnReleased: number;
 	valueQueries: string[];
 	offThreadValueQueries: number;
+	actionQueries: number;
 }
 
 const NULL_REF: NullRef = { kind: "null" };
@@ -91,6 +99,7 @@ const fake: FakeState = {
 	ranOnReleased: 0,
 	valueQueries: [],
 	offThreadValueQueries: 0,
+	actionQueries: 0,
 };
 
 function bump(map: Map<Ref, number>, ref: Ref | null): void {
@@ -103,6 +112,7 @@ function typeIdOf(ref: Ref): number {
 	if (ref.kind === "ax") return 4;
 	if (ref.kind === "str") return 1;
 	if (ref.kind === "arr") return 6;
+	if (ref.kind === "pair") return 5;
 	return 7;
 }
 
@@ -116,6 +126,14 @@ function attributeOf(element: AxNode, name: string): Ref | null {
 			return { kind: "str", value: element.name };
 		case "AXChildren":
 			return { kind: "arr", items: element.children };
+		case "AXPosition":
+			return element.frame === undefined
+				? null
+				: { kind: "pair", type: 1, pair: [element.frame.x, element.frame.y] };
+		case "AXSize":
+			return element.frame === undefined
+				? null
+				: { kind: "pair", type: 2, pair: [element.frame.width, element.frame.height] };
 		case "AXWindows":
 			return element.windows === undefined ? null : { kind: "arr", items: element.windows };
 		case "AXVisibleRows":
@@ -168,8 +186,13 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 	AXUIElementGetPid: () => -25205,
 	AXUIElementGetTypeID: () => 4,
 	AXValueGetTypeID: () => 5,
-	AXValueGetType: () => 0,
-	AXValueGetValue: () => false,
+	AXValueGetType: (ref: Ref) => (ref.kind === "pair" ? ref.type : 0),
+	AXValueGetValue: (ref: Ref, _type: number, out: Buffer) => {
+		if (ref.kind !== "pair") return false;
+		out.writeDoubleLE(ref.pair[0], 0);
+		out.writeDoubleLE(ref.pair[1], 8);
+		return true;
+	},
 	AXUIElementPerformAction: () => 0,
 	AXUIElementSetAttributeValue: () => 0,
 	AXUIElementIsAttributeSettable: (element: AxNode, attribute: StrRef, out: Uint8Array) => {
@@ -213,6 +236,7 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 		return 0;
 	},
 	AXUIElementCopyActionNames: (element: AxNode, out: Array<Ref | null>) => {
+		fake.actionQueries += 1;
 		if (fake.op === "actions" && element === fake.target) {
 			fake.timeouts += 1;
 			return AX_CANNOT_COMPLETE;
@@ -325,6 +349,7 @@ function install(world: World): void {
 	fake.ranOnReleased = 0;
 	fake.valueQueries = [];
 	fake.offThreadValueQueries = 0;
+	fake.actionQueries = 0;
 }
 
 function assertBalanced(world: World): void {
@@ -421,6 +446,34 @@ describe("AXValue writability evidence", () => {
 			assertBalanced(world);
 		});
 	}
+
+	it("reads the field of a box that itself lies outside the window, without asking for actions", async () => {
+		const all: AxNode[] = [];
+		const field = makeNode(all, "AXTextField");
+		field.frame = { x: 0, y: 50, width: 100, height: 10 };
+		const wrapper = makeNode(all, "AXGroup", [field]);
+		wrapper.frame = { x: 0, y: -200, width: 100, height: 20 };
+		const window = makeNode(all, "AXWindow", [wrapper], 41);
+		window.frame = { x: 0, y: 0, width: 100, height: 100 };
+		const app = makeNode(all, "AXApplication", [window]);
+		app.windows = [window];
+		const world = { app, all, target: window };
+		install(world);
+
+		const tree = ax.extractAccessibilityTree(PID, { windowId: 41, signatureOnly: true, withoutActions: true });
+
+		expect(tree.elements.map(({ label }) => label)).toEqual([window.name, wrapper.name, field.name]);
+		expect(tree.elements[2]?.frame).toEqual({ x: 0, y: 50, width: 100, height: 10 });
+		expect(tree.elements.flatMap(({ actions }) => actions)).toEqual([]);
+		const offThread = await ax.readAccessibilityTree(PID, {
+			windowId: 41,
+			signatureOnly: true,
+			withoutActions: true,
+		});
+		expect(offThread.elements).toEqual(tree.elements);
+		expect(fake.actionQueries).toBe(0);
+		assertBalanced(world);
+	});
 
 	it("does not spend AX calls on writability during a settle poll", () => {
 		const all: AxNode[] = [];

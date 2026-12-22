@@ -75,6 +75,9 @@ const SCREENSHOT_UNAVAILABLE_NOTE =
 const WINDOW_CAPTURE_FAILED_NOTE =
 	"no image: the window capture failed twice (ScreenCaptureKit refused or timed out), although Screen Recording is granted. Elements and ids are complete and actions work. Retry the observation; if it keeps failing, ask the user to turn Screen Recording off and on again for the app that launches this server.";
 
+const CREDENTIALS_NOT_COVERED_NOTE =
+	"no image: this window shows, or may show, a credential that could not be covered in it, most often because a web page there has not reached accessibility yet. The elements listed are usable. Observe again in a moment.";
+
 export const CAPTURE_MASKED_NOTE =
 	"no image, on purpose: this window belongs to a password manager or an authentication prompt, and captures mask it. The app is not blocked: elements, ids and actions work as usual, so read and act through them. Never ask the person to unmask it to get pixels.";
 
@@ -1606,13 +1609,15 @@ function stateToolResult(
 		payload["screenshotNote"] =
 			state.screenshotUnavailable === "window-capture-failed"
 				? WINDOW_CAPTURE_FAILED_NOTE
-				: state.screenshotUnavailable === "capture-masked"
-					? CAPTURE_MASKED_NOTE
-					: state.screenshotUnavailable === "window-minimized"
-						? WINDOW_MINIMIZED_SCREENSHOT_NOTE
-						: state.screenshotUnavailable === "screen-locked"
-							? SCREEN_LOCKED_SCREENSHOT_NOTE
-							: SCREENSHOT_UNAVAILABLE_NOTE;
+				: state.screenshotUnavailable === "credentials-not-covered"
+					? CREDENTIALS_NOT_COVERED_NOTE
+					: state.screenshotUnavailable === "capture-masked"
+						? CAPTURE_MASKED_NOTE
+						: state.screenshotUnavailable === "window-minimized"
+							? WINDOW_MINIMIZED_SCREENSHOT_NOTE
+							: state.screenshotUnavailable === "screen-locked"
+								? SCREEN_LOCKED_SCREENSHOT_NOTE
+								: SCREENSHOT_UNAVAILABLE_NOTE;
 	}
 	// Like the system-prompt note below, the overlay note rides on observations only.
 	Object.assign(payload, overlayFields(state, options.boundDiff !== true));

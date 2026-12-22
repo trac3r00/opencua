@@ -23,7 +23,7 @@ import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } 
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
 import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
-import { markSecretContents } from "../knowledge/privacy.js";
+import { markSecretContents, namesSecret, secretFrames, tellsOfContent, unreadTexts } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
 import type {
@@ -114,6 +114,7 @@ import {
 	captureDisplayImage,
 	captureDisplayRegionImage,
 	captureWindowImageAsync,
+	coverImageRegions,
 	getMainDisplayId,
 	getMainDisplayLogicalSize,
 	getMainDisplayNativePixelSize,
@@ -127,6 +128,7 @@ import {
 } from "./macos-ffi/select-text.js";
 import type { SkyLightTargetWindow } from "./macos-ffi/skylight.js";
 import { recognizeTextInImage } from "./macos-ffi/vision.js";
+import { hostsWebPages } from "./macos-ffi/web-content.js";
 import { refreshWindowListSnapshot, withWindowListSnapshot } from "./macos-ffi/window-list-snapshot.js";
 import {
 	selectedListItemNames,
@@ -181,6 +183,7 @@ import { isOwnedSurfacePid, surfaceAudioState } from "./owned-surfaces.js";
 import { isPathLike, savePanelPathRefused } from "./save-panel-name.js";
 import { staleFilePanels } from "./stale-file-panels.js";
 import { currentSystemPrompts } from "./system-prompts.js";
+import { TextReader } from "./text-reader.js";
 import { settleWebFocus } from "./web-focus-settle.js";
 import type { WindowClaims } from "./window-claims.js";
 import {
@@ -207,6 +210,9 @@ const execFileAsync = promisify(execFile);
 const FINDER_DESKTOP_BOUNDS_TIMEOUT_MILLISECONDS = 2_000;
 const SYSTEM_PROFILER_TIMEOUT_MILLISECONDS = 10_000;
 const SCREENSHOT_TIMEOUT_MILLISECONDS = 10_000;
+const SCREENSHOT_QUALITY = 72;
+/** How long an image of a window whose page did not reach accessibility waits to have its text checked. */
+const TEXT_CHECK_MILLISECONDS = 2_000;
 const SCREENSHOT_MAX_BUFFER_BYTES = 100 * 1024 * 1024;
 const DEFAULT_APP_STATE_SETTLE_MILLISECONDS = 300;
 const WINDOW_APPEAR_WAIT_MILLISECONDS = 3_000;
@@ -339,6 +345,11 @@ export class MacOSHostComputer implements ComputerInterface {
 		readonly walkScopeKey?: string;
 	}>(hasCursorLanes);
 	/** What each app's latest walk showed, a probe's included: the ids a read of one part is chosen by are its ids. */
+	/** Windows a page was waited for in (see lateWindowTree). */
+	private readonly awaitedWindows = new Set<number>();
+	private readonly textReader = new TextReader();
+	/** Windows whose last image showed no page accessibility did not tell of; for reads that take no image of their own. */
+	private readonly checkedWindows = new Set<number>();
 	private readonly latestElementsByPid = new CursorKeyedObservations<readonly AXTreeElement[]>(hasCursorLanes);
 	/** The element whose edit the latest value write to each app began, until it is asked for (see takeBegunEdit). */
 	private readonly begunEdits = new Map<number, number>();
@@ -491,7 +502,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				size.width,
 				size.height,
 				options.format ?? "png",
-				options.quality ?? 72,
+				options.quality ?? SCREENSHOT_QUALITY,
 			);
 			return {
 				data: region.data,
@@ -504,7 +515,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			size,
 			windowId,
 			options?.format ?? "png",
-			options?.quality ?? 72,
+			options?.quality ?? SCREENSHOT_QUALITY,
 			this.displayId,
 		);
 		const dimensions = parseImageDimensions(data);
@@ -1626,7 +1637,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			screenshot:
 				options?.includeScreenshot === false || screenshotUnavailable !== undefined || windowless
 					? undefined
-					: { size, windowId: targetWindow?.id },
+					: { size, window: targetWindow },
 		}).catch(async (error: unknown) => {
 			// An app that does not answer for its window on another Space is not busy loading: macOS keeps that window from it.
 			if (
@@ -1687,7 +1698,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					screenshot:
 						options?.includeScreenshot === false || screenshotUnavailable !== undefined
 							? undefined
-							: { size, windowId: targetWindow.id },
+							: { size, window: targetWindow },
 				});
 				tree = captured.tree;
 			} else {
@@ -1713,7 +1724,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				tree = captured.tree;
 			}
 		}
-		const screenshot = captured.screenshot ?? {
+		let screenshot = captured.screenshot ?? {
 			data: Buffer.alloc(0),
 			mimeType: "image/png" as const,
 			width: size.width,
@@ -1739,15 +1750,6 @@ export class MacOSHostComputer implements ComputerInterface {
 				};
 			});
 		}
-		const ocrText =
-			options?.allowOcrFallback !== false &&
-			tree?.windowContentUnavailable === true &&
-			targetWindow !== undefined &&
-			!locked &&
-			offscreen?.minimized !== true &&
-			screenshotUnavailable === undefined
-				? await this.readWindowText(screenshot, size, targetWindow)
-				: undefined;
 		const displays = displayInventory;
 		const appInstructions = resolveAppInstructions(app.name, app.bundleId);
 		const systemPrompts = currentSystemPrompts();
@@ -1810,6 +1812,39 @@ export class MacOSHostComputer implements ComputerInterface {
 				: { before: latest ?? [], chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
 		);
 		if (tree !== undefined) this.latestElementsByPid.set(app.pid, elements);
+		const hidden = [
+			...secretFrames(elements),
+			...(targetWindow === undefined
+				? []
+				: secretFramesOf(captured.windowTrees ?? [], {
+						windowBounds: targetWindow.bounds,
+						screenshotWidth: screenshot.width,
+						screenshotHeight: screenshot.height,
+					})),
+		];
+		const windowRead = captured.windowTrees?.at(-1) ?? (options?.subtreeOf === undefined ? tree : undefined);
+		const checkedWhole =
+			isCompleteRead(windowRead) &&
+			targetWindow !== undefined &&
+			(captured.isChecked ?? this.checkedWindows.has(targetWindow.id));
+		if (hidden.length > 0 && screenshot.data.byteLength > 0) {
+			try {
+				screenshot = { ...screenshot, ...coverScreenshot(screenshot, hidden) };
+			} catch (error) {
+				screenshot = { ...screenshot, data: Buffer.alloc(0) };
+				captured = { ...captured, uncovered: true };
+			}
+		}
+		const ocrText =
+			options?.allowOcrFallback !== false &&
+			tree?.windowContentUnavailable === true &&
+			captured.uncovered !== true &&
+			targetWindow !== undefined &&
+			!locked &&
+			offscreen?.minimized !== true &&
+			screenshotUnavailable === undefined
+				? await this.readWindowText(app.pid, targetWindow, { covered: screenshot, hidden })
+				: undefined;
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
 		const comparable =
@@ -1923,9 +1958,11 @@ export class MacOSHostComputer implements ComputerInterface {
 				? { screenshotUnavailable }
 				: captured.masked === true
 					? { screenshotUnavailable: "capture-masked" as const, masked: true as const }
-					: captured.captureFailed !== undefined
-						? { screenshotUnavailable: "window-capture-failed" as const }
-						: {}),
+					: captured.uncovered === true
+						? { screenshotUnavailable: "credentials-not-covered" as const }
+						: captured.captureFailed !== undefined
+							? { screenshotUnavailable: "window-capture-failed" as const }
+							: {}),
 			...(systemPrompts.length > 0 ? { systemPrompts } : {}),
 		};
 		if (targetWindow === undefined && !windowless) {
@@ -1947,6 +1984,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				observedElementIds: new Set(elements.map((element) => element.id)),
 				...(offscreen?.minimized ? { minimized: true as const } : {}),
 				...(windowless ? { windowless: true as const } : {}),
+				...(hidden.length === 0 && checkedWhole ? {} : { mayShowSecrets: true as const }),
 			});
 		}
 		// The agent reads this observation next, so the overlay dot pulses until the next action.
@@ -1957,21 +1995,53 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	/**
+	 * An image of the window with its secret fields covered, those already `seen` in an image of another size included.
+	 * It throws rather than answer with one that is not.
+	 */
+	private async captureCoveredWindow(
+		pid: number,
+		window: SkyLightTargetWindow,
+		seen: { readonly covered: WindowImage; readonly hidden: readonly Rect[] } | undefined,
+	): Promise<WindowImage> {
+		const size = resolveWindowScreenshotSize(window.bounds);
+		const captured = await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
+		const first = readWindowTree(pid, window);
+		const late = await this.lateWindowTree(pid, window, [first]);
+		if (!late.isChecked && (await this.showsUnreadSecret(captured, window, [first, ...late.reads])))
+			throw new Error("a credential could not be covered");
+		const scaleX = captured.width / (seen?.covered.width ?? captured.width);
+		const scaleY = captured.height / (seen?.covered.height ?? captured.height);
+		const hidden = [
+			...(seen?.hidden ?? []).map(({ x, y, width, height }) => ({
+				x: x * scaleX,
+				y: y * scaleY,
+				width: width * scaleX,
+				height: height * scaleY,
+			})),
+			...secretFramesOf([first, ...late.reads], {
+				windowBounds: window.bounds,
+				screenshotWidth: captured.width,
+				screenshotHeight: captured.height,
+			}),
+		];
+		return hidden.length === 0 ? captured : { ...captured, ...coverScreenshot(captured, hidden) };
+	}
+
+	/**
 	 * Read the window from pixels when accessibility cannot reach its content, so an observation
 	 * still says what is on screen instead of listing only the menu bar. Recognition failing is not
 	 * an observation failure: the state then simply carries no text, as it would for a blank window.
 	 */
 	private async readWindowText(
-		screenshot: { readonly data: Buffer; readonly width: number; readonly height: number },
-		size: { readonly width: number; readonly height: number },
+		pid: number,
 		window: SkyLightTargetWindow,
+		seen: { readonly covered: WindowImage; readonly hidden: readonly Rect[] } | undefined,
 		region?: Rect,
 	): Promise<readonly OcrTextEntry[] | undefined> {
 		try {
-			const image =
-				screenshot.data.byteLength > 0
-					? screenshot
-					: await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
+			const image = seen?.covered.data.byteLength
+				? seen.covered
+				: await this.captureCoveredWindow(pid, window, seen);
 			const scaleX = window.bounds.width / image.width;
 			const scaleY = window.bounds.height / image.height;
 			// Only the searched region reaches Vision; boxes come back in whole-image pixels, so the mapping below
@@ -2106,8 +2176,10 @@ export class MacOSHostComputer implements ComputerInterface {
 		const image =
 			screenshot === undefined
 				? undefined
-				: this.captureAllowedScreenshot({ targetSize: screenshot.size, format: "jpeg" }, screenshot.windowId);
+				: this.captureAllowedScreenshot({ targetSize: screenshot.size, format: "jpeg" }, screenshot.window?.id);
 		let tree: ReturnType<typeof extractAccessibilityTree> | undefined;
+		let windowTree: ReturnType<typeof extractAccessibilityTree> | undefined;
+		let wholeWindow = false;
 		try {
 			if (request.walkOptions !== undefined) {
 				// While a capture is pending this thread serves the main run loop in slices, which would hold up every answer
@@ -2120,6 +2192,10 @@ export class MacOSHostComputer implements ComputerInterface {
 			if (tree !== undefined && request.walkOptions !== undefined) {
 				tree = await this.awaitSurfacePage(request.pid, request.walkOptions, tree);
 			}
+			wholeWindow = tree !== undefined && !tree.truncated && request.walkOptions?.subtreeOf === undefined;
+			if (screenshot?.window !== undefined && !wholeWindow) {
+				windowTree = readWindowTree(request.pid, screenshot.window);
+			}
 		} catch (error) {
 			// The tree's failure is the one this observation reports; the capture still finishes before it does.
 			await image?.catch(() => undefined);
@@ -2129,7 +2205,22 @@ export class MacOSHostComputer implements ComputerInterface {
 			return { screenshot: undefined, tree };
 		}
 		try {
-			return { screenshot: await image, tree };
+			const captured = await image;
+			const late = await this.lateWindowTree(
+				request.pid,
+				screenshot?.window,
+				wholeWindow ? [tree] : [tree, windowTree],
+			);
+			const windowTrees = [windowTree, ...late.reads].filter((read) => read !== undefined);
+			if (!late.isChecked && (await this.showsUnreadSecret(captured, screenshot?.window, [tree, ...windowTrees]))) {
+				return { screenshot: undefined, tree, uncovered: true, isChecked: false };
+			}
+			return {
+				screenshot: captured,
+				tree,
+				isChecked: late.isChecked,
+				...(windowTrees.length === 0 ? {} : { windowTrees }),
+			};
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
 				return { screenshot: undefined, tree, masked: true };
@@ -2141,6 +2232,61 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 			throw error;
 		}
+	}
+
+	/**
+	 * The window read again beside an image, each time it was. WebKit builds a page's accessibility tree only once a
+	 * client has asked for it, so a walk can miss a page the image already shows. The wait for it is bounded, once for a
+	 * window, and only for an app with a page open somewhere. What it finds holds for this image: the window can go to
+	 * another page. `known` ends with the read of the whole window, undefined when that failed.
+	 */
+	private async lateWindowTree(
+		pid: number,
+		window: SkyLightTargetWindow | undefined,
+		known: readonly (ReturnType<typeof extractAccessibilityTree> | undefined)[],
+	): Promise<LateReads> {
+		if (window === undefined) return { reads: [], isChecked: true };
+		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree> | undefined): boolean =>
+			tree?.elements.some(({ role, children }) => role === "AXWebArea" && children.length > 0) === true;
+		const reads: ReturnType<typeof extractAccessibilityTree>[] = [];
+		const isPageKnown = known.some(showsPage) || !hostsWebPages(pid);
+		let isChecked = isCompleteRead(known.at(-1)) && isPageKnown;
+		if (!isPageKnown && !this.awaitedWindows.has(window.id)) {
+			this.awaitedWindows.add(window.id);
+			const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
+			while (!isChecked && Date.now() < deadline) {
+				const tree = readWindowTree(pid, window);
+				if (tree === undefined) break;
+				reads.push(tree);
+				isChecked = showsPage(tree) && isCompleteRead(tree);
+				if (showsPage(tree)) break;
+				await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
+			}
+		}
+		if (isChecked) this.checkedWindows.add(window.id);
+		else this.checkedWindows.delete(window.id);
+		return { reads, isChecked };
+	}
+
+	/**
+	 * Whether an image of a window accessibility did not tell all of shows the name of a secret no element accounts for:
+	 * the field beside it cannot be found, so the image is not given out. When its text is not read in time, that goes
+	 * for a window accessibility tells no text or field of: recognition can take a minute to start, and every window of
+	 * the app would be without an image meanwhile.
+	 */
+	private async showsUnreadSecret(
+		image: WindowImage,
+		window: SkyLightTargetWindow | undefined,
+		trees: readonly (ReturnType<typeof extractAccessibilityTree> | undefined)[],
+	): Promise<boolean> {
+		if (window === undefined) return false;
+		const viewport = { windowBounds: window.bounds, screenshotWidth: image.width, screenshotHeight: image.height };
+		const elements = trees.flatMap((tree) =>
+			tree === undefined ? [] : remapElementFramesToScreenshot(tree.elements, viewport),
+		);
+		const seen = await this.textReader.read(image.data, TEXT_CHECK_MILLISECONDS);
+		if (seen === undefined) return !tellsOfContent(elements);
+		return unreadTexts(seen, elements).some(({ text }) => namesSecret(text));
 	}
 
 	/**
@@ -2493,13 +2639,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		if (window === undefined) {
 			return { unavailable: "no-window" };
 		}
-		const size = resolveWindowScreenshotSize(window.bounds);
-		const entries = await this.readWindowText(
-			{ data: Buffer.alloc(0), width: size.width, height: size.height },
-			size,
-			window,
-			options?.region,
-		);
+		const entries = await this.readWindowText(targetPid, window, undefined, options?.region);
 		return entries === undefined ? { unavailable: "recognition-failed" } : { entries };
 	}
 
@@ -2699,6 +2839,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async close(): Promise<void> {
+		this.textReader.close();
 		try {
 			this.cancelObservationFrameReleases();
 			this.input.close();
@@ -3192,6 +3333,49 @@ async function settledWindowBounds(read: () => Promise<Rect | undefined>): Promi
 	return previous;
 }
 
+/** More elements than a read lists by default: what the window shows can come after thousands that are scrolled away. */
+const IMAGE_MAX_ELEMENTS = 10_000;
+
+/** What the window holds, leaving the ids of the last read as they are; undefined when the app does not answer. */
+function readWindowTree(
+	pid: number,
+	{ id }: Pick<SkyLightTargetWindow, "id">,
+): ReturnType<typeof extractAccessibilityTree> | undefined {
+	try {
+		return extractAccessibilityTree(pid, {
+			windowId: id,
+			signatureOnly: true,
+			withoutActions: true,
+			maxElements: IMAGE_MAX_ELEMENTS,
+		});
+	} catch {
+		return undefined;
+	}
+}
+
+type WindowImage = Pick<ScreenshotResult, "data" | "width" | "height">;
+
+/** Where an image of the window shows the text of secret fields in any of these reads of it, in the image's pixels. */
+function secretFramesOf(
+	trees: readonly (ReturnType<typeof extractAccessibilityTree> | undefined)[],
+	viewport: ScreenshotViewport,
+): Rect[] {
+	return trees.flatMap((tree) =>
+		tree === undefined
+			? []
+			: secretFrames(markSecretContents(normalizeAxTree(remapElementFramesToScreenshot(tree.elements, viewport)))),
+	);
+}
+
+function coverScreenshot(
+	screenshot: Pick<ScreenshotResult, "data">,
+	hidden: readonly Rect[],
+): Pick<ScreenshotResult, "data" | "mimeType"> {
+	const format = sniffImageMimeType(screenshot.data) === "image/png" ? "png" : "jpeg";
+	const data = coverImageRegions(screenshot.data, hidden, format, SCREENSHOT_QUALITY);
+	return { data, mimeType: sniffImageMimeType(data) };
+}
+
 interface ObservationCaptureRequest {
 	readonly pid: number;
 	readonly settleMs: number;
@@ -3199,15 +3383,41 @@ interface ObservationCaptureRequest {
 	readonly walkOptions: AccessibilityTreeOptions | undefined;
 	/** Undefined when the observation carries no image. */
 	readonly screenshot:
-		| { readonly size: { readonly width: number; readonly height: number }; readonly windowId: number | undefined }
+		| {
+				readonly size: { readonly width: number; readonly height: number };
+				readonly window: SkyLightTargetWindow | undefined;
+		  }
 		| undefined;
+}
+
+/** Whether a read tells of all the window holds: it reached the window's content and got to its end. */
+function isCompleteRead(tree: ReturnType<typeof extractAccessibilityTree> | undefined): boolean {
+	return (
+		tree?.axAvailable === true &&
+		tree.truncated === false &&
+		tree.windowUnresolved !== true &&
+		tree.windowContentUnavailable !== true
+	);
+}
+
+/** What reading a window again beside its image found (see lateWindowTree). */
+interface LateReads {
+	readonly reads: readonly ReturnType<typeof extractAccessibilityTree>[];
+	/** Whether accessibility told of all this image can show; else the image is checked by its text. */
+	readonly isChecked: boolean;
 }
 
 interface CapturedObservation {
 	readonly screenshot: ScreenshotResult | undefined;
 	readonly tree: ReturnType<typeof extractAccessibilityTree> | undefined;
+	/** The window as read beside an image, each time it was: what any of them shows as a secret, the image must not show. */
+	readonly windowTrees?: readonly ReturnType<typeof extractAccessibilityTree>[];
 	/** Set when the window image failed transiently (twice): the observation keeps its elements and token. */
 	readonly captureFailed?: string;
+	/** Set when the image shows, or may show, a secret that could not be covered: it is not given out. */
+	readonly uncovered?: true;
+	/** For an image of a window: see LateReads. Other observations made meanwhile have their own. */
+	readonly isChecked?: boolean;
 	/** Set when the window belongs to a masked app: no image, on purpose; the elements and token stay. */
 	readonly masked?: true;
 }

@@ -10,6 +10,7 @@ import {
 	markSecretContents,
 	safeMenuPath,
 	scopedLabel,
+	unreadTexts,
 	withoutSecret,
 } from "./privacy.js";
 
@@ -284,6 +285,366 @@ describe("markSecretContents #given fields without a label beside loose captions
 		}
 	});
 
+	it("reads a caption to the right of its field and right below it", () => {
+		const secret = field(1, "abc123", [20, 20, 200, 24]);
+		for (const box of [
+			[232, 24, 60, 16],
+			[20, 50, 60, 16],
+		] as const) {
+			expect(hidden([secret, text(2, "API Key", box)])).toEqual([1]);
+			expect(hidden([secret, text(2, "City", box)])).toEqual([]);
+		}
+		expect(
+			hidden([
+				field(1, "abc123", [20, 20, 200, 24]),
+				text(2, "PIN", [20, 50, 60, 16]),
+				field(3, "Seoul", [20, 90, 200, 24]),
+				text(4, "City", [20, 120, 60, 16]),
+				field(5, "minji", [20, 160, 200, 24]),
+				text(6, "User", [20, 190, 60, 16]),
+			]),
+		).toEqual([1]);
+	});
+
+	it("tells a form with its names above the fields from one with its names below", () => {
+		for (const [near, far] of [
+			[2, 8],
+			[4, 12],
+			[6, 24],
+			[8, 40],
+		] as const) {
+			const step = 24 + near + 16 + far;
+			const rows = [0, 1, 2].map((row) => 100 + row * step);
+			const names = ["User", "Password", "City"];
+			for (const side of ["above", "below"] as const) {
+				const form = rows.flatMap((y, row) => [
+					field(row * 2, `value ${row}`, [20, y, 200, 24]),
+					text(row * 2 + 1, names[row] ?? "", [20, side === "above" ? y - near - 16 : y + 24 + near, 60, 16]),
+				]);
+				expect([side, near, far, hidden(form)]).toEqual([side, near, far, [2]]);
+			}
+		}
+	});
+
+	it("settles a long form with its names below the fields", () => {
+		const form = Array.from({ length: 200 }, (_, row) => [
+			field(row * 2, "value", [20, row * 50, 200, 24]),
+			text(row * 2 + 1, row === 150 ? "Password" : `Name ${row}`, [20, row * 50 + 26, 80, 16]),
+		]).flat();
+		expect(hidden(form)).toEqual([300]);
+	});
+
+	it("tells the names of a dense form apart by which field each is nearer to", () => {
+		for (const [near, far] of [
+			[6, 10],
+			[8, 12],
+		] as const) {
+			const names = ["User", "Password", "City"];
+			for (const side of ["above", "below"] as const) {
+				const form = names.flatMap((name, row) => {
+					const y = 100 + row * (40 + near + far);
+					return [
+						field(row * 2, `value ${row}`, [20, y, 200, 24]),
+						text(row * 2 + 1, name, [20, side === "above" ? y - near - 16 : y + 24 + near, 60, 16]),
+					];
+				});
+				expect([side, near, far, hidden(form)]).toEqual([side, near, far, [2]]);
+			}
+		}
+	});
+
+	it("hides both fields a secret name stands between when neither has another name", () => {
+		const search = field(1, "news", [20, 20, 200, 24]);
+		const secret = field(3, "abc123", [20, 76, 200, 24]);
+		expect(hidden([search, text(2, "Password", [20, 50, 60, 16]), secret])).toEqual([1, 3]);
+		const named = text(4, "Search", [20, 0, 60, 16]);
+		expect(hidden([named, search, text(2, "Password", [20, 50, 60, 16]), secret])).toEqual([3]);
+	});
+
+	it("takes two short fields side by side with a name below each for two fields, not a code", () => {
+		const [left, right] = [
+			[20, 20, 80, 24],
+			[112, 20, 80, 24],
+		] as const;
+		const under = (id: number, name: string, x: number) => text(id, name, [x, 48, 60, 16]);
+		const pair = [field(1, "one", left), field(2, "two", right)];
+		expect(hidden([...pair, under(3, "Expiry", 20), under(4, "CVV", 112)])).toEqual([2]);
+		expect(hidden([...pair, under(3, "CVV", 20), under(4, "Expiry", 112)])).toEqual([1]);
+		expect(hidden([field(1, "12/29", left, "Expiry"), field(2, "876", right), under(4, "CVV", 112)])).toEqual([2]);
+	});
+
+	it("hides every box of a code whose one caption stands below the middle of the row", () => {
+		const boxes = [1, 2, 3, 4].map((id) => field(id, String(id), [id * 40, 40, 32, 24]));
+		expect(hidden([...boxes, text(9, "PIN", [122, 68, 28, 16])])).toEqual([1, 2, 3, 4]);
+	});
+
+	it("keeps a field hidden in a read of a part that shows only a hint beside it", () => {
+		const group = { ...at(2, "AXGroup", null, null, [20, 20, 300, 24]), children: [3, 4] };
+		const secret = field(3, "abc123", [20, 20, 200, 24]);
+		const hint = text(4, "Required", [228, 24, 60, 16]);
+		const before = markSecretContents([text(1, "API Key", [20, 0, 60, 16]), group, secret, hint]);
+		expect(before.filter(isSecureElement).map(({ id }) => id)).toEqual([3]);
+		const kept = markSecretContents([group, secret, hint], { before, chosen: 2, sameIds: true });
+		expect(kept.filter(isSecureElement).map(({ id }) => id)).toEqual([3]);
+		const again = [
+			{ ...group, id: 0, children: [1, 2] },
+			{ ...secret, id: 1 },
+			{ ...hint, id: 2 },
+		];
+		const rebased = markSecretContents(again, { before, chosen: 2, sameIds: false });
+		expect(rebased.filter(isSecureElement).map(({ id }) => id)).toEqual([1]);
+	});
+
+	it("reads a caption its app reports as both label and value once, and past a hint beside the field", () => {
+		const secret = field(1, "123456", [20, 20, 200, 24]);
+		const twice = at(2, "AXStaticText", "One time code", "One time code", [20, 48, 100, 16]);
+		expect(hidden([secret, twice])).toEqual([1]);
+		expect(hidden([secret, text(3, "Required", [228, 24, 60, 16]), twice])).toEqual([1]);
+	});
+
+	it("reads names that hold a word of advice as names", () => {
+		for (const name of ["Your API key", "Your PIN", "Password reset token", "Reset code token"]) {
+			expect([name, hidden([field(1, "abc123", [20, 20, 200, 24]), text(2, name, [20, 48, 140, 16])])]).toEqual([
+				name,
+				[1],
+			]);
+		}
+	});
+
+	it("keeps a box hidden in a read of a part when only the name of the box before it is left", () => {
+		const group = { ...at(1, "AXGroup", null, null, [20, 20, 172, 24]), children: [2, 3] };
+		const pair = [field(2, "12/29", [20, 20, 80, 24], "Expiry"), field(3, "876", [112, 20, 80, 24])];
+		const before = markSecretContents([group, ...pair, text(4, "CVV", [112, 48, 60, 16])]);
+		expect(before.filter(isSecureElement).map(({ id }) => id)).toEqual([3]);
+		const part = markSecretContents([group, ...pair], { before, chosen: 1, sameIds: true });
+		expect(part.filter(isSecureElement).map(({ id }) => id)).toEqual([3]);
+	});
+
+	it("reads names to the right of fields in two columns", () => {
+		const names = [
+			["User", "Password"],
+			["PIN", "City"],
+		];
+		const form = names.flatMap((row, line) =>
+			row.flatMap((name, column) => [
+				field(line * 4 + column * 2, "value", [20 + column * 200, 20 + line * 40, 100, 24]),
+				text(line * 4 + column * 2 + 1, name, [126 + column * 200, 24 + line * 40, 60, 16]),
+			]),
+		);
+		expect(hidden(form)).toEqual([2, 4]);
+	});
+
+	it("reads the name to the right of a field or below it under the heading of the form", () => {
+		const heading = text(9, "Sign in", [20, -8, 80, 22]);
+		const secret = field(1, "abc123", [20, 24, 200, 24]);
+		const next = [
+			field(3, "Seoul", [20, 90, 200, 24]),
+			text(4, "City", [20, 118, 60, 16]),
+			field(5, "minji", [20, 156, 200, 24]),
+			text(6, "User", [20, 184, 60, 16]),
+		];
+		expect(hidden([heading, secret, text(2, "PIN", [224, 28, 40, 16])])).toEqual([1]);
+		expect(hidden([heading, secret, text(2, "PIN", [20, 52, 40, 16]), ...next])).toEqual([1]);
+	});
+
+	it("shares the name of a code's first box under a heading over the whole row", () => {
+		const heading = text(20, "Two-factor authentication", [20, 10, 260, 16]);
+		const boxes = (label: string | null) =>
+			[1, 2, 3, 4, 5, 6].map((id) => field(id, String(id), [id * 44 - 24, 32, 36, 40], id === 1 ? label : null));
+		expect(hidden([heading, ...boxes("Verification code")])).toEqual([1, 2, 3, 4, 5, 6]);
+		const below = text(21, "Verification code", [20, 76, 120, 16]);
+		expect(hidden([heading, ...boxes(null), below])).toEqual([1, 2, 3, 4, 5, 6]);
+		expect(hidden([heading, ...boxes(null)])).toEqual([]);
+		const short = text(22, "Sign in", [20, 10, 70, 16]);
+		expect(hidden([short, text(23, "PIN", [-20, 44, 30, 16]), ...boxes(null)])).toEqual([1, 2, 3, 4, 5, 6]);
+	});
+
+	it("keeps a field hidden in a part that still shows the heading it was hidden under", () => {
+		const group = { ...at(1, "AXGroup", null, null, [20, 0, 300, 60]), children: [2, 3] };
+		const heading = text(2, "Sign in", [20, 0, 80, 14]);
+		const secret = field(3, "abc123", [20, 24, 200, 24]);
+		const before = markSecretContents([group, heading, secret, text(4, "PIN", [20, 52, 40, 16])]);
+		expect(before.filter(isSecureElement).map(({ id }) => id)).toEqual([3]);
+		const part = markSecretContents([group, heading, secret], { before, chosen: 1, sameIds: true });
+		expect(part.filter(isSecureElement).map(({ id }) => id)).toEqual([3]);
+		const again = [
+			{ ...group, id: 0, children: [1, 2] },
+			{ ...heading, id: 1 },
+			{ ...secret, id: 2 },
+		];
+		const rebased = markSecretContents(again, { before, chosen: 1, sameIds: false });
+		expect(rebased.filter(isSecureElement).map(({ id }) => id)).toEqual([2]);
+	});
+
+	it("gives each of two fields the caption that runs along it, though the longer reaches over both", () => {
+		const pair = [field(1, "12/29", [20, 44, 80, 24]), field(2, "876", [112, 44, 80, 24])];
+		const names = [text(3, "Expiration date", [20, 24, 100, 16]), text(4, "CVV", [136, 24, 32, 16])];
+		expect(hidden([...pair, ...names])).toEqual([2]);
+		expect(hidden([...pair, ...names].reverse())).toEqual([2]);
+	});
+
+	it("leaves the caption that repeats a field's own label to that field", () => {
+		const form = [
+			field(1, "ana", [20, 20, 100, 24], "User"),
+			text(2, "User", [126, 24, 60, 16]),
+			field(3, "1234", [220, 20, 100, 24]),
+			text(4, "PIN", [326, 24, 60, 16]),
+		];
+		expect(hidden(form)).toEqual([3]);
+		expect(hidden([...form].reverse())).toEqual([3]);
+	});
+
+	it("reads a form with its names above the fields though each stands closer to the field before", () => {
+		const names = ["User", "Password", "City", "PIN"];
+		const form = names.flatMap((name, row) => [
+			text(row * 2, name, [20, 20 + row * 56, 80, 16]),
+			field(row * 2 + 1, "value", [20, 46 + row * 56, 200, 24]),
+		]);
+		expect(hidden(form)).toEqual([3, 7]);
+		expect(hidden([...form].reverse())).toEqual([7, 3]);
+		const labelled = form.map((element) => (element.id === 5 ? { ...element, label: "City" } : element));
+		expect(hidden(labelled)).toEqual([3, 7]);
+		for (const hint of ["Optional", "Required", "At least 8 characters", "필수"]) {
+			expect([hint, hidden([...form, text(9, hint, [20, 240, 60, 12])])]).toEqual([hint, [3, 7]]);
+		}
+	});
+
+	it("counts the rows of a form by each distance its names stand at", () => {
+		const rows = [
+			["User", 20, 1],
+			["Password", 75, 2],
+			["City", 131, 3],
+			["Team", 188, 3],
+		] as const;
+		const form = rows.flatMap(([name, y, near], row) => [
+			field(row * 2 + 1, "value", [20, y, 200, 24]),
+			text(row * 2 + 2, name, [20, y + 24 + near, 80, 16]),
+		]);
+		expect(hidden(form)).toEqual([3]);
+		expect(hidden([...form].reverse())).toEqual([3]);
+	});
+
+	it("keeps a secret with its name above hidden whatever stands under the last field", () => {
+		const helps = ["Minimum 8 characters", "최소 8자", "Too short", "Strong", "Caps Lock is on", "Edit"];
+		const gaps = [2, 6, 10];
+		for (const first of [...gaps, undefined]) {
+			for (const [row, near, under] of gaps.flatMap((a) =>
+				gaps.flatMap((b) => gaps.map((c) => [a, b, c] as const)),
+			)) {
+				const top = 68 + row + 16 + near;
+				for (const [index, help] of helps.entries()) {
+					const height = index % 2 === 0 ? 14 : 16;
+					const form = [
+						...(first === undefined ? [] : [text(1, "Email", [20, 44 - first - 16, 80, 16])]),
+						field(2, "ana@example.com", [20, 44, 200, 24]),
+						text(3, "Password", [20, 68 + row, 88, 16]),
+						field(4, "abc123", [20, top, 200, 24]),
+						text(5, help, [20, top + 24 + under, 125, height]),
+					];
+					for (const order of [form, [...form].reverse()]) {
+						expect({ first, row, near, under, help, hidden: hidden(order).includes(4) }).toMatchObject({
+							hidden: true,
+						});
+					}
+				}
+			}
+		}
+	});
+
+	it("hides the field that confirms a labelled secret, close under it or beside it", () => {
+		for (const [name, confirm] of [
+			["Password", "Confirm password"],
+			["New PIN", "Confirm new PIN"],
+		] as const) {
+			const first = field(1, "abc123", [20, 20, 200, 24], name);
+			const form = [first, text(2, confirm, [20, 50, 170, 16]), field(3, "abc123", [20, 74, 200, 24])];
+			expect(hidden(form)).toEqual([1, 3]);
+			expect(hidden([...form].reverse())).toEqual([3, 1]);
+		}
+		const twice = [
+			field(1, "abc123", [20, 20, 200, 24], "New password"),
+			text(2, "New password", [20, 47, 84, 14]),
+			field(3, "abc123", [20, 69, 200, 24]),
+		];
+		expect(hidden(twice)).toEqual([1, 3]);
+		for (const offset of [0, 1, 2, 4]) {
+			const wide = text(1, "New password", [20, 20, 420, 16]);
+			const pair = [
+				field(2, "abc123", [20, 40, 200, 24], "New password"),
+				field(3, "abc123", [230, 40 + offset, 200, 24]),
+			];
+			expect([offset, hidden([wide, ...pair])]).toEqual([offset, [2, 3]]);
+		}
+	});
+
+	it("takes two short fields for two when one is named by its label and one by the text below", () => {
+		const right = field(2, "94107", [112, 20, 80, 24]);
+		for (const [label, below, expected] of [
+			["CVV", "ZIP", [1]],
+			["Expiry", "CVV", [2]],
+		] as const) {
+			const named = [field(1, "one", [20, 20, 80, 24], label), right, text(3, below, [112, 48, 60, 16])];
+			expect(hidden(named)).toEqual([...expected]);
+		}
+	});
+
+	it("matches names below two fields the same way in whatever order the app lists them", () => {
+		const pair = [field(1, "Seoul", [20, 20, 200, 24]), field(2, "abc123", [230, 20, 200, 24])];
+		const names = [text(3, "City", [20, 48, 215, 16]), text(4, "Password", [230, 48, 200, 16])];
+		expect(hidden([...pair, ...names])).toEqual([2]);
+		expect(hidden([...names, ...pair].reverse())).toEqual([2]);
+	});
+
+	it("gives a caption below two fields to the one it stands under", () => {
+		const pair = [field(1, "minji", [20, 20, 200, 24]), field(2, "abc123", [230, 20, 200, 24])];
+		expect(hidden([...pair, text(3, "Password", [210, 48, 220, 16])])).toEqual([2]);
+	});
+
+	it("gives a caption to one field only, and to all of those side by side under it", () => {
+		const password = text(0, "Password", [20, 24, 60, 16]);
+		const beside = field(1, "abc123", [90, 20, 200, 24]);
+		expect(hidden([password, beside, field(2, "a note", [20, 50, 400, 24])])).toEqual([1]);
+		expect(hidden([password, field(1, "abc123", [20, 44, 200, 24]), field(2, "note", [20, 74, 200, 24])])).toEqual([
+			1,
+		]);
+		expect(
+			hidden([
+				text(0, "User", [20, 24, 40, 16]),
+				field(1, "ana", [90, 20, 100, 24]),
+				text(2, "Password", [200, 24, 60, 16]),
+				field(3, "abc123", [270, 20, 100, 24]),
+			]),
+		).toEqual([3]);
+		const wide = text(0, "New password", [20, 20, 420, 16]);
+		expect(hidden([wide, field(1, "abc123", [20, 40, 200, 24]), field(2, "abc123", [230, 41, 200, 24])])).toEqual([
+			1, 2,
+		]);
+	});
+
+	it("takes no link, hint or sentence beside or under a field for its name", () => {
+		const mail = field(1, "ana@example.com", [20, 20, 200, 24]);
+		const link = { ...at(2, "AXLink", "Forgot password", null, [20, 50, 120, 16]), children: [3] };
+		expect(hidden([mail, link, text(3, "Forgot password", [20, 50, 120, 16])])).toEqual([]);
+		for (const hint of [
+			"Forgot password?",
+			"We never ask for your password by mail",
+			"Not your password.",
+			"Use your password",
+			"At least 8 password characters",
+			"忘记密码？",
+			"비밀번호를 입력하세요",
+		]) {
+			expect([hint, hidden([mail, text(2, hint, [20, 50, 260, 16])])]).toEqual([hint, []]);
+		}
+	});
+
+	it("shares the label of a code's first box, and lets no text after the last box unhide it", () => {
+		const boxes = [1, 2, 3, 4].map((id) =>
+			field(id, String(id), [110 + id * 40, 40, 32, 24], id === 1 ? "Verification code" : null),
+		);
+		expect(hidden([...boxes, text(9, "Resend", [310, 44, 50, 16])])).toEqual([1, 2, 3, 4]);
+	});
+
 	it("takes no text inside another field for a caption", () => {
 		for (const echo of [
 			[20, 44, 200, 16],
@@ -452,5 +813,47 @@ describe("safeMenuPath #given a menu path an agent ran #when filtered #then menu
 		["an empty path", []],
 	])("refuses %s", (_what, path) => {
 		expect(safeMenuPath(path)).toBeUndefined();
+	});
+});
+
+describe("texts an image shows that the window's elements do not account for", () => {
+	const at = (
+		role: string,
+		label: string | null,
+		value: string | null,
+		frame: readonly number[],
+		children: number[] = [],
+	) => ({
+		role,
+		label,
+		value,
+		frame: { x: frame[0] ?? 0, y: frame[1] ?? 0, width: frame[2] ?? 0, height: frame[3] ?? 0 },
+		children,
+	});
+	const line = (text: string, x: number, y: number, width: number) => ({ text, box: { x, y, width, height: 16 } });
+
+	it("keeps a line read across a caption and its field, and a title the window lists, not a text that repeats it", () => {
+		const elements = [
+			at("AXWindow", "Password", null, [0, 0, 600, 400], [1]),
+			at("AXStaticText", null, "Password", [260, 8, 80, 18]),
+			at("AXGroup", "Form", null, [0, 40, 600, 360], [2]),
+			at("AXStaticText", null, "API key", [20, 60, 60, 16]),
+			at("AXTextField", null, "abc123", [90, 56, 200, 24]),
+		];
+		const seen = [line("Password", 265, 9, 66), line("API key abc123", 20, 60, 120), line("Password", 20, 200, 60)];
+		expect(unreadTexts(seen, elements)).toEqual([line("Password", 20, 200, 60)]);
+	});
+
+	it("takes neither an empty page, a cut-off window nor a button over a corner, however often read, for the text", () => {
+		const seen = [line("Password abc123", 20, 60, 200)];
+		const button = at("AXButton", "Show", null, [20, 56, 50, 24]);
+		for (const elements of [
+			[at("AXWebArea", "Sign in", null, [0, 0, 600, 400])],
+			[at("AXWindow", "Sign in", null, [0, 0, 600, 400])],
+			[at("AXGroup", "Form", null, [0, 40, 600, 360])],
+			[button, button, button],
+		]) {
+			expect(unreadTexts(seen, elements)).toEqual(seen);
+		}
 	});
 });

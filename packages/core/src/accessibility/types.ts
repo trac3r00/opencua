@@ -251,6 +251,7 @@ export interface AppState {
 	screenshotUnavailable?:
 		| "screen-recording-permission"
 		| "window-capture-failed"
+		| "credentials-not-covered"
 		| "capture-masked"
 		| "window-minimized"
 		| "screen-locked";

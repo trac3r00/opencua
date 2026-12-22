@@ -90,6 +90,53 @@ const CGImageGetHeight = coreGraphics.func("CGImageGetHeight", "size_t", [CG_IMA
 	(image: CGImageRef) => number
 >;
 
+const CG_CONTEXT_REF = koffi.pointer("CGContextRefForScreenshot", koffi.opaque());
+const CG_COLOR_SPACE_REF = koffi.pointer("CGColorSpaceRefForScreenshot", koffi.opaque());
+const CGColorSpaceCreateDeviceRGB = coreGraphics.func(
+	"CGColorSpaceCreateDeviceRGB",
+	CG_COLOR_SPACE_REF,
+	[],
+) as KoffiFunc<() => CFTypeRef | null>;
+const CGBitmapContextCreate = coreGraphics.func("CGBitmapContextCreate", CG_CONTEXT_REF, [
+	"void *",
+	"size_t",
+	"size_t",
+	"size_t",
+	"size_t",
+	CG_COLOR_SPACE_REF,
+	"uint32_t",
+]) as KoffiFunc<
+	(
+		data: null,
+		width: number,
+		height: number,
+		bitsPerComponent: number,
+		bytesPerRow: number,
+		space: CFTypeRef,
+		bitmapInfo: number,
+	) => CFTypeRef | null
+>;
+const CGContextDrawImage = coreGraphics.func("CGContextDrawImage", "void", [
+	CG_CONTEXT_REF,
+	CG_RECT,
+	CG_IMAGE_REF,
+]) as KoffiFunc<(context: CFTypeRef, rect: CGRect, image: CGImageRef) => void>;
+const CGContextSetRGBFillColor = coreGraphics.func("CGContextSetRGBFillColor", "void", [
+	CG_CONTEXT_REF,
+	"double",
+	"double",
+	"double",
+	"double",
+]) as KoffiFunc<(context: CFTypeRef, red: number, green: number, blue: number, alpha: number) => void>;
+const CGContextFillRect = coreGraphics.func("CGContextFillRect", "void", [CG_CONTEXT_REF, CG_RECT]) as KoffiFunc<
+	(context: CFTypeRef, rect: CGRect) => void
+>;
+const CGBitmapContextCreateImage = coreGraphics.func("CGBitmapContextCreateImage", CG_IMAGE_REF, [
+	CG_CONTEXT_REF,
+]) as KoffiFunc<(context: CFTypeRef) => CGImageRef | null>;
+const PREMULTIPLIED_ALPHA_LAST = 1;
+const COVER_GRAY = 0.5;
+
 const CGImageDestinationCreateWithData = imageIO.func("CGImageDestinationCreateWithData", CG_IMAGE_DESTINATION_REF, [
 	"void *",
 	"void *",
@@ -396,6 +443,50 @@ function decodeImage(bytes: Buffer): CGImageRef {
 	} finally {
 		cfRelease(source);
 		cfRelease(data);
+	}
+}
+
+/**
+ * The encoded image with `regions` (its own pixels, from the top left) painted over, one pixel wider on each side so no
+ * edge of what they hid is left. It keeps its size and format.
+ */
+export function coverImageRegions(
+	image: Buffer,
+	regions: readonly Rect[],
+	format: CapturedImageFormat,
+	quality: number,
+): Buffer {
+	const owned: CFTypeRef[] = [];
+	const keep = <T extends CFTypeRef>(ref: T | null, made: string): T => {
+		if (ref === null) throw new Error(`${made} returned null while covering part of an image`);
+		owned.push(ref);
+		return ref;
+	};
+	try {
+		const source = keep(decodeImage(image), "the decoder");
+		const width = Number(CGImageGetWidth(source));
+		const height = Number(CGImageGetHeight(source));
+		const space = keep(CGColorSpaceCreateDeviceRGB(), "CGColorSpaceCreateDeviceRGB");
+		const context = keep(
+			CGBitmapContextCreate(null, width, height, 8, 0, space, PREMULTIPLIED_ALPHA_LAST),
+			"CGBitmapContextCreate",
+		);
+		CGContextDrawImage(context, { origin: { x: 0, y: 0 }, size: { width, height } }, source);
+		CGContextSetRGBFillColor(context, COVER_GRAY, COVER_GRAY, COVER_GRAY, 1);
+		for (const region of regions) {
+			const left = Math.floor(region.x) - 1;
+			const top = Math.floor(region.y) - 1;
+			const right = Math.ceil(region.x + region.width) + 1;
+			const bottom = Math.ceil(region.y + region.height) + 1;
+			CGContextFillRect(context, {
+				origin: { x: left, y: height - bottom },
+				size: { width: right - left, height: bottom - top },
+			});
+		}
+		const covered = keep(CGBitmapContextCreateImage(context), "CGBitmapContextCreateImage");
+		return encodeImage(covered, Math.max(width, height), format, quality);
+	} finally {
+		for (const ref of owned.reverse()) cfRelease(ref);
 	}
 }
 

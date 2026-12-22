@@ -49,6 +49,8 @@ const fixture = vi.hoisted(() => ({
 		}
 		return fixture.walkedTree();
 	}),
+	coverImageRegions: vi.fn((..._args: unknown[]) => fakePng(800, 600)),
+	bodyLabel: "Body",
 	walkedTree: () => ({
 		axAvailable: true,
 		truncated: false,
@@ -66,7 +68,7 @@ const fixture = vi.hoisted(() => ({
 			{
 				id: 1,
 				role: "AXTextArea",
-				label: "Body",
+				label: fixture.bodyLabel,
 				value: "groceries",
 				frame: { x: 110, y: 120, width: 600, height: 400 },
 				actions: [],
@@ -130,6 +132,7 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 vi.mock("./macos-ffi/screenshot.js", () => ({
 	captureDisplayImage: vi.fn(() => ({ data: fakePng(1440, 900), width: 1440, height: 900 })),
 	captureDisplayRegionImage: vi.fn(),
+	coverImageRegions: fixture.coverImageRegions,
 	captureWindowImage: fixture.captureWindowImage,
 	captureWindowImageAsync: async (...args: unknown[]) => fixture.captureWindowImage(...args),
 	getMainDisplayId: vi.fn(() => 1),
@@ -141,6 +144,12 @@ const actualVision = { ...(await import("./macos-ffi/vision.js")) };
 vi.mock("./macos-ffi/vision.js", () => ({
 	...actualVision,
 	recognizeTextInImage: fixture.recognizeTextInImage,
+}));
+vi.mock("./text-reader.js", () => ({
+	TextReader: class {
+		read = async (): Promise<readonly unknown[]> => [];
+		close(): void {}
+	},
 }));
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 vi.mock("./macos-ffi/cursor-overlay.js", () => ({
@@ -229,6 +238,101 @@ afterEach(() => {
 	setWindowPlacementSourcesForTesting();
 	setRunningApplicationLookupForTesting(undefined);
 	setSystemPromptWindowSourceForTesting(undefined);
+});
+
+describe("#given a window read by its pixels alone #when it shows a secret field", () => {
+	afterEach(() => {
+		fixture.bodyLabel = "Body";
+	});
+
+	it("#then its text is recognized in the image with that field covered", async () => {
+		const computer = backgroundComputer();
+		const plain = fakePng(800, 600);
+		const covered = Buffer.concat([plain, Buffer.from("covered")]);
+		fixture.coverImageRegions.mockReturnValue(covered);
+		try {
+			for (const [label, image] of [
+				["Body", plain],
+				["API key", covered],
+			] as const) {
+				fixture.bodyLabel = label;
+				fixture.recognizeTextInImage.mockClear();
+				await computer.getAppState(PID, { settleMs: 0, includeScreenshot: false, windowId: OFFSPACE_ID });
+				expect(await computer.recognizeWindowText(PID)).toMatchObject({ entries: [{ text: "pixels" }] });
+				expect(fixture.recognizeTextInImage.mock.calls.map((call) => call[0])).toEqual([image]);
+			}
+			expect(fixture.coverImageRegions.mock.calls.map((call) => call[1])).toEqual([
+				[{ x: -390, y: 80, width: 600, height: 400 }],
+			]);
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
+describe("#given a window accessibility reads only in part #when its text is also recognized from pixels", () => {
+	const plain = fakePng(800, 600);
+	const covered = Buffer.concat([plain, Buffer.from("covered")]);
+	const walked = fixture.walkedTree;
+	beforeEach(() => {
+		fixture.bodyLabel = "API key";
+		fixture.walkedTree = () => ({ ...walked(), windowContentUnavailable: true });
+		fixture.coverImageRegions.mockReset().mockReturnValue(covered);
+	});
+	afterEach(() => {
+		fixture.bodyLabel = "Body";
+		fixture.walkedTree = walked;
+		fixture.coverImageRegions.mockReset().mockReturnValue(plain);
+	});
+
+	it.each([true, false])(
+		"#then a field only the first read shows stays covered (image asked for: %p)",
+		async (asked) => {
+			const computer = backgroundComputer();
+			const options = { settleMs: 0, includeScreenshot: asked, windowId: OFFSPACE_ID };
+			const whole = fixture.walkedTree;
+			const onlyOnce = (): void => {
+				let walks = 0;
+				fixture.walkedTree = () => {
+					walks += 1;
+					const tree = whole();
+					return walks === 1 ? tree : { ...tree, elements: tree.elements.slice(0, 1) };
+				};
+			};
+			try {
+				onlyOnce();
+				await computer.getAppState(PID, options);
+				expect(fixture.recognizeTextInImage.mock.calls.map((call) => call[0])).toEqual([covered]);
+				fixture.recognizeTextInImage.mockClear();
+				fixture.coverImageRegions.mockImplementation(() => {
+					throw new Error("no context");
+				});
+				onlyOnce();
+				expect((await computer.getAppState(PID, options)).ocrText).toBeUndefined();
+				expect(fixture.recognizeTextInImage).not.toHaveBeenCalled();
+			} finally {
+				await computer.close();
+			}
+		},
+	);
+
+	it.each([true, false])("#then a secret field is covered first (image asked for: %p)", async (includeScreenshot) => {
+		const computer = backgroundComputer();
+		const options = { settleMs: 0, includeScreenshot, windowId: OFFSPACE_ID };
+		try {
+			const state = await computer.getAppState(PID, options);
+			expect(fixture.recognizeTextInImage.mock.calls.map((call) => call[0])).toEqual([covered]);
+			expect(state.ocrText).toMatchObject([{ text: "pixels" }]);
+			fixture.recognizeTextInImage.mockClear();
+			fixture.coverImageRegions.mockImplementation(() => {
+				throw new Error("no context");
+			});
+			expect((await computer.getAppState(PID, options)).ocrText).toBeUndefined();
+			expect(fixture.recognizeTextInImage).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
 });
 
 describe("#given an app whose only window is minimized #when the background host observes it #then that window's tree is read in place at once", () => {
