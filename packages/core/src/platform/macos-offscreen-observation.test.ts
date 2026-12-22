@@ -279,6 +279,37 @@ describe("#given a window accessibility reads only in part #when its text is als
 		fixture.coverImageRegions.mockReset().mockReturnValue(plain);
 	});
 
+	it.each([true, false])(
+		"#then a field only the first read shows stays covered (image asked for: %p)",
+		async (asked) => {
+			const computer = backgroundComputer();
+			const options = { settleMs: 0, includeScreenshot: asked, windowId: OFFSPACE_ID };
+			const whole = fixture.walkedTree;
+			const onlyOnce = (): void => {
+				let walks = 0;
+				fixture.walkedTree = () => {
+					walks += 1;
+					const tree = whole();
+					return walks === 1 ? tree : { ...tree, elements: tree.elements.slice(0, 1) };
+				};
+			};
+			try {
+				onlyOnce();
+				await computer.getAppState(PID, options);
+				expect(fixture.recognizeTextInImage.mock.calls.map((call) => call[0])).toEqual([covered]);
+				fixture.recognizeTextInImage.mockClear();
+				fixture.coverImageRegions.mockImplementation(() => {
+					throw new Error("no context");
+				});
+				onlyOnce();
+				expect((await computer.getAppState(PID, options)).ocrText).toBeUndefined();
+				expect(fixture.recognizeTextInImage).not.toHaveBeenCalled();
+			} finally {
+				await computer.close();
+			}
+		},
+	);
+
 	it.each([true, false])("#then a secret field is covered first (image asked for: %p)", async (includeScreenshot) => {
 		const computer = backgroundComputer();
 		const options = { settleMs: 0, includeScreenshot, windowId: OFFSPACE_ID };

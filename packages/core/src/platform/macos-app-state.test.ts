@@ -387,6 +387,21 @@ describe("#given one observation #when the driver resolves its target window and
 			expect(screenshotMock.coverImageRegions).not.toHaveBeenCalled();
 		});
 
+		it("covers a secret the first read showed when the read made for a late page misses it", async () => {
+			const page = { ...element(3, "AXWebArea", "Form", null, 0), children: [2] };
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			let walked = 0;
+			accessibilityMock.extractAccessibilityTree.mockImplementation(() => {
+				walked += 1;
+				const elements = walked === 1 ? [field, button] : [page, button];
+				return { axAvailable: true, truncated: false, walkKey: "scoped-window-99", elements };
+			});
+			const state = await read({ includeAccessibilityTree: false });
+			webContentMock.hostsWebPages.mockReturnValue(false);
+			expect(walked).toBe(2);
+			expect(state.screenshotBase64).toBe(covered.toString("base64"));
+		});
+
 		it("lets a warm frame stand in only for a window whose image was checked and whose last read was whole", async () => {
 			const computer = new MacOSHostComputer({ delivery: "background" });
 			const look = async (
@@ -404,6 +419,16 @@ describe("#given one observation #when the driver resolves its target window and
 				expect(await look([field, button], { includeScreenshot: false })).toBe(true);
 				expect(await look([field, button], { includeScreenshot: false, subtreeOf: 2 })).toBe(true);
 				expect(await look([field, button], { subtreeOf: 2 })).toBe(true);
+				const partial = { settleMs: 0, windowId: 99, includeScreenshot: false, allowOcrFallback: false };
+				accessibilityMock.extractAccessibilityTree.mockImplementation(() => ({
+					axAvailable: true,
+					truncated: false,
+					windowContentUnavailable: true,
+					walkKey: "scoped-window-99",
+					elements: [button],
+				}));
+				await computer.getAppState(TARGET_PID, partial);
+				expect(computer.getInputObservation(TARGET_PID)?.mayShowSecrets).toBe(true);
 			} finally {
 				await computer.close();
 			}

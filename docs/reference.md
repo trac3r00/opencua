@@ -585,6 +585,7 @@ A text field without a label of its own goes by the text a person would read as 
 4. a short text to its right, or right below it. A link, a button's text, a question or an instruction there is a hint,
    not a name.
 
+A short text to the right or below that is nearer than the one above counts as well, since that one can be a heading.
 A caption names one field, or the fields side by side under it. One between two fields belongs to the nearer, and to
 both when the other has no name at all. A field hidden in one read stays hidden in a read of a part that leaves its
 caption out.

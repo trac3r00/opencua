@@ -103,7 +103,7 @@ describe("#given an engaged hot frame source #when a vision call needs pixels #t
 		const jpeg = Buffer.from("warm-jpeg-bytes");
 		const frame = { type: "frame", bytes: new Uint8Array(jpeg), width: 1000, height: 800, hash: "warm-frame" };
 		worker.deliver(frame);
-		worker.postMessage = () => worker.deliver(frame);
+		hotFrames.drop = () => undefined;
 		const computer = new FakeGuardedComputer();
 		computer.delivery = "background";
 		const observed = computer.getInputObservation.bind(computer);

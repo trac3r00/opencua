@@ -1810,19 +1810,24 @@ export class MacOSHostComputer implements ComputerInterface {
 			...secretFrames(elements),
 			...(targetWindow === undefined
 				? []
-				: secretFramesOf(captured.windowTree, {
+				: secretFramesOf(captured.windowTrees ?? [], {
 						windowBounds: targetWindow.bounds,
 						screenshotWidth: screenshot.width,
 						screenshotHeight: screenshot.height,
 					})),
 		];
-		const windowRead = captured.windowTree ?? (options?.subtreeOf === undefined ? tree : undefined);
+		const windowRead = captured.windowTrees?.at(-1) ?? (options?.subtreeOf === undefined ? tree : undefined);
 		const checkedWhole =
-			windowRead?.truncated === false && targetWindow !== undefined && this.picturedWindows.has(targetWindow.id);
+			windowRead?.truncated === false &&
+			windowRead.windowContentUnavailable !== true &&
+			targetWindow !== undefined &&
+			this.picturedWindows.has(targetWindow.id);
+		let coverFailed = false;
 		if (hidden.length > 0 && screenshot.data.byteLength > 0) {
 			try {
 				screenshot = { ...screenshot, ...coverScreenshot(screenshot, hidden) };
 			} catch (error) {
+				coverFailed = true;
 				screenshot = { ...screenshot, data: Buffer.alloc(0) };
 				captured = { ...captured, captureFailed: error instanceof Error ? error.message : String(error) };
 			}
@@ -1830,11 +1835,12 @@ export class MacOSHostComputer implements ComputerInterface {
 		const ocrText =
 			options?.allowOcrFallback !== false &&
 			tree?.windowContentUnavailable === true &&
+			!coverFailed &&
 			targetWindow !== undefined &&
 			!locked &&
 			offscreen?.minimized !== true &&
 			screenshotUnavailable === undefined
-				? await this.readWindowText(app.pid, targetWindow, screenshot)
+				? await this.readWindowText(app.pid, targetWindow, { covered: screenshot, hidden })
 				: undefined;
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
@@ -1983,19 +1989,34 @@ export class MacOSHostComputer implements ComputerInterface {
 		return state;
 	}
 
-	/** An image of the window with its secret fields covered; it throws rather than answer with one that is not. */
+	/**
+	 * An image of the window with its secret fields covered, those already `seen` in an image of another size included.
+	 * It throws rather than answer with one that is not.
+	 */
 	private async captureCoveredWindow(
 		pid: number,
 		window: SkyLightTargetWindow,
-	): Promise<Pick<ScreenshotResult, "data" | "width" | "height">> {
+		seen: { readonly covered: WindowImage; readonly hidden: readonly Rect[] } | undefined,
+	): Promise<WindowImage> {
 		const size = resolveWindowScreenshotSize(window.bounds);
 		const captured = await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
 		const first = readWindowTree(pid, window);
-		const hidden = secretFramesOf((await this.lateWindowTree(pid, window, first)) ?? first, {
-			windowBounds: window.bounds,
-			screenshotWidth: captured.width,
-			screenshotHeight: captured.height,
-		});
+		const late = await this.lateWindowTree(pid, window, first);
+		const scaleX = captured.width / (seen?.covered.width ?? captured.width);
+		const scaleY = captured.height / (seen?.covered.height ?? captured.height);
+		const hidden = [
+			...(seen?.hidden ?? []).map(({ x, y, width, height }) => ({
+				x: x * scaleX,
+				y: y * scaleY,
+				width: width * scaleX,
+				height: height * scaleY,
+			})),
+			...secretFramesOf([first, late], {
+				windowBounds: window.bounds,
+				screenshotWidth: captured.width,
+				screenshotHeight: captured.height,
+			}),
+		];
 		return hidden.length === 0 ? captured : { ...captured, ...coverScreenshot(captured, hidden) };
 	}
 
@@ -2007,11 +2028,13 @@ export class MacOSHostComputer implements ComputerInterface {
 	private async readWindowText(
 		pid: number,
 		window: SkyLightTargetWindow,
-		covered: Pick<ScreenshotResult, "data" | "width" | "height"> | undefined,
+		seen: { readonly covered: WindowImage; readonly hidden: readonly Rect[] } | undefined,
 		region?: Rect,
 	): Promise<readonly OcrTextEntry[] | undefined> {
 		try {
-			const image = covered?.data.byteLength ? covered : await this.captureCoveredWindow(pid, window);
+			const image = seen?.covered.data.byteLength
+				? seen.covered
+				: await this.captureCoveredWindow(pid, window, seen);
 			const scaleX = window.bounds.width / image.width;
 			const scaleY = window.bounds.height / image.height;
 			// Only the searched region reaches Vision; boxes come back in whole-image pixels, so the mapping below
@@ -2175,8 +2198,9 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		try {
 			const captured = await image;
-			windowTree = (await this.lateWindowTree(request.pid, screenshot?.window, tree ?? windowTree)) ?? windowTree;
-			return { screenshot: captured, tree, ...(windowTree === undefined ? {} : { windowTree }) };
+			const late = await this.lateWindowTree(request.pid, screenshot?.window, tree ?? windowTree);
+			const windowTrees = [windowTree, late].filter((read) => read !== undefined);
+			return { screenshot: captured, tree, ...(windowTrees.length === 0 ? {} : { windowTrees }) };
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
 				return { screenshot: undefined, tree, masked: true };
@@ -3277,13 +3301,18 @@ function readWindowTree(
 	}
 }
 
-/** Where an image of the window shows the text of secret fields, in the image's pixels. */
+type WindowImage = Pick<ScreenshotResult, "data" | "width" | "height">;
+
+/** Where an image of the window shows the text of secret fields in any of these reads of it, in the image's pixels. */
 function secretFramesOf(
-	tree: ReturnType<typeof extractAccessibilityTree> | undefined,
+	trees: readonly (ReturnType<typeof extractAccessibilityTree> | undefined)[],
 	viewport: ScreenshotViewport,
 ): Rect[] {
-	if (tree === undefined) return [];
-	return secretFrames(markSecretContents(normalizeAxTree(remapElementFramesToScreenshot(tree.elements, viewport))));
+	return trees.flatMap((tree) =>
+		tree === undefined
+			? []
+			: secretFrames(markSecretContents(normalizeAxTree(remapElementFramesToScreenshot(tree.elements, viewport)))),
+	);
 }
 
 function coverScreenshot(
@@ -3312,8 +3341,8 @@ interface ObservationCaptureRequest {
 interface CapturedObservation {
 	readonly screenshot: ScreenshotResult | undefined;
 	readonly tree: ReturnType<typeof extractAccessibilityTree> | undefined;
-	/** The window read beside an image `tree` tells only part of, or nothing: it says where the image shows secrets. */
-	readonly windowTree?: ReturnType<typeof extractAccessibilityTree>;
+	/** The window as read beside an image, each time it was: what any of them shows as a secret, the image must not show. */
+	readonly windowTrees?: readonly ReturnType<typeof extractAccessibilityTree>[];
 	/** Set when the window image failed transiently (twice): the observation keeps its elements and token. */
 	readonly captureFailed?: string;
 	/** Set when the window belongs to a masked app: no image, on purpose; the elements and token stay. */

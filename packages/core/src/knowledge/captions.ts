@@ -36,7 +36,7 @@ function visibleFrame({ frame }: Placed): Frame | undefined {
 
 /** What marks a short text as advice to the person rather than the name of a field. */
 const ADVICE =
-	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|\b(?:you|your|we|our|use|must|never|forgot|reset)\b/iu;
+	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|^(?:you|we|use|please|never|forgot)\b|^(?:reset|change|show|hide)\s(?:(?:your|my|the)\s)?password$|\bmust\b/iu;
 
 function readsAsName(text: Placed): boolean {
 	const words = normalizeText(writtenOn(text));
@@ -106,11 +106,14 @@ function previousBox<T extends Placed>(field: T, entries: readonly T[]): T | und
 	});
 }
 
-function overlapWidth(a: Frame, b: Frame): number {
-	return Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+/** How far two frames run beside each other: in height for a text to the right, in width for one below. */
+function along(side: "right" | "below", a: Frame, b: Frame): number {
+	return side === "right"
+		? Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y)
+		: Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
 }
 
-/** The texts a field may go by. They are `certain` when one stands to its left or above it, where forms put names. */
+/** The texts a field may go by; `certain` when its own stands to its left or above it, where forms put names. */
 export interface Caption {
 	readonly texts: readonly Placed[];
 	readonly certain: boolean;
@@ -119,11 +122,12 @@ export interface Caption {
 interface Named {
 	readonly text: Placed;
 	readonly side: Side;
+	readonly gap: number;
 }
 
 /**
  * What each field goes by, as a person reads a form: the nearest text to its left on its first line, else the one right
- * above it, else the short texts to its right and right below it. A text names one field, or the fields side by side
+ * above it, else the short texts to its right and right below it, which also count when nearer than the one above. A text names one field, or the fields side by side
  * under it: one that another field took on an earlier side is passed over. The boxes of a code go by one caption
  * together. A field with nothing of the kind around it is left out.
  */
@@ -133,81 +137,112 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	const passedOver = new Map<T, Placed>();
 	const isCertain = (field: T): boolean =>
 		captions.get(field)?.some(({ side }) => side === "left" || side === "above") === true;
-	const aboveGaps = new Map(
-		texts.flatMap((text) => {
-			const gap = nearestGap("above", text, entries);
-			return gap === undefined ? [] : [[text, gap] as const];
-		}),
-	);
-	const settled = new Map<Placed, boolean>();
+	const isNamedFrom = { left: forwardNames("left"), above: forwardNames("above") };
 	/**
-	 * Whether a text above a field is rather the name under the field before it: nearer to that one, which has no caption
-	 * but this. Each text is settled once, those over that field first, as a form is read from the top.
+	 * For a side forms put names on: whether a text there is rather the name of the field before it, to whose right or
+	 * under which it stands: nearer to that one, which has no caption as near as this. Each text is settled once, those of the
+	 * fields before it first, as a form is read.
 	 */
-	const namesFieldOver = (text: Placed): boolean => {
-		const known = settled.get(text);
-		if (known !== undefined) return known;
-		settled.set(text, false);
-		const frame = visibleFrame(text);
-		const gap = aboveGaps.get(text);
-		const verdict =
-			frame !== undefined &&
-			gap !== undefined &&
-			readsAsName(text) &&
-			entries.some((entry) => {
-				const at = captions.has(entry) || namesItself(entry) ? undefined : visibleFrame(entry);
-				const under = at === undefined ? undefined : gapOn("below", at, frame);
-				if (at === undefined || under === undefined || Math.max(under, 0) >= gap) return false;
-				return ![...aboveGaps.keys()].some(
-					(other) =>
-						!owned.has(other) &&
-						other.frame !== undefined &&
-						gapOn("above", at, other.frame) !== undefined &&
-						!namesFieldOver(other),
+	function forwardNames(side: "left" | "above"): (text: Placed) => boolean {
+		const gaps = new Map(
+			texts.flatMap((text) => {
+				const gap = nearestGap(side, text, entries);
+				return gap === undefined ? [] : [[text, gap] as const];
+			}),
+		);
+		const settled = new Map<Placed, boolean>();
+		const hasOther = (field: T, at: Frame, text: Placed, behind: number): boolean =>
+			texts.some((other) => {
+				if (other === text || owned.has(other) || other.frame === undefined) return false;
+				const above = gapOn("above", at, other.frame);
+				if (above !== undefined && above > behind) return false;
+				if (side === "left" && above !== undefined) return true;
+				const gap = gaps.has(other) ? gapOn(side, at, other.frame) : undefined;
+				return (
+					gap !== undefined && !isTaken(side, field, at, gap, other.frame.height / 2, entries) && !isBefore(other)
 				);
 			});
-		settled.set(text, verdict);
-		return verdict;
-	};
-	const assign = (side: Side, candidates: readonly Placed[]): void => {
-		const nearest = new Map<T, { readonly text: Placed; readonly gap: number; readonly overlap: number }>();
+		const isBefore = (text: Placed): boolean => {
+			const known = settled.get(text);
+			if (known !== undefined) return known;
+			settled.set(text, false);
+			const frame = visibleFrame(text);
+			const gap = gaps.get(text);
+			if (frame === undefined || gap === undefined || !readsAsName(text)) return false;
+			const verdict = entries.some((field) => {
+				const at = captions.has(field) || namesItself(field) ? undefined : visibleFrame(field);
+				const behind = at === undefined ? undefined : gapOn(side === "left" ? "right" : "below", at, frame);
+				if (at === undefined || behind === undefined || Math.max(behind, 0) >= gap) return false;
+				return !hasOther(field, at, text, behind);
+			});
+			settled.set(text, verdict);
+			return verdict;
+		};
+		return isBefore;
+	}
+	const assign = (side: "left" | "above"): void => {
+		const nearest = new Map<T, { readonly text: Placed; readonly gap: number }>();
 		const closest = new Map<Placed, number>();
 		for (const field of entries) {
 			const at = visibleFrame(field);
 			if (at === undefined || isCertain(field)) continue;
-			let best: { text: Placed; gap: number; overlap: number } | undefined;
-			for (const text of candidates) {
+			let best: { text: Placed; gap: number } | undefined;
+			for (const text of texts) {
 				const frame = owned.has(text) ? undefined : visibleFrame(text);
 				const gap = frame === undefined ? undefined : gapOn(side, at, frame);
-				if (frame === undefined || gap === undefined) continue;
-				if (best === undefined || gap < best.gap) best = { text, gap, overlap: overlapWidth(at, frame) };
+				if (gap !== undefined && (best === undefined || gap < best.gap)) best = { text, gap };
 			}
 			if (best === undefined) continue;
 			const line = best.text.frame?.height ?? 0;
 			if (isTaken(side, field, at, best.gap, line / 2, entries)) continue;
-			if (side === "above" && namesFieldOver(best.text)) {
-				if (best.gap <= line) passedOver.set(field, best.text);
+			if (isNamedFrom[side](best.text)) {
+				passedOver.set(field, best.text);
 				continue;
 			}
 			nearest.set(field, best);
 			closest.set(best.text, Math.min(best.gap, closest.get(best.text) ?? best.gap));
 		}
-		const level = [...nearest].filter(
-			([, { text, gap }]) => gap - (closest.get(text) ?? gap) <= (text.frame?.height ?? 0) / 2,
-		);
-		if (side === "below") level.sort(([, one], [, other]) => other.overlap - one.overlap);
-		for (const [field, { text }] of level) {
-			if (side === "below" && owned.has(text)) continue;
-			captions.set(field, [...(captions.get(field) ?? []), { text, side }]);
+		for (const [field, { text, gap }] of nearest) {
+			if (gap - (closest.get(text) ?? gap) > (text.frame?.height ?? 0) / 2) continue;
+			captions.set(field, [{ text, side, gap }]);
 			owned.add(text);
 		}
 	};
-	assign("left", texts);
-	assign("above", texts);
+	/** A text above a field can be the heading of the form, so one nearer to the field on another side counts as well. */
+	const mayTakeHint = (field: T, gap: number): boolean =>
+		captions.get(field)?.every((named) => named.side !== "left" && (named.side !== "above" || gap < named.gap)) !==
+		false;
+	/** Gives each text still free to the field it stands nearest to on this side, or most along when several are level. */
+	const assignHints = (side: "right" | "below"): void => {
+		for (const text of texts) {
+			const frame = owned.has(text) || !readsAsName(text) ? undefined : visibleFrame(text);
+			if (frame === undefined) continue;
+			const line = frame.height;
+			const near = entries.flatMap((field) => {
+				const at = visibleFrame(field);
+				const gap = at === undefined ? undefined : gapOn(side, at, frame);
+				if (
+					at === undefined ||
+					gap === undefined ||
+					!mayTakeHint(field, gap) ||
+					isTaken(side, field, at, gap, line / 2, entries)
+				)
+					return [];
+				return [{ field, gap, along: along(side, at, frame) }];
+			});
+			const closest = Math.min(...near.map(({ gap }) => gap));
+			const [best, ...others] = near.filter(({ gap }) => gap - closest <= line / 2);
+			if (best === undefined) continue;
+			const { field, gap } = others.reduce((most, other) => (other.along > most.along ? other : most), best);
+			captions.set(field, [...(captions.get(field) ?? []), { text, side, gap }]);
+			owned.add(text);
+		}
+	};
+	assign("left");
+	assign("above");
 	const runs = codeRuns(entries, isCertain);
-	const names = texts.filter(readsAsName);
-	assign("right", names);
-	assign("below", names);
+	assignHints("right");
+	assignHints("below");
 	return new Map(
 		entries.flatMap((field) => {
 			const own = captions.get(field) ?? [];
@@ -215,8 +250,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			const contested = passedOver.get(field);
 			const all = shared === undefined ? own : [shared, ...own];
 			if (all.length === 0) return contested === undefined ? [] : [[field, { texts: [contested], certain: false }]];
-			const certain = all.some(({ side }) => side === "left" || side === "above");
-			return [[field, { texts: all.map(({ text }) => text), certain }]];
+			return [[field, { texts: all.map(({ text }) => text), certain: isCertain(field) }]];
 		}),
 	);
 }
@@ -249,7 +283,7 @@ function sharedCaption<T extends Placed>(
 	if (run === undefined || head === undefined) return undefined;
 	const under = (field: T): Named | undefined => captions.get(field)?.find(({ side }) => side === "below");
 	if (run.every((field) => under(field) !== undefined)) return undefined;
-	if (namesItself(head)) return { text: { ...head, value: null }, side: "left" };
+	if (namesItself(head)) return { text: { ...head, value: null }, side: "left", gap: 0 };
 	const first = captions.get(head)?.[0];
 	return (
 		first ?? run.map(under).find((named) => named !== undefined) ?? captions.get(run[run.length - 1] ?? head)?.[0]
