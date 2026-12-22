@@ -137,6 +137,7 @@ describe("run_steps pace #given a person-like chain #when pace is fast #then no 
 	});
 
 	it("reads again for a target an earlier step created, and for that step only", async () => {
+		setSystemTime(new Date());
 		const computer = new FakeGuardedComputer();
 		computer.hiddenElementIds.add(21);
 		const performAction = computer.performAction.bind(computer);
@@ -171,6 +172,7 @@ describe("run_steps pace #given a person-like chain #when pace is fast #then no 
 	});
 
 	it("reads again after a wait_for instead of trusting the earlier tree", async () => {
+		setSystemTime(new Date());
 		const harness = await start();
 		const token = await observe(harness);
 
@@ -304,6 +306,7 @@ describe("run_steps pace #given a person-like chain #when pace is fast #then no 
 
 describe("run_parallel pace #given batches for two apps #when pace is fast #then each chain runs without intermediate reads", () => {
 	it("applies the pace to every batch", async () => {
+		setSystemTime(new Date());
 		const harness = await start();
 		const finderToken = await observe(harness, "Finder");
 		const otherToken = await observe(harness, "Other");
