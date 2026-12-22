@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { vi } from "@opencua/test-support";
 
 type ExecFileCallback = (error: Error | null, stdout: string | Buffer, stderr: string) => void;
@@ -479,6 +480,41 @@ describe("#given one observation #when the driver resolves its target window and
 					given.push(state.screenshotBase64 !== "");
 				}
 				expect(given).toEqual([true, false, false, true]);
+			} finally {
+				textReaderMock.read.mockResolvedValue([]);
+				webContentMock.hostsWebPages.mockReturnValue(false);
+				await computer.close();
+			}
+		});
+
+		it("judges two images taken at once each by its own reads", async () => {
+			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
+			const page = { ...element(3, "AXWebArea", "Welcome", null, 0), children: [2] };
+			const observer = new AsyncLocalStorage<"early" | "late">();
+			accessibilityMock.extractAccessibilityTree.mockImplementation(() => ({
+				axAvailable: true,
+				truncated: false,
+				walkKey: "scoped-window-99",
+				elements: observer.getStore() === "late" ? [page, button] : [button],
+			}));
+			const computer = new MacOSHostComputer({ delivery: "background" });
+			textReaderMock.read.mockResolvedValue([line]);
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			const look = async () =>
+				(await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99, includeAccessibilityTree: false }))
+					.screenshotBase64 !== "";
+			try {
+				let earlyDone = false;
+				const early = observer.run("early", look).finally(() => {
+					earlyDone = true;
+				});
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				let lateGiven = true;
+				while (!earlyDone) {
+					lateGiven &&= await observer.run("late", look);
+					await new Promise((resolve) => setTimeout(resolve, 5));
+				}
+				expect([await early, lateGiven]).toEqual([false, true]);
 			} finally {
 				textReaderMock.read.mockResolvedValue([]);
 				webContentMock.hostsWebPages.mockReturnValue(false);

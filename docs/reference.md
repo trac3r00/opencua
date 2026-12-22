@@ -587,20 +587,23 @@ A text field without a label of its own goes by the text a person would read as 
 
 A short text to the right or below that is nearer than the one above counts as well, since that one can be a heading.
 A caption names one field, or the fields side by side under it. One between two fields belongs to the nearer, and to
-both when the other has no name at all or nothing tells which one it names. A field hidden in one read stays hidden in a read of a part that leaves its
-caption out.
+both when the other has no name at all or nothing tells which one it names. A field hidden in one read stays hidden in
+a read of a part that leaves its caption out.
 
 An image of a window, and the text recognized in one, has the area of each such field painted gray. The image keeps its
 size, so coordinates do not change. When the area cannot be painted, the reply says the credential could not be
-covered, has no image and keeps its elements. An app that does not answer accessibility is shown as captured.
+covered, has no image and keeps its elements. An app that does not answer accessibility is shown as captured, unless it
+has a WebKit page open (below).
 
 An image asked for without the tree, or with a part of it, reads the window beside the capture to find these fields.
-That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands. The first image of a
-window in an app with a WebKit page open waits for that page to reach accessibility, polling for up to 1.5 s.
-A page that has not by then (seen on a Mac under very heavy load) is checked by the text its image shows: when that
-names a credential no element accounts for, the reply has no image and says so. Observe again in a moment. This is
-done for every image until the page is there. When that text is not read within 2 s, only a window accessibility tells some text or field of keeps its image. What a window too
-large to be read in 1.5 s leaves out is shown as captured.
+That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands. What a window too large
+to be read in 1.5 s leaves out is shown as captured.
+
+WebKit can take a while to tell accessibility of a page, very long on a Mac under heavy load. In an app with such a page
+open, the first image of a window accessibility tells of no page in waits up to 1.5 s for one, once for each window.
+While there is none, each image of the window is checked by the text it shows: when that names a credential no element
+accounts for, the reply has no image and says so. Observe again in a moment. When that text is not read within 2 s,
+only a window accessibility tells some text or field of keeps its image.
 
 Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
 not depend on it.

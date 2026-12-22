@@ -348,7 +348,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	/** Windows a page was waited for in (see lateWindowTree). */
 	private readonly awaitedWindows = new Set<number>();
 	private readonly textReader = new TextReader();
-	/** Windows whose last image showed no page accessibility did not tell of. */
+	/** Windows whose last image showed no page accessibility did not tell of; for reads that take no image of their own. */
 	private readonly checkedWindows = new Set<number>();
 	private readonly latestElementsByPid = new CursorKeyedObservations<readonly AXTreeElement[]>(hasCursorLanes);
 	/** The element whose edit the latest value write to each app began, until it is asked for (see takeBegunEdit). */
@@ -1827,7 +1827,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			windowRead?.truncated === false &&
 			windowRead.windowContentUnavailable !== true &&
 			targetWindow !== undefined &&
-			this.checkedWindows.has(targetWindow.id);
+			(captured.isChecked ?? this.checkedWindows.has(targetWindow.id));
 		if (hidden.length > 0 && screenshot.data.byteLength > 0) {
 			try {
 				screenshot = { ...screenshot, ...coverScreenshot(screenshot, hidden) };
@@ -2008,7 +2008,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		const captured = await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
 		const first = readWindowTree(pid, window);
 		const late = await this.lateWindowTree(pid, window, [first]);
-		if (await this.showsUnreadSecret(captured, window, [first, ...late]))
+		if (!late.isChecked && (await this.showsUnreadSecret(captured, window, [first, ...late.reads])))
 			throw new Error("a credential could not be covered");
 		const scaleX = captured.width / (seen?.covered.width ?? captured.width);
 		const scaleY = captured.height / (seen?.covered.height ?? captured.height);
@@ -2019,7 +2019,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				width: width * scaleX,
 				height: height * scaleY,
 			})),
-			...secretFramesOf([first, ...late], {
+			...secretFramesOf([first, ...late.reads], {
 				windowBounds: window.bounds,
 				screenshotWidth: captured.width,
 				screenshotHeight: captured.height,
@@ -2207,11 +2207,16 @@ export class MacOSHostComputer implements ComputerInterface {
 		try {
 			const captured = await image;
 			const late = await this.lateWindowTree(request.pid, screenshot?.window, [tree, windowTree]);
-			const windowTrees = [windowTree, ...late].filter((read) => read !== undefined);
-			if (await this.showsUnreadSecret(captured, screenshot?.window, [tree, ...windowTrees])) {
-				return { screenshot: undefined, tree, uncovered: true };
+			const windowTrees = [windowTree, ...late.reads].filter((read) => read !== undefined);
+			if (!late.isChecked && (await this.showsUnreadSecret(captured, screenshot?.window, [tree, ...windowTrees]))) {
+				return { screenshot: undefined, tree, uncovered: true, isChecked: false };
 			}
-			return { screenshot: captured, tree, ...(windowTrees.length === 0 ? {} : { windowTrees }) };
+			return {
+				screenshot: captured,
+				tree,
+				isChecked: late.isChecked,
+				...(windowTrees.length === 0 ? {} : { windowTrees }),
+			};
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
 				return { screenshot: undefined, tree, masked: true };
@@ -2235,29 +2240,26 @@ export class MacOSHostComputer implements ComputerInterface {
 		pid: number,
 		window: SkyLightTargetWindow | undefined,
 		known: readonly (ReturnType<typeof extractAccessibilityTree> | undefined)[],
-	): Promise<readonly ReturnType<typeof extractAccessibilityTree>[]> {
-		if (window === undefined) return [];
+	): Promise<LateReads> {
+		if (window === undefined) return { reads: [], isChecked: true };
 		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree> | undefined): boolean =>
 			tree?.elements.some(({ role, children }) => role === "AXWebArea" && children.length > 0) === true;
 		const reads: ReturnType<typeof extractAccessibilityTree>[] = [];
-		if (known.some(showsPage) || !hostsWebPages(pid)) {
-			this.checkedWindows.add(window.id);
-			return reads;
-		}
-		this.checkedWindows.delete(window.id);
-		const deadline = this.awaitedWindows.has(window.id) ? 0 : Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
-		this.awaitedWindows.add(window.id);
-		while (Date.now() < deadline) {
-			const tree = readWindowTree(pid, window);
-			if (tree === undefined) break;
-			reads.push(tree);
-			if (showsPage(tree)) {
-				this.checkedWindows.add(window.id);
-				break;
+		let isChecked = known.some(showsPage) || !hostsWebPages(pid);
+		if (!isChecked && !this.awaitedWindows.has(window.id)) {
+			this.awaitedWindows.add(window.id);
+			const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
+			while (!isChecked && Date.now() < deadline) {
+				const tree = readWindowTree(pid, window);
+				if (tree === undefined) break;
+				reads.push(tree);
+				isChecked = showsPage(tree);
+				if (!isChecked) await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
 			}
-			await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
 		}
-		return reads;
+		if (isChecked) this.checkedWindows.add(window.id);
+		else this.checkedWindows.delete(window.id);
+		return { reads, isChecked };
 	}
 
 	/**
@@ -2270,7 +2272,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		window: SkyLightTargetWindow | undefined,
 		trees: readonly (ReturnType<typeof extractAccessibilityTree> | undefined)[],
 	): Promise<boolean> {
-		if (window === undefined || this.checkedWindows.has(window.id)) return false;
+		if (window === undefined) return false;
 		const viewport = { windowBounds: window.bounds, screenshotWidth: image.width, screenshotHeight: image.height };
 		const elements = trees.flatMap((tree) =>
 			tree === undefined ? [] : remapElementFramesToScreenshot(tree.elements, viewport),
@@ -3381,6 +3383,13 @@ interface ObservationCaptureRequest {
 		| undefined;
 }
 
+/** What reading a window again beside its image found (see lateWindowTree). */
+interface LateReads {
+	readonly reads: readonly ReturnType<typeof extractAccessibilityTree>[];
+	/** Whether accessibility told of all pages this image can show; else the image is checked by its text. */
+	readonly isChecked: boolean;
+}
+
 interface CapturedObservation {
 	readonly screenshot: ScreenshotResult | undefined;
 	readonly tree: ReturnType<typeof extractAccessibilityTree> | undefined;
@@ -3390,6 +3399,8 @@ interface CapturedObservation {
 	readonly captureFailed?: string;
 	/** Set when the image shows, or may show, a secret that could not be covered: it is not given out. */
 	readonly uncovered?: true;
+	/** For an image of a window: see LateReads. Other observations made meanwhile have their own. */
+	readonly isChecked?: boolean;
 	/** Set when the window belongs to a masked app: no image, on purpose; the elements and token stay. */
 	readonly masked?: true;
 }

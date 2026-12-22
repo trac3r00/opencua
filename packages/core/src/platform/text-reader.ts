@@ -41,20 +41,44 @@ export interface TextReaderReply {
  */
 export class TextReader {
 	private worker: TextReaderWorker | undefined;
-	private waiting: { readonly id: number; settle(texts: TextReaderReply["texts"]): void } | undefined;
+	private waiting:
+		| {
+				readonly id: number;
+				readonly answer: Promise<TextReaderReply["texts"]>;
+				settle(texts: TextReaderReply["texts"]): void;
+		  }
+		| undefined;
 	private nextId = 1;
 	private stopTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(private readonly spawn: () => TextReaderWorker = startProcess) {}
 
-	/** The texts, or undefined when they are not there within the budget, also because an earlier image is still read. */
+	/** The texts, or undefined when they are not there within the budget. An image waits its turn within its own budget. */
 	async read(image: Buffer, budgetMs: number): Promise<TextReaderReply["texts"]> {
-		if (this.waiting !== undefined) return undefined;
+		let isLate = false;
+		let budget: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<undefined>((resolve) => {
+			budget = setTimeout(() => {
+				isLate = true;
+				resolve(undefined);
+			}, budgetMs);
+		});
+		try {
+			while (this.waiting !== undefined && !isLate) await Promise.race([this.waiting.answer, late]);
+			return isLate ? undefined : await Promise.race([this.send(image), late]);
+		} finally {
+			clearTimeout(budget);
+		}
+	}
+
+	private send(image: Buffer): Promise<TextReaderReply["texts"]> {
 		this.stopAfter(HUNG_STOP_MILLISECONDS);
 		const id = this.nextId++;
+		let settle: (texts: TextReaderReply["texts"]) => void = () => undefined;
 		const answer = new Promise<TextReaderReply["texts"]>((resolve) => {
-			this.waiting = { id, settle: resolve };
+			settle = resolve;
 		});
+		this.waiting = { id, answer, settle };
 		try {
 			const worker = this.worker ?? this.start();
 			this.worker = worker;
@@ -62,15 +86,7 @@ export class TextReader {
 		} catch {
 			this.close();
 		}
-		let budget: ReturnType<typeof setTimeout> | undefined;
-		const late = new Promise<undefined>((resolve) => {
-			budget = setTimeout(() => resolve(undefined), budgetMs);
-		});
-		try {
-			return await Promise.race([answer, late]);
-		} finally {
-			clearTimeout(budget);
-		}
+		return answer;
 	}
 
 	close(): void {

@@ -826,7 +826,7 @@ describe("texts an image shows that the window's elements do not account for", (
 			at("AXTextField", null, "abc123", [90, 56, 200, 24]),
 		];
 		const seen = [line("Password", 265, 9, 66), line("API key abc123", 20, 60, 120), line("Password", 20, 200, 60)];
-		expect(unreadTexts(seen, elements).map(({ text }) => text)).toEqual(["Password"]);
+		expect(unreadTexts(seen, elements)).toEqual([line("Password", 20, 200, 60)]);
 	});
 
 	it("takes neither an empty page, a cut-off window nor a button over a corner, however often read, for the text", () => {
