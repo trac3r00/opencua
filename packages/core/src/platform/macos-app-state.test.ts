@@ -361,6 +361,51 @@ describe("#given one observation #when the driver resolves its target window and
 		}
 	});
 
+	it("goes by a probe's own caption in the read of a part chosen from it, when ids are positions", async () => {
+		const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(null, JSON.stringify([app]), "");
+		});
+		const { x, y } = WINDOW_BOUNDS;
+		const node = (id: number, role: string, value: string | null, left: number, children: number[] = []) => ({
+			id,
+			role,
+			label: null,
+			value,
+			frame: { x: x + left, y: y + 20, width: 60, height: 20 },
+			actions: [],
+			children,
+		});
+		let form: readonly [string, string] = ["API Key", "abc123"];
+		accessibilityMock.extractAccessibilityTree.mockImplementation(
+			(_pid: number, options: AccessibilityTreeOptions) => ({
+				axAvailable: true,
+				truncated: false,
+				walkKey: `scoped-${options.subtreeOf ?? "window"}`,
+				elements:
+					options.subtreeOf === undefined
+						? [
+								node(0, "AXStaticText", form[0], 0),
+								node(1, "AXGroup", null, 70, [2]),
+								node(2, "AXTextField", form[1], 70),
+							]
+						: [node(0, "AXGroup", null, 70, [1]), node(1, "AXTextField", form[1], 70)],
+			}),
+		);
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		const options = { settleMs: 0, includeScreenshot: false, windowId: 99 };
+		try {
+			await computer.getAppState(TARGET_PID, options);
+			form = ["City", "Seoul"];
+			await computer.getAppState(TARGET_PID, { ...options, probe: true });
+			const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: 1 });
+			expect(part.elements[1]).toMatchObject({ role: "AXTextField", value: "Seoul" });
+			expect(part.elements[1]).not.toHaveProperty("secure");
+		} finally {
+			await computer.close();
+		}
+	});
+
 	it.each([true, false])(
 		"keeps a field hidden when it is read again without the caption beside it (ids that last: %p)",
 		async (stableElementIds) => {
@@ -406,7 +451,7 @@ describe("#given one observation #when the driver resolves its target window and
 				if (group === undefined) throw new Error("the group was not read");
 				let chosen = group.id;
 				for (let read = 0; read < 3; read += 1) {
-					const probe = read === 1;
+					const probe = read === 0;
 					const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: chosen, probe });
 					chosen = part.elements[0]?.id ?? chosen;
 					expect(part.elements).toMatchObject([{ role: "AXGroup" }, { role: "AXTextField", secure: true }]);
