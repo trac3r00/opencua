@@ -1628,6 +1628,11 @@ export interface AccessibilityTreeOptions {
 	 */
 	readonly subtreeOf?: number | undefined;
 	/**
+	 * The index the subtree was first asked for by, when it is walked again from its root's index in the walk before: the
+	 * result's keys name the subtree by it, so both walks count as reads of one scope. Default `subtreeOf`.
+	 */
+	readonly subtreeAskedAs?: number | undefined;
+	/**
 	 * Walk an outline, table or list by the rows it shows (AXVisibleRows, AXVisibleChildren) instead of every
 	 * row it holds, so a long list costs a page of rows. A list that names no visible rows is walked whole.
 	 * Ids number the walk that was made, and an action on one re-walks the same way.
@@ -2145,7 +2150,7 @@ function resolveSubtreeWalkScope(pid: number, subtreeOf: number, options: Access
 			windowId: options.windowId,
 			includeMenuBar: options.includeMenuBar === true,
 			scoped: true,
-			subtreeOf,
+			subtreeOf: options.subtreeAskedAs ?? subtreeOf,
 			visibleOnly: false,
 		},
 		scoped: true,

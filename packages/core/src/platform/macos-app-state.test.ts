@@ -86,6 +86,18 @@ vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 const hitTestMock = vi.hoisted(() => ({ elementHitAtPoint: vi.fn() }));
 vi.mock("./macos-ffi/ax-hit-test.js", () => hitTestMock);
+interface FakeWatch {
+	drain(ms: number): number;
+	lastEventAt(): number;
+	release(): void;
+}
+const axEventsMock = vi.hoisted(() => ({ watch: vi.fn<(pid: number) => FakeWatch | null>(() => null) }));
+vi.mock("./macos-ffi/ax-observer.js", () => ({
+	createAxEventWaiter: () => null,
+	isAxObserverAvailable: () => false,
+	watchAxEvents: axEventsMock.watch,
+	waitForAxQuiet: () => ({ quiet: true, events: 0, elapsedMs: 0 }),
+}));
 const selectTextMock = vi.hoisted(() => ({
 	selectTextByIndex: vi.fn(),
 	selectAllInFocusedTextElement: vi.fn(),
@@ -360,6 +372,189 @@ describe("#given one observation #when the driver resolves its target window and
 			await computer.close();
 		}
 	});
+
+	it.each([true, false])(
+		"reads the same part again when the app changes during the first walk (ids that last: %p)",
+		async (stableElementIds) => {
+			const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+			childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+				callback(null, JSON.stringify([app]), "");
+			});
+			const { x, y } = WINDOW_BOUNDS;
+			type Node = readonly [role: string, value: string | null, left: number, children: readonly number[]];
+			const form: readonly Node[] = [
+				["AXStaticText", "API Key", 0, []],
+				["AXButton", null, 200, []],
+				["AXGroup", null, 70, [3]],
+				["AXTextField", "abc123", 70, [4]],
+				["AXStaticText", "abc123", 74, []],
+			];
+			let numberedByLastWalk = form.map((_, index) => index);
+			accessibilityMock.extractAccessibilityTree.mockImplementation(
+				(_pid: number, options: AccessibilityTreeOptions) => {
+					const from = options.subtreeOf === undefined ? 0 : numberedByLastWalk[options.subtreeOf];
+					if (from === undefined) throw new Error("no such element in the last walk");
+					numberedByLastWalk = form.map((_, index) => index).filter((index) => index >= from);
+					return {
+						axAvailable: true,
+						truncated: false,
+						walkKey: `scoped-${options.subtreeAskedAs ?? options.subtreeOf ?? "window"}`,
+						elements: numberedByLastWalk.map((index, id) => {
+							const [role, value, left, children] = form[index] ?? (["AXGroup", null, 0, []] as const);
+							return {
+								id,
+								role,
+								label: null,
+								value,
+								frame: { x: x + left, y: y + 20, width: 60, height: 20 },
+								actions: [],
+								children: children.map((child) => numberedByLastWalk.indexOf(child)),
+							};
+						}),
+					};
+				},
+			);
+			const computer = new MacOSHostComputer({ delivery: "background", stableElementIds });
+			const options = { includeScreenshot: false, windowId: 99 };
+			try {
+				const whole = await computer.getAppState(TARGET_PID, { ...options, settleMs: 0 });
+				const group = whole.elements.find((element) => element.role === "AXGroup");
+				if (group === undefined) throw new Error("the group was not read");
+				const changeDuringNextRead = (): number[] => {
+					const events = [0, 1];
+					axEventsMock.watch.mockImplementationOnce(() => ({
+						drain: () => events.shift() ?? 0,
+						lastEventAt: () => Date.now(),
+						release: () => undefined,
+					}));
+					return events;
+				};
+				const events = changeDuringNextRead();
+				const part = await computer.getAppState(TARGET_PID, { ...options, settleMs: 100, subtreeOf: group.id });
+				expect(events).toEqual([]);
+				expect(part.elements).toMatchObject([
+					{ role: "AXGroup" },
+					{ role: "AXTextField", secure: true },
+					{ role: "AXStaticText", secure: true },
+				]);
+				const field = part.elements[1];
+				if (field === undefined) throw new Error("the field was not read");
+				changeDuringNextRead();
+				const inner = await computer.getAppState(TARGET_PID, { ...options, settleMs: 100, subtreeOf: field.id });
+				expect(inner.elements).toMatchObject([{ role: "AXTextField", secure: true }, { secure: true }]);
+				expect(inner.axChanges).toBeUndefined();
+			} finally {
+				await computer.close();
+			}
+		},
+	);
+
+	it("goes by a probe's own caption in the read of a part chosen from it, when ids are positions", async () => {
+		const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+		childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+			callback(null, JSON.stringify([app]), "");
+		});
+		const { x, y } = WINDOW_BOUNDS;
+		const node = (id: number, role: string, value: string | null, left: number, children: number[] = []) => ({
+			id,
+			role,
+			label: null,
+			value,
+			frame: { x: x + left, y: y + 20, width: 60, height: 20 },
+			actions: [],
+			children,
+		});
+		let form: readonly [string, string] = ["API Key", "abc123"];
+		accessibilityMock.extractAccessibilityTree.mockImplementation(
+			(_pid: number, options: AccessibilityTreeOptions) => ({
+				axAvailable: true,
+				truncated: false,
+				walkKey: `scoped-${options.subtreeOf ?? "window"}`,
+				elements:
+					options.subtreeOf === undefined
+						? [
+								node(0, "AXStaticText", form[0], 0),
+								node(1, "AXGroup", null, 70, [2]),
+								node(2, "AXTextField", form[1], 70),
+							]
+						: [node(0, "AXGroup", null, 70, [1]), node(1, "AXTextField", form[1], 70)],
+			}),
+		);
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		const options = { settleMs: 0, includeScreenshot: false, windowId: 99 };
+		try {
+			await computer.getAppState(TARGET_PID, options);
+			form = ["City", "Seoul"];
+			await computer.getAppState(TARGET_PID, { ...options, probe: true });
+			const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: 1 });
+			expect(part.elements[1]).toMatchObject({ role: "AXTextField", value: "Seoul" });
+			expect(part.elements[1]).not.toHaveProperty("secure");
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it.each([true, false])(
+		"keeps a field hidden when it is read again without the caption beside it (ids that last: %p)",
+		async (stableElementIds) => {
+			const app = { name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: false };
+			childProcessMock.execFile.mockReset().mockImplementation((_file, _args, _options, callback) => {
+				callback(null, JSON.stringify([app]), "");
+			});
+			const { x, y } = WINDOW_BOUNDS;
+			const node = (id: number, role: string, value: string | null, left: number, children: number[] = []) => ({
+				id,
+				role,
+				label: null,
+				value,
+				frame: { x: x + left, y: y + 20, width: 60, height: 20 },
+				actions: [],
+				children,
+			});
+			let filled = false;
+			accessibilityMock.extractAccessibilityTree.mockImplementation(
+				(_pid: number, options: AccessibilityTreeOptions) => ({
+					axAvailable: true,
+					truncated: false,
+					walkKey: `scoped-${options.subtreeOf ?? "window"}`,
+					elements:
+						options.subtreeOf === undefined
+							? [
+									node(0, "AXStaticText", "API Key", 0),
+									node(1, "AXGroup", null, 70, [2]),
+									node(2, "AXTextField", "abc123", 70),
+								]
+							: [
+									node(0, "AXGroup", null, 70, [1]),
+									node(1, "AXTextField", "abc123", 70, filled ? [2] : []),
+									...(filled ? [node(2, "AXStaticText", "abc123", 74)] : []),
+								],
+				}),
+			);
+			const computer = new MacOSHostComputer({ delivery: "background", stableElementIds });
+			const options = { settleMs: 0, includeScreenshot: false, windowId: 99 };
+			try {
+				const whole = await computer.getAppState(TARGET_PID, options);
+				const group = whole.elements.find((element) => element.role === "AXGroup");
+				if (group === undefined) throw new Error("the group was not read");
+				let chosen = group.id;
+				for (let read = 0; read < 3; read += 1) {
+					const probe = read === 0;
+					const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: chosen, probe });
+					chosen = part.elements[0]?.id ?? chosen;
+					expect(part.elements).toMatchObject([{ role: "AXGroup" }, { role: "AXTextField", secure: true }]);
+					expect(part.elements[0]).not.toHaveProperty("secure");
+				}
+				filled = true;
+				const typed = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: chosen });
+				expect(typed.elements).toHaveLength(3);
+				expect(typed.elements[2]).toMatchObject({ role: "AXStaticText", secure: true });
+				expect(typed.axChanges?.added).toMatchObject([{ role: "AXStaticText", secure: true }]);
+			} finally {
+				await computer.close();
+			}
+		},
+	);
 
 	it("#given a read without an image #when it observes #then the tree is read off this thread", async () => {
 		const computer = new MacOSHostComputer();
