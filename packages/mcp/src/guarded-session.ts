@@ -464,8 +464,8 @@ export interface RunControl {
 	 */
 	readonly onOutcome?: FreshStateCallback;
 	/**
-	 * Asked of every read `expect` is judged on, in order. True ends the wait at that read whether or not the checks hold,
-	 * for a caller whose answer must not depend on what a secure field in it holds.
+	 * Asked of every read `expect` is judged on, in order. True ends the wait at that read and drops what the checks said
+	 * of it, so neither the reply nor what is learned depends on what a secure field in it holds.
 	 */
 	readonly undecidable?: (state: AppState) => boolean;
 }
@@ -2945,7 +2945,12 @@ export class GuardedSession {
 				let verification =
 					expect === undefined ? undefined : await this.runChecks(expected.pid, outcome.state, expect);
 				let finalOutcome = outcome;
-				const undecidable = control.undecidable?.(outcome.state) === true;
+				let undecidable = false;
+				const judge = (state: AppState): boolean => {
+					undecidable ||= control.undecidable?.(state) === true;
+					return undecidable;
+				};
+				judge(outcome.state);
 				if (
 					expect !== undefined &&
 					verification !== undefined &&
@@ -2958,7 +2963,7 @@ export class GuardedSession {
 						expect,
 						this.boundWindows.get(expected.pid),
 						{ state: outcome.state, verification, startedAt: verificationStartedAt },
-						{ undecidable: control.undecidable },
+						{ undecidable: judge },
 					);
 					verification = polled.verification;
 					finalOutcome = this.outcomeFromState(expected.pid, expected.observation, polled.state, {
@@ -2966,6 +2971,7 @@ export class GuardedSession {
 						verificationPoll: Math.round(performance.now() - verificationStartedAt),
 					});
 				}
+				if (undecidable) verification = { verified: false, checks: [] };
 				const windowEvents = await windowEventsPromise;
 				const closedWindows = this.closedWindowsSince(beforeAction, expected.pid);
 				const sentReports = reports.filter((entry) => entry.input_dispatched);
