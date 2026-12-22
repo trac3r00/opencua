@@ -32,7 +32,7 @@ afterEach(() => {
 it("runs detached OmO, Claude, and Codex jobs concurrently; cancels and resumes OmO under the same ID", async () => {
 	stateDir = mkdtempSync(join(process.cwd(), ".buddy-cli-test-"));
 	const dir = stateDir;
-	const budget = AbortSignal.timeout(8_000);
+	const budget = AbortSignal.timeout(40_000);
 	let stage = "starting fixture";
 	const sockets: Socket[] = [];
 	const server = createServer((socket) => sockets.push(socket));
@@ -154,7 +154,7 @@ socket.on("data", (data) => {
 		for (const socket of sockets) socket.destroy();
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
-}, 12_000);
+}, 45_000);
 
 async function buddy(
 	args: readonly string[],

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
 import type { StopStatus, StopStatusSource } from "@opencua/core";
 import { copyForMatch } from "@opencua/test-support";
 import { createHarness, jsonPayload, observe } from "./protocol-client-harness.js";
@@ -40,6 +40,7 @@ class RepeatingLabelComputer extends FakeGuardedComputer {
 let closeHarness: (() => Promise<void>) | undefined;
 
 afterEach(async () => {
+	setSystemTime();
 	if (closeHarness !== undefined) {
 		await closeHarness();
 		closeHarness = undefined;
@@ -123,6 +124,7 @@ function clickPoint(effect: Effect | undefined): { x: number; y: number } {
 
 describe("scroll-until-found #given a list longer than its window #when a click names a row below the fold #then it pages until the row shows", () => {
 	it("finds a virtualized row after N pages, reading only the scroll area and clicking the row's centre", async () => {
+		setSystemTime(new Date());
 		const setup = await start(listComputer(40));
 
 		const report = await runFast(setup, [
@@ -388,6 +390,7 @@ describe("scroll-until-found #given accessibility cannot see the rows #when visi
 
 describe("scroll-until-found #given a fast chain of two far-away targets #when it runs #then the second is found after the first was clicked", () => {
 	it("resolves each target right before its step, with no whole-window read and the cursor gliding between them", async () => {
+		setSystemTime(new Date());
 		const computer = listComputer(40);
 		const setup = await start(computer);
 
@@ -456,6 +459,7 @@ describe("scroll-until-found #given a list that holds every row #when each page 
 
 describe("scroll-until-found #given rows that are only created on later pages #when one is found #then the click that follows uses its own id", () => {
 	it("presses the found row through the id its page read gave it, for each target of a chain", async () => {
+		setSystemTime(new Date());
 		const computer = listComputer(40);
 		computer.rowsPressable = true;
 		const setup = await start(computer);
