@@ -1824,8 +1824,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		];
 		const windowRead = captured.windowTrees?.at(-1) ?? (options?.subtreeOf === undefined ? tree : undefined);
 		const checkedWhole =
-			windowRead?.truncated === false &&
-			windowRead.windowContentUnavailable !== true &&
+			isCompleteRead(windowRead) &&
 			targetWindow !== undefined &&
 			(captured.isChecked ?? this.checkedWindows.has(targetWindow.id));
 		if (hidden.length > 0 && screenshot.data.byteLength > 0) {
@@ -2180,6 +2179,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				: this.captureAllowedScreenshot({ targetSize: screenshot.size, format: "jpeg" }, screenshot.window?.id);
 		let tree: ReturnType<typeof extractAccessibilityTree> | undefined;
 		let windowTree: ReturnType<typeof extractAccessibilityTree> | undefined;
+		let wholeWindow = false;
 		try {
 			if (request.walkOptions !== undefined) {
 				// While a capture is pending this thread serves the main run loop in slices, which would hold up every answer
@@ -2192,7 +2192,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			if (tree !== undefined && request.walkOptions !== undefined) {
 				tree = await this.awaitSurfacePage(request.pid, request.walkOptions, tree);
 			}
-			const wholeWindow = tree !== undefined && !tree.truncated && request.walkOptions?.subtreeOf === undefined;
+			wholeWindow = tree !== undefined && !tree.truncated && request.walkOptions?.subtreeOf === undefined;
 			if (screenshot?.window !== undefined && !wholeWindow) {
 				windowTree = readWindowTree(request.pid, screenshot.window);
 			}
@@ -2209,7 +2209,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			const late = await this.lateWindowTree(
 				request.pid,
 				screenshot?.window,
-				[tree, windowTree].filter((read) => read !== undefined),
+				wholeWindow ? [tree] : [tree, windowTree],
 			);
 			const windowTrees = [windowTree, ...late.reads].filter((read) => read !== undefined);
 			if (!late.isChecked && (await this.showsUnreadSecret(captured, screenshot?.window, [tree, ...windowTrees]))) {
@@ -2238,7 +2238,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	 * The window read again beside an image, each time it was. WebKit builds a page's accessibility tree only once a
 	 * client has asked for it, so a walk can miss a page the image already shows. The wait for it is bounded, once for a
 	 * window, and only for an app with a page open somewhere. What it finds holds for this image: the window can go to
-	 * another page. `known` ends with the read of the whole window, or as much of it as was read.
+	 * another page. `known` ends with the read of the whole window, undefined when that failed.
 	 */
 	private async lateWindowTree(
 		pid: number,
@@ -2249,9 +2249,8 @@ export class MacOSHostComputer implements ComputerInterface {
 		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree> | undefined): boolean =>
 			tree?.elements.some(({ role, children }) => role === "AXWebArea" && children.length > 0) === true;
 		const reads: ReturnType<typeof extractAccessibilityTree>[] = [];
-		const isWhole = known.at(-1)?.truncated === false;
 		const isPageKnown = known.some(showsPage) || !hostsWebPages(pid);
-		let isChecked = isWhole && isPageKnown;
+		let isChecked = isCompleteRead(known.at(-1)) && isPageKnown;
 		if (!isPageKnown && !this.awaitedWindows.has(window.id)) {
 			this.awaitedWindows.add(window.id);
 			const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
@@ -2259,7 +2258,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				const tree = readWindowTree(pid, window);
 				if (tree === undefined) break;
 				reads.push(tree);
-				isChecked = showsPage(tree) && !tree.truncated;
+				isChecked = showsPage(tree) && isCompleteRead(tree);
 				if (showsPage(tree)) break;
 				await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
 			}
@@ -3389,6 +3388,16 @@ interface ObservationCaptureRequest {
 				readonly window: SkyLightTargetWindow | undefined;
 		  }
 		| undefined;
+}
+
+/** Whether a read tells of all the window holds: it reached the window's content and got to its end. */
+function isCompleteRead(tree: ReturnType<typeof extractAccessibilityTree> | undefined): boolean {
+	return (
+		tree?.axAvailable === true &&
+		tree.truncated === false &&
+		tree.windowUnresolved !== true &&
+		tree.windowContentUnavailable !== true
+	);
 }
 
 /** What reading a window again beside its image found (see lateWindowTree). */

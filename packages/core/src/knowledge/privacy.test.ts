@@ -509,6 +509,21 @@ describe("markSecretContents #given fields without a label beside loose captions
 		}
 	});
 
+	it("counts the rows of a form by each distance its names stand at", () => {
+		const rows = [
+			["User", 20, 1],
+			["Password", 75, 2],
+			["City", 131, 3],
+			["Team", 188, 3],
+		] as const;
+		const form = rows.flatMap(([name, y, near], row) => [
+			field(row * 2 + 1, "value", [20, y, 200, 24]),
+			text(row * 2 + 2, name, [20, y + 24 + near, 80, 16]),
+		]);
+		expect(hidden(form)).toEqual([3]);
+		expect(hidden([...form].reverse())).toEqual([3]);
+	});
+
 	it("keeps a secret with its name above hidden whatever stands under the last field", () => {
 		const helps = ["Minimum 8 characters", "최소 8자", "Too short", "Strong", "Caps Lock is on", "Edit"];
 		const gaps = [2, 6, 10];

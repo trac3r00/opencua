@@ -485,6 +485,38 @@ describe("#given one observation #when the driver resolves its target window and
 			}
 		});
 
+		it("checks by its text the image of a window accessibility did not reach, whatever else was read", async () => {
+			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
+			const whole = { axAvailable: true, truncated: false, walkKey: "scoped-window-99", elements: [button] };
+			textReaderMock.read.mockResolvedValue([line]);
+			try {
+				for (const [name, answer] of [
+					["read", () => whole],
+					[
+						"fails",
+						() => {
+							throw new Error("AXUIElementCopyAttributeValue failed with AXError -25204");
+						},
+					],
+					["unavailable", () => ({ ...whole, axAvailable: false, elements: [] })],
+					["unresolved", () => ({ ...whole, windowUnresolved: true, elements: [] })],
+					["without content", () => ({ ...whole, windowContentUnavailable: true })],
+				] as const) {
+					accessibilityMock.extractAccessibilityTree.mockImplementation(
+						(_pid: number, options: AccessibilityTreeOptions) =>
+							options.subtreeOf === undefined ? answer() : whole,
+					);
+					const given: boolean[] = [];
+					for (const options of [{ subtreeOf: 2 }, { includeAccessibilityTree: false }]) {
+						given.push((await read(options)).screenshotBase64 !== "");
+					}
+					expect([name, given]).toEqual([name, [name === "read", name === "read"]]);
+				}
+			} finally {
+				textReaderMock.read.mockResolvedValue([]);
+			}
+		});
+
 		it("checks a window again when it goes from a page accessibility told of to one it does not", async () => {
 			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
 			const page = { ...element(3, "AXWebArea", "Welcome", null, 0), children: [2] };

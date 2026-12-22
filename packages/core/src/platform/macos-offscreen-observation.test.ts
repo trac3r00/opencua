@@ -145,6 +145,12 @@ vi.mock("./macos-ffi/vision.js", () => ({
 	...actualVision,
 	recognizeTextInImage: fixture.recognizeTextInImage,
 }));
+vi.mock("./text-reader.js", () => ({
+	TextReader: class {
+		read = async (): Promise<readonly unknown[]> => [];
+		close(): void {}
+	},
+}));
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 vi.mock("./macos-ffi/cursor-overlay.js", () => ({
 	NOOP_POINTER_OVERLAY: {
