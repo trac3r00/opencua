@@ -1453,6 +1453,42 @@ describe("run_goals unlabelled field #given a text area the app leaves without a
 		},
 	);
 
+	it("sends no fallback for either guess when a hidden second field shows on one read of the wait only", async () => {
+		const replies: unknown[] = [];
+		for (const guess of ["6274", "wrong"]) {
+			const computer = new FakeGuardedComputer();
+			computer.valueWriteEffect = "ignore";
+			computer.extraElements.push(body());
+			let reads = 0;
+			computer.onStateCall = () => {
+				if (!computer.effects.some((effect) => effect.kind === "setValue")) return;
+				reads += 1;
+				if (reads === 1) computer.extraElements.push(secret());
+				else if (reads === 2) computer.extraElements.splice(1, 1);
+			};
+			const harness = await start(computer);
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+				goals: [
+					{
+						...fillAfterOpen([]),
+						expect: { checks: [{ target: BODY, value: guess }], timeout_ms: 500 },
+						routes: [
+							{ id: "write", steps: [{ type: "set_value", target: NOTE, value: "x" }] },
+							{ id: "press", steps: [{ type: "click", target: { label: "Open" } }] },
+						],
+					},
+				],
+				execute: true,
+				fallback: true,
+			});
+			expect(inputEffects(harness).map((effect) => effect.kind)).toEqual(["setValue"]);
+			replies.push(goals.get("send"));
+		}
+		expect(replies[0]).toMatchObject({ status: "unverified", reason: "secure_check", sent: 1 });
+		expect(replies[0]).toEqual(replies[1]);
+	});
+
 	it("sends nothing when a second field or a credential caption shows up after the plan's read", async () => {
 		for (const [code, late] of [
 			["ambiguous_target", body(91)],

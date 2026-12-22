@@ -15,6 +15,8 @@ interface PollOptions {
 	readonly probe: boolean;
 	readonly assertOpen: () => void;
 	readonly check: (state: AppState, deadline: number | undefined) => Promise<Verification>;
+	/** Asked of each new read, before its checks: true ends the wait at that read whatever they say. */
+	readonly undecidable?: ((state: AppState) => boolean) | undefined;
 }
 
 const POLL_MS = 150;
@@ -58,9 +60,10 @@ export async function pollVerification(options: PollOptions): Promise<Verificati
 	const { initial, pid, timeoutMs, computer, assertOpen } = options;
 	const deadline = (initial?.startedAt ?? Date.now()) + timeoutMs;
 	let last: VerificationRead | undefined = initial;
+	let undecidable = false;
 	for (;;) {
 		if (last) {
-			if (last.verification.verified || Date.now() >= deadline) return last;
+			if (last.verification.verified || undecidable || Date.now() >= deadline) return last;
 			assertOpen();
 			await waitForVerificationChange(computer, pid, deadline);
 		}
@@ -80,6 +83,7 @@ export async function pollVerification(options: PollOptions): Promise<Verificati
 			...(options.probe ? { probe: true } : {}),
 		});
 		assertOpen();
+		undecidable = options.undecidable?.(state) === true;
 		last = { state, verification: await options.check(state, timeoutMs > 0 ? deadline : undefined) };
 	}
 }

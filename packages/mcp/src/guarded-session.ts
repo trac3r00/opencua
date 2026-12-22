@@ -463,6 +463,11 @@ export interface RunControl {
 	 * A caller with checks of its own then needs no second read of the same state.
 	 */
 	readonly onOutcome?: FreshStateCallback;
+	/**
+	 * Asked of every read `expect` is judged on, in order. True ends the wait at that read whether or not the checks hold,
+	 * for a caller whose answer must not depend on what a secure field in it holds.
+	 */
+	readonly undecidable?: (state: AppState) => boolean;
 }
 
 /** The read a run_steps step resolves its control in: its elements and whether it covered the whole window tree. */
@@ -2940,17 +2945,21 @@ export class GuardedSession {
 				let verification =
 					expect === undefined ? undefined : await this.runChecks(expected.pid, outcome.state, expect);
 				let finalOutcome = outcome;
+				const undecidable = control.undecidable?.(outcome.state) === true;
 				if (
 					expect !== undefined &&
 					verification !== undefined &&
 					!verification.verified &&
+					!undecidable &&
 					expect.timeoutMs !== undefined
 				) {
-					const polled = await this.pollVerification(expected.pid, expect, this.boundWindows.get(expected.pid), {
-						state: outcome.state,
-						verification,
-						startedAt: verificationStartedAt,
-					});
+					const polled = await this.pollVerification(
+						expected.pid,
+						expect,
+						this.boundWindows.get(expected.pid),
+						{ state: outcome.state, verification, startedAt: verificationStartedAt },
+						{ undecidable: control.undecidable },
+					);
 					verification = polled.verification;
 					finalOutcome = this.outcomeFromState(expected.pid, expected.observation, polled.state, {
 						...outcome.timing,
@@ -3818,7 +3827,10 @@ export class GuardedSession {
 			readonly verification: Verification;
 			readonly startedAt: number;
 		},
-		{ probe }: { readonly probe?: boolean } = {},
+		{
+			probe,
+			undecidable,
+		}: { readonly probe?: boolean; readonly undecidable?: RunControl["undecidable"] | undefined } = {},
 	): Promise<{ readonly state: AppState; readonly verification: Verification }> {
 		return pollVerification({
 			computer: this.computer,
@@ -3826,6 +3838,7 @@ export class GuardedSession {
 			initial,
 			timeoutMs: request.timeoutMs ?? 0,
 			probe: probe === true,
+			undecidable,
 			assertOpen: () => this.assertOpen(),
 			window: async () => (windowId === undefined ? this.boundWindowOption(targetPid) : { windowId }),
 			check: (state, deadline) => this.runChecks(targetPid, state, request, deadline),

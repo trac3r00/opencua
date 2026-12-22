@@ -216,6 +216,13 @@ function mayHoldCaptionedSecret(element: AXTreeElement, elements: readonly AXTre
 
 type CheckAssessment = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
+/** Whether any control a check may mean is secure, also one of several. */
+function matchesSecure(state: AppState, recall: KnowledgeRecall | undefined, checks: readonly GoalCheck[]): boolean {
+	return checks
+		.flatMap((check) => matchElements(state.elements, queryOf(check.target)))
+		.some(({ element }) => isSecure(element, state.elements, recall));
+}
+
 /**
  * Whether the read can decide the goal's checks: a whole window tree, and each check naming at most one element and
  * no secure field. A best match is not enough, since verify picks the best of several and a title can name another
@@ -227,14 +234,13 @@ export function assessChecks(
 	recall: KnowledgeRecall | undefined,
 	checks: readonly GoalCheck[],
 ): CheckAssessment {
-	const matched = checks.map((check) => matchElements(state.elements, queryOf(check.target)));
-	if (matched.flat().some(({ element }) => isSecure(element, state.elements, recall))) {
+	if (matchesSecure(state, recall, checks)) {
 		return { ok: false, reason: "secure_check" };
 	}
 	if (incompleteWindowTree(state) !== undefined) {
 		return { ok: false, reason: "incomplete_read" };
 	}
-	if (matched.some((matches) => matches.length > 1)) {
+	if (checks.some((check) => matchElements(state.elements, queryOf(check.target)).length > 1)) {
 		return { ok: false, reason: "ambiguous_check" };
 	}
 	return { ok: true };
@@ -801,6 +807,11 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		const onOutcome: FreshStateCallback = (state, recall) => {
 			outcome = { state, recall };
 		};
+		let metSecure = false;
+		const undecidable = (state: AppState): boolean => {
+			metSecure ||= matchesSecure(state, undefined, goal.checks);
+			return metSecure;
+		};
 		const admit = goalStepAdmission(goalSteps, (refused) => {
 			refusedAtDispatch = refused;
 		});
@@ -813,7 +824,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				verifyRequest(goal, goal.timeoutMs ?? 0),
 				deps.driver,
 				{},
-				{ admit, onOutcome, onProgress, ...(signal === undefined ? {} : { signal }) },
+				{ admit, onOutcome, undecidable, onProgress, ...(signal === undefined ? {} : { signal }) },
 			);
 		} catch (error: unknown) {
 			return {
@@ -861,12 +872,11 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...shown,
 			};
 		}
-		const judged = outcome === undefined ? undefined : assessChecks(outcome.state, outcome.recall, goal.checks);
-		if (judged?.ok === false && judged.reason === "secure_check") {
+		if (metSecure) {
 			return {
 				id: goal.id,
 				status: "unverified",
-				reason: judged.reason,
+				reason: "secure_check",
 				sent,
 				checks: { verified: false, count: checkCount(goal.checks) },
 				...shown,
