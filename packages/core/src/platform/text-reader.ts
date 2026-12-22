@@ -45,6 +45,7 @@ export class TextReader {
 		| {
 				readonly id: number;
 				readonly answer: Promise<TextReaderReply["texts"]>;
+				isOverdue: boolean;
 				settle(texts: TextReaderReply["texts"]): void;
 		  }
 		| undefined;
@@ -53,7 +54,10 @@ export class TextReader {
 
 	constructor(private readonly spawn: () => TextReaderWorker = startProcess) {}
 
-	/** The texts, or undefined when they are not there within the budget. An image waits its turn within its own budget. */
+	/**
+	 * The texts, or undefined when they are not there within the budget. An image waits its turn within its own budget,
+	 * but not behind one that is overdue: recognition hangs then.
+	 */
 	async read(image: Buffer, budgetMs: number): Promise<TextReaderReply["texts"]> {
 		let isLate = false;
 		let budget: ReturnType<typeof setTimeout> | undefined;
@@ -64,8 +68,16 @@ export class TextReader {
 			}, budgetMs);
 		});
 		try {
-			while (this.waiting !== undefined && !isLate) await Promise.race([this.waiting.answer, late]);
-			return isLate ? undefined : await Promise.race([this.send(image), late]);
+			while (this.waiting !== undefined && !isLate) {
+				if (this.waiting.isOverdue) return undefined;
+				await Promise.race([this.waiting.answer, late]);
+			}
+			if (isLate) return undefined;
+			const answer = this.send(image);
+			const sent = this.waiting;
+			const texts = await Promise.race([answer, late]);
+			if (isLate && sent !== undefined) sent.isOverdue = true;
+			return texts;
 		} finally {
 			clearTimeout(budget);
 		}
@@ -78,7 +90,7 @@ export class TextReader {
 		const answer = new Promise<TextReaderReply["texts"]>((resolve) => {
 			settle = resolve;
 		});
-		this.waiting = { id, answer, settle };
+		this.waiting = { id, answer, settle, isOverdue: false };
 		try {
 			const worker = this.worker ?? this.start();
 			this.worker = worker;

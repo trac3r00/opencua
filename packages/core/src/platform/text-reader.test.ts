@@ -54,16 +54,17 @@ describe("reading the text of an image in another process", () => {
 		expect(workers[0]?.killed).toBe(true);
 	});
 
-	it("gives up at its budget, and reads a second image once the first is read", async () => {
+	it("gives up at its budget, holds up no other image behind an overdue one, and reads two in turn", async () => {
 		const { reader, workers } = readerWithWorkers();
 		expect(await reader.read(image, 1)).toBeUndefined();
-		expect(await reader.read(image, 1)).toBeUndefined();
+		expect(await reader.read(image, LONG)).toBeUndefined();
 		expect(workers[0]?.sent).toHaveLength(1);
+		workers[0]?.emit("message", { id: 1, texts: [] });
 		const reads = [reader.read(image, LONG), reader.read(image, LONG)];
-		for (const id of [1, 2, 3]) {
+		for (const id of [2, 3]) {
 			await Promise.resolve();
 			expect(workers[0]?.sent).toHaveLength(id);
-			workers[0]?.emit("message", { id, texts: id === 1 ? [] : texts });
+			workers[0]?.emit("message", { id, texts });
 			await new Promise((resolve) => setTimeout(resolve, 1));
 		}
 		expect(await Promise.all(reads)).toEqual([texts, texts]);
