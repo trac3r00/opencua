@@ -591,14 +591,16 @@ both when the other has no name at all or nothing tells which one it names. A fi
 caption out.
 
 An image of a window, and the text recognized in one, has the area of each such field painted gray. The image keeps its
-size, so coordinates do not change. When the area cannot be painted, the reply says the window capture failed and keeps
-its elements. An app that does not answer accessibility is shown as captured.
+size, so coordinates do not change. When the area cannot be painted, the reply says the credential could not be
+covered, has no image and keeps its elements. An app that does not answer accessibility is shown as captured.
 
 An image asked for without the tree, or with a part of it, reads the window beside the capture to find these fields.
 That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands. The first image of a
-window in an app with a WebKit page open waits for that page to reach accessibility, polling for up to 1.5 s. A page
-that has not by then (seen once, on a Mac under heavy load) is shown as captured, as is what a window too large to be
-read in 1.5 s leaves out.
+window in an app with a WebKit page open waits for that page to reach accessibility, polling for up to 1.5 s.
+A page that has not by then (seen on a Mac under very heavy load) is checked by the text its image shows: when that
+names a credential no element accounts for, the reply has no image and says so. Observe again in a moment. When that
+text is not read within 2 s, only a window accessibility tells some text or field of keeps its image. What a window too
+large to be read in 1.5 s leaves out is shown as captured.
 
 Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
 not depend on it.

@@ -1,0 +1,79 @@
+import { describe, expect, it } from "bun:test";
+import { TextReader, type TextReaderWorker } from "./text-reader.js";
+
+const LONG = 60_000;
+const texts = [{ text: "Password", confidence: 1, box: { x: 0, y: 0, width: 10, height: 10 } }];
+const image = Buffer.from("image");
+
+class FakeWorker implements TextReaderWorker {
+	readonly sent: unknown[] = [];
+	killed = false;
+	private readonly listeners = new Map<string, (message?: unknown) => void>();
+
+	send(message: unknown): void {
+		this.sent.push(message);
+	}
+
+	kill(): void {
+		this.killed = true;
+	}
+
+	on(event: string, listener: (message?: unknown) => void): void {
+		this.listeners.set(event, listener);
+	}
+
+	emit(event: string, message?: unknown): void {
+		this.listeners.get(event)?.(message);
+	}
+}
+
+function readerWithWorkers(): { readonly reader: TextReader; readonly workers: FakeWorker[] } {
+	const workers: FakeWorker[] = [];
+	const reader = new TextReader(() => {
+		const worker = new FakeWorker();
+		workers.push(worker);
+		return worker;
+	});
+	return { reader, workers };
+}
+
+describe("reading the text of an image in another process", () => {
+	it("answers with what the worker read, one worker for all images", async () => {
+		const { reader, workers } = readerWithWorkers();
+		for (const id of [1, 2]) {
+			const read = reader.read(image, LONG);
+			workers[0]?.emit("message", { id, texts });
+			expect(await read).toEqual(texts);
+		}
+		expect(workers).toHaveLength(1);
+		reader.close();
+		expect(workers[0]?.killed).toBe(true);
+	});
+
+	it("gives up at its budget, takes no second image meanwhile, and works again once the first is read", async () => {
+		const { reader, workers } = readerWithWorkers();
+		expect(await reader.read(image, 1)).toBeUndefined();
+		expect(await reader.read(image, LONG)).toBeUndefined();
+		expect(workers[0]?.sent).toHaveLength(1);
+		workers[0]?.emit("message", { id: 1, texts: [] });
+		const next = reader.read(image, LONG);
+		workers[0]?.emit("message", { id: 2, texts });
+		expect(await next).toEqual(texts);
+		reader.close();
+	});
+
+	it("answers nothing when the worker dies or cannot start, and starts another for the next image", async () => {
+		const { reader, workers } = readerWithWorkers();
+		const read = reader.read(image, LONG);
+		workers[0]?.emit("exit");
+		expect(await read).toBeUndefined();
+		const next = reader.read(image, LONG);
+		workers[1]?.emit("message", { id: 2, texts });
+		expect(await next).toEqual(texts);
+		reader.close();
+		const broken = new TextReader(() => {
+			throw new Error("no process");
+		});
+		expect(await broken.read(image, LONG)).toBeUndefined();
+	});
+});

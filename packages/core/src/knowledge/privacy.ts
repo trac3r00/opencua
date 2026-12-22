@@ -38,7 +38,7 @@ const SECRET_WORDS =
 	/pass[\s_-]?(?:word|wd|code|phrase)|secret|(?<![a-z])(?:(?:atm|sim|sms|2fa|mfa|vpn)?(?:pin|otp)|totp|cvv|cvc|ssn|pwd)(?![a-z])|(?<!\bs)pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?!enger)|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
 
 /** Whether a caption names a secret, also when its words are joined by case alone ("cardPinCode", "ATMPinCode"). */
-function namesSecret(caption: string): boolean {
+export function namesSecret(caption: string): boolean {
 	return (
 		SECRET_WORDS.test(caption) ||
 		SECRET_WORDS.test(caption.replace(/(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/gu, " "))
@@ -296,6 +296,41 @@ export function secretFrames(elements: readonly (Placed & { readonly secure?: tr
 		const drawn = frame !== undefined && frame.width > 0 && frame.height > 0;
 		return written && drawn && isSecureElement(element) ? [{ ...frame }] : [];
 	});
+}
+
+interface SeenText {
+	readonly text: string;
+	/** Where it is drawn, in the space of the element frames. */
+	readonly box: Rect;
+}
+
+/** Whether accessibility tells of any text or field in the window, rather than of its frame and buttons alone. */
+export function tellsOfContent(elements: readonly Placed[]): boolean {
+	return elements.some(
+		(element) => TEXT_ENTRY_ROLES.has(element.role) || (element.role === "AXStaticText" && writtenOn(element) !== ""),
+	);
+}
+
+/** The texts an image shows that no element of the window accounts for: half of such a text at least lies outside them. */
+export function unreadTexts<S extends SeenText>(
+	seen: readonly S[],
+	elements: readonly (Placed & { readonly children: readonly number[] })[],
+): S[] {
+	const read = elements.filter(
+		(element) => writtenOn(element) !== "" && (element.children.length === 0 || TEXT_ENTRY_ROLES.has(element.role)),
+	);
+	const title = normalizeText(elements.find(({ role }) => role === "AXWindow")?.label);
+	return seen.filter(({ text, box }) => {
+		if (normalizeText(text) === title) return false;
+		const accounted = read.reduce((area, { frame }) => area + (frame === undefined ? 0 : overlapArea(box, frame)), 0);
+		return accounted * 2 < box.width * box.height;
+	});
+}
+
+function overlapArea(one: Rect, other: Rect): number {
+	const width = Math.min(one.x + one.width, other.x + other.width) - Math.max(one.x, other.x);
+	const height = Math.min(one.y + one.height, other.y + other.height) - Math.max(one.y, other.y);
+	return width > 0 && height > 0 ? width * height : 0;
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */

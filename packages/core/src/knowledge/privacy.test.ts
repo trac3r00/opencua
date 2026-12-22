@@ -10,6 +10,7 @@ import {
 	markSecretContents,
 	safeMenuPath,
 	scopedLabel,
+	unreadTexts,
 	withoutSecret,
 } from "./privacy.js";
 
@@ -797,5 +798,37 @@ describe("safeMenuPath #given a menu path an agent ran #when filtered #then menu
 		["an empty path", []],
 	])("refuses %s", (_what, path) => {
 		expect(safeMenuPath(path)).toBeUndefined();
+	});
+});
+
+describe("texts an image shows that the window's elements do not account for", () => {
+	const at = (
+		role: string,
+		label: string | null,
+		value: string | null,
+		frame: readonly number[],
+		children: number[] = [],
+	) => ({
+		role,
+		label,
+		value,
+		frame: { x: frame[0] ?? 0, y: frame[1] ?? 0, width: frame[2] ?? 0, height: frame[3] ?? 0 },
+		children,
+	});
+	const line = (text: string, x: number, y: number, width: number) => ({ text, box: { x, y, width, height: 16 } });
+
+	it("keeps a line read across a caption and its field, the title, and nothing a mere container covers", () => {
+		const elements = [
+			at("AXWindow", "Sign in - Password manager", null, [0, 0, 600, 400], [1]),
+			at("AXGroup", "Form", null, [0, 40, 600, 360], [2]),
+			at("AXStaticText", null, "API key", [20, 60, 60, 16]),
+			at("AXTextField", null, "abc123", [90, 56, 200, 24]),
+		];
+		const seen = [
+			line("Sign in - Password manager", 200, 10, 200),
+			line("API key abc123", 20, 60, 120),
+			line("Password", 20, 200, 60),
+		];
+		expect(unreadTexts(seen, elements).map(({ text }) => text)).toEqual(["Password"]);
 	});
 });

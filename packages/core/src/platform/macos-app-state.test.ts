@@ -87,6 +87,13 @@ vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 const webContentMock = vi.hoisted(() => ({ hostsWebPages: vi.fn(() => false) }));
 vi.mock("./macos-ffi/web-content.js", () => webContentMock);
+const textReaderMock = vi.hoisted(() => ({ read: vi.fn(async (): Promise<readonly unknown[] | undefined> => []) }));
+vi.mock("./text-reader.js", () => ({
+	TextReader: class {
+		read = textReaderMock.read;
+		close(): void {}
+	},
+}));
 const hitTestMock = vi.hoisted(() => ({ elementHitAtPoint: vi.fn() }));
 vi.mock("./macos-ffi/ax-hit-test.js", () => hitTestMock);
 interface FakeWatch {
@@ -419,6 +426,41 @@ describe("#given one observation #when the driver resolves its target window and
 			expect(state.screenshotBase64).toBe(covered.toString("base64"));
 		});
 
+		it("gives no image of a page that never reached accessibility while it shows the name of a secret", async () => {
+			const line = (text: string, y: number) => ({
+				text,
+				confidence: 1,
+				box: { x: 100, y, width: 200, height: 40 },
+			});
+			const computer = new MacOSHostComputer({ delivery: "background" });
+			const look = async (seen: readonly unknown[] | undefined, elements: readonly unknown[] = [button]) => {
+				walks(elements);
+				textReaderMock.read.mockResolvedValue(seen);
+				const state = await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99 });
+				return [state.screenshotBase64 === "" ? "none" : "given", state.screenshotUnavailable];
+			};
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			try {
+				expect(await look([line("Password abc123", 400), line("Open", 200)])).toEqual([
+					"none",
+					"credentials-not-covered",
+				]);
+				expect(computer.getInputObservation(TARGET_PID)?.mayShowSecrets).toBe(true);
+				expect(await look([line("Password abc123", 400)])).toEqual(["none", "credentials-not-covered"]);
+				expect(await look(undefined)).toEqual(["none", "credentials-not-covered"]);
+				const city = { ...field, label: "City", value: "Seoul" };
+				expect(await look(undefined, [city, button])).toEqual(["given", undefined]);
+				expect(await look([line("Welcome", 400)])).toEqual(["given", undefined]);
+				const page = { ...element(3, "AXWebArea", "Form", null, 0), children: [1] };
+				expect(await look([line("API key abc123", 80)], [page, field, button])).toEqual(["given", undefined]);
+				expect(screenshotMock.coverImageRegions).toHaveBeenCalledTimes(1);
+			} finally {
+				webContentMock.hostsWebPages.mockReturnValue(false);
+				textReaderMock.read.mockResolvedValue([]);
+				await computer.close();
+			}
+		});
+
 		it("lets a warm frame stand in only for a window whose image was checked and whose last read was whole", async () => {
 			const computer = new MacOSHostComputer({ delivery: "background" });
 			const look = async (
@@ -466,7 +508,7 @@ describe("#given one observation #when the driver resolves its target window and
 			});
 			const state = await read({});
 			expect(state.screenshotBase64).toBe("");
-			expect(state.screenshotUnavailable).toBe("window-capture-failed");
+			expect(state.screenshotUnavailable).toBe("credentials-not-covered");
 			expect(state.elements.map(({ id }) => id)).toEqual([1, 2]);
 		});
 	});
