@@ -269,6 +269,19 @@ describe("run_goals fallback #given a first route whose write the app ignores #w
 		expect(tokenFor(payload)).toEqual(expect.any(String));
 	});
 
+	it("still follows a write whose outcome read was cut short, once a new read is whole", async () => {
+		const computer = new IgnoresWrites();
+		computer.onStateCall = () => {
+			const wrote = computer.effects.some((effect) => effect.kind === "setValue");
+			computer.elementsTruncated = wrote && !cut;
+			cut ||= wrote;
+		};
+		let cut = false;
+		const { kinds, note } = await runNote(computer, [setNote("hello"), press]);
+		expect(note).toMatchObject({ status: "verified", route: "press", tried: ["direct"], sent: 2 });
+		expect(kinds).toEqual(["setValue", "performAction"]);
+	});
+
 	it("stays with one route unless the call asks for a fallback", async () => {
 		const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), press], {});
 		expect(note).toMatchObject({ status: "unverified", route: "direct", sent: 1 });
@@ -1334,6 +1347,18 @@ describe("run_goals unlabelled field #given a text area the app leaves without a
 			expect(again.goals.get("send")).toMatchObject({ status: "satisfied" });
 			expect(inputEffects(harness)).toEqual([{ kind: "setValue", pid: 5678, id: 90, value: "ana" }]);
 		}
+	});
+
+	it("blocks a value check on a field the plan's read does not show, though a click would reveal one", async () => {
+		const computer = new FakeGuardedComputer();
+		onceInputWent(computer, () =>
+			computer.extraElements.push(lateControl(90, [], { label: null, value: "ana" }, "AXTextArea")),
+		);
+		const { harness, goals } = await runLate(computer, "compact", [
+			fillAfterOpen([{ type: "click", target: { label: "Open" } }], BODY),
+		]);
+		expect(goals.get("send")).toMatchObject({ status: "blocked", reason: "target_not_live" });
+		expect(inputEffects(harness)).toEqual([]);
 	});
 
 	it("blocks it when a second one is there or the read is incomplete", async () => {

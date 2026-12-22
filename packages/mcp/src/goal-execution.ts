@@ -242,6 +242,15 @@ export function assessChecks(
 	return { ok: true };
 }
 
+/** A value asked of a field named by role alone that this read does not show: one that shows up later may be another. */
+function isUnseenField(check: GoalCheck, state: AppState): boolean {
+	return (
+		check.target.label === undefined &&
+		check.exists !== false &&
+		matchElements(state.elements, queryOf(check.target)).length === 0
+	);
+}
+
 /** What the read says of one route: the scheduler's candidate facts and the codes behind them. */
 export interface RouteAssessment {
 	readonly id: string;
@@ -733,6 +742,9 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		if (!assessed.ok) {
 			return { id: goal.id, status: "blocked", reason: assessed.reason };
 		}
+		if (goal.checks.some((check) => isUnseenField(check, before.read.state))) {
+			return { id: goal.id, status: "blocked", reason: "target_not_live" };
+		}
 		const checks = { verified: before.verified, count: before.count };
 		if (before.verified) {
 			return { id: goal.id, status: "satisfied", checks };
@@ -851,6 +863,32 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...shown,
 			};
 		}
+		const judged = outcome === undefined ? undefined : assessChecks(outcome.state, outcome.recall, goal.checks);
+		if (judged?.ok === false && judged.reason === "secure_check") {
+			return {
+				id: goal.id,
+				status: "unverified",
+				reason: judged.reason,
+				sent,
+				checks: { verified: false, count: checkCount(goal.checks) },
+				...shown,
+			};
+		}
+		const verification = record(payload["verification"]);
+		if (verification?.["verified"] !== true) {
+			ran(goalSteps, before.read.state);
+			return {
+				id: goal.id,
+				status: "unverified",
+				reason: "outcome_not_met",
+				sent,
+				checks: {
+					verified: false,
+					count: Array.isArray(verification?.["checks"]) ? verification["checks"].length : 0,
+				},
+				...shown,
+			};
+		}
 		const after =
 			outcome === undefined
 				? await freshCheck(goal, "confirm")
@@ -866,9 +904,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 			};
 		}
 		const recheck = assessChecks(after.read.state, after.read.recall, goal.checks);
-		const held = record(payload["verification"])?.["verified"] === true;
-		if (recheck.ok && !held) ran(goalSteps, before.read.state);
-		const confirmed = recheck.ok && held && after.verified;
+		const confirmed = after.verified && recheck.ok;
 		return {
 			id: goal.id,
 			status: confirmed ? "verified" : "unverified",

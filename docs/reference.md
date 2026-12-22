@@ -1054,7 +1054,8 @@ that must be verified. It does not infer routes from prose or grant consent.
   UI, screen or two names for one process) and `goals` (1-20: `id`, `target`, `depends_on?`, `resources?`, `expect`,
   `routes` 1-4 of up to 20 steps). `expect.checks` and steps name a control by exact `target {label, role?}`.
   A check or a `set_value` may give the role alone (`{"role":"textarea"}`, for a field without a label such as TextEdit's
-  body): `textfield`, `textarea`, `combobox` or `searchfield`. It works only while the window has exactly one such field.
+  body): `textfield`, `textarea`, `combobox` or `searchfield`. It works only while the window has exactly one such field, from the
+  planning read on.
   It is refused as secure when that field has no label and any text in the window names a credential, because the read
   does not say which field a caption belongs to. Every other step needs a label, and so does a `set_value` after a click or
   secondary action in the same route, because another window or field may be showing by then.
