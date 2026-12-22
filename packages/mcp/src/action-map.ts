@@ -188,7 +188,7 @@ export function goalMatch(texts: readonly string[], terms: readonly string[]): n
 	return Math.round((100 * hits) / terms.length);
 }
 
-function shortRole(role: string): string {
+export function shortRole(role: string): string {
 	return role.replace(/^AX/, "").toLowerCase();
 }
 

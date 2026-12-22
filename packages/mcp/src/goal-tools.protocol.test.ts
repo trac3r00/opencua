@@ -285,6 +285,20 @@ describe("run_goals fallback #given a first route whose write the app ignores #w
 		}
 	});
 
+	it("does not resend a write to a field that one route names by label and the other by role alone", async () => {
+		const byRole = { id: "role", steps: [{ type: "set_value", target: { role: "textfield" }, value: "hello" }] };
+		for (const routes of [
+			[setNote("hello"), byRole],
+			[byRole, setNote("hello")],
+		]) {
+			const computer = new IgnoresWrites();
+			computer.hiddenElementIds.add(21);
+			const { kinds, note } = await runNote(computer, routes);
+			expect(note).toMatchObject({ status: "unverified", route: routes[0]?.id, sent: 1 });
+			expect(kinds).toEqual(["setValue"]);
+		}
+	});
+
 	it("stops when the write left the text alone but changed whether the field takes one", async () => {
 		class LocksField extends IgnoresWrites {
 			override async getAppState(pid?: number, options?: AppStateOptions) {
@@ -789,6 +803,23 @@ const INVALID_PLANS: readonly (readonly [string, (token: string) => Record<strin
 			],
 		}),
 	],
+	...(
+		[
+			["a press on a button named by role alone", { type: "click", target: { role: "button" } }],
+			["a press on a field named by role alone", { type: "click", target: { role: "textarea" } }],
+			["a write to a role that is no text field", { type: "set_value", target: { role: "slider" }, value: "x" }],
+			["a write to a target without label or role", { type: "set_value", target: {}, value: "x" }],
+		] as const
+	).map(
+		([name, step]) =>
+			[
+				name,
+				(token: string) => ({
+					targets: [{ app: "Finder", observation_token: token }],
+					goals: [goal("a", [{ target: NOTE, value: "x" }], [{ id: "r", steps: [step] }])],
+				}),
+			] as const,
+	),
 	[
 		"a goal naming no target",
 		(token) => ({
@@ -1266,6 +1297,97 @@ describe("run_goals dispatch admission #given a later control that shows up only
 			rejected: [{ id: "named", reasons: ["action_not_advertised", "unsupported"] }],
 		});
 		expect(inputEffects(harness)).toEqual([]);
+	});
+});
+
+describe("run_goals unlabelled field #given a text area the app leaves without a label #when named by role alone #then it is used only while it is the one such field", () => {
+	const BODY = { role: "textarea" };
+	const body = (id = 90) => lateControl(id, ["AXSetValue"], { label: null, value: "old" }, "AXTextArea");
+	const caption = (text: string) => lateControl(95, [], { label: null, value: text }, "AXStaticText");
+	const write = { type: "set_value", target: BODY, value: "ana" };
+
+	async function fill(computer: FakeGuardedComputer) {
+		reflectWrites(computer);
+		const harness = await start(computer);
+		const token = await observe(harness, "Other");
+		return { harness, ...(await runGoals(harness, plan(token))) };
+	}
+	const plan = (token: string, check: Record<string, unknown> = BODY) => ({
+		targets: [{ app: "Other", observation_token: token }],
+		goals: [fillAfterOpen([write], check)],
+		execute: true,
+	});
+
+	it("writes and verifies it once, then reports it satisfied, with learned names and without", async () => {
+		for (const learning of ["on", "off"]) {
+			vi.stubEnv("OPENCUA_LEARNING", learning);
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body(), caption("Page 1 of 1"));
+			const { harness, goals, payload } = await fill(computer);
+			expect(goals.get("send")).toMatchObject({ status: "verified", route: "named", sent: 1 });
+			const again = await runGoals(harness, plan(tokenFor(payload, "Other")));
+			expect(again.goals.get("send")).toMatchObject({ status: "satisfied" });
+			expect(inputEffects(harness)).toEqual([{ kind: "setValue", pid: 5678, id: 90, value: "ana" }]);
+		}
+	});
+
+	it("blocks it when a second one is there or the read is incomplete", async () => {
+		for (const [reason, change] of [
+			["ambiguous_check", (computer: FakeGuardedComputer) => computer.extraElements.push(body(91))],
+			["incomplete_read", (computer: FakeGuardedComputer) => Object.assign(computer, { elementsTruncated: true })],
+		] as const) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body());
+			change(computer);
+			const { harness, goals } = await fill(computer);
+			expect(goals.get("send")).toMatchObject({ status: "blocked", reason });
+			expect(inputEffects(harness)).toEqual([]);
+		}
+	});
+
+	it("blocks it beside a caption that names a credential, as a check and as a write", async () => {
+		for (const text of ["API Key", "비밀번호"]) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body(), caption(text));
+			const { harness, goals, payload } = await fill(computer);
+			expect(goals.get("send")).toMatchObject({ status: "blocked", reason: "secure_check" });
+			const other = await runGoals(harness, plan(tokenFor(payload, "Other"), { label: "Open" }));
+			expect(inputEffects(harness)).toEqual([]);
+			expect(JSON.stringify(other.goals.get("send"))).not.toContain(text);
+		}
+		const computer = new FakeGuardedComputer();
+		computer.extraElements.push(body(), caption("API Key"));
+		const harness = await start(computer);
+		const { goals } = await runGoals(harness, {
+			targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+			goals: [{ ...fillAfterOpen([write]), expect: { checks: [{ target: STATUS, value: "sent" }] } }],
+			execute: true,
+		});
+		expect(goals.get("send")).toMatchObject({
+			status: "blocked",
+			reason: "no_live_route",
+			rejected: [{ id: "named", reasons: expect.arrayContaining(["secure_target"]) }],
+		});
+		expect(inputEffects(harness)).toEqual([]);
+	});
+
+	it("sends nothing when a second field or a credential caption shows up after the plan's read", async () => {
+		for (const [code, late] of [
+			["ambiguous_target", body(91)],
+			["secure_target", caption("API Key")],
+		] as const) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body());
+			const harness = await start(computer);
+			const token = await observe(harness, "Other");
+			const planRead = computer.stateCalls + 1;
+			computer.onStateCall = (call) => {
+				if (call === planRead + 1) computer.extraElements.push(late);
+			};
+			const { goals } = await runGoals(harness, plan(token));
+			expect(goals.get("send")).toMatchObject({ status: "failed", sent: 0, error: { code } });
+			expect(inputEffects(harness)).toEqual([]);
+		}
 	});
 });
 
