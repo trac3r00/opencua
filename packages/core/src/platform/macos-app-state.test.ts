@@ -387,6 +387,36 @@ describe("#given one observation #when the driver resolves its target window and
 			expect(screenshotMock.coverImageRegions).not.toHaveBeenCalled();
 		});
 
+		it("lets a warm frame stand in only for a window whose image was checked and whose last read was whole", async () => {
+			const computer = new MacOSHostComputer({ delivery: "background" });
+			const look = async (
+				elements: readonly unknown[],
+				options: { includeScreenshot?: boolean; subtreeOf?: number },
+			) => {
+				walks(elements);
+				await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99, ...options });
+				return computer.getInputObservation(TARGET_PID)?.mayShowSecrets === true;
+			};
+			try {
+				expect(await look([button], { includeScreenshot: false })).toBe(true);
+				expect(await look([button], {})).toBe(false);
+				expect(await look([button], { includeScreenshot: false })).toBe(false);
+				expect(await look([field, button], { includeScreenshot: false })).toBe(true);
+				expect(await look([field, button], { includeScreenshot: false, subtreeOf: 2 })).toBe(true);
+				expect(await look([field, button], { subtreeOf: 2 })).toBe(true);
+			} finally {
+				await computer.close();
+			}
+		});
+
+		it("reads the window beside an image without touching the ids of the read that was asked for", async () => {
+			walks([field, button]);
+			await read({ subtreeOf: 2 });
+			const asked = accessibilityMock.extractAccessibilityTree.mock.calls.map((call) => call[1]);
+			expect(asked.filter((options) => options.signatureOnly !== true)).toHaveLength(1);
+			expect(asked.length).toBeGreaterThan(1);
+		});
+
 		it("gives no image, but still the elements, when the secret cannot be covered", async () => {
 			walks([field, button]);
 			screenshotMock.coverImageRegions.mockImplementation(() => {

@@ -205,8 +205,8 @@ function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySe
 }
 
 /**
- * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show
- * keeps what `wasHidden` says an earlier read made of it.
+ * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show, or
+ * shows only a text where forms also put hints, keeps what `wasHidden` says an earlier read made of it.
  */
 function captionedSecrets(
 	elements: readonly Entry[],
@@ -233,7 +233,8 @@ function captionedSecrets(
 	const captions = captionsOf(entries, texts);
 	const isSecret = (field: Entry): boolean | undefined => {
 		const caption = captions.get(field);
-		return caption === undefined ? undefined : isSecureElement(caption) || namesSecret(writtenOn(caption));
+		if (caption?.texts.some((text) => isSecureElement(text) || namesSecret(writtenOn(text)))) return true;
+		return caption?.certain === true ? false : undefined;
 	};
 	return new Set(fields.filter((field) => isSecret(field) ?? wasHidden?.(field.id) === true).map((field) => field.id));
 }

@@ -291,6 +291,7 @@ describe("MacOSHostComputer input observations", () => {
 			windowBounds: WINDOW_BOUNDS,
 			screenshotViewport: { width: 800, height: 600, bounds: WINDOW_BOUNDS },
 			observedElementIds: new Set([5, 9]),
+			mayShowSecrets: true,
 		});
 	});
 

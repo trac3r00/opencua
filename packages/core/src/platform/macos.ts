@@ -1744,15 +1744,6 @@ export class MacOSHostComputer implements ComputerInterface {
 				};
 			});
 		}
-		const ocrText =
-			options?.allowOcrFallback !== false &&
-			tree?.windowContentUnavailable === true &&
-			targetWindow !== undefined &&
-			!locked &&
-			offscreen?.minimized !== true &&
-			screenshotUnavailable === undefined
-				? await this.readWindowText(screenshot, size, targetWindow)
-				: undefined;
 		const displays = displayInventory;
 		const appInstructions = resolveAppInstructions(app.name, app.bundleId);
 		const systemPrompts = currentSystemPrompts();
@@ -1825,6 +1816,9 @@ export class MacOSHostComputer implements ComputerInterface {
 						screenshotHeight: screenshot.height,
 					})),
 		];
+		const windowRead = captured.windowTree ?? (options?.subtreeOf === undefined ? tree : undefined);
+		const checkedWhole =
+			windowRead?.truncated === false && targetWindow !== undefined && this.picturedWindows.has(targetWindow.id);
 		if (hidden.length > 0 && screenshot.data.byteLength > 0) {
 			try {
 				screenshot = { ...screenshot, ...coverScreenshot(screenshot, hidden) };
@@ -1833,6 +1827,15 @@ export class MacOSHostComputer implements ComputerInterface {
 				captured = { ...captured, captureFailed: error instanceof Error ? error.message : String(error) };
 			}
 		}
+		const ocrText =
+			options?.allowOcrFallback !== false &&
+			tree?.windowContentUnavailable === true &&
+			targetWindow !== undefined &&
+			!locked &&
+			offscreen?.minimized !== true &&
+			screenshotUnavailable === undefined
+				? await this.readWindowText(app.pid, targetWindow, screenshot)
+				: undefined;
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
 		const comparable =
@@ -1970,7 +1973,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				observedElementIds: new Set(elements.map((element) => element.id)),
 				...(offscreen?.minimized ? { minimized: true as const } : {}),
 				...(windowless ? { windowless: true as const } : {}),
-				...(hidden.length === 0 ? {} : { showsSecrets: true as const }),
+				...(hidden.length === 0 && checkedWhole ? {} : { mayShowSecrets: true as const }),
 			});
 		}
 		// The agent reads this observation next, so the overlay dot pulses until the next action.
@@ -1980,32 +1983,35 @@ export class MacOSHostComputer implements ComputerInterface {
 		return state;
 	}
 
+	/** An image of the window with its secret fields covered; it throws rather than answer with one that is not. */
+	private async captureCoveredWindow(
+		pid: number,
+		window: SkyLightTargetWindow,
+	): Promise<Pick<ScreenshotResult, "data" | "width" | "height">> {
+		const size = resolveWindowScreenshotSize(window.bounds);
+		const captured = await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
+		const first = readWindowTree(pid, window);
+		const hidden = secretFramesOf((await this.lateWindowTree(pid, window, first)) ?? first, {
+			windowBounds: window.bounds,
+			screenshotWidth: captured.width,
+			screenshotHeight: captured.height,
+		});
+		return hidden.length === 0 ? captured : { ...captured, ...coverScreenshot(captured, hidden) };
+	}
+
 	/**
 	 * Read the window from pixels when accessibility cannot reach its content, so an observation
 	 * still says what is on screen instead of listing only the menu bar. Recognition failing is not
 	 * an observation failure: the state then simply carries no text, as it would for a blank window.
 	 */
 	private async readWindowText(
-		screenshot: { readonly data: Buffer; readonly width: number; readonly height: number },
-		size: { readonly width: number; readonly height: number },
+		pid: number,
 		window: SkyLightTargetWindow,
-		search?: { readonly pid: number; readonly region: Rect | undefined },
+		covered: Pick<ScreenshotResult, "data" | "width" | "height"> | undefined,
+		region?: Rect,
 	): Promise<readonly OcrTextEntry[] | undefined> {
-		const region = search?.region;
 		try {
-			const captured =
-				screenshot.data.byteLength > 0
-					? screenshot
-					: await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
-			const hidden =
-				search === undefined
-					? []
-					: secretFramesOf(readWindowTree(search.pid, window), {
-							windowBounds: window.bounds,
-							screenshotWidth: captured.width,
-							screenshotHeight: captured.height,
-						});
-			const image = hidden.length === 0 ? captured : { ...captured, ...coverScreenshot(captured, hidden) };
+			const image = covered?.data.byteLength ? covered : await this.captureCoveredWindow(pid, window);
 			const scaleX = window.bounds.width / image.width;
 			const scaleY = window.bounds.height / image.height;
 			// Only the searched region reaches Vision; boxes come back in whole-image pixels, so the mapping below
@@ -2169,7 +2175,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		try {
 			const captured = await image;
-			windowTree = (await this.lateWindowTree(request, tree ?? windowTree)) ?? windowTree;
+			windowTree = (await this.lateWindowTree(request.pid, screenshot?.window, tree ?? windowTree)) ?? windowTree;
 			return { screenshot: captured, tree, ...(windowTree === undefined ? {} : { windowTree }) };
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
@@ -2190,10 +2196,10 @@ export class MacOSHostComputer implements ComputerInterface {
 	 * with a page open somewhere.
 	 */
 	private async lateWindowTree(
-		{ pid, screenshot }: ObservationCaptureRequest,
+		pid: number,
+		window: SkyLightTargetWindow | undefined,
 		first: ReturnType<typeof extractAccessibilityTree> | undefined,
 	): Promise<ReturnType<typeof extractAccessibilityTree> | undefined> {
-		const window = screenshot?.window;
 		if (window === undefined || this.picturedWindows.has(window.id)) return undefined;
 		this.picturedWindows.add(window.id);
 		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree>): boolean =>
@@ -2558,13 +2564,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		if (window === undefined) {
 			return { unavailable: "no-window" };
 		}
-		const size = resolveWindowScreenshotSize(window.bounds);
-		const entries = await this.readWindowText(
-			{ data: Buffer.alloc(0), width: size.width, height: size.height },
-			size,
-			window,
-			{ pid: targetPid, region: options?.region },
-		);
+		const entries = await this.readWindowText(targetPid, window, undefined, options?.region);
 		return entries === undefined ? { unavailable: "recognition-failed" } : { entries };
 	}
 
@@ -3258,19 +3258,19 @@ async function settledWindowBounds(read: () => Promise<Rect | undefined>): Promi
 }
 
 /** More elements than a read lists by default: what the window shows can come after thousands that are scrolled away. */
-const DRAWN_MAX_ELEMENTS = 10_000;
+const IMAGE_MAX_ELEMENTS = 10_000;
 
-/** What the window shows, leaving the ids of the last read as they are; undefined when the app does not answer. */
+/** What the window holds, leaving the ids of the last read as they are; undefined when the app does not answer. */
 function readWindowTree(
 	pid: number,
-	{ id, bounds }: Pick<SkyLightTargetWindow, "id" | "bounds">,
+	{ id }: Pick<SkyLightTargetWindow, "id">,
 ): ReturnType<typeof extractAccessibilityTree> | undefined {
 	try {
 		return extractAccessibilityTree(pid, {
 			windowId: id,
 			signatureOnly: true,
-			drawnIn: bounds,
-			maxElements: DRAWN_MAX_ELEMENTS,
+			withoutActions: true,
+			maxElements: IMAGE_MAX_ELEMENTS,
 		});
 	} catch {
 		return undefined;

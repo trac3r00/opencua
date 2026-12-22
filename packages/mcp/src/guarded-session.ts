@@ -3061,7 +3061,8 @@ export class GuardedSession {
 			if (beforeAction !== undefined) {
 				this.forgetClosedBoundWindow(expected.pid, beforeAction);
 			}
-			if (expected.observation.showsSecrets === true) {
+			const allowWarm = expected.observation.mayShowSecrets !== true;
+			if (!allowWarm) {
 				this.hotFrames.drop();
 			} else {
 				this.hotFrames.start(expected.pid, expected.observation.windowId, expected.observation.windowBounds);
@@ -3213,6 +3214,7 @@ export class GuardedSession {
 											// The hot-frame refresher started above captures this same window; naming it lets the lane
 											// take the refresher's frame instead of racing it for the window's one native capture slot.
 											this.boundWindows.get(expected.pid) ?? expected.observation.windowId,
+											allowWarm,
 										),
 									),
 								),
@@ -3521,10 +3523,11 @@ export class GuardedSession {
 	private async captureVisionLane(
 		pid: number,
 		vision: RunHandsVisionOptions,
-		windowId?: number,
+		windowId: number | undefined,
+		allowWarm: boolean,
 	): Promise<HandsVisionCapture> {
 		const startedAt = performance.now();
-		if (windowId !== undefined && vision.includeScreenshot !== false) {
+		if (allowWarm && windowId !== undefined && vision.includeScreenshot !== false) {
 			const warm = this.hotFrames.latestFor(pid, windowId);
 			if (warm !== undefined) {
 				return {

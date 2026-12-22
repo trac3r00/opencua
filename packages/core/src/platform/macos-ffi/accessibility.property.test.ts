@@ -443,29 +443,23 @@ describe("AXValue writability evidence", () => {
 		});
 	}
 
-	it("lists what is outside the area an image shows without entering it, except a landmark or a box without a size", () => {
+	it("reads the field of a box that itself lies outside the window, without asking for actions", () => {
 		const all: AxNode[] = [];
-		const placed = (role: string, y: number, height: number, children: AxNode[] = []): AxNode =>
-			Object.assign(makeNode(all, role, children), { frame: { x: 0, y, width: 100, height } });
-		const shown = placed("AXGroup", 10, 20, [placed("AXTextField", 12, 10)]);
-		const edge = placed("AXGroup", 90, 20, [placed("AXTextField", 95, 10)]);
-		const past = placed("AXGroup", 100, 20, [placed("AXTextField", 105, 10)]);
-		const above = placed("AXGroup", -40, 20, [placed("AXTextField", -35, 10)]);
-		const header = placed("AXGroup", -200, 20, [placed("AXTextField", 50, 10)]);
-		header.subrole = "AXLandmarkBanner";
-		const portal = placed("AXGroup", 400, 0, [placed("AXTextField", 60, 10)]);
-		const window = makeNode(all, "AXWindow", [shown, edge, past, above, header, portal], 41);
+		const field = makeNode(all, "AXTextField");
+		field.frame = { x: 0, y: 50, width: 100, height: 10 };
+		const wrapper = makeNode(all, "AXGroup", [field]);
+		wrapper.frame = { x: 0, y: -200, width: 100, height: 20 };
+		const window = makeNode(all, "AXWindow", [wrapper], 41);
 		window.frame = { x: 0, y: 0, width: 100, height: 100 };
 		const app = makeNode(all, "AXApplication", [window]);
 		app.windows = [window];
 		const world = { app, all, target: window };
 		install(world);
 
-		const tree = ax.extractAccessibilityTree(PID, { windowId: 41, signatureOnly: true, drawnIn: window.frame });
+		const tree = ax.extractAccessibilityTree(PID, { windowId: 41, signatureOnly: true, withoutActions: true });
 
-		const entered = [shown, edge, header, portal].flatMap((node) => node.children.map(({ name }) => name));
-		expect(tree.elements.filter(({ role }) => role === "AXTextField").map(({ label }) => label)).toEqual(entered);
-		expect(tree.elements.filter(({ role }) => role === "AXGroup")).toHaveLength(6);
+		expect(tree.elements.map(({ label }) => label)).toEqual([window.name, wrapper.name, field.name]);
+		expect(tree.elements[2]?.frame).toEqual({ x: 0, y: 50, width: 100, height: 10 });
 		expect(tree.elements.flatMap(({ actions }) => actions)).toEqual([]);
 		assertBalanced(world);
 	});

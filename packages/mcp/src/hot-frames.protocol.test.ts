@@ -101,13 +101,15 @@ describe("#given an engaged hot frame source #when a vision call needs pixels #t
 		const hotFrames = new HotFrameSource({ spawnWorker: () => worker, maxAgeMs: 60_000 });
 		hotFrames.start(1234, 71, { width: 1000, height: 800 });
 		const jpeg = Buffer.from("warm-jpeg-bytes");
-		worker.deliver({ type: "frame", bytes: new Uint8Array(jpeg), width: 1000, height: 800, hash: "warm-frame" });
+		const frame = { type: "frame", bytes: new Uint8Array(jpeg), width: 1000, height: 800, hash: "warm-frame" };
+		worker.deliver(frame);
+		worker.postMessage = () => worker.deliver(frame);
 		const computer = new FakeGuardedComputer();
 		computer.delivery = "background";
 		const observed = computer.getInputObservation.bind(computer);
 		computer.getInputObservation = (pid) => {
 			const observation = observed(pid);
-			return observation === undefined ? undefined : { ...observation, showsSecrets: true };
+			return observation === undefined ? undefined : { ...observation, mayShowSecrets: true };
 		};
 		const harness = await createHarness(computer, undefined, undefined, {
 			serverOptions: { hotFramesSource: hotFrames },

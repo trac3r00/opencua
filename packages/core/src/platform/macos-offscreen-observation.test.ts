@@ -264,6 +264,40 @@ describe("#given a window read by its pixels alone #when it shows a secret field
 	});
 });
 
+describe("#given a window accessibility reads only in part #when its text is also recognized from pixels", () => {
+	const plain = fakePng(800, 600);
+	const covered = Buffer.concat([plain, Buffer.from("covered")]);
+	const walked = fixture.walkedTree;
+	beforeEach(() => {
+		fixture.bodyLabel = "API key";
+		fixture.walkedTree = () => ({ ...walked(), windowContentUnavailable: true });
+		fixture.coverImageRegions.mockReset().mockReturnValue(covered);
+	});
+	afterEach(() => {
+		fixture.bodyLabel = "Body";
+		fixture.walkedTree = walked;
+		fixture.coverImageRegions.mockReset().mockReturnValue(plain);
+	});
+
+	it.each([true, false])("#then a secret field is covered first (image asked for: %p)", async (includeScreenshot) => {
+		const computer = backgroundComputer();
+		const options = { settleMs: 0, includeScreenshot, windowId: OFFSPACE_ID };
+		try {
+			const state = await computer.getAppState(PID, options);
+			expect(fixture.recognizeTextInImage.mock.calls.map((call) => call[0])).toEqual([covered]);
+			expect(state.ocrText).toMatchObject([{ text: "pixels" }]);
+			fixture.recognizeTextInImage.mockClear();
+			fixture.coverImageRegions.mockImplementation(() => {
+				throw new Error("no context");
+			});
+			expect((await computer.getAppState(PID, options)).ocrText).toBeUndefined();
+			expect(fixture.recognizeTextInImage).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
 describe("#given an app whose only window is minimized #when the background host observes it #then that window's tree is read in place at once", () => {
 	beforeEach(() => {
 		fixture.allSpaceWindows = fixture.allSpaceWindows.filter((window) => window.id === MINIMIZED_ID);
