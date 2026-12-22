@@ -809,14 +809,19 @@ const INVALID_PLANS: readonly (readonly [string, (token: string) => Record<strin
 			["a press on a field named by role alone", { type: "click", target: { role: "textarea" } }],
 			["a write to a role that is no text field", { type: "set_value", target: { role: "slider" }, value: "x" }],
 			["a write to a target without label or role", { type: "set_value", target: {}, value: "x" }],
+			[
+				"a write to a field named by role alone after a click",
+				{ type: "click", target: { label: "Open" } },
+				{ type: "set_value", target: { role: "textarea" }, value: "x" },
+			],
 		] as const
 	).map(
-		([name, step]) =>
+		([name, ...steps]) =>
 			[
 				name,
 				(token: string) => ({
 					targets: [{ app: "Finder", observation_token: token }],
-					goals: [goal("a", [{ target: NOTE, value: "x" }], [{ id: "r", steps: [step] }])],
+					goals: [goal("a", [{ target: NOTE, value: "x" }], [{ id: "r", steps }])],
 				}),
 			] as const,
 	),
@@ -1369,6 +1374,36 @@ describe("run_goals unlabelled field #given a text area the app leaves without a
 			rejected: [{ id: "named", reasons: expect.arrayContaining(["secure_target"]) }],
 		});
 		expect(inputEffects(harness)).toEqual([]);
+	});
+
+	it("answers a right and a wrong guess alike when a credential caption shows up after the click", async () => {
+		const replies: unknown[] = [];
+		for (const guess of ["old", "wrong"]) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body());
+			const done = lateControl(96, ["AXPress"], {}, "AXButton", "Done");
+			onceInputWent(computer, () => computer.extraElements.push(caption("API Key"), done));
+			const harness = await start(computer);
+			const press = { type: "click", target: { label: "Open" } };
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+				goals: [
+					{
+						...fillAfterOpen([press]),
+						expect: {
+							checks: [
+								{ target: BODY, value: guess },
+								{ target: { label: "Done" }, exists: true },
+							],
+						},
+					},
+				],
+				execute: true,
+			});
+			replies.push(goals.get("send"));
+		}
+		expect(replies[1]).toMatchObject({ status: "unverified", reason: "secure_check", sent: 1 });
+		expect(replies[0]).toEqual(replies[1]);
 	});
 
 	it("sends nothing when a second field or a credential caption shows up after the plan's read", async () => {

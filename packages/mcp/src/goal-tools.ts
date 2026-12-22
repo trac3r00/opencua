@@ -253,6 +253,12 @@ export function parseGoalsInput(input: RunGoalsInput): Omit<GoalPlan, "pids"> {
 			if (steps[0]?.type === "wait_for") {
 				throw invalid(`${where}.steps[0]: a route starts with an action on a live control, not a wait`);
 			}
+			const opens = steps.findIndex((step) => step.type === "click" || step.type === "perform_secondary_action");
+			if (opens >= 0 && steps.slice(opens).some((step) => step.target.label === undefined)) {
+				throw invalid(
+					`${where}: after a click or secondary action, name a field by label; the window may show another by then`,
+				);
+			}
 			return { id: route.id, steps };
 		});
 		return {
@@ -291,7 +297,7 @@ export function parseGoalsInput(input: RunGoalsInput): Omit<GoalPlan, "pids"> {
 }
 
 const RUN_GOALS_DESCRIPTION =
-	"goal.target: targets[].app; checks, steps take target {label, role?} or {role} for a lone text field; steps: set_value, click, perform_secondary_action, wait_for. Met goals send nothing; else the least-impact live route runs under run_steps guards, verified; dependents wait. Preview unless execute=true. fallback=true: if a write changed nothing, try the next. Returns new tokens.";
+	"goal.target: targets[].app; checks, steps take target {label, role?} (set/check a lone text field: {role}); steps: set_value, click, perform_secondary_action, wait_for. Met goals send nothing; else the least-impact live route runs under run_steps guards, verified; dependents wait. Preview unless execute=true. fallback=true: if a write changed nothing, tries next. Returns tokens.";
 
 /** run_goals: opt-in, verified goal execution over the guarded batch. Registered for standard and full. */
 export function registerGoalTools(

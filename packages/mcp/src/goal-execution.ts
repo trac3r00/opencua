@@ -851,21 +851,6 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				...shown,
 			};
 		}
-		const verification = record(payload["verification"]);
-		if (verification?.["verified"] !== true) {
-			ran(goalSteps, before.read.state);
-			return {
-				id: goal.id,
-				status: "unverified",
-				reason: "outcome_not_met",
-				sent,
-				checks: {
-					verified: false,
-					count: Array.isArray(verification?.["checks"]) ? verification["checks"].length : 0,
-				},
-				...shown,
-			};
-		}
 		const after =
 			outcome === undefined
 				? await freshCheck(goal, "confirm")
@@ -881,7 +866,9 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 			};
 		}
 		const recheck = assessChecks(after.read.state, after.read.recall, goal.checks);
-		const confirmed = after.verified && recheck.ok;
+		const held = record(payload["verification"])?.["verified"] === true;
+		if (recheck.ok && !held) ran(goalSteps, before.read.state);
+		const confirmed = recheck.ok && held && after.verified;
 		return {
 			id: goal.id,
 			status: confirmed ? "verified" : "unverified",

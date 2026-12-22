@@ -1056,7 +1056,8 @@ that must be verified. It does not infer routes from prose or grant consent.
   A check or a `set_value` may give the role alone (`{"role":"textarea"}`, for a field without a label such as TextEdit's
   body): `textfield`, `textarea`, `combobox` or `searchfield`. It works only while the window has exactly one such field.
   It is refused as secure when that field has no label and any text in the window names a credential, because the read
-  does not say which field a caption belongs to. Every other step needs a label.
+  does not say which field a caption belongs to. Every other step needs a label, and so does a `set_value` after a click or
+  secondary action in the same route, because another window or field may be showing by then.
   Steps are `set_value`, `click`, `perform_secondary_action` (an AX action other than `AXPress`) and `wait_for`; the
   first step is an action. Omit `execute` to preview the route, impact and rejected alternatives first. Only skip
   preview if the user already approved that exact route and target. `max_parallel` is 1-6. The input is parsed strictly before
