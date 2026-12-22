@@ -269,6 +269,19 @@ describe("run_goals fallback #given a first route whose write the app ignores #w
 		expect(tokenFor(payload)).toEqual(expect.any(String));
 	});
 
+	it("still follows a write whose outcome read was cut short, once a new read is whole", async () => {
+		const computer = new IgnoresWrites();
+		computer.onStateCall = () => {
+			const wrote = computer.effects.some((effect) => effect.kind === "setValue");
+			computer.elementsTruncated = wrote && !cut;
+			cut ||= wrote;
+		};
+		let cut = false;
+		const { kinds, note } = await runNote(computer, [setNote("hello"), press]);
+		expect(note).toMatchObject({ status: "verified", route: "press", tried: ["direct"], sent: 2 });
+		expect(kinds).toEqual(["setValue", "performAction"]);
+	});
+
 	it("stays with one route unless the call asks for a fallback", async () => {
 		const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), press], {});
 		expect(note).toMatchObject({ status: "unverified", route: "direct", sent: 1 });
@@ -281,6 +294,20 @@ describe("run_goals fallback #given a first route whose write the app ignores #w
 		for (const other of [viaPress, unnamedRole]) {
 			const { kinds, note } = await runNote(new IgnoresWrites(), [setNote("hello"), other]);
 			expect(note).toMatchObject({ status: "unverified", sent: 1 });
+			expect(kinds).toEqual(["setValue"]);
+		}
+	});
+
+	it("does not resend a write to a field that one route names by label and the other by role alone", async () => {
+		const byRole = { id: "role", steps: [{ type: "set_value", target: { role: "textfield" }, value: "hello" }] };
+		for (const routes of [
+			[setNote("hello"), byRole],
+			[byRole, setNote("hello")],
+		]) {
+			const computer = new IgnoresWrites();
+			computer.hiddenElementIds.add(21);
+			const { kinds, note } = await runNote(computer, routes);
+			expect(note).toMatchObject({ status: "unverified", route: routes[0]?.id, sent: 1 });
 			expect(kinds).toEqual(["setValue"]);
 		}
 	});
@@ -789,6 +816,28 @@ const INVALID_PLANS: readonly (readonly [string, (token: string) => Record<strin
 			],
 		}),
 	],
+	...(
+		[
+			["a press on a button named by role alone", { type: "click", target: { role: "button" } }],
+			["a press on a field named by role alone", { type: "click", target: { role: "textarea" } }],
+			["a write to a role that is no text field", { type: "set_value", target: { role: "slider" }, value: "x" }],
+			["a write to a target without label or role", { type: "set_value", target: {}, value: "x" }],
+			[
+				"a write to a field named by role alone after a click",
+				{ type: "click", target: { label: "Open" } },
+				{ type: "set_value", target: { role: "textarea" }, value: "x" },
+			],
+		] as const
+	).map(
+		([name, ...steps]) =>
+			[
+				name,
+				(token: string) => ({
+					targets: [{ app: "Finder", observation_token: token }],
+					goals: [goal("a", [{ target: NOTE, value: "x" }], [{ id: "r", steps }])],
+				}),
+			] as const,
+	),
 	[
 		"a goal naming no target",
 		(token) => ({
@@ -1266,6 +1315,263 @@ describe("run_goals dispatch admission #given a later control that shows up only
 			rejected: [{ id: "named", reasons: ["action_not_advertised", "unsupported"] }],
 		});
 		expect(inputEffects(harness)).toEqual([]);
+	});
+});
+
+describe("run_goals unlabelled field #given a text area the app leaves without a label #when named by role alone #then it is used only while it is the one such field", () => {
+	const BODY = { role: "textarea" };
+	const body = (id = 90) => lateControl(id, ["AXSetValue"], { label: null, value: "old" }, "AXTextArea");
+	const caption = (text: string) => lateControl(95, [], { label: null, value: text }, "AXStaticText");
+	const write = { type: "set_value", target: BODY, value: "ana" };
+
+	async function fill(computer: FakeGuardedComputer) {
+		reflectWrites(computer);
+		const harness = await start(computer);
+		const token = await observe(harness, "Other");
+		return { harness, ...(await runGoals(harness, plan(token))) };
+	}
+	const plan = (token: string, check: Record<string, unknown> = BODY) => ({
+		targets: [{ app: "Other", observation_token: token }],
+		goals: [fillAfterOpen([write], check)],
+		execute: true,
+	});
+
+	it("writes and verifies it once, then reports it satisfied, with learned names and without", async () => {
+		for (const learning of ["on", "off"]) {
+			vi.stubEnv("OPENCUA_LEARNING", learning);
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body(), caption("Page 1 of 1"));
+			const { harness, goals, payload } = await fill(computer);
+			expect(goals.get("send")).toMatchObject({ status: "verified", route: "named", sent: 1 });
+			const again = await runGoals(harness, plan(tokenFor(payload, "Other")));
+			expect(again.goals.get("send")).toMatchObject({ status: "satisfied" });
+			expect(inputEffects(harness)).toEqual([{ kind: "setValue", pid: 5678, id: 90, value: "ana" }]);
+		}
+	});
+
+	it("blocks a value check on a field the plan's read does not show, though a click would reveal one", async () => {
+		const computer = new FakeGuardedComputer();
+		onceInputWent(computer, () =>
+			computer.extraElements.push(lateControl(90, [], { label: null, value: "ana" }, "AXTextArea")),
+		);
+		const { harness, goals } = await runLate(computer, "compact", [
+			fillAfterOpen([{ type: "click", target: { label: "Open" } }], BODY),
+		]);
+		expect(goals.get("send")).toMatchObject({ status: "blocked", reason: "target_not_live" });
+		expect(inputEffects(harness)).toEqual([]);
+	});
+
+	it("blocks it when a second one is there or the read is incomplete", async () => {
+		for (const [reason, change] of [
+			["ambiguous_check", (computer: FakeGuardedComputer) => computer.extraElements.push(body(91))],
+			["incomplete_read", (computer: FakeGuardedComputer) => Object.assign(computer, { elementsTruncated: true })],
+		] as const) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body());
+			change(computer);
+			const { harness, goals } = await fill(computer);
+			expect(goals.get("send")).toMatchObject({ status: "blocked", reason });
+			expect(inputEffects(harness)).toEqual([]);
+		}
+	});
+
+	it("blocks it beside a caption that names a credential, as a check and as a write", async () => {
+		for (const text of ["API Key", "비밀번호"]) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body(), caption(text));
+			const { harness, goals, payload } = await fill(computer);
+			expect(goals.get("send")).toMatchObject({ status: "blocked", reason: "secure_check" });
+			const other = await runGoals(harness, plan(tokenFor(payload, "Other"), { label: "Open" }));
+			expect(inputEffects(harness)).toEqual([]);
+			expect(JSON.stringify(other.goals.get("send"))).not.toContain(text);
+		}
+		const computer = new FakeGuardedComputer();
+		computer.extraElements.push(body(), caption("API Key"));
+		const harness = await start(computer);
+		const { goals } = await runGoals(harness, {
+			targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+			goals: [{ ...fillAfterOpen([write]), expect: { checks: [{ target: STATUS, value: "sent" }] } }],
+			execute: true,
+		});
+		expect(goals.get("send")).toMatchObject({
+			status: "blocked",
+			reason: "no_live_route",
+			rejected: [{ id: "named", reasons: expect.arrayContaining(["secure_target"]) }],
+		});
+		expect(inputEffects(harness)).toEqual([]);
+	});
+
+	const secret = () => lateControl(91, ["AXPress"], { label: null, value: "6274", secure: true }, "AXTextArea");
+	it.each([
+		[
+			"a credential caption",
+			"old",
+			(computer: FakeGuardedComputer) => computer.extraElements.push(caption("API Key")),
+		],
+		["a hidden second field", "6274", (computer: FakeGuardedComputer) => computer.extraElements.push(secret())],
+		[
+			"a hidden second field in a cut read",
+			"6274",
+			(computer: FakeGuardedComputer) => {
+				computer.extraElements.push(secret());
+				computer.elementsTruncated = true;
+			},
+		],
+	] as const)(
+		"answers a right and a wrong guess alike when %s shows up after the click",
+		async (_name, right, reveal) => {
+			const replies: unknown[] = [];
+			for (const guess of [right, "wrong"]) {
+				const computer = new FakeGuardedComputer();
+				computer.extraElements.push(body());
+				const done = lateControl(96, ["AXPress"], {}, "AXButton", "Done");
+				onceInputWent(computer, () => {
+					reveal(computer);
+					computer.extraElements.push(done);
+				});
+				const harness = await start(computer);
+				const press = { type: "click", target: { label: "Open" } };
+				const { goals } = await runGoals(harness, {
+					targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+					goals: [
+						{
+							...fillAfterOpen([press]),
+							expect: {
+								checks: [
+									{ target: BODY, value: guess },
+									{ target: { label: "Done" }, exists: true },
+								],
+							},
+						},
+					],
+					execute: true,
+				});
+				replies.push(goals.get("send"));
+			}
+			expect(replies[1]).toMatchObject({ status: "unverified", reason: "secure_check", sent: 1 });
+			expect(replies[0]).toEqual(replies[1]);
+		},
+	);
+
+	it("learns the same from a right and a wrong guess at a hidden second field", async () => {
+		const maps: unknown[] = [];
+		for (const guess of ["6274", "wrong"]) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body());
+			computer.onStateCall = () => {
+				const pressed = computer.effects.some((effect) => effect.kind === "performAction");
+				if (pressed && computer.extraElements.length === 1) computer.extraElements.push(secret());
+			};
+			const harness = await start(computer);
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+				goals: [
+					fillAfterOpen(
+						[
+							{ type: "set_value", target: NOTE, value: "x" },
+							{ type: "click", target: { label: "Open" } },
+						],
+						BODY,
+					),
+				].map((entry) => ({ ...entry, expect: { checks: [{ target: BODY, value: guess }] } })),
+				execute: true,
+			});
+			expect(goals.get("send")).toMatchObject({ status: "unverified", reason: "secure_check", sent: 2 });
+			const seen = await harness.client.callTool({
+				name: "get_app_state",
+				arguments: { app: "Other", profile: "fast", action_goal: "Open Note" },
+			});
+			maps.push(jsonPayload(seen)["action_map"]);
+		}
+		expect(maps[0]).toBeDefined();
+		expect(maps[0]).toEqual(maps[1]);
+	});
+
+	it("learns the same from previews that guess right and wrong at a hidden field", async () => {
+		const maps: unknown[] = [];
+		for (const guess of ["6274", "wrong"]) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(secret());
+			const harness = await start(computer);
+			const ran = await harness.client.callTool({
+				name: "run_steps",
+				arguments: {
+					app: "Other",
+					observation_token: await observe(harness, "Other"),
+					steps: [
+						{ type: "set_value", target: NOTE, value: "x" },
+						{ type: "click", target: { label: "Open" } },
+					],
+				},
+			});
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Other", observation_token: jsonPayload(ran)["observation_token"] }],
+				goals: [{ ...fillAfterOpen([write]), expect: { checks: [{ target: BODY, value: guess }] } }],
+			});
+			expect(goals.get("send")).toMatchObject({ status: "blocked", reason: "secure_check" });
+			const seen = await harness.client.callTool({
+				name: "get_app_state",
+				arguments: { app: "Other", profile: "fast", action_goal: "Open Note" },
+			});
+			maps.push(jsonPayload(seen)["action_map"]);
+		}
+		expect(maps[0]).toBeDefined();
+		expect(maps[0]).toEqual(maps[1]);
+	});
+
+	it("sends no fallback for either guess when a hidden second field shows on one read of the wait only", async () => {
+		const replies: unknown[] = [];
+		for (const guess of ["6274", "wrong"]) {
+			const computer = new FakeGuardedComputer();
+			computer.valueWriteEffect = "ignore";
+			computer.extraElements.push(body());
+			let reads = 0;
+			computer.onStateCall = () => {
+				if (!computer.effects.some((effect) => effect.kind === "setValue")) return;
+				reads += 1;
+				if (reads === 1) computer.extraElements.push(secret());
+				else if (reads === 2) computer.extraElements.splice(1, 1);
+			};
+			const harness = await start(computer);
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+				goals: [
+					{
+						...fillAfterOpen([]),
+						expect: { checks: [{ target: BODY, value: guess }], timeout_ms: 500 },
+						routes: [
+							{ id: "write", steps: [{ type: "set_value", target: NOTE, value: "x" }] },
+							{ id: "press", steps: [{ type: "click", target: { label: "Open" } }] },
+						],
+					},
+				],
+				execute: true,
+				fallback: true,
+			});
+			expect(inputEffects(harness).map((effect) => effect.kind)).toEqual(["setValue"]);
+			replies.push(goals.get("send"));
+		}
+		expect(replies[0]).toMatchObject({ status: "unverified", reason: "secure_check", sent: 1 });
+		expect(replies[0]).toEqual(replies[1]);
+	});
+
+	it("sends nothing when a second field or a credential caption shows up after the plan's read", async () => {
+		for (const [code, late] of [
+			["ambiguous_target", body(91)],
+			["secure_target", caption("API Key")],
+		] as const) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(body());
+			const harness = await start(computer);
+			const token = await observe(harness, "Other");
+			const planRead = computer.stateCalls + 1;
+			computer.onStateCall = (call) => {
+				if (call === planRead + 1) computer.extraElements.push(late);
+			};
+			const { goals } = await runGoals(harness, plan(token));
+			expect(goals.get("send")).toMatchObject({ status: "failed", sent: 0, error: { code } });
+			expect(inputEffects(harness)).toEqual([]);
+		}
 	});
 });
 

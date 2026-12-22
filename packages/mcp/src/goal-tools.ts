@@ -9,6 +9,7 @@ import {
 	withCursorIdentity,
 } from "@opencua/core";
 import { z } from "zod/v4";
+import { shortRole } from "./action-map.js";
 import { type GoalPlan, type GoalSpec, type GoalStep, runGoals } from "./goal-execution.js";
 import { DEFAULT_CONCURRENCY, GoalGraphError, MAX_CONCURRENCY, validateGoalGraph } from "./goal-scheduler.js";
 import type { GuardedSession } from "./guarded-session.js";
@@ -82,9 +83,19 @@ const namedTargetSchema = z.strictObject({
 	role: z.string().trim().min(1).max(64).optional(),
 });
 
+/** The text field roles a target may name without a label: the value a field takes says what it is, a button's does not. */
+const FIELD_ROLES: ReadonlySet<string> = new Set(["textfield", "textarea", "combobox", "searchfield"]);
+
+/** A control named exactly, or the window's only text field of a role, for the fields apps leave without a label. */
+const fieldTargetSchema = namedTargetSchema
+	.partial({ label: true })
+	.refine((target) => target.label !== undefined || FIELD_ROLES.has(shortRole(target.role ?? "")), {
+		message: `without a label, role must be one of ${[...FIELD_ROLES].join(", ")}`,
+	});
+
 const goalCheckSchema = z
 	.strictObject({
-		target: namedTargetSchema,
+		target: fieldTargetSchema,
 		exists: z.boolean().optional(),
 		value: z.string().max(10_000).optional(),
 		label: z.string().max(200).optional(),
@@ -133,7 +144,8 @@ function isGoalStepType(type: string): type is GoalStep["type"] {
 
 /**
  * One route step, strictly: the shared run_steps parser first, then the narrower goal rules. A step names its control
- * by exact label (target {label, role?}) or a known control name, never by an element id, a point or a substring, so
+ * by exact label (target {label, role?}) or a known control name, and set_value also by the role of the window's only
+ * such text field (target {role}), never by an element id, a point or a substring, so
  * every step can be re-resolved against each fresh read; no typing, keys, clipboard, menus, scripts or URLs.
  */
 function parseGoalStep(step: RunStep, where: string): GoalStep {
@@ -154,7 +166,7 @@ function parseGoalStep(step: RunStep, where: string): GoalStep {
 	}
 	const target =
 		"target" in step && step.target !== undefined
-			? strictly(namedTargetSchema, step.target, `${where}.target`)
+			? strictly(type === "set_value" ? fieldTargetSchema : namedTargetSchema, step.target, `${where}.target`)
 			: undefined;
 	const control = "control" in step ? step.control : undefined;
 	if (type === "wait_for") {
@@ -241,6 +253,12 @@ export function parseGoalsInput(input: RunGoalsInput): Omit<GoalPlan, "pids"> {
 			if (steps[0]?.type === "wait_for") {
 				throw invalid(`${where}.steps[0]: a route starts with an action on a live control, not a wait`);
 			}
+			const opens = steps.findIndex((step) => step.type === "click" || step.type === "perform_secondary_action");
+			if (opens >= 0 && steps.slice(opens).some((step) => step.target.label === undefined)) {
+				throw invalid(
+					`${where}: after a click or secondary action, name a field by label; the window may show another by then`,
+				);
+			}
 			return { id: route.id, steps };
 		});
 		return {
@@ -279,7 +297,7 @@ export function parseGoalsInput(input: RunGoalsInput): Omit<GoalPlan, "pids"> {
 }
 
 const RUN_GOALS_DESCRIPTION =
-	"goal.target is a targets[].app; checks and steps name controls by target {label, role?}; steps: set_value, click, perform_secondary_action, wait_for. Met goals send nothing; else the live, least-impact route runs under run_steps guards, verified; dependents wait. Preview unless execute=true. fallback=true: if a write changed nothing, tries the next route. Returns next tokens.";
+	"goal.target: targets[].app; checks, steps take target {label, role?} (set/check a lone text field: {role}); steps: set_value, click, perform_secondary_action, wait_for. Met goals send nothing; else the least-impact live route runs under run_steps guards, verified; dependents wait. Preview unless execute=true. fallback=true: if a write changed nothing, tries next. Returns tokens.";
 
 /** run_goals: opt-in, verified goal execution over the guarded batch. Registered for standard and full. */
 export function registerGoalTools(

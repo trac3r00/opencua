@@ -32,9 +32,12 @@ import type {
 import type { ToolResult } from "./tool-result.js";
 import type { RunStep } from "./tool-schemas.js";
 
-/** A control named exactly: the whole label (whitespace collapsed), and the role when given. */
+/**
+ * A control named exactly: the whole label (whitespace collapsed), and the role when given. Without a label it is the
+ * only control of that role in the window, which parseGoalsInput allows for text fields alone (TextEdit's body).
+ */
 export interface NamedTarget {
-	readonly label: string;
+	readonly label?: string | undefined;
 	readonly role?: string | undefined;
 }
 
@@ -144,75 +147,116 @@ export interface GoalsReport {
 }
 
 function queryOf(target: NamedTarget): ElementQuery {
-	return target.role === undefined ? { label: target.label } : { label: target.label, role: target.role };
+	return {
+		...(target.label === undefined ? {} : { label: target.label }),
+		...(target.role === undefined ? {} : { role: target.role }),
+	};
 }
 
 function checkRequest(check: GoalCheck): VerifyCheckRequest {
 	return {
-		target: target(check.target),
+		target: queryOf(check.target),
 		...(check.exists === undefined ? {} : { exists: check.exists }),
 		...(check.value === undefined ? {} : { value: check.value }),
 		...(check.label === undefined ? {} : { label: check.label }),
 	};
 }
 
-function target(named: NamedTarget): { label: string; role?: string } {
-	return named.role === undefined ? { label: named.label } : { label: named.label, role: named.role };
-}
-
 function verifyRequest(goal: GoalSpec, timeoutMs: number): VerifyRequest {
-	return { checks: goal.checks.map(checkRequest), timeoutMs };
+	return {
+		checks: goal.checks.map(checkRequest),
+		timeoutMs,
+		undecidable: (state) => matchesSecure(state, undefined, goal.checks),
+	};
 }
 
-/** The step as run_steps takes it: the control by its exact label and role, as a target query. */
+/** The step as run_steps takes it: the control by its exact label and role, or its role alone, as a target query. */
 export function toRunStep(step: GoalStep): RunStep {
 	switch (step.type) {
 		case "set_value":
-			return { type: "set_value", target: target(step.target), value: step.value };
+			return { type: "set_value", target: queryOf(step.target), value: step.value };
 		case "click":
-			return { type: "click", target: target(step.target) };
+			return { type: "click", target: queryOf(step.target) };
 		case "perform_secondary_action":
-			return { type: "perform_secondary_action", target: target(step.target), action: step.action };
+			return { type: "perform_secondary_action", target: queryOf(step.target), action: step.action };
 		case "wait_for":
 			return {
 				type: "wait_for",
-				target: target(step.target),
+				target: queryOf(step.target),
 				...(step.gone === undefined ? {} : { gone: step.gone }),
 				...(step.timeout_ms === undefined ? {} : { timeout_ms: step.timeout_ms }),
 			};
 	}
 }
 
-function isSecure(element: AXTreeElement, recall: KnowledgeRecall | undefined, control?: ActionMapControl): boolean {
-	return isSecureElement(element) || recall?.live?.secure.has(element.id) === true || control?.status === "secure";
+function isSecure(
+	element: AXTreeElement,
+	elements: readonly AXTreeElement[],
+	recall: KnowledgeRecall | undefined,
+	control?: ActionMapControl,
+): boolean {
+	return (
+		isSecureElement(element) ||
+		recall?.live?.secure.has(element.id) === true ||
+		control?.status === "secure" ||
+		mayHoldCaptionedSecret(element, elements)
+	);
+}
+
+/**
+ * Whether a field without a label of its own shares the window with a text that would mark it secret as its label. The
+ * tree does not say which field a loose caption belongs to, so any such text counts.
+ */
+function mayHoldCaptionedSecret(element: AXTreeElement, elements: readonly AXTreeElement[]): boolean {
+	return (
+		normalizeText(element.label).length === 0 &&
+		elements.some(
+			(other) =>
+				other.role === "AXStaticText" &&
+				[other.label, other.value].some((label) => isSecureElement({ role: element.role, label })),
+		)
+	);
 }
 
 type CheckAssessment = { readonly ok: true } | { readonly ok: false; readonly reason: string };
 
+/** Whether any control a check may mean is secure, also one of several. */
+function matchesSecure(state: AppState, recall: KnowledgeRecall | undefined, checks: readonly GoalCheck[]): boolean {
+	return checks
+		.flatMap((check) => matchElements(state.elements, queryOf(check.target)))
+		.some(({ element }) => isSecure(element, state.elements, recall));
+}
+
 /**
  * Whether the read can decide the goal's checks: a whole window tree, and each check naming at most one element and
  * no secure field. A best match is not enough, since verify picks the best of several and a title can name another
- * window; anything less certain blocks the goal instead of reporting it met.
+ * window; anything less certain blocks the goal instead of reporting it met. A secure match is told first, so no other
+ * reason depends on what that field holds.
  */
 export function assessChecks(
 	state: AppState,
 	recall: KnowledgeRecall | undefined,
 	checks: readonly GoalCheck[],
 ): CheckAssessment {
+	if (matchesSecure(state, recall, checks)) {
+		return { ok: false, reason: "secure_check" };
+	}
 	if (incompleteWindowTree(state) !== undefined) {
 		return { ok: false, reason: "incomplete_read" };
 	}
-	for (const check of checks) {
-		const matches = matchElements(state.elements, queryOf(check.target));
-		if (matches.length > 1) {
-			return { ok: false, reason: "ambiguous_check" };
-		}
-		const element = matches[0]?.element;
-		if (element !== undefined && isSecure(element, recall)) {
-			return { ok: false, reason: "secure_check" };
-		}
+	if (checks.some((check) => matchElements(state.elements, queryOf(check.target)).length > 1)) {
+		return { ok: false, reason: "ambiguous_check" };
 	}
 	return { ok: true };
+}
+
+/** A value asked of a field named by role alone that this read does not show: one that shows up later may be another. */
+function isUnseenField(check: GoalCheck, state: AppState): boolean {
+	return (
+		check.target.label === undefined &&
+		check.exists !== false &&
+		matchElements(state.elements, queryOf(check.target)).length === 0
+	);
 }
 
 /** What the read says of one route: the scheduler's candidate facts and the codes behind them. */
@@ -246,6 +290,11 @@ function readOfOnly(element: AXTreeElement): AppState {
 	};
 }
 
+/** The element's own entry, also for a field the window's map leaves out because it has no name to list. */
+function mappedAlone(element: AXTreeElement): ActionMapControl | undefined {
+	return buildActionMap({ goal: "", state: readOfOnly(element) }).controls[0];
+}
+
 /**
  * Why `step` may not act on `element`, or undefined when it may: the action map must confirm the exact action (a
  * click needs AXPress, so no pointer stands in; a secondary action must be one the map lists, so AXRaise is never
@@ -254,11 +303,12 @@ function readOfOnly(element: AXTreeElement): AppState {
 function refusalFor(
 	step: ActionStep,
 	element: AXTreeElement,
+	elements: readonly AXTreeElement[],
 	recall?: KnowledgeRecall,
 	mapped?: ActionMapControl,
 ): string | undefined {
-	if (isSecure(element, recall, mapped)) return "secure_target";
-	const alone = buildActionMap({ goal: "", state: readOfOnly(element) }).controls[0];
+	if (isSecure(element, elements, recall, mapped)) return "secure_target";
+	const alone = mappedAlone(element);
 	if (alone?.status === "secure") {
 		return "secure_target";
 	}
@@ -303,7 +353,7 @@ function admitGoalStep(
 	if (matches.length > 1) {
 		return { refused: "ambiguous_target" };
 	}
-	const refused = refusalFor(step, element);
+	const refused = refusalFor(step, element, read.elements);
 	return refused === undefined ? { element } : { refused };
 }
 
@@ -316,11 +366,13 @@ function scopeOf(risk: ReadonlySet<string>): SideEffectScope {
 }
 
 /** Learned routes keep their steps as known control names: compare the action sequence by type, label and action. */
-function stepSignature(type: string, label: string, action?: string): string {
+function stepSignature(type: string, label: string | undefined, action?: string): string {
 	return `${type}|${normalizeText(label)}|${action ?? ""}`;
 }
 
+/** What earlier runs proved of this sequence. They are kept by control name, so a step without a label has none. */
 function evidenceFor(steps: readonly GoalStep[], recall: KnowledgeRecall | undefined): RouteEvidence | undefined {
+	if (steps.some((step) => step.target.label === undefined)) return undefined;
 	const wanted = steps
 		.filter((step) => step.type !== "wait_for")
 		.map((step) => stepSignature(step.type, step.target.label, "action" in step ? step.action : undefined))
@@ -364,7 +416,7 @@ export function assessRoutes(
 		}),
 	);
 	const routes = goal.routes.map((route): RouteAssessment => {
-		const labels = route.steps.map((step) => step.target.label).join(" ");
+		const labels = route.steps.map((step) => step.target.label ?? step.target.role).join(" ");
 		const map = buildActionMap({ goal: labels, state, recall });
 		const reasons: string[] = [];
 		const risk = new Set<string>();
@@ -397,8 +449,10 @@ export function assessRoutes(
 			if (element === undefined) {
 				continue;
 			}
-			const control = map.controls.find((entry) => entry.id === element.id);
-			if (isSecure(element, recall, control)) {
+			const control =
+				map.controls.find((entry) => entry.id === element.id) ??
+				(step.target.label === undefined ? mappedAlone(element) : undefined);
+			if (isSecure(element, state.elements, recall, control)) {
 				supported = false;
 				reasons.push("secure_target");
 				continue;
@@ -408,7 +462,7 @@ export function assessRoutes(
 				reasons.push("facts_unavailable");
 				continue;
 			}
-			const refused = refusalFor(step, element, recall, control);
+			const refused = refusalFor(step, element, state.elements, recall, control);
 			if (refused !== undefined) {
 				supported = false;
 				reasons.push(refused);
@@ -563,16 +617,24 @@ export function leftNoTrace(steps: readonly GoalStep[], before: AppState, after:
 }
 
 /**
- * An input by what it does to which name, so one that was already sent is never sent again by another route. The role is
- * left out: a route that names it and one that does not reach the same control.
+ * Whether two steps may be one input: the same action with the same text on the same name, so one that was already sent
+ * is never sent again by another route. The role is left out, since a route that names it and one that does not reach the
+ * same control, and a step without a label may be on the control the other one names.
  */
-function inputIdentity(step: ActionStep): string {
-	const detail = step.type === "set_value" ? step.value : step.type === "click" ? "" : step.action;
-	return JSON.stringify([step.type, normalizeText(step.target.label), detail]);
+function mayRepeat(left: ActionStep, right: ActionStep): boolean {
+	const detail = (step: ActionStep): string =>
+		step.type === "set_value" ? step.value : step.type === "click" ? "" : step.action;
+	return (
+		left.type === right.type &&
+		detail(left) === detail(right) &&
+		(left.target.label === undefined ||
+			right.target.label === undefined ||
+			normalizeText(left.target.label) === normalizeText(right.target.label))
+	);
 }
 
-function inputIdentities(steps: readonly GoalStep[]): string[] {
-	return steps.flatMap((step) => (step.type === "wait_for" ? [] : [inputIdentity(step)]));
+function actionsOf(steps: readonly GoalStep[]): ActionStep[] {
+	return steps.filter((step) => step.type !== "wait_for");
 }
 
 /**
@@ -688,6 +750,9 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		if (!assessed.ok) {
 			return { id: goal.id, status: "blocked", reason: assessed.reason };
 		}
+		if (goal.checks.some((check) => isUnseenField(check, before.read.state))) {
+			return { id: goal.id, status: "blocked", reason: "target_not_live" };
+		}
 		const checks = { verified: before.verified, count: before.count };
 		if (before.verified) {
 			return { id: goal.id, status: "satisfied", checks };
@@ -746,6 +811,12 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		const onOutcome: FreshStateCallback = (state, recall) => {
 			outcome = { state, recall };
 		};
+		const expected = verifyRequest(goal, goal.timeoutMs ?? 0);
+		let metSecure = false;
+		const undecidable = (state: AppState): boolean => {
+			metSecure ||= expected.undecidable?.(state) === true;
+			return metSecure;
+		};
 		const admit = goalStepAdmission(goalSteps, (refused) => {
 			refusedAtDispatch = refused;
 		});
@@ -755,7 +826,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				token,
 				goal.target,
 				goalSteps.map(toRunStep),
-				verifyRequest(goal, goal.timeoutMs ?? 0),
+				{ ...expected, undecidable },
 				deps.driver,
 				{},
 				{ admit, onOutcome, onProgress, ...(signal === undefined ? {} : { signal }) },
@@ -803,6 +874,16 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				reason: "partial_run",
 				sent,
 				...(refusedAtDispatch === undefined ? {} : { error: goalError(refusedAtDispatch, "admission") }),
+				...shown,
+			};
+		}
+		if (metSecure) {
+			return {
+				id: goal.id,
+				status: "unverified",
+				reason: "secure_check",
+				sent,
+				checks: { verified: false, count: checkCount(goal.checks) },
 				...shown,
 			};
 		}
@@ -854,7 +935,7 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 	 */
 	const runOne = async (goal: GoalSpec, signal: AbortSignal | undefined): Promise<GoalReport> => {
 		const tried: string[] = [];
-		const sentInputs = new Set<string>();
+		const sentInputs: ActionStep[] = [];
 		let routes = goal.routes;
 		let last: GoalReport | undefined;
 		let mayFollow = (_now: AppState): boolean => true;
@@ -874,8 +955,10 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 			const { ran } = trace;
 			if (plan.fallback !== true || ran === undefined || report.route === undefined || isAborted(signal))
 				return shown;
-			for (const input of inputIdentities(ran.steps)) sentInputs.add(input);
-			routes = routes.filter((route) => !inputIdentities(route.steps).some((input) => sentInputs.has(input)));
+			sentInputs.push(...actionsOf(ran.steps));
+			routes = routes.filter(
+				(route) => !actionsOf(route.steps).some((step) => sentInputs.some((input) => mayRepeat(input, step))),
+			);
 			if (routes.length === 0) return shown;
 			mayFollow = (now) => leftNoTrace(ran.steps, ran.before, now);
 			tried.push(report.route);

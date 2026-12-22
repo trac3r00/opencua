@@ -504,8 +504,8 @@ default lists only what one agent drives apps with:
 
 | Profile | Tools | tools/list |
 |---|---|---|
-| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `pinch`, `type_text`, `press_keys`, `invoke_menu`), `run_steps` and `run_goals` | 23,868 bytes |
-| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window`, `run_applescript` and `phone` | 38,316 bytes |
+| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `pinch`, `type_text`, `press_keys`, `invoke_menu`), `run_steps` and `run_goals` | 23,899 bytes |
+| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window`, `run_applescript` and `phone` | 38,463 bytes |
 | `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8,710 bytes |
 
 An installation saved before `standard` existed keeps `full` until `opencua config --toolset standard`.
@@ -1053,6 +1053,12 @@ that must be verified. It does not infer routes from prose or grant consent.
 - **`run_goals`** (macOS server `standard` and `full`; not in `lean`) takes `targets` (1-6, one newest token per app, no system
   UI, screen or two names for one process) and `goals` (1-20: `id`, `target`, `depends_on?`, `resources?`, `expect`,
   `routes` 1-4 of up to 20 steps). `expect.checks` and steps name a control by exact `target {label, role?}`.
+  A check or a `set_value` may give the role alone (`{"role":"textarea"}`, for a field without a label such as TextEdit's
+  body): `textfield`, `textarea`, `combobox` or `searchfield`. It works only while the window has exactly one such field, from the
+  planning read on.
+  It is refused as secure when that field has no label and any text in the window names a credential, because the read
+  does not say which field a caption belongs to. Every other step needs a label, and so does a `set_value` after a click or
+  secondary action in the same route, because another window or field may be showing by then.
   Steps are `set_value`, `click`, `perform_secondary_action` (an AX action other than `AXPress`) and `wait_for`; the
   first step is an action. Omit `execute` to preview the route, impact and rejected alternatives first. Only skip
   preview if the user already approved that exact route and target. `max_parallel` is 1-6. The input is parsed strictly before

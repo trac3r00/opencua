@@ -365,6 +365,11 @@ export interface VerifyRequest {
 	readonly checks?: readonly VerifyCheckRequest[] | undefined;
 	readonly windowTitle?: string | undefined;
 	readonly timeoutMs?: number | undefined;
+	/**
+	 * Asked of every read the checks would be judged on, in order. True leaves them uncompared, reported as not verified,
+	 * and ends the wait at that read, so nothing told or learned depends on what a secure field in it holds.
+	 */
+	readonly undecidable?: (state: AppState) => boolean;
 }
 
 export interface SetFieldUpdate {
@@ -3826,6 +3831,7 @@ export class GuardedSession {
 			initial,
 			timeoutMs: request.timeoutMs ?? 0,
 			probe: probe === true,
+			undecidable: request.undecidable,
 			assertOpen: () => this.assertOpen(),
 			window: async () => (windowId === undefined ? this.boundWindowOption(targetPid) : { windowId }),
 			check: (state, deadline) => this.runChecks(targetPid, state, request, deadline),
@@ -3838,6 +3844,7 @@ export class GuardedSession {
 		request: VerifyRequest,
 		deadline?: number,
 	): Promise<Verification> {
+		if (request.undecidable?.(state) === true) return { verified: false, checks: [] };
 		const byId = new Map<number, AXTreeElement>();
 		if (request.checks?.some((check) => check.target === undefined)) {
 			for (const element of state.elements) byId.set(element.id, element);
