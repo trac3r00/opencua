@@ -336,6 +336,8 @@ export class MacOSHostComputer implements ComputerInterface {
 		readonly walkKey: string;
 		readonly walkScopeKey?: string;
 	}>(hasCursorLanes);
+	/** What each app's latest walk showed, a probe's included: the ids a read of one part is chosen by are its ids. */
+	private readonly latestElementsByPid = new CursorKeyedObservations<readonly AXTreeElement[]>(hasCursorLanes);
 	/** The element whose edit the latest value write to each app began, until it is asked for (see takeBegunEdit). */
 	private readonly begunEdits = new Map<number, number>();
 	/** The keys the latest value write to each app left to be typed, until they are asked for (see takeValueKeys). */
@@ -1798,12 +1800,14 @@ export class MacOSHostComputer implements ComputerInterface {
 			});
 		}
 		const previousTree = this.lastAxTreeByPid.get(app.pid);
+		const latest = this.latestElementsByPid.get(app.pid);
 		elements = markSecretContents(
 			elements,
-			options?.subtreeOf === undefined || previousTree === undefined
+			options?.subtreeOf === undefined || latest === undefined
 				? undefined
-				: { before: previousTree.elements, chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
+				: { before: latest, chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
 		);
+		if (tree !== undefined) this.latestElementsByPid.set(app.pid, elements);
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
 		const comparable =

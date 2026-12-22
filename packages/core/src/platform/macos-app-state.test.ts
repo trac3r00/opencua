@@ -405,8 +405,9 @@ describe("#given one observation #when the driver resolves its target window and
 				const group = whole.elements.find((element) => element.role === "AXGroup");
 				if (group === undefined) throw new Error("the group was not read");
 				let chosen = group.id;
-				for (let read = 0; read < 2; read += 1) {
-					const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: chosen });
+				for (let read = 0; read < 3; read += 1) {
+					const probe = read === 1;
+					const part = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: chosen, probe });
 					chosen = part.elements[0]?.id ?? chosen;
 					expect(part.elements).toMatchObject([{ role: "AXGroup" }, { role: "AXTextField", secure: true }]);
 					expect(part.elements[0]).not.toHaveProperty("secure");
