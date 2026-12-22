@@ -264,9 +264,12 @@ function previousBox(field: Entry, entries: readonly Entry[]): Entry | undefined
 
 /**
  * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show
- * keeps what `known`, the marks of an earlier read, says of it.
+ * keeps what `wasHidden` says an earlier read made of it.
  */
-function captionedSecrets(elements: readonly Entry[], known: ReadonlySet<number>): ReadonlySet<number> {
+function captionedSecrets(
+	elements: readonly Entry[],
+	wasHidden: ((id: number) => boolean) | undefined,
+): ReadonlySet<number> {
 	const entries = elements.filter(({ role }) => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure"));
 	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
 	if (fields.length === 0) return new Set();
@@ -275,7 +278,7 @@ function captionedSecrets(elements: readonly Entry[], known: ReadonlySet<number>
 	const texts = elements.filter(
 		(element) => element.role === "AXStaticText" && !typed.has(element.id) && /\p{L}/u.test(written(element)),
 	);
-	if (known.size === 0 && !texts.some((text) => namesSecret(written(text))) && !entries.some(isSecureElement)) {
+	if (wasHidden === undefined && !texts.some((text) => namesSecret(written(text))) && !entries.some(isSecureElement)) {
 		return new Set();
 	}
 	const verdicts = new Map<Entry, boolean | undefined>();
@@ -290,20 +293,26 @@ function captionedSecrets(elements: readonly Entry[], known: ReadonlySet<number>
 		verdicts.set(field, verdict);
 		return verdict;
 	};
-	return new Set(fields.filter((field) => isSecret(field) ?? known.has(field.id)).map((field) => field.id));
+	return new Set(fields.filter((field) => isSecret(field) ?? wasHidden?.(field.id) === true).map((field) => field.id));
 }
 
 /**
  * The same tree with every field captioned as a secret, and everything inside a secret field, marked secure, so its text
- * is hidden wherever it is shown. For a read of one part of a window, `inside` says that part lies in such a field, and
- * `before` is the read it was chosen from: a field whose caption lies outside the part keeps its mark.
+ * is hidden wherever it is shown. For a read of one part of a window, `chosen` is the element it was read from, in the
+ * read `before`: a part of a secret field is secret, and a field whose caption lies outside the part keeps its mark. When
+ * ids do not carry over between reads (`sameIds` false), one marked field under `chosen` marks every such field.
  */
 export function markSecretContents<T extends Entry>(
 	elements: T[],
-	{ inside = false, before = [] }: { readonly inside?: boolean; readonly before?: readonly Entry[] } = {},
+	part?: { readonly before: readonly Entry[]; readonly chosen: number; readonly sameIds: boolean },
 ): T[] {
-	const known = new Set(before.filter(({ secure }) => secure === true).map(({ id }) => id));
-	const captioned = captionedSecrets(elements, known);
+	const root = part?.before.find(({ id }) => id === part.chosen);
+	const inside = root !== undefined && isSecureElement(root);
+	const marked = new Set(part?.before.filter(({ secure }) => secure === true).map(({ id }) => id));
+	const anyMarked =
+		part !== undefined && root !== undefined && [...within(part.before, [root])].some((id) => marked.has(id));
+	const wasHidden = marked.size === 0 ? undefined : (id: number) => (part?.sameIds ? marked.has(id) : anyMarked);
+	const captioned = captionedSecrets(elements, wasHidden);
 	const contents = within(
 		elements,
 		elements.filter((element) => isSecureElement(element) || captioned.has(element.id)),

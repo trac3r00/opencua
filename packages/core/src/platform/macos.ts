@@ -23,7 +23,7 @@ import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } 
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
 import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
-import { isSecureElement, markSecretContents } from "../knowledge/privacy.js";
+import { markSecretContents } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
 import type {
@@ -1798,12 +1798,12 @@ export class MacOSHostComputer implements ComputerInterface {
 			});
 		}
 		const previousTree = this.lastAxTreeByPid.get(app.pid);
-		const chosenFrom = options?.subtreeOf === undefined ? undefined : previousTree?.elements;
-		const partOf = chosenFrom?.find((element) => element.id === options?.subtreeOf);
-		elements = markSecretContents(elements, {
-			inside: partOf !== undefined && isSecureElement(partOf),
-			...(chosenFrom === undefined || this.elementIds === undefined ? {} : { before: chosenFrom }),
-		});
+		elements = markSecretContents(
+			elements,
+			options?.subtreeOf === undefined || previousTree === undefined
+				? undefined
+				: { before: previousTree.elements, chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
+		);
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
 		const comparable =

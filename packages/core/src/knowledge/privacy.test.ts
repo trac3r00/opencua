@@ -157,7 +157,11 @@ describe("withoutSecret #given a web field that repeats its value inside #when s
 	it("hides a part of such a field that is read on its own, and still names a button in it", () => {
 		const part = [node(0, "AXGroup", null, null, [1, 2]), node(1, "AXStaticText", "abc123", "abc123")];
 		const show = node(2, "AXButton", "Show", null);
-		const shown = markSecretContents([...part, show], { inside: true }).map(withoutSecret);
+		const shown = markSecretContents([...part, show], {
+			before: [node(7, "AXTextField", "Access token", "abc123")],
+			chosen: 7,
+			sameIds: true,
+		}).map(withoutSecret);
 		expect(JSON.stringify(shown)).not.toContain("abc123");
 		expect(shown[2]).toMatchObject({ ...show, secure: true });
 	});
@@ -298,9 +302,12 @@ describe("markSecretContents #given fields without a label beside loose captions
 	});
 
 	it("keeps the mark of an earlier read only while the field's caption is not in this one", () => {
-		const before = [{ ...field(1, "abc123", [90, 20, 200, 24]), secure: true as const }];
+		const before = [
+			at(9, "AXGroup", null, null, [90, 20, 200, 24]),
+			{ ...field(1, "abc123", [90, 20, 200, 24]), secure: true as const },
+		];
 		const shown = (elements: (ReturnType<typeof at> & { secure?: true })[]) =>
-			markSecretContents(elements, { before }).map((element) => element.secure === true);
+			markSecretContents(elements, { before, chosen: 9, sameIds: true }).map((element) => element.secure === true);
 		const again = { ...field(1, "abc123", [90, 20, 200, 24]), children: [2] };
 		expect(shown([again, text(2, "abc123", [94, 24, 60, 16])])).toEqual([true, true]);
 		expect(shown([text(0, "City", [20, 24, 60, 16]), field(1, "Seoul", [90, 20, 200, 24])])).toEqual([false, false]);
@@ -314,7 +321,7 @@ describe("markSecretContents #given fields without a label beside loose captions
 				field(1, "Seoul", [90, 20, 200, 24], "City"),
 				field(2, "far", [900, 20, 200, 24]),
 				field(3, "below", [20, 200, 200, 24]),
-				at(4, "AXTextArea", null, "my password list", [0, 300, 600, 400]),
+				{ ...at(4, "AXTextArea", null, "my password list", [0, 300, 600, 400]), children: [5] },
 				text(5, "password", [10, 310, 60, 16]),
 			]),
 		).toEqual([]);
