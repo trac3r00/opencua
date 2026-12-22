@@ -487,6 +487,47 @@ describe("markSecretContents #given fields without a label beside loose captions
 		expect(hidden([...form].reverse())).toEqual([3]);
 	});
 
+	it("reads a form with its names above the fields though each stands closer to the field before", () => {
+		const names = ["User", "Password", "City", "PIN"];
+		const form = names.flatMap((name, row) => [
+			text(row * 2, name, [20, 20 + row * 56, 80, 16]),
+			field(row * 2 + 1, "value", [20, 46 + row * 56, 200, 24]),
+		]);
+		expect(hidden(form)).toEqual([3, 7]);
+		expect(hidden([...form].reverse())).toEqual([7, 3]);
+		const labelled = form.map((element) => (element.id === 5 ? { ...element, label: "City" } : element));
+		expect(hidden(labelled)).toEqual([3, 7]);
+		for (const hint of ["Optional", "Required", "At least 8 characters", "필수"]) {
+			expect([hint, hidden([...form, text(9, hint, [20, 240, 60, 12])])]).toEqual([hint, [3, 7]]);
+		}
+	});
+
+	it("hides the field that confirms a labelled secret, close under it or beside it", () => {
+		for (const [name, confirm] of [
+			["Password", "Confirm password"],
+			["New PIN", "Confirm new PIN"],
+		] as const) {
+			const first = field(1, "abc123", [20, 20, 200, 24], name);
+			const form = [first, text(2, confirm, [20, 50, 170, 16]), field(3, "abc123", [20, 74, 200, 24])];
+			expect(hidden(form)).toEqual([1, 3]);
+			expect(hidden([...form].reverse())).toEqual([3, 1]);
+		}
+		const twice = [
+			field(1, "abc123", [20, 20, 200, 24], "New password"),
+			text(2, "New password", [20, 47, 84, 14]),
+			field(3, "abc123", [20, 69, 200, 24]),
+		];
+		expect(hidden(twice)).toEqual([1, 3]);
+		for (const offset of [0, 1, 2, 4]) {
+			const wide = text(1, "New password", [20, 20, 420, 16]);
+			const pair = [
+				field(2, "abc123", [20, 40, 200, 24], "New password"),
+				field(3, "abc123", [230, 40 + offset, 200, 24]),
+			];
+			expect([offset, hidden([wide, ...pair])]).toEqual([offset, [2, 3]]);
+		}
+	});
+
 	it("takes two short fields for two when one is named by its label and one by the text below", () => {
 		const right = field(2, "94107", [112, 20, 80, 24]);
 		for (const [label, below, expected] of [
@@ -540,6 +581,7 @@ describe("markSecretContents #given fields without a label beside loose captions
 			"We never ask for your password by mail",
 			"Not your password.",
 			"Use your password",
+			"At least 8 password characters",
 			"忘记密码？",
 			"비밀번호를 입력하세요",
 		]) {

@@ -52,7 +52,10 @@ describe("the names of the fields of a form", () => {
 					return {
 						id: index,
 						role: "AXTextField",
-						label: labelled[index] ? name : null,
+						label:
+							labelled[index] && picks.indexOf(picks[index] ?? 0) === picks.lastIndexOf(picks[index] ?? 0)
+								? name
+								: null,
 						value: "value",
 						frame: { x, y, width, height },
 						children: [],

@@ -37,7 +37,7 @@ function visibleFrame({ frame }: Placed): Frame | undefined {
 
 /** What marks a short text as advice to the person rather than the name of a field. */
 const ADVICE =
-	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|^(?:you|we|use|please|never|forgot)\b|^(?:reset|change|show|hide)\s(?:(?:your|my|the)\s)?password$|\bmust\b/iu;
+	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|^(?:you|we|use|please|never|forgot)\b|^(?:reset|change|show|hide)\s(?:(?:your|my|the)\s)?password$|\bmust\b|^at least\b|^(?:optional|required|recommended)$|^(?:선택|필수)(?:\s?(?:사항|입력|항목))?$/iu;
 
 function readsAsName(text: Placed): boolean {
 	const words = normalizeText(writtenOn(text));
@@ -146,10 +146,47 @@ interface Named {
  */
 export function captionsOf<T extends Placed>(entries: readonly T[], texts: readonly Placed[]): ReadonlyMap<T, Caption> {
 	const captions = new Map<T, Named[]>();
-	const owned = new Set<Placed>(texts.filter((text) => repeatsLabel(text, entries)));
+	const repeats = texts.filter((text) => repeatsLabel(text, entries));
+	const owned = new Set<Placed>(repeats);
+	/** The text a field would go by had it not gone to another; it counts when the field is left without a name. */
 	const passedOver = new Map<T, Placed>();
 	const isCertain = (field: T): boolean =>
 		captions.get(field)?.some(({ side }) => side === "left" || side === "above") === true;
+	const hasTextBelow = (field: T, words: string): boolean => {
+		const at = visibleFrame(field);
+		return texts.some((text) => {
+			const frame = visibleFrame(text);
+			if (at === undefined || frame === undefined || normalizeText(writtenOn(text)) !== words) return false;
+			return gapOn("below", at, frame) !== undefined;
+		});
+	};
+	const namesBelow = new Map<Placed, boolean>();
+	/**
+	 * Whether the fields from this text down have their names below them: then the last one has a text below it, while in
+	 * a form with its names above the last text stands over the last field, or over one with that very label.
+	 */
+	const startsNamesBelow = (text: Placed): boolean => {
+		const known = namesBelow.get(text);
+		if (known !== undefined) return known;
+		namesBelow.set(text, false);
+		const frame = visibleFrame(text);
+		const words = normalizeText(writtenOn(text));
+		const under = entries.filter((field) => {
+			const at = captions.has(field) ? undefined : visibleFrame(field);
+			return at !== undefined && frame !== undefined && gapOn("above", at, frame) !== undefined;
+		});
+		const verdict = under.every((field) => {
+			if (namesItself(field)) return normalizeText(field.label) !== words || hasTextBelow(field, words);
+			return texts.some((next) => {
+				const at = visibleFrame(field);
+				const below = next === text || owned.has(next) || !readsAsName(next) ? undefined : visibleFrame(next);
+				if (at === undefined || below === undefined || gapOn("below", at, below) === undefined) return false;
+				return startsNamesBelow(next);
+			});
+		});
+		namesBelow.set(text, verdict);
+		return verdict;
+	};
 	const isNamedFrom = { left: forwardNames("left"), above: forwardNames("above") };
 	/**
 	 * For a side forms put names on: whether a text there is rather the name of the field before it, to whose right or
@@ -168,7 +205,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			texts.some((other) => {
 				if (other === text || owned.has(other) || other.frame === undefined) return false;
 				const above = gapOn("above", at, other.frame);
-				if (above !== undefined && above > behind) return false;
+				if (above !== undefined && above > behind) return side === "above" && !startsNamesBelow(text);
 				if (side === "left" && above !== undefined) return true;
 				const gap = gaps.has(other) ? gapOn(side, at, other.frame) : undefined;
 				return (
@@ -207,7 +244,13 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 				const found = { text, gap, along: side === "above" ? along("below", at, frame) : 0 };
 				if (best === undefined || isCloser(found, best)) best = found;
 			}
-			if (best === undefined) continue;
+			if (best === undefined) {
+				const repeat = repeats.find(
+					(text) => text.frame !== undefined && gapOn(side, at, text.frame) !== undefined,
+				);
+				if (repeat !== undefined && !namesItself(field)) passedOver.set(field, repeat);
+				continue;
+			}
 			const line = best.text.frame?.height ?? 0;
 			if (isTaken(side, field, at, best.gap, line / 2, entries)) continue;
 			if (isNamedFrom[side](best.text)) {
@@ -283,9 +326,8 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			const shared = run.every((box) => hasOwnName(box))
 				? []
 				: run.flatMap((box) => namesOf(box, captions.get(box)));
-			const contested = passedOver.get(field);
-			const all =
-				own.length === 0 && shared.length === 0 && contested !== undefined ? [contested] : [...shared, ...own];
+			const contested = own.length === 0 ? passedOver.get(field) : undefined;
+			const all = [...shared, ...own, ...(contested === undefined ? [] : [contested])];
 			return all.length === 0 ? [] : [[field, { texts: all, certain: isCertain(field) }]];
 		}),
 	);
@@ -296,7 +338,15 @@ function namesOf(box: Placed, captions: readonly Named[] = []): readonly Placed[
 	return namesItself(box) ? [{ ...box, value: null }, ...texts] : texts;
 }
 
-/** Whether a text shows the label its nearest field already has of its own, so it names no other field. */
+function standsOverBoth(text: Frame, one: Placed, other: Placed): boolean {
+	const [first, second] = [one, other].map((field) => {
+		const at = visibleFrame(field);
+		return at === undefined ? undefined : gapOn("above", at, text);
+	});
+	return first !== undefined && second !== undefined && Math.abs(first - second) <= text.height / 2;
+}
+
+/** Whether a text only repeats the label its nearest field has of its own, and is no heading over the next one too. */
 function repeatsLabel(text: Placed, entries: readonly Placed[]): boolean {
 	const frame = visibleFrame(text);
 	const words = normalizeText(writtenOn(text));
@@ -307,10 +357,12 @@ function repeatsLabel(text: Placed, entries: readonly Placed[]): boolean {
 		return Math.min(...SIDES.map((side) => Math.max(gapOn(side, at, frame) ?? Number.POSITIVE_INFINITY, 0)));
 	};
 	return entries.some((field) => {
-		const label = normalizeText(field.label);
-		if (label === "" || !(label.includes(words) || words.includes(label))) return false;
+		if (normalizeText(field.label) !== words) return false;
 		const own = distance(field);
-		return own < Number.POSITIVE_INFINITY && entries.every((other) => other === field || own < distance(other));
+		if (own === Number.POSITIVE_INFINITY) return false;
+		return entries.every(
+			(other) => other === field || (own < distance(other) && !standsOverBoth(frame, field, other)),
+		);
 	});
 }
 
