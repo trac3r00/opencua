@@ -464,6 +464,55 @@ describe("#given one observation #when the driver resolves its target window and
 			}
 		});
 
+		it("checks a window again when it goes from a page accessibility told of to one it does not", async () => {
+			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
+			const page = { ...element(3, "AXWebArea", "Welcome", null, 0), children: [2] };
+			const empty = { ...page, children: [] };
+			const computer = new MacOSHostComputer({ delivery: "background" });
+			textReaderMock.read.mockResolvedValue([line]);
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			try {
+				const given: boolean[] = [];
+				for (const elements of [[page, button], [empty], [button], [page, button]]) {
+					walks(elements);
+					const state = await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99 });
+					given.push(state.screenshotBase64 !== "");
+				}
+				expect(given).toEqual([true, false, false, true]);
+			} finally {
+				textReaderMock.read.mockResolvedValue([]);
+				webContentMock.hostsWebPages.mockReturnValue(false);
+				await computer.close();
+			}
+		});
+
+		it("goes on checking the images of a window without its page after accessibility failed to answer once", async () => {
+			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
+			textReaderMock.read.mockResolvedValue([line]);
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			try {
+				for (const failing of [0, 1]) {
+					const computer = new MacOSHostComputer({ delivery: "background" });
+					const images: boolean[] = [];
+					for (const turn of [0, 1, 2]) {
+						walks([button]);
+						if (turn === failing) {
+							accessibilityMock.extractAccessibilityTree.mockImplementation(() => {
+								throw new Error("AXUIElementCopyAttributeValue failed with AXError -25204");
+							});
+						}
+						const options = { settleMs: 0, windowId: 99, includeAccessibilityTree: false };
+						images.push((await computer.getAppState(TARGET_PID, options)).screenshotBase64 !== "");
+					}
+					expect([failing, images]).toEqual([failing, [false, false, false]]);
+					await computer.close();
+				}
+			} finally {
+				textReaderMock.read.mockResolvedValue([]);
+				webContentMock.hostsWebPages.mockReturnValue(false);
+			}
+		});
+
 		it("lets a warm frame stand in only for a window whose image was checked and whose last read was whole", async () => {
 			const computer = new MacOSHostComputer({ delivery: "background" });
 			const look = async (

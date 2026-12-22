@@ -817,18 +817,15 @@ describe("texts an image shows that the window's elements do not account for", (
 	});
 	const line = (text: string, x: number, y: number, width: number) => ({ text, box: { x, y, width, height: 16 } });
 
-	it("keeps a line read across a caption and its field, the title, and nothing a mere container covers", () => {
+	it("keeps a line read across a caption and its field, and a title the window lists, not a text that repeats it", () => {
 		const elements = [
-			at("AXWindow", "Sign in - Password manager", null, [0, 0, 600, 400], [1]),
+			at("AXWindow", "Password", null, [0, 0, 600, 400], [1]),
+			at("AXStaticText", null, "Password", [260, 8, 80, 18]),
 			at("AXGroup", "Form", null, [0, 40, 600, 360], [2]),
 			at("AXStaticText", null, "API key", [20, 60, 60, 16]),
 			at("AXTextField", null, "abc123", [90, 56, 200, 24]),
 		];
-		const seen = [
-			line("Sign in - Password manager", 200, 10, 200),
-			line("API key abc123", 20, 60, 120),
-			line("Password", 20, 200, 60),
-		];
+		const seen = [line("Password", 265, 9, 66), line("API key abc123", 20, 60, 120), line("Password", 20, 200, 60)];
 		expect(unreadTexts(seen, elements).map(({ text }) => text)).toEqual(["Password"]);
 	});
 

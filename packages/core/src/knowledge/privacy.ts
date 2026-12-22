@@ -324,9 +324,7 @@ export function unreadTexts<S extends SeenText>(seen: readonly S[], elements: re
 		const isContent = role === "AXStaticText" || TEXT_ENTRY_ROLES.has(role) || isControlRole(role);
 		return isContent && frame !== undefined && writtenOn(element) !== "" ? [frame] : [];
 	});
-	const title = normalizeText(elements.find(({ role }) => role === "AXWindow")?.label);
-	return seen.filter(({ text, box }) => {
-		if (normalizeText(text) === title) return false;
+	return seen.filter(({ box }) => {
 		const y = box.y + box.height / 2;
 		const accounted = Array.from(
 			{ length: LINE_SAMPLES },
