@@ -502,6 +502,37 @@ describe("markSecretContents #given fields without a label beside loose captions
 		}
 	});
 
+	it("reads names above their fields though a line of help or a state stands under the last one", () => {
+		for (const [near, row, under] of [
+			[8, 6, 4],
+			[8, 6, 6],
+			[10, 4, 4],
+			[12, 8, 2],
+		] as const) {
+			for (const help of [
+				"Minimum 8 characters",
+				"최소 8자",
+				"Strong",
+				"Caps Lock is on",
+				"Good to go",
+				"8 characters",
+			]) {
+				const second = 44 + near + row + 16 + 24 - 8 + 8;
+				const form = [
+					text(1, "Email", [20, 44 - near - 16, 80, 16]),
+					field(2, "ana@example.com", [20, 44, 200, 24]),
+					text(3, "Password", [20, 68 + row, 88, 16]),
+					field(4, "abc123", [20, second, 200, 24]),
+					text(5, help, [20, second + 24 + under, 164, 14]),
+				];
+				for (const order of [form, [...form].reverse()]) {
+					expect([near, row, under, help, hidden(order).includes(4)]).toEqual([near, row, under, help, true]);
+				}
+				if (under !== row) expect([help, hidden(form)]).toEqual([help, [4]]);
+			}
+		}
+	});
+
 	it("hides the field that confirms a labelled secret, close under it or beside it", () => {
 		for (const [name, confirm] of [
 			["Password", "Confirm password"],

@@ -35,6 +35,7 @@ describe("the names of the fields of a form", () => {
 				const texts: { readonly name: string; readonly x: number; readonly y: number; readonly width: number }[] =
 					[];
 				const secret: number[] = [];
+				const used = picks.slice(0, columns * rows).map((pick) => NAMES[pick]);
 				const elements = Array.from({ length: columns * rows }, (_, index) => {
 					const name = NAMES[picks[index] ?? 0] ?? "";
 					const nameWidth = Math.min(name.length * 8 + 4, beside ? LABEL_WIDTH : width);
@@ -52,10 +53,7 @@ describe("the names of the fields of a form", () => {
 					return {
 						id: index,
 						role: "AXTextField",
-						label:
-							labelled[index] && picks.indexOf(picks[index] ?? 0) === picks.lastIndexOf(picks[index] ?? 0)
-								? name
-								: null,
+						label: labelled[index] && used.indexOf(name) === used.lastIndexOf(name) ? name : null,
 						value: "value",
 						frame: { x, y, width, height },
 						children: [],

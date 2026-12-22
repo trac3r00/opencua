@@ -37,7 +37,7 @@ function visibleFrame({ frame }: Placed): Frame | undefined {
 
 /** What marks a short text as advice to the person rather than the name of a field. */
 const ADVICE =
-	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|^(?:you|we|use|please|never|forgot)\b|^(?:reset|change|show|hide)\s(?:(?:your|my|the)\s)?password$|\bmust\b|^at least\b|^(?:optional|required|recommended)$|^(?:선택|필수)(?:\s?(?:사항|입력|항목))?$/iu;
+	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|^(?:you|we|use|please|never|forgot)\b|^(?:reset|change|show|hide)\s(?:(?:your|my|the)\s)?password$|\bmust\b|^(?:at least|minimum|caps lock)\b|^최소\s?\d|^(?:optional|required|recommended|weak|fair|medium|good|strong|very strong)$|^(?:선택|필수)(?:\s?(?:사항|입력|항목))?$/iu;
 
 function readsAsName(text: Placed): boolean {
 	const words = normalizeText(writtenOn(text));
@@ -120,6 +120,11 @@ export interface Caption {
 	readonly certain: boolean;
 }
 
+/** Whether two texts stand as far from their fields as each other, as the names of one form do. */
+function isSameGap(one: number, other: number): boolean {
+	return Math.abs(one - other) <= 1;
+}
+
 interface Candidate {
 	readonly text: Placed;
 	readonly gap: number;
@@ -150,6 +155,8 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	const owned = new Set<Placed>(repeats);
 	/** The text a field would go by had it not gone to another; it counts when the field is left without a name. */
 	const passedOver = new Map<T, Placed>();
+	/** How far a text that names the field before it stands from that field, and whether the form reads the other way too. */
+	const claims = new Map<Placed, { readonly gap: number; readonly unsure: boolean }>();
 	const isCertain = (field: T): boolean =>
 		captions.get(field)?.some(({ side }) => side === "left" || side === "above") === true;
 	const hasTextBelow = (field: T, words: string): boolean => {
@@ -162,10 +169,10 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	};
 	const namesBelow = new Map<Placed, boolean>();
 	/**
-	 * Whether the fields from this text down have their names below them: then the last one has a text below it, while in
-	 * a form with its names above the last text stands over the last field, or over one with that very label.
+	 * Whether the fields from this text down have their names below them: then the last one has a text below it, as
+	 * far from it as the others, while in a form with its names above the last text stands over the last field, or over one with that very label.
 	 */
-	const startsNamesBelow = (text: Placed): boolean => {
+	const startsNamesBelow = (text: Placed, behind: number): boolean => {
 		const known = namesBelow.get(text);
 		if (known !== undefined) return known;
 		namesBelow.set(text, false);
@@ -180,8 +187,8 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			return texts.some((next) => {
 				const at = visibleFrame(field);
 				const below = next === text || owned.has(next) || !readsAsName(next) ? undefined : visibleFrame(next);
-				if (at === undefined || below === undefined || gapOn("below", at, below) === undefined) return false;
-				return startsNamesBelow(next);
+				const gap = at === undefined || below === undefined ? undefined : gapOn("below", at, below);
+				return gap !== undefined && isSameGap(gap, behind) && startsNamesBelow(next, gap);
 			});
 		});
 		namesBelow.set(text, verdict);
@@ -201,16 +208,25 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			}),
 		);
 		const settled = new Map<Placed, boolean>();
-		const hasOther = (field: T, at: Frame, text: Placed, behind: number): boolean =>
+		/** Whether the field has another caption; `doubts` takes what makes the answer no a guess. */
+		const hasOther = (field: T, at: Frame, text: Placed, behind: number, doubts: Placed[]): boolean =>
 			texts.some((other) => {
 				if (other === text || owned.has(other) || other.frame === undefined) return false;
 				const above = gapOn("above", at, other.frame);
-				if (above !== undefined && above > behind) return side === "above" && !startsNamesBelow(text);
+				if (above !== undefined && above > behind) {
+					if (side === "left" || isBefore(other)) {
+						if (claims.get(other)?.unsure) doubts.push(other);
+						return false;
+					}
+					if (isSameGap(above, gaps.get(text) ?? 0)) doubts.push(other);
+					return !startsNamesBelow(text, behind);
+				}
 				if (side === "left" && above !== undefined) return true;
 				const gap = gaps.has(other) ? gapOn(side, at, other.frame) : undefined;
-				return (
-					gap !== undefined && !isTaken(side, field, at, gap, other.frame.height / 2, entries) && !isBefore(other)
-				);
+				if (gap === undefined || isTaken(side, field, at, gap, other.frame.height / 2, entries)) return false;
+				if (!isBefore(other)) return true;
+				if (claims.get(other)?.unsure) doubts.push(other);
+				return false;
 			});
 		const isBefore = (text: Placed): boolean => {
 			const known = settled.get(text);
@@ -223,7 +239,10 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 				const at = captions.has(field) || namesItself(field) ? undefined : visibleFrame(field);
 				const behind = at === undefined ? undefined : gapOn(side === "left" ? "right" : "below", at, frame);
 				if (at === undefined || behind === undefined || Math.max(behind, 0) >= gap) return false;
-				return !hasOther(field, at, text, behind);
+				const doubts: Placed[] = [];
+				if (hasOther(field, at, text, behind, doubts)) return false;
+				claims.set(text, { gap: behind, unsure: doubts.length > 0 });
+				return true;
 			});
 			settled.set(text, verdict);
 			return verdict;
@@ -245,9 +264,10 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 				if (best === undefined || isCloser(found, best)) best = found;
 			}
 			if (best === undefined) {
-				const repeat = repeats.find(
-					(text) => text.frame !== undefined && gapOn(side, at, text.frame) !== undefined,
-				);
+				const repeat = repeats.find((text) => {
+					const gap = text.frame === undefined ? undefined : gapOn(side, at, text.frame);
+					return gap !== undefined && !isTaken(side, field, at, gap, (text.frame?.height ?? 0) / 2, entries);
+				});
 				if (repeat !== undefined && !namesItself(field)) passedOver.set(field, repeat);
 				continue;
 			}
@@ -318,15 +338,22 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	const hasOwnName = (field: T, sides: readonly Side[] = SIDES): boolean =>
 		namesItself(field) ||
 		captions.get(field)?.some((named) => sides.includes(named.side) && isOwn(field, named)) === true;
+	/** A text that went to another field counts for this one too when its own stands otherwise, or nothing tells which. */
+	const mayBeNamedBy = (text: Placed | undefined, named: readonly Named[]): Placed | undefined => {
+		const claim = text === undefined ? undefined : claims.get(text);
+		if (named.length === 0 || claim?.unsure === true) return text;
+		return claim !== undefined && !named.some(({ gap }) => isSameGap(gap, claim.gap)) ? text : undefined;
+	};
 	const runs = codeRuns(entries, (field) => hasOwnName(field, ["left", "above"]));
 	return new Map(
 		entries.flatMap((field) => {
-			const own = (captions.get(field) ?? []).map(({ text }) => text);
+			const named = captions.get(field) ?? [];
+			const own = named.map(({ text }) => text);
 			const run = runs.get(field) ?? [];
 			const shared = run.every((box) => hasOwnName(box))
 				? []
 				: run.flatMap((box) => namesOf(box, captions.get(box)));
-			const contested = own.length === 0 ? passedOver.get(field) : undefined;
+			const contested = mayBeNamedBy(passedOver.get(field), named);
 			const all = [...shared, ...own, ...(contested === undefined ? [] : [contested])];
 			return all.length === 0 ? [] : [[field, { texts: all, certain: isCertain(field) }]];
 		}),

@@ -587,7 +587,7 @@ A text field without a label of its own goes by the text a person would read as 
 
 A short text to the right or below that is nearer than the one above counts as well, since that one can be a heading.
 A caption names one field, or the fields side by side under it. One between two fields belongs to the nearer, and to
-both when the other has no name at all. A field hidden in one read stays hidden in a read of a part that leaves its
+both when the other has no name at all or nothing tells which one it names. A field hidden in one read stays hidden in a read of a part that leaves its
 caption out.
 
 An image of a window, and the text recognized in one, has the area of each such field painted gray. The image keeps its
@@ -599,6 +599,9 @@ That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page 
 window in an app with a WebKit page open waits for that page to reach accessibility, polling for up to 1.5 s. A page
 that has not by then (seen once, on a Mac under heavy load) is shown as captured, as is what a window too large to be
 read in 1.5 s leaves out.
+
+Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
+not depend on it.
 
 Not hidden: a secret under a name that is not one of these or whose caption a truncated read left out, a field that
 first appears while a `run_hands` call is running, and images that are not of one window (`app:"screen"`,
