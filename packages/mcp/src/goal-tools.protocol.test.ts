@@ -1401,35 +1401,57 @@ describe("run_goals unlabelled field #given a text area the app leaves without a
 		expect(inputEffects(harness)).toEqual([]);
 	});
 
-	it("answers a right and a wrong guess alike when a credential caption shows up after the click", async () => {
-		const replies: unknown[] = [];
-		for (const guess of ["old", "wrong"]) {
-			const computer = new FakeGuardedComputer();
-			computer.extraElements.push(body());
-			const done = lateControl(96, ["AXPress"], {}, "AXButton", "Done");
-			onceInputWent(computer, () => computer.extraElements.push(caption("API Key"), done));
-			const harness = await start(computer);
-			const press = { type: "click", target: { label: "Open" } };
-			const { goals } = await runGoals(harness, {
-				targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
-				goals: [
-					{
-						...fillAfterOpen([press]),
-						expect: {
-							checks: [
-								{ target: BODY, value: guess },
-								{ target: { label: "Done" }, exists: true },
-							],
+	const secret = () => lateControl(91, ["AXPress"], { label: null, value: "6274", secure: true }, "AXTextArea");
+	it.each([
+		[
+			"a credential caption",
+			"old",
+			(computer: FakeGuardedComputer) => computer.extraElements.push(caption("API Key")),
+		],
+		["a hidden second field", "6274", (computer: FakeGuardedComputer) => computer.extraElements.push(secret())],
+		[
+			"a hidden second field in a cut read",
+			"6274",
+			(computer: FakeGuardedComputer) => {
+				computer.extraElements.push(secret());
+				computer.elementsTruncated = true;
+			},
+		],
+	] as const)(
+		"answers a right and a wrong guess alike when %s shows up after the click",
+		async (_name, right, reveal) => {
+			const replies: unknown[] = [];
+			for (const guess of [right, "wrong"]) {
+				const computer = new FakeGuardedComputer();
+				computer.extraElements.push(body());
+				const done = lateControl(96, ["AXPress"], {}, "AXButton", "Done");
+				onceInputWent(computer, () => {
+					reveal(computer);
+					computer.extraElements.push(done);
+				});
+				const harness = await start(computer);
+				const press = { type: "click", target: { label: "Open" } };
+				const { goals } = await runGoals(harness, {
+					targets: [{ app: "Other", observation_token: await observe(harness, "Other") }],
+					goals: [
+						{
+							...fillAfterOpen([press]),
+							expect: {
+								checks: [
+									{ target: BODY, value: guess },
+									{ target: { label: "Done" }, exists: true },
+								],
+							},
 						},
-					},
-				],
-				execute: true,
-			});
-			replies.push(goals.get("send"));
-		}
-		expect(replies[1]).toMatchObject({ status: "unverified", reason: "secure_check", sent: 1 });
-		expect(replies[0]).toEqual(replies[1]);
-	});
+					],
+					execute: true,
+				});
+				replies.push(goals.get("send"));
+			}
+			expect(replies[1]).toMatchObject({ status: "unverified", reason: "secure_check", sent: 1 });
+			expect(replies[0]).toEqual(replies[1]);
+		},
+	);
 
 	it("sends nothing when a second field or a credential caption shows up after the plan's read", async () => {
 		for (const [code, late] of [

@@ -219,25 +219,23 @@ type CheckAssessment = { readonly ok: true } | { readonly ok: false; readonly re
 /**
  * Whether the read can decide the goal's checks: a whole window tree, and each check naming at most one element and
  * no secure field. A best match is not enough, since verify picks the best of several and a title can name another
- * window; anything less certain blocks the goal instead of reporting it met.
+ * window; anything less certain blocks the goal instead of reporting it met. A secure match is told first, so no other
+ * reason depends on what that field holds.
  */
 export function assessChecks(
 	state: AppState,
 	recall: KnowledgeRecall | undefined,
 	checks: readonly GoalCheck[],
 ): CheckAssessment {
+	const matched = checks.map((check) => matchElements(state.elements, queryOf(check.target)));
+	if (matched.flat().some(({ element }) => isSecure(element, state.elements, recall))) {
+		return { ok: false, reason: "secure_check" };
+	}
 	if (incompleteWindowTree(state) !== undefined) {
 		return { ok: false, reason: "incomplete_read" };
 	}
-	for (const check of checks) {
-		const matches = matchElements(state.elements, queryOf(check.target));
-		if (matches.length > 1) {
-			return { ok: false, reason: "ambiguous_check" };
-		}
-		const element = matches[0]?.element;
-		if (element !== undefined && isSecure(element, state.elements, recall)) {
-			return { ok: false, reason: "secure_check" };
-		}
+	if (matched.some((matches) => matches.length > 1)) {
+		return { ok: false, reason: "ambiguous_check" };
 	}
 	return { ok: true };
 }
