@@ -1,6 +1,7 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
 import type { AppState } from "../accessibility/types.js";
 import { isBrowserBundle } from "../permission/url-blocklist.js";
+import { type Placed, captionsOf, writtenOn } from "./captions.js";
 
 /**
  * The hard privacy filter of the knowledge store. A label is kept only when it reads as the app's own wording for a
@@ -179,20 +180,16 @@ export function withoutSecret<T extends { role: string; label: string | null; va
 /** A control inside a secret field (Show, Clear) names itself, not the secret, so its label is shown. */
 const OWN_LABEL_ROLE = /Button|Image|Menu/;
 
-interface Placed {
-	readonly role: string;
-	readonly label: string | null;
-	readonly value?: string | null;
-	readonly secure?: true;
-	readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
-}
+type Entry = Placed & { readonly id: number; readonly children: readonly number[]; readonly secure?: true };
 
-type Entry = Placed & { readonly id: number; readonly children: readonly number[] };
-
-/** How far a caption may stand from its field, in heights of the caption's own line. */
-const CAPTION_REACH = { left: 16, above: 1.5 };
-/** A box of a code: no wider than this many of its heights, and no further from the last box than one of them. */
-const CODE_BOX_WIDTH = 4;
+/** A text on one of these is what pressing it does ("Forgot password?"), not the name of a field near it. */
+const PRESSED_ROLES: ReadonlySet<string> = new Set([
+	"AXLink",
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+]);
 
 function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySet<number> {
 	const inside = new Set<number>();
@@ -206,62 +203,6 @@ function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySe
 	return inside;
 }
 
-function visibleFrame({ frame }: Placed): Placed["frame"] {
-	return frame !== undefined && frame.width > 0 && frame.height > 0 ? frame : undefined;
-}
-
-/**
- * The text that captions a field without a label of its own, as a person reads a form: the nearest one to its left on
- * its first line with no other field between, else the nearest one right above it. A text without a letter (a currency
- * sign, an asterisk) is none.
- */
-function captionOf(field: Placed, texts: readonly Placed[], entries: readonly Placed[]): Placed | undefined {
-	const at = visibleFrame(field);
-	if (at === undefined) return undefined;
-	let left: { text: Placed; gap: number; slack: number } | undefined;
-	let above: { text: Placed; gap: number } | undefined;
-	for (const text of texts) {
-		const frame = visibleFrame(text);
-		if (frame === undefined) continue;
-		const line = frame.height;
-		const slack = line / 2;
-		const middle = frame.y + line / 2;
-		const toLeft = at.x - (frame.x + frame.width);
-		const firstLine = at.y + Math.min(at.height, line * 2);
-		if (middle >= at.y && middle <= firstLine && toLeft >= -slack && toLeft <= line * CAPTION_REACH.left) {
-			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft, slack };
-			continue;
-		}
-		const upwards = at.y - (frame.y + line);
-		const overlaps = frame.x < at.x + at.width && frame.x + frame.width > at.x;
-		if (overlaps && upwards >= -slack && upwards <= line * CAPTION_REACH.above) {
-			if (above === undefined || upwards < above.gap) above = { text, gap: upwards };
-		}
-	}
-	if (left === undefined) return above?.text;
-	const { gap: reach, slack } = left;
-	const taken = entries.some((entry) => {
-		const frame = entry === field ? undefined : visibleFrame(entry);
-		if (frame === undefined || frame.y >= at.y + at.height || frame.y + frame.height <= at.y) return false;
-		const gap = at.x - (frame.x + frame.width);
-		return gap >= -slack && gap < reach;
-	});
-	return taken ? above?.text : left.text;
-}
-
-/** The box right before this one in a row of like-sized boxes a code is typed into, one part each. */
-function previousBox(field: Entry, entries: readonly Entry[]): Entry | undefined {
-	const at = visibleFrame(field);
-	if (at === undefined || at.width > at.height * CODE_BOX_WIDTH) return undefined;
-	return entries.find((entry) => {
-		const frame = visibleFrame(entry);
-		if (entry === field || frame === undefined) return false;
-		const gap = at.x - (frame.x + frame.width);
-		const alike = Math.abs(frame.width - at.width) + Math.abs(frame.height - at.height) <= at.height / 4;
-		return alike && Math.abs(frame.y - at.y) <= at.height / 4 && gap >= -at.width / 4 && gap <= at.height;
-	});
-}
-
 /**
  * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show
  * keeps what `wasHidden` says an earlier read made of it.
@@ -270,28 +211,28 @@ function captionedSecrets(
 	elements: readonly Entry[],
 	wasHidden: ((id: number) => boolean) | undefined,
 ): ReadonlySet<number> {
-	const entries = elements.filter(({ role }) => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure"));
+	const isEntry = (role: string): boolean => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure");
+	const entries = elements.filter(({ role }) => isEntry(role));
 	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
 	if (fields.length === 0) return new Set();
-	const written = ({ label, value }: Placed): string => `${label ?? ""} ${value ?? ""}`;
-	const typed = within(elements, entries);
-	const texts = elements.filter(
-		(element) => element.role === "AXStaticText" && !typed.has(element.id) && /\p{L}/u.test(written(element)),
+	const held = within(
+		elements,
+		elements.filter(({ role }) => isEntry(role) || PRESSED_ROLES.has(role)),
 	);
-	if (wasHidden === undefined && !texts.some((text) => namesSecret(written(text))) && !entries.some(isSecureElement)) {
+	const texts = elements.filter(
+		(element) => element.role === "AXStaticText" && !held.has(element.id) && /\p{L}/u.test(writtenOn(element)),
+	);
+	if (
+		wasHidden === undefined &&
+		!texts.some((text) => namesSecret(writtenOn(text))) &&
+		!entries.some(isSecureElement)
+	) {
 		return new Set();
 	}
-	const verdicts = new Map<Entry, boolean | undefined>();
+	const captions = captionsOf(entries, texts);
 	const isSecret = (field: Entry): boolean | undefined => {
-		if (verdicts.has(field)) return verdicts.get(field);
-		if (isSecureElement(field)) return true;
-		if (normalizeText(field.label) !== "") return false;
-		const caption = captionOf(field, texts, entries);
-		const box = caption === undefined ? previousBox(field, entries) : undefined;
-		const verdict =
-			caption !== undefined ? namesSecret(written(caption)) : box !== undefined ? isSecret(box) : undefined;
-		verdicts.set(field, verdict);
-		return verdict;
+		const caption = captions.get(field);
+		return caption === undefined ? undefined : isSecureElement(caption) || namesSecret(writtenOn(caption));
 	};
 	return new Set(fields.filter((field) => isSecret(field) ?? wasHidden?.(field.id) === true).map((field) => field.id));
 }
