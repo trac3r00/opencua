@@ -23,6 +23,8 @@ export interface InputObservation {
 	 * bounds are empty. Only app-level input (see {@link PreflightOptions.appLevel}) may use it.
 	 */
 	readonly windowless?: true;
+	/** The window shows the text of a secret field, which its images must cover. */
+	readonly showsSecrets?: true;
 	/** Only an explicit restore of this observed minimized window can bypass the normal visibility gate. */
 	readonly minimized?: true;
 }

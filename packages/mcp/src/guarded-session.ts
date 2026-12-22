@@ -3061,7 +3061,11 @@ export class GuardedSession {
 			if (beforeAction !== undefined) {
 				this.forgetClosedBoundWindow(expected.pid, beforeAction);
 			}
-			this.hotFrames.start(expected.pid, expected.observation.windowId, expected.observation.windowBounds);
+			if (expected.observation.showsSecrets === true) {
+				this.hotFrames.drop();
+			} else {
+				this.hotFrames.start(expected.pid, expected.observation.windowId, expected.observation.windowBounds);
+			}
 			const halted = this.inputHalt(control.signal);
 			if (halted !== undefined) {
 				return refusalResult(halted.reason, halted.message);

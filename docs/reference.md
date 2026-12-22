@@ -574,12 +574,27 @@ infer an action from a label, clear a group or treat panel closure as proof of d
 secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
 text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
 diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
-field. An empty field still reads as empty. A text field without a label of its own goes by the text a person would read
-as its caption: the nearest one to its left on the same line with no other field between, else the nearest one right above it. The boxes
-of a code, side by side, share the caption of the first. A field hidden in one read stays hidden in a read of a part that leaves its caption out.
-Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
-under another name, beside a caption placed elsewhere (to the right, below) or left out of a truncated read, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
-`observation.state` keeps the raw elements for your own code.
+field. An empty field still reads as empty. Checks and write read-backs compare the real text, so `verified` stays
+correct. The SDK hides it in formatted tables, while `observation.state` keeps the raw elements for your own code.
+
+A text field without a label of its own goes by the text a person would read as its caption, looked for in this order:
+
+1. the nearest text to its left on the same line, with no other field between;
+2. the nearest one right above it;
+3. what the box before it goes by, for the boxes of a code side by side;
+4. a short text to its right, or right below it. A link, a button's text or a sentence there is a hint, not a name.
+
+A caption names one field, or the fields side by side under it. A field hidden in one read stays hidden in a read of a
+part that leaves its caption out.
+
+An image of a window, and the text recognized in one, has the area of each such field painted gray. The image keeps its
+size, so coordinates do not change. When the area cannot be painted, the reply says the
+window capture failed and keeps its elements. An image asked for without the tree reads the
+window beside the capture to find these fields; an app that does not answer accessibility is shown as captured.
+
+Not hidden: a secret under a name that is not one of these or whose caption a truncated read left out, a field that
+first appears while a `run_hands` call is running, and images that are not of one window (`app:"screen"`,
+`opencua screenshot`, recordings, a Buddy selection). The Windows server does none of this.
 
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
 fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:

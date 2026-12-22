@@ -1,6 +1,7 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
 import type { AppState } from "../accessibility/types.js";
 import { isBrowserBundle } from "../permission/url-blocklist.js";
+import type { Rect } from "../types/index.js";
 import { type Placed, captionsOf, writtenOn } from "./captions.js";
 
 /**
@@ -263,6 +264,16 @@ export function markSecretContents<T extends Entry>(
 	return elements.map((element) =>
 		inside || captioned.has(element.id) || contents.has(element.id) ? { ...element, secure: true as const } : element,
 	);
+}
+
+/** Where the tree, already marked, draws the text of secret fields: what an image of it must not show. */
+export function secretFrames(elements: readonly (Placed & { readonly secure?: true })[]): Rect[] {
+	return elements.flatMap((element) => {
+		const { role, value, frame } = element;
+		const written = TEXT_ENTRY_ROLES.has(role) || role.includes("Secure") ? value !== "" : role === "AXStaticText";
+		const drawn = frame !== undefined && frame.width > 0 && frame.height > 0;
+		return written && drawn && isSecureElement(element) ? [{ ...frame }] : [];
+	});
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */

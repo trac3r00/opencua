@@ -49,6 +49,8 @@ const fixture = vi.hoisted(() => ({
 		}
 		return fixture.walkedTree();
 	}),
+	coverImageRegions: vi.fn((..._args: unknown[]) => fakePng(800, 600)),
+	bodyLabel: "Body",
 	walkedTree: () => ({
 		axAvailable: true,
 		truncated: false,
@@ -66,7 +68,7 @@ const fixture = vi.hoisted(() => ({
 			{
 				id: 1,
 				role: "AXTextArea",
-				label: "Body",
+				label: fixture.bodyLabel,
 				value: "groceries",
 				frame: { x: 110, y: 120, width: 600, height: 400 },
 				actions: [],
@@ -130,6 +132,7 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 vi.mock("./macos-ffi/screenshot.js", () => ({
 	captureDisplayImage: vi.fn(() => ({ data: fakePng(1440, 900), width: 1440, height: 900 })),
 	captureDisplayRegionImage: vi.fn(),
+	coverImageRegions: fixture.coverImageRegions,
 	captureWindowImage: fixture.captureWindowImage,
 	captureWindowImageAsync: async (...args: unknown[]) => fixture.captureWindowImage(...args),
 	getMainDisplayId: vi.fn(() => 1),
@@ -229,6 +232,36 @@ afterEach(() => {
 	setWindowPlacementSourcesForTesting();
 	setRunningApplicationLookupForTesting(undefined);
 	setSystemPromptWindowSourceForTesting(undefined);
+});
+
+describe("#given a window read by its pixels alone #when it shows a secret field", () => {
+	afterEach(() => {
+		fixture.bodyLabel = "Body";
+	});
+
+	it("#then its text is recognized in the image with that field covered", async () => {
+		const computer = backgroundComputer();
+		const plain = fakePng(800, 600);
+		const covered = Buffer.concat([plain, Buffer.from("covered")]);
+		fixture.coverImageRegions.mockReturnValue(covered);
+		try {
+			for (const [label, image] of [
+				["Body", plain],
+				["API key", covered],
+			] as const) {
+				fixture.bodyLabel = label;
+				fixture.recognizeTextInImage.mockClear();
+				await computer.getAppState(PID, { settleMs: 0, includeScreenshot: false, windowId: OFFSPACE_ID });
+				expect(await computer.recognizeWindowText(PID)).toMatchObject({ entries: [{ text: "pixels" }] });
+				expect(fixture.recognizeTextInImage.mock.calls.map((call) => call[0])).toEqual([image]);
+			}
+			expect(fixture.coverImageRegions.mock.calls.map((call) => call[1])).toEqual([
+				[{ x: -390, y: 80, width: 600, height: 400 }],
+			]);
+		} finally {
+			await computer.close();
+		}
+	});
 });
 
 describe("#given an app whose only window is minimized #when the background host observes it #then that window's tree is read in place at once", () => {

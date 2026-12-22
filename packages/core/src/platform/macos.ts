@@ -23,7 +23,7 @@ import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } 
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
 import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
-import { markSecretContents } from "../knowledge/privacy.js";
+import { markSecretContents, secretFrames } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
 import type {
@@ -114,6 +114,7 @@ import {
 	captureDisplayImage,
 	captureDisplayRegionImage,
 	captureWindowImageAsync,
+	coverImageRegions,
 	getMainDisplayId,
 	getMainDisplayLogicalSize,
 	getMainDisplayNativePixelSize,
@@ -207,6 +208,7 @@ const execFileAsync = promisify(execFile);
 const FINDER_DESKTOP_BOUNDS_TIMEOUT_MILLISECONDS = 2_000;
 const SYSTEM_PROFILER_TIMEOUT_MILLISECONDS = 10_000;
 const SCREENSHOT_TIMEOUT_MILLISECONDS = 10_000;
+const SCREENSHOT_QUALITY = 72;
 const SCREENSHOT_MAX_BUFFER_BYTES = 100 * 1024 * 1024;
 const DEFAULT_APP_STATE_SETTLE_MILLISECONDS = 300;
 const WINDOW_APPEAR_WAIT_MILLISECONDS = 3_000;
@@ -491,7 +493,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				size.width,
 				size.height,
 				options.format ?? "png",
-				options.quality ?? 72,
+				options.quality ?? SCREENSHOT_QUALITY,
 			);
 			return {
 				data: region.data,
@@ -504,7 +506,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			size,
 			windowId,
 			options?.format ?? "png",
-			options?.quality ?? 72,
+			options?.quality ?? SCREENSHOT_QUALITY,
 			this.displayId,
 		);
 		const dimensions = parseImageDimensions(data);
@@ -1713,7 +1715,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				tree = captured.tree;
 			}
 		}
-		const screenshot = captured.screenshot ?? {
+		let screenshot = captured.screenshot ?? {
 			data: Buffer.alloc(0),
 			mimeType: "image/png" as const,
 			width: size.width,
@@ -1810,6 +1812,24 @@ export class MacOSHostComputer implements ComputerInterface {
 				: { before: latest ?? [], chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
 		);
 		if (tree !== undefined) this.latestElementsByPid.set(app.pid, elements);
+		const hidden = [
+			...secretFrames(elements),
+			...(targetWindow === undefined
+				? []
+				: secretFramesOf(captured.windowTree, {
+						windowBounds: targetWindow.bounds,
+						screenshotWidth: screenshot.width,
+						screenshotHeight: screenshot.height,
+					})),
+		];
+		if (hidden.length > 0 && screenshot.data.byteLength > 0) {
+			try {
+				screenshot = { ...screenshot, ...coverScreenshot(screenshot, hidden) };
+			} catch (error) {
+				screenshot = { ...screenshot, data: Buffer.alloc(0) };
+				captured = { ...captured, captureFailed: error instanceof Error ? error.message : String(error) };
+			}
+		}
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
 		const comparable =
@@ -1947,6 +1967,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				observedElementIds: new Set(elements.map((element) => element.id)),
 				...(offscreen?.minimized ? { minimized: true as const } : {}),
 				...(windowless ? { windowless: true as const } : {}),
+				...(hidden.length === 0 ? {} : { showsSecrets: true as const }),
 			});
 		}
 		// The agent reads this observation next, so the overlay dot pulses until the next action.
@@ -1965,13 +1986,23 @@ export class MacOSHostComputer implements ComputerInterface {
 		screenshot: { readonly data: Buffer; readonly width: number; readonly height: number },
 		size: { readonly width: number; readonly height: number },
 		window: SkyLightTargetWindow,
-		region?: Rect,
+		search?: { readonly pid: number; readonly region: Rect | undefined },
 	): Promise<readonly OcrTextEntry[] | undefined> {
+		const region = search?.region;
 		try {
-			const image =
+			const captured =
 				screenshot.data.byteLength > 0
 					? screenshot
 					: await this.captureScreenshot({ targetSize: size, format: "jpeg" }, window.id);
+			const hidden =
+				search === undefined
+					? []
+					: secretFramesOf(readWindowTree(search.pid, window.id), {
+							windowBounds: window.bounds,
+							screenshotWidth: captured.width,
+							screenshotHeight: captured.height,
+						});
+			const image = hidden.length === 0 ? captured : { ...captured, ...coverScreenshot(captured, hidden) };
 			const scaleX = window.bounds.width / image.width;
 			const scaleY = window.bounds.height / image.height;
 			// Only the searched region reaches Vision; boxes come back in whole-image pixels, so the mapping below
@@ -2108,6 +2139,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				? undefined
 				: this.captureAllowedScreenshot({ targetSize: screenshot.size, format: "jpeg" }, screenshot.windowId);
 		let tree: ReturnType<typeof extractAccessibilityTree> | undefined;
+		let windowTree: ReturnType<typeof extractAccessibilityTree> | undefined;
 		try {
 			if (request.walkOptions !== undefined) {
 				// While a capture is pending this thread serves the main run loop in slices, which would hold up every answer
@@ -2120,6 +2152,10 @@ export class MacOSHostComputer implements ComputerInterface {
 			if (tree !== undefined && request.walkOptions !== undefined) {
 				tree = await this.awaitSurfacePage(request.pid, request.walkOptions, tree);
 			}
+			const wholeWindow = tree !== undefined && !tree.truncated && request.walkOptions?.subtreeOf === undefined;
+			if (screenshot?.windowId !== undefined && !wholeWindow) {
+				windowTree = readWindowTree(request.pid, screenshot.windowId);
+			}
 		} catch (error) {
 			// The tree's failure is the one this observation reports; the capture still finishes before it does.
 			await image?.catch(() => undefined);
@@ -2129,7 +2165,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			return { screenshot: undefined, tree };
 		}
 		try {
-			return { screenshot: await image, tree };
+			return { screenshot: await image, tree, ...(windowTree === undefined ? {} : { windowTree }) };
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
 				return { screenshot: undefined, tree, masked: true };
@@ -2498,7 +2534,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			{ data: Buffer.alloc(0), width: size.width, height: size.height },
 			size,
 			window,
-			options?.region,
+			{ pid: targetPid, region: options?.region },
 		);
 		return entries === undefined ? { unavailable: "recognition-failed" } : { entries };
 	}
@@ -3192,6 +3228,33 @@ async function settledWindowBounds(read: () => Promise<Rect | undefined>): Promi
 	return previous;
 }
 
+/** The window's elements, leaving the ids of the last read as they are; undefined when the app does not answer. */
+function readWindowTree(pid: number, windowId: number): ReturnType<typeof extractAccessibilityTree> | undefined {
+	try {
+		return extractAccessibilityTree(pid, { windowId, signatureOnly: true });
+	} catch {
+		return undefined;
+	}
+}
+
+/** Where an image of the window shows the text of secret fields, in the image's pixels. */
+function secretFramesOf(
+	tree: ReturnType<typeof extractAccessibilityTree> | undefined,
+	viewport: ScreenshotViewport,
+): Rect[] {
+	if (tree === undefined) return [];
+	return secretFrames(markSecretContents(normalizeAxTree(remapElementFramesToScreenshot(tree.elements, viewport))));
+}
+
+function coverScreenshot(
+	screenshot: Pick<ScreenshotResult, "data">,
+	hidden: readonly Rect[],
+): Pick<ScreenshotResult, "data" | "mimeType"> {
+	const format = sniffImageMimeType(screenshot.data) === "image/png" ? "png" : "jpeg";
+	const data = coverImageRegions(screenshot.data, hidden, format, SCREENSHOT_QUALITY);
+	return { data, mimeType: sniffImageMimeType(data) };
+}
+
 interface ObservationCaptureRequest {
 	readonly pid: number;
 	readonly settleMs: number;
@@ -3206,6 +3269,8 @@ interface ObservationCaptureRequest {
 interface CapturedObservation {
 	readonly screenshot: ScreenshotResult | undefined;
 	readonly tree: ReturnType<typeof extractAccessibilityTree> | undefined;
+	/** The window read beside an image `tree` tells only part of, or nothing: it says where the image shows secrets. */
+	readonly windowTree?: ReturnType<typeof extractAccessibilityTree>;
 	/** Set when the window image failed transiently (twice): the observation keeps its elements and token. */
 	readonly captureFailed?: string;
 	/** Set when the window belongs to a masked app: no image, on purpose; the elements and token stay. */
