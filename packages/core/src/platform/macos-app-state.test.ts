@@ -465,6 +465,26 @@ describe("#given one observation #when the driver resolves its target window and
 			}
 		});
 
+		it("checks by its text the image of a window too large to be read whole", async () => {
+			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
+			accessibilityMock.extractAccessibilityTree.mockImplementation(() => ({
+				axAvailable: true,
+				truncated: true,
+				walkKey: "scoped-window-99",
+				elements: [button],
+			}));
+			const given: boolean[] = [];
+			try {
+				for (const seen of [[line], []]) {
+					textReaderMock.read.mockResolvedValue(seen);
+					given.push((await read({})).screenshotBase64 !== "");
+				}
+				expect(given).toEqual([false, true]);
+			} finally {
+				textReaderMock.read.mockResolvedValue([]);
+			}
+		});
+
 		it("checks a window again when it goes from a page accessibility told of to one it does not", async () => {
 			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
 			const page = { ...element(3, "AXWebArea", "Welcome", null, 0), children: [2] };

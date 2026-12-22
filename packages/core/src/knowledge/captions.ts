@@ -174,16 +174,18 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			return gapOn("below", at, frame) !== undefined;
 		});
 	};
-	const below = new Map<Placed, number>();
+	const below = new Map<Placed, Map<number, number>>();
 	/**
 	 * How many names from this text down stand below their fields, each as far from its own as `behind`: the last field
 	 * then has a text below it. None when the last text stands over the last field, or over one with that very label, as
 	 * in a form with its names above.
 	 */
 	const namesBelow = (text: Placed, behind: number): number => {
-		const known = below.get(text);
+		const counted = below.get(text) ?? new Map<number, number>();
+		below.set(text, counted);
+		const known = counted.get(behind);
 		if (known !== undefined) return known;
-		below.set(text, 0);
+		counted.set(behind, 0);
 		const frame = visibleFrame(text);
 		const words = normalizeText(writtenOn(text));
 		const counts = entries.flatMap((field) => {
@@ -198,7 +200,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			return [Math.max(0, ...next) || -1];
 		});
 		const count = counts.includes(-1) ? 0 : 1 + Math.max(0, ...counts);
-		below.set(text, count);
+		counted.set(behind, count);
 		return count;
 	};
 	/** A labelled field with its label written below it shows how the form is laid out. */

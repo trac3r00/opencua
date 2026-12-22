@@ -1684,7 +1684,7 @@ export async function readAccessibilityTree(
 	options: AccessibilityTreeOptions = {},
 ): Promise<AccessibilityTreeResult> {
 	const walk = treeWalk(pid, options);
-	const ahead = new ElementReadAhead();
+	const ahead = new ElementReadAhead(options.withoutActions === true);
 	try {
 		let step = walk.next();
 		while (step.done !== true) {
@@ -4025,6 +4025,8 @@ class ElementReadAhead {
 	private inFlight = 0;
 	private settled = false;
 
+	constructor(private readonly withoutActions: boolean) {}
+
 	async read({ element, depth, descends, state }: WalkRequest): Promise<WalkedElement | undefined> {
 		if (!state.useMultipleAttributes) {
 			return readWalkedElementPatiently(element, depth, state);
@@ -4109,7 +4111,10 @@ class ElementReadAhead {
 		this.asked.add(element);
 		this.inFlight += 1;
 		const startedAt = Date.now();
-		const [facts, actions] = await Promise.all([askElementFacts(held, factAttributes()), askActionNames(held)]);
+		const [facts, actions] = await Promise.all([
+			askElementFacts(held, factAttributes()),
+			this.withoutActions ? NO_ACTIONS : askActionNames(held),
+		]);
 		releaseAXElement(held);
 		this.inFlight -= 1;
 		this.fill();
@@ -4173,6 +4178,8 @@ function askElementFacts(
 }
 
 /** The action names of copyActionNames, off this thread; like askElementFacts it never rejects. */
+const NO_ACTIONS: Pick<ElementReplies, "actions" | "actionsError"> = { actions: [], actionsError: AX_SUCCESS };
+
 function askActionNames(element: AXUIElementRef): Promise<Pick<ElementReplies, "actions" | "actionsError">> {
 	return new Promise((resolve) => {
 		const outActions: Array<CFArrayRef | null> = [null];

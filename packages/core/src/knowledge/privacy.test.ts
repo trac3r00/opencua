@@ -565,11 +565,11 @@ describe("markSecretContents #given fields without a label beside loose captions
 	it("takes two short fields for two when one is named by its label and one by the text below", () => {
 		const right = field(2, "94107", [112, 20, 80, 24]);
 		for (const [label, below, expected] of [
-			["CVV", "ZIP", []],
+			["CVV", "ZIP", [1]],
 			["Expiry", "CVV", [2]],
 		] as const) {
 			const named = [field(1, "one", [20, 20, 80, 24], label), right, text(3, below, [112, 48, 60, 16])];
-			expect(hidden(named).filter((id) => id === 2)).toEqual([...expected]);
+			expect(hidden(named)).toEqual([...expected]);
 		}
 	});
 

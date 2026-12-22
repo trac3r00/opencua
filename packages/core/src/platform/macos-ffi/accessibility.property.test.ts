@@ -49,6 +49,7 @@ interface FakeState {
 	ranOnReleased: number;
 	valueQueries: string[];
 	offThreadValueQueries: number;
+	actionQueries: number;
 }
 
 const NULL_REF: NullRef = { kind: "null" };
@@ -98,6 +99,7 @@ const fake: FakeState = {
 	ranOnReleased: 0,
 	valueQueries: [],
 	offThreadValueQueries: 0,
+	actionQueries: 0,
 };
 
 function bump(map: Map<Ref, number>, ref: Ref | null): void {
@@ -234,6 +236,7 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 		return 0;
 	},
 	AXUIElementCopyActionNames: (element: AxNode, out: Array<Ref | null>) => {
+		fake.actionQueries += 1;
 		if (fake.op === "actions" && element === fake.target) {
 			fake.timeouts += 1;
 			return AX_CANNOT_COMPLETE;
@@ -346,6 +349,7 @@ function install(world: World): void {
 	fake.ranOnReleased = 0;
 	fake.valueQueries = [];
 	fake.offThreadValueQueries = 0;
+	fake.actionQueries = 0;
 }
 
 function assertBalanced(world: World): void {
@@ -443,7 +447,7 @@ describe("AXValue writability evidence", () => {
 		});
 	}
 
-	it("reads the field of a box that itself lies outside the window, without asking for actions", () => {
+	it("reads the field of a box that itself lies outside the window, without asking for actions", async () => {
 		const all: AxNode[] = [];
 		const field = makeNode(all, "AXTextField");
 		field.frame = { x: 0, y: 50, width: 100, height: 10 };
@@ -461,6 +465,13 @@ describe("AXValue writability evidence", () => {
 		expect(tree.elements.map(({ label }) => label)).toEqual([window.name, wrapper.name, field.name]);
 		expect(tree.elements[2]?.frame).toEqual({ x: 0, y: 50, width: 100, height: 10 });
 		expect(tree.elements.flatMap(({ actions }) => actions)).toEqual([]);
+		const offThread = await ax.readAccessibilityTree(PID, {
+			windowId: 41,
+			signatureOnly: true,
+			withoutActions: true,
+		});
+		expect(offThread.elements).toEqual(tree.elements);
+		expect(fake.actionQueries).toBe(0);
 		assertBalanced(world);
 	});
 

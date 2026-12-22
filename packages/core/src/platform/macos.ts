@@ -2206,7 +2206,11 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		try {
 			const captured = await image;
-			const late = await this.lateWindowTree(request.pid, screenshot?.window, [tree, windowTree]);
+			const late = await this.lateWindowTree(
+				request.pid,
+				screenshot?.window,
+				[tree, windowTree].filter((read) => read !== undefined),
+			);
 			const windowTrees = [windowTree, ...late.reads].filter((read) => read !== undefined);
 			if (!late.isChecked && (await this.showsUnreadSecret(captured, screenshot?.window, [tree, ...windowTrees]))) {
 				return { screenshot: undefined, tree, uncovered: true, isChecked: false };
@@ -2234,7 +2238,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	 * The window read again beside an image, each time it was. WebKit builds a page's accessibility tree only once a
 	 * client has asked for it, so a walk can miss a page the image already shows. The wait for it is bounded, once for a
 	 * window, and only for an app with a page open somewhere. What it finds holds for this image: the window can go to
-	 * another page.
+	 * another page. `known` ends with the read of the whole window, or as much of it as was read.
 	 */
 	private async lateWindowTree(
 		pid: number,
@@ -2245,16 +2249,19 @@ export class MacOSHostComputer implements ComputerInterface {
 		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree> | undefined): boolean =>
 			tree?.elements.some(({ role, children }) => role === "AXWebArea" && children.length > 0) === true;
 		const reads: ReturnType<typeof extractAccessibilityTree>[] = [];
-		let isChecked = known.some(showsPage) || !hostsWebPages(pid);
-		if (!isChecked && !this.awaitedWindows.has(window.id)) {
+		const isWhole = known.at(-1)?.truncated === false;
+		const isPageKnown = known.some(showsPage) || !hostsWebPages(pid);
+		let isChecked = isWhole && isPageKnown;
+		if (!isPageKnown && !this.awaitedWindows.has(window.id)) {
 			this.awaitedWindows.add(window.id);
 			const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
 			while (!isChecked && Date.now() < deadline) {
 				const tree = readWindowTree(pid, window);
 				if (tree === undefined) break;
 				reads.push(tree);
-				isChecked = showsPage(tree);
-				if (!isChecked) await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
+				isChecked = showsPage(tree) && !tree.truncated;
+				if (showsPage(tree)) break;
+				await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
 			}
 		}
 		if (isChecked) this.checkedWindows.add(window.id);
@@ -2263,9 +2270,10 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	/**
-	 * Whether an image of a window whose page did not reach accessibility shows the name of a secret no element accounts
-	 * for: the field beside it cannot be found, so the image is not given out. When its text is not read in time, that
-	 * goes for a window accessibility tells no text or field of.
+	 * Whether an image of a window accessibility did not tell all of shows the name of a secret no element accounts for:
+	 * the field beside it cannot be found, so the image is not given out. When its text is not read in time, that goes
+	 * for a window accessibility tells no text or field of: recognition can take a minute to start, and every window of
+	 * the app would be without an image meanwhile.
 	 */
 	private async showsUnreadSecret(
 		image: WindowImage,
@@ -3386,7 +3394,7 @@ interface ObservationCaptureRequest {
 /** What reading a window again beside its image found (see lateWindowTree). */
 interface LateReads {
 	readonly reads: readonly ReturnType<typeof extractAccessibilityTree>[];
-	/** Whether accessibility told of all pages this image can show; else the image is checked by its text. */
+	/** Whether accessibility told of all this image can show; else the image is checked by its text. */
 	readonly isChecked: boolean;
 }
 

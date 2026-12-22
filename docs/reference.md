@@ -590,20 +590,20 @@ A caption names one field, or the fields side by side under it. One between two 
 both when the other has no name at all or nothing tells which one it names. A field hidden in one read stays hidden in
 a read of a part that leaves its caption out.
 
-An image of a window, and the text recognized in one, has the area of each such field painted gray. The image keeps its
-size, so coordinates do not change. When the area cannot be painted, the reply says the credential could not be
-covered, has no image and keeps its elements. An app that does not answer accessibility is shown as captured, unless it
-has a WebKit page open (below).
+An image of a window, and the text recognized in one, has the area of each such field that holds a text painted gray.
+The image keeps its size, so coordinates do not change. When the area cannot be painted, the reply says the credential
+could not be covered, has no image and keeps its elements.
 
 An image asked for without the tree, or with a part of it, reads the window beside the capture to find these fields.
-That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands. What a window too large
-to be read in 1.5 s leaves out is shown as captured.
+That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands.
 
-WebKit can take a while to tell accessibility of a page, very long on a Mac under heavy load. In an app with such a page
-open, the first image of a window accessibility tells of no page in waits up to 1.5 s for one, once for each window.
-While there is none, each image of the window is checked by the text it shows: when that names a credential no element
-accounts for, the reply has no image and says so. Observe again in a moment. When that text is not read within 2 s,
-only a window accessibility tells some text or field of keeps its image.
+Accessibility does not always tell of all an image shows: a window can be too large to be read in 1.5 s, an app can fail
+to answer, and WebKit can take a while to tell of a page, very long on a Mac under heavy load. Such an image is checked
+by its visible text. When that names a credential no element accounts for, the reply has no image and says so;
+observe again in a moment. macOS can take a minute to start reading text. When it does not answer within 2 s, the image
+is kept only if accessibility tells of some text or field in the window. In an app with a WebKit page open, the first image of a window without a
+page in its tree waits up to 1.5 s for one first. A window that draws its text without telling accessibility, as a game
+or a remote screen does, is shown as captured.
 
 Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
 not depend on it.
