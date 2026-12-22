@@ -576,7 +576,7 @@ text, so on macOS every reply built from the accessibility tree shows `(hidden: 
 diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
 field. An empty field still reads as empty. A text field without a label of its own goes by the text a person would read
 as its caption: the nearest one to its left on the same line with no other field between, else the nearest one right above it. The boxes
-of a code, side by side, share the caption before the first.
+of a code, side by side, share the caption of the first.
 Checks and write read-backs compare the real text, so `verified` stays correct. This follows the caption only: a secret
 under another name, beside a caption placed elsewhere (to the right, below) or cut from a partial read, or visible in a screenshot or OCR text, is not hidden. The SDK hides it in formatted tables, while
 `observation.state` keeps the raw elements for your own code.

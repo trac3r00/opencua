@@ -53,7 +53,7 @@ function queryResult(
 		id: element.id,
 		role: element.role,
 		label: withoutSecret(element).label,
-		value: element.secure ? null : withoutSecret(element).value,
+		value: withoutSecret(element).value,
 		frame: element.frame,
 	}));
 	const partial = incompleteWindowTree(state) !== undefined;

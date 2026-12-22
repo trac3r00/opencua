@@ -183,33 +183,53 @@ interface Placed {
 	readonly role: string;
 	readonly label: string | null;
 	readonly value?: string | null;
+	readonly secure?: true;
 	readonly frame?: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 }
 
-/** How far a caption may stand from its field, and a code's next box from the last, in heights of the caption's line. */
-const CAPTION_REACH = { left: 16, above: 1.5, nextBox: 1.5 };
+type Entry = Placed & { readonly id: number; readonly children: readonly number[] };
+
+/** How far a caption may stand from its field, in heights of the caption's own line. */
+const CAPTION_REACH = { left: 16, above: 1.5 };
+/** A box of a code: no wider than this many of its heights, and no further from the last box than one of them. */
+const CODE_BOX_WIDTH = 4;
+
+function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySet<number> {
+	const inside = new Set<number>();
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const pending = roots.flatMap((element) => element.children);
+	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+		if (inside.has(id)) continue;
+		inside.add(id);
+		pending.push(...(byId.get(id)?.children ?? []));
+	}
+	return inside;
+}
+
+function visibleFrame({ frame }: Placed): Placed["frame"] {
+	return frame !== undefined && frame.width > 0 && frame.height > 0 ? frame : undefined;
+}
 
 /**
  * The text that captions a field without a label of its own, as a person reads a form: the nearest one to its left on
- * its first line, else the nearest one right above it. A text with another field between belongs to that field, unless
- * this one follows it closely and has no caption above either (the boxes of a code). A text without a letter (a currency
+ * its first line with no other field between, else the nearest one right above it. A text without a letter (a currency
  * sign, an asterisk) is none.
  */
 function captionOf(field: Placed, texts: readonly Placed[], entries: readonly Placed[]): Placed | undefined {
-	const at = field.frame;
-	if (at === undefined || at.width <= 0 || at.height <= 0) return undefined;
-	let left: { text: Placed; gap: number; line: number } | undefined;
+	const at = visibleFrame(field);
+	if (at === undefined) return undefined;
+	let left: { text: Placed; gap: number; slack: number } | undefined;
 	let above: { text: Placed; gap: number } | undefined;
 	for (const text of texts) {
-		const frame = text.frame;
-		if (frame === undefined || frame.width <= 0 || frame.height <= 0) continue;
+		const frame = visibleFrame(text);
+		if (frame === undefined) continue;
 		const line = frame.height;
 		const slack = line / 2;
 		const middle = frame.y + line / 2;
 		const toLeft = at.x - (frame.x + frame.width);
 		const firstLine = at.y + Math.min(at.height, line * 2);
 		if (middle >= at.y && middle <= firstLine && toLeft >= -slack && toLeft <= line * CAPTION_REACH.left) {
-			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft, line };
+			if (left === undefined || toLeft < left.gap) left = { text, gap: toLeft, slack };
 			continue;
 		}
 		const upwards = at.y - (frame.y + line);
@@ -219,70 +239,79 @@ function captionOf(field: Placed, texts: readonly Placed[], entries: readonly Pl
 		}
 	}
 	if (left === undefined) return above?.text;
-	const between = entries
-		.map((entry) => entry.frame)
-		.filter((frame) => frame !== undefined)
-		.filter((frame) => frame.y < at.y + at.height && frame.y + frame.height > at.y)
-		.map((frame) => at.x - (frame.x + frame.width))
-		.filter((gap) => gap >= -left.line / 2 && gap < left.gap);
-	if (between.length === 0) return left.text;
-	return above?.text ?? (Math.min(...between) <= left.line * CAPTION_REACH.nextBox ? left.text : undefined);
+	const { gap: reach, slack } = left;
+	const taken = entries.some((entry) => {
+		const frame = entry === field ? undefined : visibleFrame(entry);
+		if (frame === undefined || frame.y >= at.y + at.height || frame.y + frame.height <= at.y) return false;
+		const gap = at.x - (frame.x + frame.width);
+		return gap >= -slack && gap < reach;
+	});
+	return taken ? above?.text : left.text;
 }
 
-/** The ids of fields without a label that stand beside or under a caption naming a secret. */
-function captionedSecrets<T extends Placed & { readonly id: number }>(elements: readonly T[]): ReadonlySet<number> {
+/** The box right before this one in a row of like-sized boxes a code is typed into, one part each. */
+function previousBox(field: Entry, entries: readonly Entry[]): Entry | undefined {
+	const at = visibleFrame(field);
+	if (at === undefined || at.width > at.height * CODE_BOX_WIDTH) return undefined;
+	return entries.find((entry) => {
+		const frame = visibleFrame(entry);
+		if (entry === field || frame === undefined) return false;
+		const gap = at.x - (frame.x + frame.width);
+		const alike = Math.abs(frame.width - at.width) + Math.abs(frame.height - at.height) <= at.height / 4;
+		return alike && Math.abs(frame.y - at.y) <= at.height / 4 && gap >= -at.width / 4 && gap <= at.height;
+	});
+}
+
+/**
+ * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show
+ * keeps what `known`, the marks of an earlier read, says of it.
+ */
+function captionedSecrets(elements: readonly Entry[], known: ReadonlySet<number>): ReadonlySet<number> {
 	const entries = elements.filter(({ role }) => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure"));
 	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
 	if (fields.length === 0) return new Set();
 	const written = ({ label, value }: Placed): string => `${label ?? ""} ${value ?? ""}`;
-	const texts = elements.filter((element) => element.role === "AXStaticText" && /\p{L}/u.test(written(element)));
-	const naming = new Set<Placed>(texts.filter((text) => namesSecret(written(text))));
-	if (naming.size === 0) return new Set();
-	return new Set(
-		fields
-			.filter((field) => {
-				const caption = captionOf(field, texts, entries);
-				return caption !== undefined && naming.has(caption);
-			})
-			.map((field) => field.id),
+	const typed = within(elements, entries);
+	const texts = elements.filter(
+		(element) => element.role === "AXStaticText" && !typed.has(element.id) && /\p{L}/u.test(written(element)),
 	);
+	if (known.size === 0 && !texts.some((text) => namesSecret(written(text))) && !entries.some(isSecureElement)) {
+		return new Set();
+	}
+	const verdicts = new Map<Entry, boolean | undefined>();
+	const isSecret = (field: Entry): boolean | undefined => {
+		if (verdicts.has(field)) return verdicts.get(field);
+		if (isSecureElement(field)) return true;
+		if (normalizeText(field.label) !== "") return false;
+		const caption = captionOf(field, texts, entries);
+		const box = caption === undefined ? previousBox(field, entries) : undefined;
+		const verdict =
+			caption !== undefined ? namesSecret(written(caption)) : box !== undefined ? isSecret(box) : undefined;
+		verdicts.set(field, verdict);
+		return verdict;
+	};
+	return new Set(fields.filter((field) => isSecret(field) ?? known.has(field.id)).map((field) => field.id));
 }
 
 /**
  * The same tree with every field captioned as a secret, and everything inside a secret field, marked secure, so its text
- * is hidden wherever it is shown. `within` says the whole tree is a part of such a field, read on its own.
+ * is hidden wherever it is shown. For a read of one part of a window, `inside` says that part lies in such a field, and
+ * `before` is the read it was chosen from: a field whose caption lies outside the part keeps its mark.
  */
-export function markSecretContents<T extends Placed & { id: number; children: readonly number[]; secure?: true }>(
+export function markSecretContents<T extends Entry>(
 	elements: T[],
-	within = false,
+	{ inside = false, before = [] }: { readonly inside?: boolean; readonly before?: readonly Entry[] } = {},
 ): T[] {
-	const captioned = captionedSecrets(elements);
-	const inside = new Set<number>(within ? elements.map((element) => element.id) : captioned);
-	const byId = new Map(elements.map((element) => [element.id, element] as const));
-	const pending = elements
-		.filter((element) => isSecureElement(element) || captioned.has(element.id))
-		.flatMap((element) => element.children);
-	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
-		if (inside.has(id)) continue;
-		inside.add(id);
-		pending.push(...(byId.get(id)?.children ?? []));
-	}
-	if (inside.size === 0) return elements;
-	return elements.map((element) => (inside.has(element.id) ? { ...element, secure: true as const } : element));
-}
-
-/**
- * `elements` with the marks their ids carried in `before`, an earlier read of the same window: a read of one part can
- * leave out the caption that marked a field in it.
- */
-export function keepSecretMarks<T extends { id: number; secure?: true }>(
-	before: readonly T[] | undefined,
-	elements: T[],
-): T[] {
-	const marked = new Set(before?.filter(({ secure }) => secure === true).map(({ id }) => id));
-	return marked.size === 0
-		? elements
-		: elements.map((element) => (marked.has(element.id) ? { ...element, secure: true as const } : element));
+	const known = new Set(before.filter(({ secure }) => secure === true).map(({ id }) => id));
+	const captioned = captionedSecrets(elements, known);
+	const contents = within(
+		elements,
+		elements.filter((element) => isSecureElement(element) || captioned.has(element.id)),
+	);
+	if (!inside && captioned.size === 0 && contents.size === 0) return elements;
+	return elements.map((element) =>
+		inside || captioned.has(element.id) || contents.has(element.id) ? { ...element, secure: true as const } : element,
+	);
 }
 
 /** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */

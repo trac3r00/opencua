@@ -376,6 +376,7 @@ describe("#given one observation #when the driver resolves its target window and
 			actions: [],
 			children,
 		});
+		let filled = false;
 		accessibilityMock.extractAccessibilityTree.mockImplementation(
 			(_pid: number, options: AccessibilityTreeOptions) => ({
 				axAvailable: true,
@@ -388,7 +389,11 @@ describe("#given one observation #when the driver resolves its target window and
 								node(1, "AXGroup", null, 70, [2]),
 								node(2, "AXTextField", "abc123", 70),
 							]
-						: [node(0, "AXGroup", null, 70, [1]), node(1, "AXTextField", "abc123", 70)],
+						: [
+								node(0, "AXGroup", null, 70, [1]),
+								node(1, "AXTextField", "abc123", 70, filled ? [2] : []),
+								...(filled ? [node(2, "AXStaticText", "abc123", 74)] : []),
+							],
 			}),
 		);
 		const computer = new MacOSHostComputer({ delivery: "background", stableElementIds: true });
@@ -402,6 +407,11 @@ describe("#given one observation #when the driver resolves its target window and
 				expect(part.elements).toMatchObject([{ role: "AXGroup" }, { role: "AXTextField", secure: true }]);
 				expect(part.elements[0]).not.toHaveProperty("secure");
 			}
+			filled = true;
+			const typed = await computer.getAppState(TARGET_PID, { ...options, subtreeOf: group.id });
+			expect(typed.elements).toHaveLength(3);
+			expect(typed.elements[2]).toMatchObject({ role: "AXStaticText", secure: true });
+			expect(typed.axChanges?.added).toMatchObject([{ role: "AXStaticText", secure: true }]);
 		} finally {
 			await computer.close();
 		}

@@ -157,7 +157,7 @@ describe("withoutSecret #given a web field that repeats its value inside #when s
 	it("hides a part of such a field that is read on its own, and still names a button in it", () => {
 		const part = [node(0, "AXGroup", null, null, [1, 2]), node(1, "AXStaticText", "abc123", "abc123")];
 		const show = node(2, "AXButton", "Show", null);
-		const shown = markSecretContents([...part, show], true).map(withoutSecret);
+		const shown = markSecretContents([...part, show], { inside: true }).map(withoutSecret);
 		expect(JSON.stringify(shown)).not.toContain("abc123");
 		expect(shown[2]).toMatchObject({ ...show, secure: true });
 	});
@@ -259,9 +259,52 @@ describe("markSecretContents #given fields without a label beside loose captions
 		).toEqual([1]);
 	});
 
-	it("hides every box of a code typed one digit at a time", () => {
-		const boxes = [0, 1, 2, 3].map((index) => field(index + 1, String(index), [150 + index * 40, 20, 32, 24]));
-		expect(hidden([text(0, "Verification code", [20, 24, 120, 16]), ...boxes])).toEqual([1, 2, 3, 4]);
+	it("hides every box of a code, under or beside its caption, whatever the boxes repeat inside", () => {
+		for (const [count, width, height, gap] of [
+			[4, 32, 24, 8],
+			[6, 44, 44, 12],
+			[8, 40, 40, 10],
+		] as const) {
+			const ids = Array.from({ length: count }, (_, index) => index + 1);
+			for (const caption of [
+				text(0, "Verification code", [20, 40 + height / 2 - 8, 120, 16]),
+				text(0, "Verification code", [150, 18, 120, 16]),
+			]) {
+				const boxes = ids.map((id) => ({
+					...field(id, String(id), [150 + (id - 1) * (width + gap), 40, width, height]),
+					children: [id + 100],
+				}));
+				const echoes = ids.map((id) => text(id + 100, `x${id}`, [160 + (id - 1) * (width + gap), 44, 12, 16]));
+				expect(hidden([caption, ...boxes, ...echoes])).toEqual([...ids, ...ids.map((id) => id + 100)]);
+			}
+		}
+	});
+
+	it("takes no text inside another field for a caption", () => {
+		for (const echo of [
+			[20, 44, 200, 16],
+			[24, 44, 44, 16],
+		] as const) {
+			expect(
+				hidden([
+					text(0, "User", [20, 20, 60, 16]),
+					{ ...field(1, "alice", [20, 40, 200, 24]), children: [2] },
+					text(2, "alice", echo),
+					text(3, "API Key", [240, 20, 80, 16]),
+					field(4, "abc123", [240, 40, 200, 24]),
+				]),
+			).toEqual([4]);
+		}
+	});
+
+	it("keeps the mark of an earlier read only while the field's caption is not in this one", () => {
+		const before = [{ ...field(1, "abc123", [90, 20, 200, 24]), secure: true as const }];
+		const shown = (elements: (ReturnType<typeof at> & { secure?: true })[]) =>
+			markSecretContents(elements, { before }).map((element) => element.secure === true);
+		const again = { ...field(1, "abc123", [90, 20, 200, 24]), children: [2] };
+		expect(shown([again, text(2, "abc123", [94, 24, 60, 16])])).toEqual([true, true]);
+		expect(shown([text(0, "City", [20, 24, 60, 16]), field(1, "Seoul", [90, 20, 200, 24])])).toEqual([false, false]);
+		expect(shown([field(5, "Seoul", [90, 20, 200, 24])])).toEqual([false]);
 	});
 
 	it("leaves a field with a label of its own, a far one and a document that mentions a password", () => {

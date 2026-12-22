@@ -23,7 +23,7 @@ import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } 
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
 import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
-import { isSecureElement, keepSecretMarks, markSecretContents } from "../knowledge/privacy.js";
+import { isSecureElement, markSecretContents } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
 import type {
@@ -1784,16 +1784,13 @@ export class MacOSHostComputer implements ComputerInterface {
 		} else {
 			this.lastViewportByPid.delete(app.pid);
 		}
-		const partOf = this.lastAxTreeByPid.get(app.pid)?.elements.find((element) => element.id === options?.subtreeOf);
-		elements = markSecretContents(normalizeAxTree(elements), partOf !== undefined && isSecureElement(partOf));
+		elements = normalizeAxTree(elements);
 		if (this.elementIds !== undefined && tree !== undefined) {
 			const observed = this.elementIds.observe(app.pid, targetWindow?.id, elements, {
 				complete: !tree.truncated,
 				subtreeOf: options?.subtreeOf,
 			});
 			elements = observed.elements;
-			if (options?.subtreeOf !== undefined)
-				elements = keepSecretMarks(this.lastAxTreeByPid.get(app.pid)?.elements, elements);
 			// An overlay whose element the tree does not list has no id to be named by.
 			overlays = overlays?.flatMap((overlay) => {
 				const elementId = observed.stableId(overlay.elementId);
@@ -1801,6 +1798,12 @@ export class MacOSHostComputer implements ComputerInterface {
 			});
 		}
 		const previousTree = this.lastAxTreeByPid.get(app.pid);
+		const chosenFrom = options?.subtreeOf === undefined ? undefined : previousTree?.elements;
+		const partOf = chosenFrom?.find((element) => element.id === options?.subtreeOf);
+		elements = markSecretContents(elements, {
+			inside: partOf !== undefined && isSecureElement(partOf),
+			...(chosenFrom === undefined || this.elementIds === undefined ? {} : { before: chosenFrom }),
+		});
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
 		// read is comparable with the observation before it.
 		const comparable =
