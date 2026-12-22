@@ -402,6 +402,23 @@ describe("#given one observation #when the driver resolves its target window and
 			expect(state.screenshotBase64).toBe(covered.toString("base64"));
 		});
 
+		it("covers a secret that only a read on the way to the page showed", async () => {
+			const window = element(0, "AXWindow", "Form", null, 0);
+			const page = { ...element(3, "AXWebArea", "Form", null, 0), children: [2] };
+			const shown = [[window], [window, field], [page, button]];
+			webContentMock.hostsWebPages.mockReturnValue(true);
+			let walked = 0;
+			accessibilityMock.extractAccessibilityTree.mockImplementation(() => {
+				const elements = shown[Math.min(walked, shown.length - 1)] ?? [];
+				walked += 1;
+				return { axAvailable: true, truncated: false, walkKey: "scoped-window-99", elements };
+			});
+			const state = await read({});
+			webContentMock.hostsWebPages.mockReturnValue(false);
+			expect(walked).toBe(3);
+			expect(state.screenshotBase64).toBe(covered.toString("base64"));
+		});
+
 		it("lets a warm frame stand in only for a window whose image was checked and whose last read was whole", async () => {
 			const computer = new MacOSHostComputer({ delivery: "background" });
 			const look = async (

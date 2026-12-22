@@ -1205,7 +1205,7 @@ The knobs that keep this tunable, all per call: `include_screenshot: false` skip
 and returns only element ids and geometry, which is the cheapest way to re-index before an
 element action; `include_accessibility_tree: false` is the mirror image — skip the
 settle wait and get the window image with no elements and no observation token (the window is still read
-once, to cover credential fields in the image); `settle_ms` caps the pre-capture UI settle wait (0 skips it);
+to cover credential fields in the image); `settle_ms` caps the pre-capture UI settle wait (0 skips it);
 `max_elements` caps a very large tree, `subtree_of` re-observes just one branch under the ids its
 elements already have, and `include_menu_bar` adds application menus when they are part of the task.
 When a tree is capped the answer says so in `elementsTruncated`, and a walk at a different budget

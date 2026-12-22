@@ -204,39 +204,57 @@ function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySe
 	return inside;
 }
 
+function isEntryRole(role: string): boolean {
+	return TEXT_ENTRY_ROLES.has(role) || role.includes("Secure");
+}
+
+function captionTexts(elements: readonly Entry[]): Entry[] {
+	const held = within(
+		elements,
+		elements.filter(({ role }) => isEntryRole(role) || PRESSED_ROLES.has(role)),
+	);
+	return elements.filter(
+		(element) => element.role === "AXStaticText" && !held.has(element.id) && /\p{L}/u.test(writtenOn(element)),
+	);
+}
+
+/** What the marked fields of an earlier read stood under or beside: a heading among it is no new name for one of them. */
+function captionsOfMarked(before: readonly Entry[]): ReadonlySet<string> {
+	const captions = captionsOf(
+		before.filter(({ role }) => isEntryRole(role)),
+		captionTexts(before),
+	);
+	return new Set(
+		[...captions].flatMap(([field, { texts }]) =>
+			field.secure ? texts.map((text) => normalizeText(writtenOn(text))) : [],
+		),
+	);
+}
+
 /**
- * The ids of fields without a label that go by a caption naming a secret. One whose caption this read does not show, or
- * shows only a text where forms also put hints, keeps what `wasHidden` says an earlier read made of it.
+ * The ids of fields without a label that go by a caption naming a secret. One keeps what `earlier` made of it when this
+ * read does not show its caption, or shows only a hint or a text it was marked beside.
  */
 function captionedSecrets(
 	elements: readonly Entry[],
-	wasHidden: ((id: number) => boolean) | undefined,
+	earlier: { readonly wasHidden: (id: number) => boolean; readonly before: readonly Entry[] } | undefined,
 ): ReadonlySet<number> {
-	const isEntry = (role: string): boolean => TEXT_ENTRY_ROLES.has(role) || role.includes("Secure");
-	const entries = elements.filter(({ role }) => isEntry(role));
+	const entries = elements.filter(({ role }) => isEntryRole(role));
 	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
 	if (fields.length === 0) return new Set();
-	const held = within(
-		elements,
-		elements.filter(({ role }) => isEntry(role) || PRESSED_ROLES.has(role)),
-	);
-	const texts = elements.filter(
-		(element) => element.role === "AXStaticText" && !held.has(element.id) && /\p{L}/u.test(writtenOn(element)),
-	);
-	if (
-		wasHidden === undefined &&
-		!texts.some((text) => namesSecret(writtenOn(text))) &&
-		!entries.some(isSecureElement)
-	) {
+	const texts = captionTexts(elements);
+	if (earlier === undefined && !texts.some((text) => namesSecret(writtenOn(text))) && !entries.some(isSecureElement)) {
 		return new Set();
 	}
 	const captions = captionsOf(entries, texts);
-	const isSecret = (field: Entry): boolean | undefined => {
+	const known = earlier === undefined ? undefined : captionsOfMarked(earlier.before);
+	const isSecret = (field: Entry): boolean => {
 		const caption = captions.get(field);
 		if (caption?.texts.some((text) => isSecureElement(text) || namesSecret(writtenOn(text)))) return true;
-		return caption?.certain === true ? false : undefined;
+		if (earlier?.wasHidden(field.id) !== true) return false;
+		return caption?.certain !== true || caption.texts.every((text) => known?.has(normalizeText(writtenOn(text))));
 	};
-	return new Set(fields.filter((field) => isSecret(field) ?? wasHidden?.(field.id) === true).map((field) => field.id));
+	return new Set(fields.filter(isSecret).map(({ id }) => id));
 }
 
 /**
@@ -255,8 +273,11 @@ export function markSecretContents<T extends Entry>(
 	const marked = new Set(part?.before.filter(({ secure }) => secure === true).map(({ id }) => id));
 	const anyMarked =
 		part !== undefined && root !== undefined && [...within(part.before, [root])].some((id) => marked.has(id));
-	const wasHidden = marked.size === 0 ? undefined : (id: number) => (part?.sameIds ? marked.has(id) : anyMarked);
-	const captioned = captionedSecrets(elements, wasHidden);
+	const wasHidden = (id: number): boolean => (part?.sameIds ? marked.has(id) : anyMarked);
+	const captioned = captionedSecrets(
+		elements,
+		part === undefined || marked.size === 0 ? undefined : { wasHidden, before: part.before },
+	);
 	const contents = within(
 		elements,
 		elements.filter((element) => isSecureElement(element) || captioned.has(element.id)),

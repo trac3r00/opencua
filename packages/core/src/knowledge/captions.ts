@@ -16,6 +16,7 @@ export interface Placed {
 }
 
 type Side = "left" | "above" | "right" | "below";
+const SIDES: readonly Side[] = ["left", "above", "right", "below"];
 
 /** How far a caption may stand from its field on each side, in heights of the caption's own line. */
 const REACH: Readonly<Record<Side, number>> = { left: 16, above: 1.5, right: 4, below: 1 };
@@ -119,6 +120,17 @@ export interface Caption {
 	readonly certain: boolean;
 }
 
+interface Candidate {
+	readonly text: Placed;
+	readonly gap: number;
+	/** How far it runs along the field, which settles two texts about as near. */
+	readonly along: number;
+}
+
+function isCloser(one: Candidate, other: Candidate): boolean {
+	return Math.abs(one.gap - other.gap) <= 1 ? one.along > other.along : one.gap < other.gap;
+}
+
 interface Named {
 	readonly text: Placed;
 	readonly side: Side;
@@ -127,21 +139,22 @@ interface Named {
 
 /**
  * What each field goes by, as a person reads a form: the nearest text to its left on its first line, else the one right
- * above it, else the short texts to its right and right below it, which also count when nearer than the one above. A text names one field, or the fields side by side
- * under it: one that another field took on an earlier side is passed over. The boxes of a code go by one caption
- * together. A field with nothing of the kind around it is left out.
+ * above it, else the short texts to its right and right below it, which also count when nearer than the one above. A
+ * text names one field, or the fields side by side under it: one that another field took on an earlier side is passed
+ * over. The boxes of a code go by one caption together, unless each has a name of its own. A field with nothing of the
+ * kind around it is left out.
  */
 export function captionsOf<T extends Placed>(entries: readonly T[], texts: readonly Placed[]): ReadonlyMap<T, Caption> {
 	const captions = new Map<T, Named[]>();
-	const owned = new Set<Placed>();
+	const owned = new Set<Placed>(texts.filter((text) => repeatsLabel(text, entries)));
 	const passedOver = new Map<T, Placed>();
 	const isCertain = (field: T): boolean =>
 		captions.get(field)?.some(({ side }) => side === "left" || side === "above") === true;
 	const isNamedFrom = { left: forwardNames("left"), above: forwardNames("above") };
 	/**
 	 * For a side forms put names on: whether a text there is rather the name of the field before it, to whose right or
-	 * under which it stands: nearer to that one, which has no caption as near as this. Each text is settled once, those of the
-	 * fields before it first, as a form is read.
+	 * under which it stands: nearer to that one, which has no caption as near as this. Each text is settled once, those
+	 * of the fields before it first, as a form is read.
 	 */
 	function forwardNames(side: "left" | "above"): (text: Placed) => boolean {
 		const gaps = new Map(
@@ -186,11 +199,13 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 		for (const field of entries) {
 			const at = visibleFrame(field);
 			if (at === undefined || isCertain(field)) continue;
-			let best: { text: Placed; gap: number } | undefined;
+			let best: Candidate | undefined;
 			for (const text of texts) {
 				const frame = owned.has(text) ? undefined : visibleFrame(text);
 				const gap = frame === undefined ? undefined : gapOn(side, at, frame);
-				if (gap !== undefined && (best === undefined || gap < best.gap)) best = { text, gap };
+				if (at === undefined || frame === undefined || gap === undefined) continue;
+				const found = { text, gap, along: side === "above" ? along("below", at, frame) : 0 };
+				if (best === undefined || isCloser(found, best)) best = found;
 			}
 			if (best === undefined) continue;
 			const line = best.text.frame?.height ?? 0;
@@ -208,10 +223,15 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			owned.add(text);
 		}
 	};
+	const isShared = (text: Placed): boolean =>
+		[...captions.values()].filter((named) => named.some((other) => other.text === text)).length > 1;
 	/** A text above a field can be the heading of the form, so one nearer to the field on another side counts as well. */
 	const mayTakeHint = (field: T, gap: number): boolean =>
-		captions.get(field)?.every((named) => named.side !== "left" && (named.side !== "above" || gap < named.gap)) !==
-		false;
+		captions
+			.get(field)
+			?.every(
+				({ side, text, gap: taken }) => side !== "left" && (side !== "above" || gap < taken || isShared(text)),
+			) !== false;
 	/** Gives each text still free to the field it stands nearest to on this side, or most along when several are level. */
 	const assignHints = (side: "right" | "below"): void => {
 		for (const text of texts) {
@@ -240,22 +260,61 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	};
 	assign("left");
 	assign("above");
-	const runs = codeRuns(entries, isCertain);
 	assignHints("right");
 	assignHints("below");
+	/** Whether a caption is this field's alone. A heading also stands over a box next to it that has no text above. */
+	const isOwn = (field: T, { text, side }: Named): boolean => {
+		const frame = visibleFrame(text);
+		if (isShared(text) || side !== "above" || frame === undefined) return !isShared(text);
+		return !entries.some((other) => {
+			const at = other === field ? undefined : visibleFrame(other);
+			if (at === undefined || gapOn("above", at, frame) === undefined) return false;
+			return captions.get(other)?.some((named) => named.side === "above") !== true;
+		});
+	};
+	const hasOwnName = (field: T, sides: readonly Side[] = SIDES): boolean =>
+		namesItself(field) ||
+		captions.get(field)?.some((named) => sides.includes(named.side) && isOwn(field, named)) === true;
+	const runs = codeRuns(entries, (field) => hasOwnName(field, ["left", "above"]));
 	return new Map(
 		entries.flatMap((field) => {
-			const own = captions.get(field) ?? [];
-			const shared = sharedCaption(runs.get(field), captions);
+			const own = (captions.get(field) ?? []).map(({ text }) => text);
+			const run = runs.get(field) ?? [];
+			const shared = run.every((box) => hasOwnName(box))
+				? []
+				: run.flatMap((box) => namesOf(box, captions.get(box)));
 			const contested = passedOver.get(field);
-			const all = shared === undefined ? own : [shared, ...own];
-			if (all.length === 0) return contested === undefined ? [] : [[field, { texts: [contested], certain: false }]];
-			return [[field, { texts: all.map(({ text }) => text), certain: isCertain(field) }]];
+			const all =
+				own.length === 0 && shared.length === 0 && contested !== undefined ? [contested] : [...shared, ...own];
+			return all.length === 0 ? [] : [[field, { texts: all, certain: isCertain(field) }]];
 		}),
 	);
 }
 
-/** The rows of boxes a code is typed into, by each box; a box with a caption of its own to its left or above starts one. */
+function namesOf(box: Placed, captions: readonly Named[] = []): readonly Placed[] {
+	const texts = captions.map(({ text }) => text);
+	return namesItself(box) ? [{ ...box, value: null }, ...texts] : texts;
+}
+
+/** Whether a text shows the label its nearest field already has of its own, so it names no other field. */
+function repeatsLabel(text: Placed, entries: readonly Placed[]): boolean {
+	const frame = visibleFrame(text);
+	const words = normalizeText(writtenOn(text));
+	if (frame === undefined || words === "") return false;
+	const distance = (field: Placed): number => {
+		const at = visibleFrame(field);
+		if (at === undefined) return Number.POSITIVE_INFINITY;
+		return Math.min(...SIDES.map((side) => Math.max(gapOn(side, at, frame) ?? Number.POSITIVE_INFINITY, 0)));
+	};
+	return entries.some((field) => {
+		const label = normalizeText(field.label);
+		if (label === "" || !(label.includes(words) || words.includes(label))) return false;
+		const own = distance(field);
+		return own < Number.POSITIVE_INFINITY && entries.every((other) => other === field || own < distance(other));
+	});
+}
+
+/** The rows of boxes a code is typed into, by each box; a box with a name of its own to its left or above starts one. */
 function codeRuns<T extends Placed>(
 	entries: readonly T[],
 	startsRun: (field: T) => boolean,
@@ -272,20 +331,4 @@ function codeRuns<T extends Placed>(
 		runs.set(field, run);
 	}
 	return runs;
-}
-
-/** The one caption of a row of code boxes, or undefined when each box has its own below it, as two short fields do. */
-function sharedCaption<T extends Placed>(
-	run: readonly T[] | undefined,
-	captions: ReadonlyMap<T, readonly Named[]>,
-): Named | undefined {
-	const head = run?.[0];
-	if (run === undefined || head === undefined) return undefined;
-	const under = (field: T): Named | undefined => captions.get(field)?.find(({ side }) => side === "below");
-	if (run.every((field) => under(field) !== undefined)) return undefined;
-	if (namesItself(head)) return { text: { ...head, value: null }, side: "left", gap: 0 };
-	const first = captions.get(head)?.[0];
-	return (
-		first ?? run.map(under).find((named) => named !== undefined) ?? captions.get(run[run.length - 1] ?? head)?.[0]
-	);
 }

@@ -2011,7 +2011,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				width: width * scaleX,
 				height: height * scaleY,
 			})),
-			...secretFramesOf([first, late], {
+			...secretFramesOf([first, ...late], {
 				windowBounds: window.bounds,
 				screenshotWidth: captured.width,
 				screenshotHeight: captured.height,
@@ -2199,7 +2199,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		try {
 			const captured = await image;
 			const late = await this.lateWindowTree(request.pid, screenshot?.window, tree ?? windowTree);
-			const windowTrees = [windowTree, late].filter((read) => read !== undefined);
+			const windowTrees = [windowTree, ...late].filter((read) => read !== undefined);
 			return { screenshot: captured, tree, ...(windowTrees.length === 0 ? {} : { windowTrees }) };
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
@@ -2215,7 +2215,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	/**
-	 * A window read again after its first image. WebKit builds a page's accessibility tree only once a client has asked
+	 * The window read again after its first image, each time it was. WebKit builds a page's accessibility tree only once a client has asked
 	 * for it, so the first walk misses a page the image already shows. The wait for it is bounded, and only for an app
 	 * with a page open somewhere.
 	 */
@@ -2223,19 +2223,20 @@ export class MacOSHostComputer implements ComputerInterface {
 		pid: number,
 		window: SkyLightTargetWindow | undefined,
 		first: ReturnType<typeof extractAccessibilityTree> | undefined,
-	): Promise<ReturnType<typeof extractAccessibilityTree> | undefined> {
-		if (window === undefined || this.picturedWindows.has(window.id)) return undefined;
+	): Promise<readonly ReturnType<typeof extractAccessibilityTree>[]> {
+		if (window === undefined || this.picturedWindows.has(window.id)) return [];
 		this.picturedWindows.add(window.id);
 		const showsPage = (tree: ReturnType<typeof extractAccessibilityTree>): boolean =>
 			tree.elements.some(({ role, children }) => role === "AXWebArea" && children.length > 0);
-		if (first === undefined || showsPage(first) || !hostsWebPages(pid)) return undefined;
+		if (first === undefined || showsPage(first) || !hostsWebPages(pid)) return [];
 		const deadline = Date.now() + SURFACE_PAGE_WAIT_MILLISECONDS;
-		let tree = readWindowTree(pid, window);
-		while (tree !== undefined && !showsPage(tree) && Date.now() < deadline) {
+		const reads: ReturnType<typeof extractAccessibilityTree>[] = [];
+		for (let tree = readWindowTree(pid, window); tree !== undefined; tree = readWindowTree(pid, window)) {
+			reads.push(tree);
+			if (showsPage(tree) || Date.now() >= deadline) break;
 			await new Promise((resolve) => setTimeout(resolve, SURFACE_PAGE_POLL_MILLISECONDS));
-			tree = readWindowTree(pid, window);
 		}
-		return tree;
+		return reads;
 	}
 
 	/**

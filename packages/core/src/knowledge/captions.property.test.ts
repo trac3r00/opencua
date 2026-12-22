@@ -19,14 +19,15 @@ const formGen = gen.record({
 	extra: gen.int(2, 30),
 	columnGap: gen.int(10, 40),
 	picks: gen.tuple(...Array.from({ length: 15 }, () => gen.int(0, NAMES.length - 1))),
+	labelled: gen.tuple(...Array.from({ length: 15 }, () => gen.bool(0.3))),
 	turn: gen.int(0, 40),
 });
 
 describe("the names of the fields of a form", () => {
-	it("#given names on one side of every field, nearer to it than to the next #when the form is read in any order #then exactly the fields with a secret name are hidden", () => {
+	it("#given names on one side of every field, nearer to it than to the next, some also its label #when the form is read in any order #then exactly the fields with a secret name are hidden", () => {
 		const run = forAll(
 			formGen,
-			({ side, heading, columns, rows, width, height, line, near, extra, columnGap, picks, turn }) => {
+			({ side, heading, columns, rows, width, height, line, near, extra, columnGap, picks, labelled, turn }) => {
 				const beside = side === "left" || side === "right";
 				const far = near + extra;
 				const columnStep = beside ? LABEL_WIDTH * 2 + width + columnGap + near : width + columnGap;
@@ -51,7 +52,7 @@ describe("the names of the fields of a form", () => {
 					return {
 						id: index,
 						role: "AXTextField",
-						label: null,
+						label: labelled[index] ? name : null,
 						value: "value",
 						frame: { x, y, width, height },
 						children: [],
