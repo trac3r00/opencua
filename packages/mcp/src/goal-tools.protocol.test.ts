@@ -1487,6 +1487,38 @@ describe("run_goals unlabelled field #given a text area the app leaves without a
 		expect(maps[0]).toEqual(maps[1]);
 	});
 
+	it("learns the same from previews that guess right and wrong at a hidden field", async () => {
+		const maps: unknown[] = [];
+		for (const guess of ["6274", "wrong"]) {
+			const computer = new FakeGuardedComputer();
+			computer.extraElements.push(secret());
+			const harness = await start(computer);
+			const ran = await harness.client.callTool({
+				name: "run_steps",
+				arguments: {
+					app: "Other",
+					observation_token: await observe(harness, "Other"),
+					steps: [
+						{ type: "set_value", target: NOTE, value: "x" },
+						{ type: "click", target: { label: "Open" } },
+					],
+				},
+			});
+			const { goals } = await runGoals(harness, {
+				targets: [{ app: "Other", observation_token: jsonPayload(ran)["observation_token"] }],
+				goals: [{ ...fillAfterOpen([write]), expect: { checks: [{ target: BODY, value: guess }] } }],
+			});
+			expect(goals.get("send")).toMatchObject({ status: "blocked", reason: "secure_check" });
+			const seen = await harness.client.callTool({
+				name: "get_app_state",
+				arguments: { app: "Other", profile: "fast", action_goal: "Open Note" },
+			});
+			maps.push(jsonPayload(seen)["action_map"]);
+		}
+		expect(maps[0]).toBeDefined();
+		expect(maps[0]).toEqual(maps[1]);
+	});
+
 	it("sends no fallback for either guess when a hidden second field shows on one read of the wait only", async () => {
 		const replies: unknown[] = [];
 		for (const guess of ["6274", "wrong"]) {

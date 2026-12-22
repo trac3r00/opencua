@@ -365,6 +365,11 @@ export interface VerifyRequest {
 	readonly checks?: readonly VerifyCheckRequest[] | undefined;
 	readonly windowTitle?: string | undefined;
 	readonly timeoutMs?: number | undefined;
+	/**
+	 * Asked of every read the checks would be judged on, in order. True leaves them uncompared, reported as not verified,
+	 * and ends the wait at that read, so nothing told or learned depends on what a secure field in it holds.
+	 */
+	readonly undecidable?: (state: AppState) => boolean;
 }
 
 export interface SetFieldUpdate {
@@ -463,11 +468,6 @@ export interface RunControl {
 	 * A caller with checks of its own then needs no second read of the same state.
 	 */
 	readonly onOutcome?: FreshStateCallback;
-	/**
-	 * Asked of every read `expect` is judged on, in order. True ends the wait at that read and drops what the checks said
-	 * of it, so neither the reply nor what is learned depends on what a secure field in it holds.
-	 */
-	readonly undecidable?: (state: AppState) => boolean;
 }
 
 /** The read a run_steps step resolves its control in: its elements and whether it covered the whole window tree. */
@@ -2945,33 +2945,23 @@ export class GuardedSession {
 				let verification =
 					expect === undefined ? undefined : await this.runChecks(expected.pid, outcome.state, expect);
 				let finalOutcome = outcome;
-				let undecidable = false;
-				const judge = (state: AppState): boolean => {
-					undecidable ||= control.undecidable?.(state) === true;
-					return undecidable;
-				};
-				judge(outcome.state);
 				if (
 					expect !== undefined &&
 					verification !== undefined &&
 					!verification.verified &&
-					!undecidable &&
 					expect.timeoutMs !== undefined
 				) {
-					const polled = await this.pollVerification(
-						expected.pid,
-						expect,
-						this.boundWindows.get(expected.pid),
-						{ state: outcome.state, verification, startedAt: verificationStartedAt },
-						{ undecidable: judge },
-					);
+					const polled = await this.pollVerification(expected.pid, expect, this.boundWindows.get(expected.pid), {
+						state: outcome.state,
+						verification,
+						startedAt: verificationStartedAt,
+					});
 					verification = polled.verification;
 					finalOutcome = this.outcomeFromState(expected.pid, expected.observation, polled.state, {
 						...outcome.timing,
 						verificationPoll: Math.round(performance.now() - verificationStartedAt),
 					});
 				}
-				if (undecidable) verification = { verified: false, checks: [] };
 				const windowEvents = await windowEventsPromise;
 				const closedWindows = this.closedWindowsSince(beforeAction, expected.pid);
 				const sentReports = reports.filter((entry) => entry.input_dispatched);
@@ -3833,10 +3823,7 @@ export class GuardedSession {
 			readonly verification: Verification;
 			readonly startedAt: number;
 		},
-		{
-			probe,
-			undecidable,
-		}: { readonly probe?: boolean; readonly undecidable?: RunControl["undecidable"] | undefined } = {},
+		{ probe }: { readonly probe?: boolean } = {},
 	): Promise<{ readonly state: AppState; readonly verification: Verification }> {
 		return pollVerification({
 			computer: this.computer,
@@ -3844,7 +3831,7 @@ export class GuardedSession {
 			initial,
 			timeoutMs: request.timeoutMs ?? 0,
 			probe: probe === true,
-			undecidable,
+			undecidable: request.undecidable,
 			assertOpen: () => this.assertOpen(),
 			window: async () => (windowId === undefined ? this.boundWindowOption(targetPid) : { windowId }),
 			check: (state, deadline) => this.runChecks(targetPid, state, request, deadline),
@@ -3857,6 +3844,7 @@ export class GuardedSession {
 		request: VerifyRequest,
 		deadline?: number,
 	): Promise<Verification> {
+		if (request.undecidable?.(state) === true) return { verified: false, checks: [] };
 		const byId = new Map<number, AXTreeElement>();
 		if (request.checks?.some((check) => check.target === undefined)) {
 			for (const element of state.elements) byId.set(element.id, element);

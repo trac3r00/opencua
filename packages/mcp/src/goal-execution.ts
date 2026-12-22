@@ -163,7 +163,11 @@ function checkRequest(check: GoalCheck): VerifyCheckRequest {
 }
 
 function verifyRequest(goal: GoalSpec, timeoutMs: number): VerifyRequest {
-	return { checks: goal.checks.map(checkRequest), timeoutMs };
+	return {
+		checks: goal.checks.map(checkRequest),
+		timeoutMs,
+		undecidable: (state) => matchesSecure(state, undefined, goal.checks),
+	};
 }
 
 /** The step as run_steps takes it: the control by its exact label and role, or its role alone, as a target query. */
@@ -807,9 +811,10 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 		const onOutcome: FreshStateCallback = (state, recall) => {
 			outcome = { state, recall };
 		};
+		const expected = verifyRequest(goal, goal.timeoutMs ?? 0);
 		let metSecure = false;
 		const undecidable = (state: AppState): boolean => {
-			metSecure ||= matchesSecure(state, undefined, goal.checks);
+			metSecure ||= expected.undecidable?.(state) === true;
 			return metSecure;
 		};
 		const admit = goalStepAdmission(goalSteps, (refused) => {
@@ -821,10 +826,10 @@ export async function runGoals(plan: GoalPlan, deps: GoalRunDeps): Promise<Goals
 				token,
 				goal.target,
 				goalSteps.map(toRunStep),
-				verifyRequest(goal, goal.timeoutMs ?? 0),
+				{ ...expected, undecidable },
 				deps.driver,
 				{},
-				{ admit, onOutcome, undecidable, onProgress, ...(signal === undefined ? {} : { signal }) },
+				{ admit, onOutcome, onProgress, ...(signal === undefined ? {} : { signal }) },
 			);
 		} catch (error: unknown) {
 			return {
