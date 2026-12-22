@@ -16,7 +16,7 @@ const formGen = gen.record({
 	height: gen.pick([20, 24, 32]),
 	line: gen.pick([14, 16, 18]),
 	near: gen.int(1, 10),
-	extra: gen.int(2, 30),
+	extra: gen.int(4, 30),
 	columnGap: gen.int(10, 40),
 	picks: gen.tuple(...Array.from({ length: 15 }, () => gen.int(0, NAMES.length - 1))),
 	labelled: gen.tuple(...Array.from({ length: 15 }, () => gen.bool(0.3))),
@@ -24,16 +24,36 @@ const formGen = gen.record({
 });
 
 describe("the names of the fields of a form", () => {
-	it("#given names on one side of every field, nearer to it than to the next, some also its label #when the form is read in any order #then exactly the fields with a secret name are hidden", () => {
+	it("#given names on one side of every field, clearly nearer to it than to the next, some also its label #when the form is read in any order #then exactly the fields with a secret name are hidden", () => {
 		const run = forAll(
 			formGen,
-			({ side, heading, columns, rows, width, height, line, near, extra, columnGap, picks, labelled, turn }) => {
+			({
+				side,
+				heading,
+				columns,
+				rows: drawn,
+				width,
+				height,
+				line,
+				near,
+				extra,
+				columnGap,
+				picks,
+				labelled,
+				turn,
+			}) => {
 				const beside = side === "left" || side === "right";
+				const rows = side === "below" && drawn === 2 ? 3 : drawn;
 				const far = near + extra;
 				const columnStep = beside ? LABEL_WIDTH * 2 + width + columnGap + near : width + columnGap;
 				const rowStep = beside ? height + 4 + extra : height + near + line + far;
-				const texts: { readonly name: string; readonly x: number; readonly y: number; readonly width: number }[] =
-					[];
+				const texts: {
+					readonly name: string;
+					readonly x: number;
+					readonly y: number;
+					readonly width: number;
+					readonly height?: number;
+				}[] = [];
 				const secret: number[] = [];
 				const used = picks.slice(0, columns * rows).map((pick) => NAMES[pick]);
 				const elements = Array.from({ length: columns * rows }, (_, index) => {
@@ -63,8 +83,9 @@ describe("the names of the fields of a form", () => {
 					texts.push({
 						name: "Sign in",
 						x: 20,
-						y: 100 - (side === "above" ? near + line : 0) - far - 22,
+						y: 100 - (side === "above" ? near + line : 0) - far - 24,
 						width: 80,
+						height: line + 6,
 					});
 				}
 				const captions = texts.map(({ name, ...place }, index) => ({
@@ -72,7 +93,7 @@ describe("the names of the fields of a form", () => {
 					role: "AXStaticText",
 					label: null,
 					value: name,
-					frame: { ...place, height: line },
+					frame: { height: line, ...place },
 					children: [],
 				}));
 				const listed = [...elements, ...captions];

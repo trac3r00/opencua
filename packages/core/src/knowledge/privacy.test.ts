@@ -299,6 +299,8 @@ describe("markSecretContents #given fields without a label beside loose captions
 				text(2, "PIN", [20, 50, 60, 16]),
 				field(3, "Seoul", [20, 90, 200, 24]),
 				text(4, "City", [20, 120, 60, 16]),
+				field(5, "minji", [20, 160, 200, 24]),
+				text(6, "User", [20, 190, 60, 16]),
 			]),
 		).toEqual([1]);
 	});
@@ -335,7 +337,6 @@ describe("markSecretContents #given fields without a label beside loose captions
 		for (const [near, far] of [
 			[6, 10],
 			[8, 12],
-			[6, 7],
 		] as const) {
 			const names = ["User", "Password", "City"];
 			for (const side of ["above", "below"] as const) {
@@ -433,9 +434,14 @@ describe("markSecretContents #given fields without a label beside loose captions
 	});
 
 	it("reads the name to the right of a field or below it under the heading of the form", () => {
-		const heading = text(9, "Sign in", [20, 0, 80, 14]);
+		const heading = text(9, "Sign in", [20, -8, 80, 22]);
 		const secret = field(1, "abc123", [20, 24, 200, 24]);
-		const next = [field(3, "Seoul", [20, 90, 200, 24]), text(4, "City", [20, 118, 60, 16])];
+		const next = [
+			field(3, "Seoul", [20, 90, 200, 24]),
+			text(4, "City", [20, 118, 60, 16]),
+			field(5, "minji", [20, 156, 200, 24]),
+			text(6, "User", [20, 184, 60, 16]),
+		];
 		expect(hidden([heading, secret, text(2, "PIN", [224, 28, 40, 16])])).toEqual([1]);
 		expect(hidden([heading, secret, text(2, "PIN", [20, 52, 40, 16]), ...next])).toEqual([1]);
 	});
@@ -502,33 +508,29 @@ describe("markSecretContents #given fields without a label beside loose captions
 		}
 	});
 
-	it("reads names above their fields though a line of help or a state stands under the last one", () => {
-		for (const [near, row, under] of [
-			[8, 6, 4],
-			[8, 6, 6],
-			[10, 4, 4],
-			[12, 8, 2],
-		] as const) {
-			for (const help of [
-				"Minimum 8 characters",
-				"최소 8자",
-				"Strong",
-				"Caps Lock is on",
-				"Good to go",
-				"8 characters",
-			]) {
-				const second = 44 + near + row + 16 + 24 - 8 + 8;
-				const form = [
-					text(1, "Email", [20, 44 - near - 16, 80, 16]),
-					field(2, "ana@example.com", [20, 44, 200, 24]),
-					text(3, "Password", [20, 68 + row, 88, 16]),
-					field(4, "abc123", [20, second, 200, 24]),
-					text(5, help, [20, second + 24 + under, 164, 14]),
-				];
-				for (const order of [form, [...form].reverse()]) {
-					expect([near, row, under, help, hidden(order).includes(4)]).toEqual([near, row, under, help, true]);
+	it("keeps a secret with its name above hidden whatever stands under the last field", () => {
+		const helps = ["Minimum 8 characters", "최소 8자", "Too short", "Strong", "Caps Lock is on", "Edit"];
+		const gaps = [2, 6, 10];
+		for (const first of [...gaps, undefined]) {
+			for (const [row, near, under] of gaps.flatMap((a) =>
+				gaps.flatMap((b) => gaps.map((c) => [a, b, c] as const)),
+			)) {
+				const top = 68 + row + 16 + near;
+				for (const [index, help] of helps.entries()) {
+					const height = index % 2 === 0 ? 14 : 16;
+					const form = [
+						...(first === undefined ? [] : [text(1, "Email", [20, 44 - first - 16, 80, 16])]),
+						field(2, "ana@example.com", [20, 44, 200, 24]),
+						text(3, "Password", [20, 68 + row, 88, 16]),
+						field(4, "abc123", [20, top, 200, 24]),
+						text(5, help, [20, top + 24 + under, 125, height]),
+					];
+					for (const order of [form, [...form].reverse()]) {
+						expect({ first, row, near, under, help, hidden: hidden(order).includes(4) }).toMatchObject({
+							hidden: true,
+						});
+					}
 				}
-				if (under !== row) expect([help, hidden(form)]).toEqual([help, [4]]);
 			}
 		}
 	});
