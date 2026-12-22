@@ -420,12 +420,16 @@ describe("#given one observation #when the driver resolves its target window and
 				const whole = await computer.getAppState(TARGET_PID, { ...options, settleMs: 0 });
 				const group = whole.elements.find((element) => element.role === "AXGroup");
 				if (group === undefined) throw new Error("the group was not read");
-				const events = [0, 1];
-				axEventsMock.watch.mockImplementationOnce(() => ({
-					drain: () => events.shift() ?? 0,
-					lastEventAt: () => Date.now(),
-					release: () => undefined,
-				}));
+				const changeDuringNextRead = (): number[] => {
+					const events = [0, 1];
+					axEventsMock.watch.mockImplementationOnce(() => ({
+						drain: () => events.shift() ?? 0,
+						lastEventAt: () => Date.now(),
+						release: () => undefined,
+					}));
+					return events;
+				};
+				const events = changeDuringNextRead();
 				const part = await computer.getAppState(TARGET_PID, { ...options, settleMs: 100, subtreeOf: group.id });
 				expect(events).toEqual([]);
 				expect(part.elements).toMatchObject([
@@ -433,6 +437,12 @@ describe("#given one observation #when the driver resolves its target window and
 					{ role: "AXTextField", secure: true },
 					{ role: "AXStaticText", secure: true },
 				]);
+				const field = part.elements[1];
+				if (field === undefined) throw new Error("the field was not read");
+				changeDuringNextRead();
+				const inner = await computer.getAppState(TARGET_PID, { ...options, settleMs: 100, subtreeOf: field.id });
+				expect(inner.elements).toMatchObject([{ role: "AXTextField", secure: true }, { secure: true }]);
+				expect(inner.axChanges).toBeUndefined();
 			} finally {
 				await computer.close();
 			}

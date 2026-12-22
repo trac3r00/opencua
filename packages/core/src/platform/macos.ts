@@ -85,7 +85,7 @@ import {
 	windowMinimizedForPid,
 	windowTitlesForPid,
 } from "./macos-ffi/accessibility.js";
-import type { AccessibilityTreeOptions } from "./macos-ffi/accessibility.js";
+import type { AccessibilityTreeOptions, AccessibilityTreeResult } from "./macos-ffi/accessibility.js";
 import { elementHitAtPoint } from "./macos-ffi/ax-hit-test.js";
 import { createAxEventWaiter, waitForAxQuiet, watchAxEvents } from "./macos-ffi/ax-observer.js";
 import { isAxMessagingTimeout } from "./macos-ffi/ax-timeout.js";
@@ -266,6 +266,12 @@ const KEYBOARD_FENCE_CLOCK: KeyboardFenceClock = {
 };
 /** The element a walk of one part of a window starts from, in that walk's own numbering. */
 const SUBTREE_ROOT = 0;
+
+/** What tells a walk's scope from another's, so only reads of one part are compared. */
+function scopeKeysOf({ walkKey, walkScopeKey }: AccessibilityTreeResult): Partial<AccessibilityTreeResult> {
+	return { walkKey, ...(walkScopeKey === undefined ? {} : { walkScopeKey }) };
+}
+
 /** Interval between accessibility-tree polls while waiting for the UI to settle. */
 const UI_SETTLE_POLL_MILLISECONDS = 40;
 /** How long, and how often, a surface's window is walked again until its page is in the tree (see awaitSurfacePage). */
@@ -2057,11 +2063,15 @@ export class MacOSHostComputer implements ComputerInterface {
 				deadlineMs: settleMs - (Date.now() - started),
 				now: () => Date.now(),
 			});
-			return await this.captureObservation(
-				walkOptions?.subtreeOf === undefined || captured.tree === undefined || captured.tree.elements.length === 0
-					? request
-					: { ...request, walkOptions: { ...walkOptions, subtreeOf: SUBTREE_ROOT } },
-			);
+			const first = captured.tree;
+			if (walkOptions?.subtreeOf === undefined || first === undefined || first.elements.length === 0) {
+				return await this.captureObservation(request);
+			}
+			const again = await this.captureObservation({
+				...request,
+				walkOptions: { ...walkOptions, subtreeOf: SUBTREE_ROOT },
+			});
+			return again.tree === undefined ? again : { ...again, tree: { ...again.tree, ...scopeKeysOf(first) } };
 		} finally {
 			waiter.release();
 		}
