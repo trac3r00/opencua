@@ -491,12 +491,13 @@ describe("#given one observation #when the driver resolves its target window and
 			const line = { text: "Password abc123", confidence: 1, box: { x: 100, y: 400, width: 200, height: 40 } };
 			const page = { ...element(3, "AXWebArea", "Welcome", null, 0), children: [2] };
 			const observer = new AsyncLocalStorage<"early" | "late">();
-			accessibilityMock.extractAccessibilityTree.mockImplementation(() => ({
-				axAvailable: true,
-				truncated: false,
-				walkKey: "scoped-window-99",
-				elements: observer.getStore() === "late" ? [page, button] : [button],
-			}));
+			let earlyReads = 0;
+			accessibilityMock.extractAccessibilityTree.mockImplementation(() => {
+				const isLate = observer.getStore() === "late";
+				if (!isLate) earlyReads += 1;
+				const elements = isLate ? [page, button] : [button];
+				return { axAvailable: true, truncated: false, walkKey: "scoped-window-99", elements };
+			});
 			const computer = new MacOSHostComputer({ delivery: "background" });
 			textReaderMock.read.mockResolvedValue([line]);
 			webContentMock.hostsWebPages.mockReturnValue(true);
@@ -504,17 +505,19 @@ describe("#given one observation #when the driver resolves its target window and
 				(await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99, includeAccessibilityTree: false }))
 					.screenshotBase64 !== "";
 			try {
-				let earlyDone = false;
+				let isEarlyDone = false;
 				const early = observer.run("early", look).finally(() => {
-					earlyDone = true;
+					isEarlyDone = true;
 				});
-				await new Promise((resolve) => setTimeout(resolve, 200));
-				let lateGiven = true;
-				while (!earlyDone) {
-					lateGiven &&= await observer.run("late", look);
+				while (earlyReads === 0) await new Promise((resolve) => setTimeout(resolve, 5));
+				const late: boolean[] = [];
+				while (!isEarlyDone) {
+					late.push(await observer.run("late", look));
 					await new Promise((resolve) => setTimeout(resolve, 5));
 				}
-				expect([await early, lateGiven]).toEqual([false, true]);
+				expect(await early).toBe(false);
+				expect(late.length).toBeGreaterThan(1);
+				expect(late).not.toContain(false);
 			} finally {
 				textReaderMock.read.mockResolvedValue([]);
 				webContentMock.hostsWebPages.mockReturnValue(false);

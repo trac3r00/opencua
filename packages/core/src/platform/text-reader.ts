@@ -50,6 +50,7 @@ export class TextReader {
 		  }
 		| undefined;
 	private nextId = 1;
+	private isClosed = false;
 	private stopTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(private readonly spawn: () => TextReaderWorker = startProcess) {}
@@ -72,7 +73,7 @@ export class TextReader {
 				if (this.waiting.isOverdue) return undefined;
 				await Promise.race([this.waiting.answer, late]);
 			}
-			if (isLate) return undefined;
+			if (isLate || this.isClosed) return undefined;
 			const answer = this.send(image);
 			const sent = this.waiting;
 			const texts = await Promise.race([answer, late]);
@@ -96,12 +97,19 @@ export class TextReader {
 			this.worker = worker;
 			worker.send({ id, image: new Uint8Array(image) }, () => this.end(worker));
 		} catch {
-			this.close();
+			this.stop();
 		}
 		return answer;
 	}
 
+	/** Ends the process for good. An image still waiting its turn gets no answer. */
 	close(): void {
+		this.isClosed = true;
+		this.stop();
+	}
+
+	/** Ends the process; the next image starts another. */
+	private stop(): void {
 		clearTimeout(this.stopTimer);
 		this.end(this.worker);
 	}
@@ -113,7 +121,7 @@ export class TextReader {
 
 	private stopAfter(milliseconds: number): void {
 		clearTimeout(this.stopTimer);
-		this.stopTimer = setTimeout(() => this.close(), milliseconds);
+		this.stopTimer = setTimeout(() => this.stop(), milliseconds);
 		this.stopTimer.unref?.();
 	}
 

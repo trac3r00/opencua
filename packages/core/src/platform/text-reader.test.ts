@@ -71,6 +71,15 @@ describe("reading the text of an image in another process", () => {
 		reader.close();
 	});
 
+	it("starts no worker once closed, also not for an image that waited its turn", async () => {
+		const { reader, workers } = readerWithWorkers();
+		const reads = [reader.read(image, LONG), reader.read(image, LONG)];
+		reader.close();
+		expect(await Promise.all(reads)).toEqual([undefined, undefined]);
+		expect(await reader.read(image, LONG)).toBeUndefined();
+		expect(workers.map(({ killed }) => killed)).toEqual([true]);
+	});
+
 	it("ends a worker the image did not reach, and one that never answers, so the next image is read", async () => {
 		vi.useFakeTimers();
 		try {
