@@ -301,6 +301,12 @@ describe("markSecretContents #given fields without a label beside loose captions
 		}
 	});
 
+	it("hides a part of the window whose earlier read is no longer known", () => {
+		const part = { before: [], chosen: 9, sameIds: false };
+		const [shown] = markSecretContents([field(1, "abc123", [90, 20, 200, 24])], part).map(withoutSecret);
+		expect(shown).toMatchObject({ value: HIDDEN_SECRET });
+	});
+
 	it("keeps the mark of an earlier read only while the field's caption is not in this one", () => {
 		const before = [
 			at(9, "AXGroup", null, null, [90, 20, 200, 24]),

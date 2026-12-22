@@ -299,7 +299,8 @@ function captionedSecrets(
 /**
  * The same tree with every field captioned as a secret, and everything inside a secret field, marked secure, so its text
  * is hidden wherever it is shown. For a read of one part of a window, `chosen` is the element it was read from, in the
- * read `before`: a part of a secret field is secret, and a field whose caption lies outside the part keeps its mark. When
+ * read `before`: a part of a secret field is secret, as is one `before` no longer tells of, and a field whose caption lies outside the
+ * part keeps its mark. When
  * ids do not carry over between reads (`sameIds` false), one marked field under `chosen` marks every such field.
  */
 export function markSecretContents<T extends Entry>(
@@ -307,7 +308,7 @@ export function markSecretContents<T extends Entry>(
 	part?: { readonly before: readonly Entry[]; readonly chosen: number; readonly sameIds: boolean },
 ): T[] {
 	const root = part?.before.find(({ id }) => id === part.chosen);
-	const inside = root !== undefined && isSecureElement(root);
+	const inside = part !== undefined && (root === undefined || isSecureElement(root));
 	const marked = new Set(part?.before.filter(({ secure }) => secure === true).map(({ id }) => id));
 	const anyMarked =
 		part !== undefined && root !== undefined && [...within(part.before, [root])].some((id) => marked.has(id));

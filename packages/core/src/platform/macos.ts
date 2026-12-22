@@ -264,6 +264,8 @@ const KEYBOARD_FENCE_CLOCK: KeyboardFenceClock = {
 	now: () => performance.now(),
 	sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
 };
+/** The element a walk of one part of a window starts from, in that walk's own numbering. */
+const SUBTREE_ROOT = 0;
 /** Interval between accessibility-tree polls while waiting for the UI to settle. */
 const UI_SETTLE_POLL_MILLISECONDS = 40;
 /** How long, and how often, a surface's window is walked again until its page is in the tree (see awaitSurfacePage). */
@@ -1803,9 +1805,9 @@ export class MacOSHostComputer implements ComputerInterface {
 		const latest = this.latestElementsByPid.get(app.pid);
 		elements = markSecretContents(
 			elements,
-			options?.subtreeOf === undefined || latest === undefined
+			options?.subtreeOf === undefined
 				? undefined
-				: { before: latest, chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
+				: { before: latest ?? [], chosen: options.subtreeOf, sameIds: this.elementIds !== undefined },
 		);
 		if (tree !== undefined) this.latestElementsByPid.set(app.pid, elements);
 		// Two walks of one scope that both ended before their element cap walked the same elements: a cheap capped outcome
@@ -2055,7 +2057,11 @@ export class MacOSHostComputer implements ComputerInterface {
 				deadlineMs: settleMs - (Date.now() - started),
 				now: () => Date.now(),
 			});
-			return await this.captureObservation(request);
+			return await this.captureObservation(
+				walkOptions?.subtreeOf === undefined || captured.tree === undefined || captured.tree.elements.length === 0
+					? request
+					: { ...request, walkOptions: { ...walkOptions, subtreeOf: SUBTREE_ROOT } },
+			);
 		} finally {
 			waiter.release();
 		}
