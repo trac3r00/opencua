@@ -8,6 +8,8 @@ import { resolveStateDir } from "./stop-switch.js";
 
 export const WINDOW_CLAIMS_FILE = "window-claims.json";
 export const DEFAULT_WINDOW_CLAIM_IDLE_MS = 10 * 60_000;
+/** How long a session that only looked at a window keeps others out of it: time to act on what it saw. */
+export const LOOKED_CLAIM_IDLE_MS = 30_000;
 const MIN_WINDOW_CLAIM_IDLE_MS = 1_000;
 const MAX_WINDOW_CLAIM_IDLE_MS = 8 * 60 * 60_000;
 /** A claim used again within this time is not rewritten: the file changes a few times a minute, not at every click. */
@@ -108,7 +110,8 @@ export interface WindowClaimOptions {
  * One window, one session, across every opencua process on this Mac. The first session that takes a token for a window,
  * sends it input, or opens it holds it; another session's input and token-issuing observation of that window are refused
  * (WINDOW_LEASED) with nothing sent, until the holder lets go: it releases the window, its session ends, its process
- * exits, the window closes, or it leaves the window unused for the idle limit. Reads that issue no token stay open to all.
+ * exits, the window closes, or it leaves the window unused for the idle limit. One that has only looked at the window
+ * gives way after thirty seconds unused. Reads that issue no token stay open to all.
  *
  * The claims are one file in the state directory, changed only under its file lock and replaced whole, so a reader
  * never sees half of a change. A claim of a process that no longer runs is dropped by whoever reads next, so a crashed
@@ -296,9 +299,12 @@ export class WindowClaims {
 	/** The claims of holders that still run and used their window within the idle limit. */
 	private live(): readonly ClaimRecord[] {
 		const now = this.clock();
+		const key = this.holder().key;
 		const identities = new Map<number, string | undefined>();
 		return this.read().flatMap((record) => {
-			if (now - record.touchedAt > this.idleMs) return [];
+			const lookedOnly = record.via === "observed" && record.holder !== key;
+			if (now - record.touchedAt > (lookedOnly ? Math.min(LOOKED_CLAIM_IDLE_MS, this.idleMs) : this.idleMs))
+				return [];
 			const owners = record.owners.filter((owner) => {
 				if (!identities.has(owner.pid)) identities.set(owner.pid, this.identify(owner.pid));
 				// A claim of a process that exited, or whose pid another process holds now, is nobody's.
