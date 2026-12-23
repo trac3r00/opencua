@@ -4,8 +4,9 @@
 
 ### A look no longer holds a window for ten minutes
 
-A session that only observed a window gives way to another session after 30 idle seconds. A session
-that sent it input or opened it keeps it for the full idle limit, as before.
+A session that only observed a window gives way to another session after 30 idle seconds, or sooner
+when `OPENCUA_WINDOW_CLAIM_IDLE_MS` is shorter. A session that sent it input or opened it keeps it
+for the full idle limit, as before.
 
 ### macOS accessibility verification
 

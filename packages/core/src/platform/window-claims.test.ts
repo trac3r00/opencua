@@ -131,6 +131,32 @@ describe("#given two opencua processes sharing one state directory", () => {
 		});
 	});
 
+	it("#when the configured idle limit is shorter than thirty seconds #then a look gives way at that limit", () => {
+		const claims = (pid: number) =>
+			new WindowClaims({
+				stateDir: () => stateDir,
+				clock: () => now,
+				idleMs: 5_000,
+				identify: (candidate) => running.get(candidate),
+				ownerPid: pid,
+			});
+		expect(claims(SESSION_A).claim({ appPid: FINDER, windowId: WINDOW }, "observed")).toBeUndefined();
+		now += 5_000;
+		expect(claims(SESSION_B).claim({ appPid: FINDER, windowId: WINDOW }, "observed")).toMatchObject({
+			pid: SESSION_A,
+		});
+		now += 1;
+		expect(claims(SESSION_B).claim({ appPid: FINDER, windowId: WINDOW }, "observed")).toBeUndefined();
+	});
+
+	it("#when a process ends long after a worker of it only looked #then its claim leaves the file", () => {
+		const claims = processClaims(SESSION_A);
+		withClaimHolder({ key: "worker-1" }, () => claims.claim({ appPid: FINDER, windowId: WINDOW }, "observed"));
+		now += 60_000;
+		claims.releaseProcess();
+		expect(recorded()).toEqual([]);
+	});
+
 	it("#when the holder only looked and nobody took the window #then its next use still finds it its own", () => {
 		const looked = processClaims(SESSION_A);
 		expect(looked.claim({ appPid: FINDER, windowId: WINDOW }, "observed")).toBeUndefined();

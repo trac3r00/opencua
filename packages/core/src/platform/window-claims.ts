@@ -222,7 +222,7 @@ export class WindowClaims {
 
 	/** This process is done: its own claims go, and it stops standing for the workers it acted for. */
 	releaseProcess(): void {
-		if (!this.live().some((record) => record.owners.some((owner) => owner.pid === this.ownerPid))) return;
+		if (!this.read().some((record) => record.owners.some((owner) => owner.pid === this.ownerPid))) return;
 		this.change((records) =>
 			records.flatMap((record) => {
 				const owners = record.owners.filter((owner) => owner.pid !== this.ownerPid);

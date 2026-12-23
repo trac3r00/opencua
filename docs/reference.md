@@ -805,7 +805,8 @@ at a time, and it is what the fields described below are.
    (`include_accessibility_tree=false`) stay open to everyone. A window is free again when its
    session ends, calls `manage_workers` `release_session`, cleans up, or exits, when the window
    closes, or after ten idle minutes (`OPENCUA_WINDOW_CLAIM_IDLE_MS`); a session that has only
-   observed it gives way to another after thirty idle seconds. A worker holds its window
+   observed it gives way to another after thirty idle seconds, or at that limit when it is
+   shorter. A worker holds its window
    as itself in every process that acts for it, and draws one cursor in one color there; owned
    surfaces are shared and never claimed. `OPENCUA_WINDOW_CLAIMS=off` turns claims off. The
    person's own front app is never switched: there a bound window that is not key is refused at
