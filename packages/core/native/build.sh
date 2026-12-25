@@ -6,7 +6,6 @@
 #   cursor-overlay   the agent cursor overlay.
 #   permission-drag  the panel `opencua permissions grant` attaches to System Settings, to drag the helper app
 #                    into a Privacy & Security list.
-#   password-fill    enters the saved Mac password in a password window after a Touch ID approval.
 #   virtual-space    the agents' own display and the picture-in-picture that shows it to the person.
 #
 # Both target macOS 15.0, the oldest macOS opencua supports. Calling an API newer than that without an

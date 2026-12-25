@@ -1978,7 +1978,9 @@ describe("#given a server that keeps element ids across reads #when a window's t
 
 		await computer.performAction(TARGET_PID, 1, "AXPress");
 
-		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 2, "AXPress");
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 2, "AXPress", {
+			offThread: true,
+		});
 		await computer.close();
 	});
 
@@ -2144,7 +2146,9 @@ describe("#given a server that keeps element ids across reads #when a window's t
 		await computer.performAction(TARGET_PID, 1, "AXPress");
 
 		expect(ids(second)).toEqual({ Replace: 0, Save: 1, Cancel: 2 });
-		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 1, "AXPress");
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 1, "AXPress", {
+			offThread: true,
+		});
 		await computer.close();
 	});
 });
@@ -2310,7 +2314,9 @@ describe("#given a noisy accessibility tree #when get_app_state runs #then non-d
 
 		expect(state.elements.map((element) => element.id)).toEqual([5]);
 		await computer.performAction(TARGET_PID, state.elements[0]?.id ?? -1, "AXPress");
-		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, "AXPress");
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, "AXPress", {
+			offThread: true,
+		});
 	});
 });
 
@@ -2637,7 +2643,9 @@ describe("#given an inactive observed app #when opening a native menu #then the 
 				expect.any(Function),
 				"menu",
 			);
-			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, action);
+			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, action, {
+				offThread: true,
+			});
 			expect(held).toBe(false);
 		} finally {
 			activation.mockRestore();

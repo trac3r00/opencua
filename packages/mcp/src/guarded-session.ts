@@ -4601,7 +4601,7 @@ export class GuardedSession {
 		}
 		const probe = this.windowProbe;
 		try {
-			const listed = await timed("windowProbe.before", () => probe({ withSpaces: true }));
+			const listed = await timed("windowProbe.before", () => probe({ withSpaces: true, withHidden: false }));
 			const placed = listed.some((window) => window.space !== undefined);
 			const open = listed.filter((window) => !placed || window.space !== undefined);
 			const baseline = open.map((window) => window.id);
@@ -4708,7 +4708,8 @@ export class GuardedSession {
 	): readonly { readonly window_id: number; readonly title: string }[] {
 		const before = baseline === undefined ? undefined : this.baselineWindows.get(baseline);
 		const after = baseline === undefined ? undefined : this.listingsAfter.get(baseline);
-		if (before === undefined || after === undefined) {
+		const appIsHidden = after?.some((window) => window.ownerPid === targetPid && window.hidden === true);
+		if (before === undefined || after === undefined || appIsHidden === true) {
 			return [];
 		}
 		// As in openWindowIds: once the listing places windows on Spaces, one on none is a window AppKit has just closed,
@@ -4720,7 +4721,6 @@ export class GuardedSession {
 				(window) =>
 					window.ownerPid === targetPid &&
 					!open.has(window.id) &&
-					window.hidden !== true &&
 					window.bounds.width >= MIN_NEW_WINDOW_EDGE &&
 					window.bounds.height >= MIN_NEW_WINDOW_EDGE,
 			)

@@ -1301,6 +1301,31 @@ export function performAction(element: AXUIElementRef, action: string): void {
 	});
 }
 
+/** Controls that show their press. A row or cell is not here: a press it refuses is sent to another element. */
+const BUTTON_ROLES: ReadonlySet<string> = new Set([
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+	"AXMenuButton",
+]);
+
+/** performAction off this thread: it settles once the app has carried the action out. */
+function performActionOffThread(element: AXUIElementRef, action: string): Promise<void> {
+	const name = toCFString(action);
+	return new Promise<void>((resolve, reject) => {
+		AXUIElementPerformAction.async(element, name, (failure: unknown, error: number) => {
+			try {
+				if (failure !== null && failure !== undefined) throw failure;
+				assertAXSuccess("AXUIElementPerformAction", error);
+				resolve();
+			} catch (reason) {
+				reject(reason);
+			}
+		});
+	}).finally(() => cfRelease(name));
+}
+
 export function setAttributeValue(element: AXUIElementRef, attribute: string, value: CFTypeRef): void {
 	withCFString(attribute, (attributeReference) => {
 		assertAXSuccess("AXUIElementSetAttributeValue", AXUIElementSetAttributeValue(element, attributeReference, value));
@@ -2668,8 +2693,19 @@ function actOnGoToFolder(element: AXUIElementRef, sheet: AXUIElementRef, action:
 	return true;
 }
 
-export function performActionByIndex(pid: number, elementIndex: number, requested: string): void {
+/**
+ * With `offThread` the press of a control goes out off this thread and a promise says when the app is done with it: a
+ * native button holds its press for about 100 ms while it shows it, and every other app this process drives would
+ * wait. Everything else is carried out before this returns.
+ */
+export function performActionByIndex(
+	pid: number,
+	elementIndex: number,
+	requested: string,
+	options: { readonly offThread?: boolean } = {},
+): void | Promise<void> {
 	const element = refetchElement(pid, elementIndex);
+	let handedOver = false;
 	try {
 		if (!requested.startsWith("AXScroll")) {
 			assertNotUnderOpenSheet(element);
@@ -2699,6 +2735,15 @@ export function performActionByIndex(pid: number, elementIndex: number, requeste
 		if (action in SCROLL_PAGE_DIRECTIONS && scrollOnePageWithScrollBar(element, action)) {
 			return;
 		}
+		if (
+			options.offThread === true &&
+			action === K_AX_PRESS_ACTION &&
+			BUTTON_ROLES.has(copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "")
+		) {
+			webFieldFocusedByPress.delete(pid);
+			handedOver = true;
+			return performActionOffThread(element, action).finally(() => releaseAXElement(element));
+		}
 		performElementAction(element, action);
 		// Pressing a text field in web content does not move keyboard focus to it, so typing that
 		// follows would land wherever focus was (Safari's address bar). A click focuses the field, so
@@ -2718,7 +2763,7 @@ export function performActionByIndex(pid: number, elementIndex: number, requeste
 			}
 		}
 	} finally {
-		releaseAXElement(element);
+		if (!handedOver) releaseAXElement(element);
 	}
 }
 

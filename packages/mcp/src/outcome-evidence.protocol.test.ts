@@ -180,6 +180,19 @@ describe("#given a Go to Folder sheet over a Save sheet, whose closing leaves th
 		expect(payload["closed_windows"]).toEqual([{ window_id: 90, title: "Go to Folder" }]);
 	});
 
+	it("#when the app is hidden after the action and a window left the listing #then no window is said to have closed", async () => {
+		let open: TopLevelWindow[] = [window(71, "Documents", 500), window(90, "Go to Folder", 460)];
+		const harness = await start(async () => open);
+		const token = await observe(harness);
+		harness.computer.inputGate = async () => {
+			open = [{ ...window(71, "Documents", 500), hidden: true }];
+		};
+
+		const payload = await call(harness, "press_keys", { observation_token: token, keys: "return" });
+
+		expect(payload).not.toHaveProperty("closed_windows");
+	});
+
 	it("#when only a helper strip went away #then nothing is called a change", async () => {
 		let open = [window(71, "Documents", 500), window(91, "", 20)];
 		const harness = await start(async () => open);

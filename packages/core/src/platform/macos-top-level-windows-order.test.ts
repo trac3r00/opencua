@@ -105,6 +105,16 @@ describe("listTopLevelWindows #given an all-windows listing whose order differs 
 		expect(windows.map((window) => window.id)).toEqual([2]);
 		expect(windows[0]?.stacking).toEqual({ z: 1, occludedBy: [bar, byFront], visibleFraction: 0.45 });
 		expect(native.spacesAskedFor).toEqual([2]);
-		expect(native.hiddenAskedFor).toEqual([20]);
+		expect(native.hiddenAskedFor).toEqual([]);
+	});
+
+	it("#when every app is asked for #then only an app that draws no window is asked whether it is hidden, and none when nobody wants to know", async () => {
+		native.hiddenAskedFor.length = 0;
+
+		await listTopLevelWindows({ includeOffscreen: true, withSpaces: true });
+		expect(native.hiddenAskedFor).toEqual([parked.ownerPid]);
+
+		await listTopLevelWindows({ includeOffscreen: true, withSpaces: true, withHidden: false });
+		expect(native.hiddenAskedFor).toEqual([parked.ownerPid]);
 	});
 });

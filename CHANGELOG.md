@@ -27,6 +27,10 @@ A move is also no longer dropped when the overlay cannot say where the cursor is
 The check before each action looks up its one app directly instead of listing every running app, which took about 90 ms
 on a busy Mac. The drawn cursor travels in 110 ms instead of 160 ms.
 
+Pressing a button in one app no longer holds up work in the others: a native button keeps its press for about 100 ms, and
+that wait now happens beside the server's other work. Listing the windows around each action asks each app only for what
+can have changed. On one busy Mac, three clicks in each of four apps at once took about 2 s instead of 5 s or more.
+
 ### macOS 27 permission lists
 
 `opencua doctor` and `opencua permissions grant` name the Accessibility list as your macOS shows it: Device Control and

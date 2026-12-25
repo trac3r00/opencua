@@ -226,6 +226,7 @@ const COPY_SETTLE_POLLS = 10;
 const COPY_SETTLE_POLL_MILLISECONDS = 30;
 /** How long a window read as on a hidden Space is given before that is read again (see stillOnHiddenSpace). */
 const SPACE_RECHECK_MILLISECONDS = 250;
+const CAPTURE_ALLOWED_MILLISECONDS = 5_000;
 
 /**
  * Whether window `windowId` is still on a Space no display shows, read again a moment after the first read said so,
@@ -338,6 +339,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly clipboard = new ClipboardOwnership(pasteboardChangeCount);
 	private readonly unansweredAccessibility = new UnansweredAccessibility();
 	private readonly lastViewportByPid = new Map<number, ScreenshotViewport>();
+	private captureAllowedUntil = 0;
 	/** Each app's latest tree, per cursor where cursors have lanes, like the element ids it describes. */
 	private readonly lastAxTreeByPid = new CursorKeyedObservations<{
 		readonly elements: AXTreeElement[];
@@ -546,6 +548,18 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	async doubleClick(position: Point, options?: PointerOptions): Promise<void> {
 		await this.pointerBurst(() => this.input.doubleClick(position, options?.modifiers), options?.modifiers);
+	}
+
+	/**
+	 * screenCaptureAllowed for a read, a yes kept for a moment: asking takes 16 to 50 ms on a busy Mac. A capture that
+	 * is then refused asks again before anything that could raise the permission prompt.
+	 */
+	private mayCapture(): boolean {
+		const now = performance.now();
+		if (now < this.captureAllowedUntil) return true;
+		const allowed = screenCaptureAllowed();
+		if (allowed) this.captureAllowedUntil = now + CAPTURE_ALLOWED_MILLISECONDS;
+		return allowed;
 	}
 
 	/** A password goes from the person to macOS: no agent text or key reaches a window that asks for one. */
@@ -1638,7 +1652,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					? ("window-minimized" as const)
 					: locked
 						? ("screen-locked" as const)
-						: screenCaptureAllowed()
+						: this.mayCapture()
 							? undefined
 							: ("screen-recording-permission" as const);
 		const isIphoneMirroring = isIphoneMirroringBundle(app.bundleId);
@@ -2481,8 +2495,11 @@ export class MacOSHostComputer implements ComputerInterface {
 			// before the element is even scrolled into view.
 			this.input.requireAwayToShow(targetPid, window, "menu");
 		}
-		const press = (): void =>
-			this.onElement(targetPid, elementIndex, (walkId) => performActionByIndex(targetPid, walkId, action));
+		const press = async (): Promise<void> => {
+			await this.onElement(targetPid, elementIndex, (walkId) =>
+				performActionByIndex(targetPid, walkId, action, { offThread: true }),
+			);
+		};
 		await this.showElement(targetPid, elementIndex, !action.startsWith("AXScroll"), action.startsWith("AXScroll"));
 		// Pressing or focusing an element can make its app activate itself (Safari does for a web
 		// field); background delivery hands the front back to the person's app when that happens.
@@ -2491,22 +2508,14 @@ export class MacOSHostComputer implements ComputerInterface {
 			if (opensMenu) {
 				// AppKit accepts popup actions while inactive but does not show them, and the menu closes once its app is
 				// told it is not active: the app is told it is active until the next call on it (the pick) has ended.
-				await this.input.withWindowCommand(
-					targetPid,
-					window,
-					() => true,
-					async () => {
-						press();
-					},
-					"menu",
-				);
+				await this.input.withWindowCommand(targetPid, window, () => true, press, "menu");
 				return;
 			}
 			// Any other press claims nothing: a button that opens or closes a window (a sheet's Save, a panel's Open) does
 			// so as an inactive app's, behind the person's app. As a call on the app it ends a menu kept open for it.
-			await this.input.inInputCall(targetPid, async () => press());
+			await this.input.inInputCall(targetPid, press);
 		} else {
-			press();
+			await press();
 		}
 	}
 

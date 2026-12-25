@@ -1028,7 +1028,7 @@ describe("#given an observed menu bar item #when perform_secondary_action presse
 
 		await computer.performAction(PID, 5, "AXPress");
 
-		expect(accessibility.performActionByIndex).toHaveBeenCalledWith(PID, 5, "AXPress");
+		expect(accessibility.performActionByIndex).toHaveBeenCalledWith(PID, 5, "AXPress", { offThread: true });
 		expect(menu.invokeMenu).not.toHaveBeenCalled();
 		await computer.close();
 	});

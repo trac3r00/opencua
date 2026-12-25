@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { vi } from "@opencua/test-support";
+import { vi, withOffThreadForm } from "@opencua/test-support";
 
 const koffiMock = vi.hoisted(() => {
 	type Reference = {
@@ -186,12 +186,14 @@ const koffiMock = vi.hoisted(() => {
 			location: Number(buffer.readBigInt64LE(0)),
 			length: Number(buffer.readBigInt64LE(8)),
 		})),
-		AXUIElementPerformAction: vi.fn((element: Reference, action: Reference) => {
-			if (action.value === undefined || !element.actions?.includes(action.value)) return -25206;
-			if (element === targetButton && action.value === "AXPress") observableState.pressCount += 1;
-			if (action.value === "AXPress") observableState.pressedTitles.push(element.attributes?.["AXTitle"] ?? "");
-			return 0;
-		}),
+		AXUIElementPerformAction: withOffThreadForm(
+			vi.fn((element: Reference, action: Reference): number => {
+				if (action.value === undefined || !element.actions?.includes(action.value)) return -25206;
+				if (element === targetButton && action.value === "AXPress") observableState.pressCount += 1;
+				if (action.value === "AXPress") observableState.pressedTitles.push(element.attributes?.["AXTitle"] ?? "");
+				return 0;
+			}),
+		),
 		AXUIElementSetAttributeValue: vi.fn((element: Reference, attribute: Reference, value: Reference) => {
 			if (element === applicationElement && attribute.value === "AXManualAccessibility") return 0;
 			if (element !== textField) return -25205;
@@ -1542,6 +1544,30 @@ describe("#given an AX element index from an accessibility snapshot", () => {
 		);
 		performActionByIndex(process.pid, button?.id ?? -1, "AXPress");
 		expect(koffiMock.observableState.pressCount).toBe(1);
+	});
+
+	it("#when a button is pressed off this thread #then the call returns before the app is done and settles after", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		const button = extractAccessibilityTree(process.pid).elements.find(
+			(element) => element.label === "Target Button",
+		);
+
+		const pressed = performActionByIndex(process.pid, button?.id ?? -1, "AXPress", { offThread: true });
+		expect(koffiMock.observableState.pressCount).toBe(0);
+		await pressed;
+		expect(koffiMock.observableState.pressCount).toBe(1);
+	});
+
+	it("#when the app refuses a press sent off this thread #then the promise rejects with the native error", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		const button = extractAccessibilityTree(process.pid).elements.find(
+			(element) => element.label === "Target Button",
+		);
+		koffiMock.accessibilityFunctions.AXUIElementPerformAction.mockImplementationOnce(() => -25204);
+
+		await expect(performActionByIndex(process.pid, button?.id ?? -1, "AXPress", { offThread: true })).rejects.toThrow(
+			"AXUIElementPerformAction failed with AXError -25204",
+		);
 	});
 });
 

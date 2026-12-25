@@ -7,7 +7,7 @@ import { filePanelServiceClient } from "./macos-ffi/file-panel-service.js";
 import { screenCaptureAllowed } from "./macos-ffi/screenshot.js";
 import { type ManagedDisplaySpaces, managedDisplaySpaces, spacesForWindows } from "./macos-ffi/sls-spaces.js";
 import { listWindows } from "./macos-ffi/window-list.js";
-import { applicationIsHidden, findRunningApplication } from "./macos-ffi/workspace.js";
+import { applicationIsHidden, runningBundleId } from "./macos-ffi/workspace.js";
 import { frontmostPid } from "./macos-frontmost.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
 import {
@@ -141,6 +141,8 @@ export interface TopLevelWindowOptions {
 	readonly titlesFor?: "all" | readonly number[];
 	/** Say which Space and display each window is on, whether that Space is the one shown now, and whether its app is hidden. */
 	readonly withSpaces?: boolean;
+	/** False leaves out whether each app is hidden, which costs a request per app that draws no window. */
+	readonly withHidden?: boolean;
 	/** Apps (by pid) whose private browser windows are marked; one accessibility request per app. */
 	readonly privacyFor?: readonly number[];
 	/**
@@ -195,13 +197,16 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 			: fillWindowTitles(wanted, options.titlesFor, windowTitlesForPid);
 	const titled = markMaskedWindows(
 		options.privacyFor === undefined ? filled : markPrivateWindows(filled, options.privacyFor, windowTitlesForPid),
-		(pid) => findRunningApplication(pid)?.bundleId,
+		runningBundleId,
+	);
+	const appsDrawingWindows = new Set(
+		windows.flatMap((window) => (window.onScreen === true ? [window.owner?.processId] : [])),
 	);
 	const placed =
 		options.withSpaces === true
 			? markHiddenAppWindows(
 					placeOnSpaces(titled, spacesForWindows(titled.map((window) => window.id)), managedDisplaySpaces()),
-					applicationIsHidden,
+					(pid) => options.withHidden !== false && !appsDrawingWindows.has(pid) && applicationIsHidden(pid),
 				)
 			: titled;
 	const displayed = options.withDisplays === true ? placeOnDisplays(placed, onlineDisplayInfo()) : placed;

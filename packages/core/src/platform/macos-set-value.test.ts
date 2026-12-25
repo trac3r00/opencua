@@ -206,7 +206,7 @@ describe("#given an accessibility press #when it is performed #then it stays a p
 
 			expect(input.glidePointer).toHaveBeenCalledWith({ x: 140, y: 210 }, 1234);
 			expect(input.showPointer).toHaveBeenCalledWith({ x: 140, y: 210 }, true, 1234);
-			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(1234, 7, "AXPress");
+			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(1234, 7, "AXPress", { offThread: true });
 			expect(input.showKeyboard).not.toHaveBeenCalled();
 			expect(input.glideKeyboard).not.toHaveBeenCalled();
 		} finally {

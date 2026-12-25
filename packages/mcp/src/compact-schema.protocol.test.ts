@@ -27,8 +27,7 @@ const STANDARD_BUDGET_BYTES = 23_900;
 // The default is now the standard list, 22,708 bytes. Then the open_url step and its `url` field (36,296 bytes on
 // 2026-12-06; standard 22,825), then list_displays, in the full list only (36,552 bytes on 2026-12-06), then the
 // `virtual_space` tool, also full only (37,066 bytes on 2026-12-06), then the single `phone` tool for iPhone/iPad
-// control adapted from agent-iphone, full only (38,541 bytes on 2026-12-10), then `enter_saved_password`, full only
-// (38,832 bytes on 2026-12-25).
+// control adapted from agent-iphone, full only (38,541 bytes on 2026-12-10).
 const FULL_BUDGET_BYTES = 38_850;
 
 let closeHarness: (() => Promise<void>) | undefined;
