@@ -343,7 +343,6 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly clipboard = new ClipboardOwnership(pasteboardChangeCount);
 	private readonly unansweredAccessibility = new UnansweredAccessibility();
 	private readonly lastViewportByPid = new Map<number, ScreenshotViewport>();
-	/** Each observed window's screenshot viewport, so a later read of another window of the same pid cannot remap it. */
 	private readonly viewportByWindow = new Map<string, ScreenshotViewport>();
 	/** Each app's latest tree, per cursor where cursors have lanes, like the element ids it describes. */
 	private readonly lastAxTreeByPid = new CursorKeyedObservations<{

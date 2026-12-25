@@ -2476,6 +2476,19 @@ describe("#given a prior get_app_state #when reading the screenshot viewport #th
 			{ id: 99, owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
 			{ id: 42, owner: { processId: TARGET_PID }, bounds: otherBounds },
 		]);
+		childProcessMock.execFile.mockReset();
+		for (let call = 0; call < 2; call += 1) {
+			childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+				callback(
+					null,
+					JSON.stringify([{ name: "Finder", bundleId: "com.apple.finder", pid: TARGET_PID, isActive: true }]),
+					"",
+				);
+			});
+			childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+				callback(null, fakePng(2560, 1600), "");
+			});
+		}
 		const computer = new MacOSHostComputer({ delivery: "background" });
 		try {
 			await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99 });

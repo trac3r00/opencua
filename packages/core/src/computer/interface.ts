@@ -72,8 +72,9 @@ export interface ComputerInterface {
 	 * Viewport that maps a window screenshot onto global logical screen coordinates.
 	 * Inside an input scope bound to a window, this is that window's observation, not
 	 * the last window any session read for `targetPid`. Unscoped, it is the most recent
-	 * `get_app_state` screenshot for `targetPid`. Undefined when no window-scoped
-	 * screenshot is available.
+	 * `get_app_state` screenshot for `targetPid`. When no observation is stored, the
+	 * host may derive a viewport from the live target window. Undefined when no
+	 * window-scoped screenshot is available.
 	 */
 	getScreenshotViewport(targetPid: number): Promise<ScreenshotViewport | undefined>;
 	listApps(): Promise<AppInfo[]>;
