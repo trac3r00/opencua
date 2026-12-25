@@ -2160,6 +2160,7 @@ export class MacOSInputController {
 			this.beforeInput();
 			const targetWindow = await this.pointerWindow(call, position);
 			this.requirePointerWindow(call, targetWindow);
+			this.frameWindow(call.pid, targetWindow);
 			this.checkpoint(call);
 			const post = this.clickPost(call);
 			if (call.pid !== undefined && targetWindow !== undefined) await this.bringForward(call.pid, targetWindow);
@@ -2663,7 +2664,13 @@ export class MacOSInputController {
 		if (!this.isBackground || this.backgroundCues) this.overlay.setMode("pointer", pid);
 	}
 
+	/** The cursor went somewhere else since it was aimed: a glide to that aim has to travel again. */
+	private dropAim(pid: number | undefined): void {
+		if (pid !== undefined) this.aims.delete(pid);
+	}
+
 	private markPointer(position: Point, pid = this.currentTargetPid): void {
+		this.dropAim(pid);
 		this.pointerFor(pid).moveTo(position);
 		if (!this.isBackground || this.backgroundCues) {
 			this.overlay.set(position, pid);
@@ -2675,6 +2682,7 @@ export class MacOSInputController {
 	}
 
 	private trackPointer(position: Point, pid = this.currentTargetPid): void {
+		this.dropAim(pid);
 		this.pointerFor(pid).moveTo(position);
 		if (this.isBackground && !this.backgroundCues) {
 			return;
@@ -2733,6 +2741,19 @@ export class MacOSInputController {
 			return;
 		}
 		await this.overlay.glide(position, from, pid);
+	}
+
+	/**
+	 * Take the session's own cursor to a control of the menu bar, the Dock or a system panel and wait until it is there.
+	 * That cursor is drawn over every window, since no app window holds the control: its caller hides it afterwards.
+	 */
+	async glideScreenPointer(position: Point): Promise<void> {
+		await this.glidePointer(position, undefined);
+		if (!this.isBackground || this.backgroundCues) this.overlay.setMode("click", undefined);
+	}
+
+	hideScreenPointer(): void {
+		this.overlay.hide();
 	}
 
 	/** Keep the keyboard cue up with the text caret while typing. */

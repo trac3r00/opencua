@@ -230,6 +230,20 @@ export function createCursorOverlay(
 		}
 	}
 
+	const unresponsive = new WeakSet<OverlayTransport>();
+
+	/**
+	 * Resolves once the overlay has taken what was sent, so a glide is timed from when it starts: the first one of a
+	 * session has to wait for the overlay's process to come up. An overlay that does not is waited for once.
+	 */
+	async function delivered(): Promise<void> {
+		const transport = transportsByIdentity.get(currentCursorIdentity());
+		if (transport?.flush === undefined || unresponsive.has(transport)) return;
+		const started = performance.now();
+		await transport.flush(OVERLAY_START_WAIT_MILLISECONDS);
+		if (performance.now() - started >= OVERLAY_START_WAIT_MILLISECONDS) unresponsive.add(transport);
+	}
+
 	return {
 		state(options?: { readonly deadlineMs?: number }): Promise<CursorState | null> {
 			const identity = currentCursorIdentity();
@@ -252,6 +266,7 @@ export function createCursorOverlay(
 					: `set ${Math.round(point.x)} ${Math.round(point.y)} ${Math.round(from.x)} ${Math.round(from.y)}\n`,
 				pid,
 			);
+			await delivered();
 			// Motion off (configuration undefined) draws the cursor in place: there is nothing to wait for.
 			if (configuration !== undefined) await delay(glideWaitMilliseconds(configuration, from, point));
 		},
@@ -376,6 +391,9 @@ export function agentPaced(motion: CursorMotionConfig | undefined): CursorMotion
 	return { ...motion, glideDurationMs: AGENT_GLIDE_MILLISECONDS };
 }
 
+/** The longest an action waits for the overlay's process to start; it listened after 250 to 400 ms when measured. */
+const OVERLAY_START_WAIT_MILLISECONDS = 700;
+
 /** The longest an action waits for the drawn cursor to reach its target. */
 export const GLIDE_WAIT_CAP_MILLISECONDS = 450;
 
@@ -485,6 +503,10 @@ export function defaultSocketTransport(
 			return;
 		}
 		let retrying = false;
+		const moveWithoutTrajectory = (): void => {
+			retrying = true;
+			deliver(command.replace(/set (-?\d+) (-?\d+) .*\n$/, "set $1 $2\n"), attempt, finished, true);
+		};
 		socket.on("close", () => {
 			if (!retrying) {
 				finished?.();
@@ -499,6 +521,7 @@ export function defaultSocketTransport(
 						process.stderr.write(
 							`opencua: cursor motion unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
 						);
+						moveWithoutTrajectory();
 						socket.destroy();
 					},
 				);
@@ -512,6 +535,7 @@ export function defaultSocketTransport(
 			}
 		});
 		socket.on("error", () => {
+			if (retrying) return;
 			// No daemon listening yet — start one and retry briefly so the very first
 			// command still lands once the daemon has bound its socket.
 			try {

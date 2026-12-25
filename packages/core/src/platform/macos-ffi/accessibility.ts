@@ -63,6 +63,7 @@ import {
 } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
 import { processExecutablePath } from "./process-info.js";
+import { drawnWindowId } from "./window-shell.js";
 
 export type { AxRestoreResult } from "./ax-activation.js";
 export {
@@ -2173,7 +2174,9 @@ export function windowIdOf(element: AXUIElementRef): number | undefined {
 		return undefined;
 	}
 	const out = new Uint32Array(1);
-	return AXUIElementGetWindowSpi(element, out) === AX_SUCCESS ? out[0] : undefined;
+	return AXUIElementGetWindowSpi(element, out) === AX_SUCCESS && out[0] !== undefined
+		? drawnWindowId(out[0])
+		: undefined;
 }
 
 function copyFocusedWindowForId(root: AXUIElementRef, windowId: number): AXUIElementRef | null {

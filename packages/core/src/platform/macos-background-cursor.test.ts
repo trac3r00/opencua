@@ -178,4 +178,29 @@ describe("#given a click aimed ahead of time #when the click follows #then the h
 		const firstPost = order.indexOf("post");
 		expect(firstPost).toBeGreaterThan(order.indexOf("arrived"));
 	});
+
+	it("travels again when the cursor went elsewhere between the aim and the click", async () => {
+		const glides: { readonly x: number; readonly y: number }[] = [];
+		const overlay = {
+			...NOOP_POINTER_OVERLAY,
+			glide: async (point: { readonly x: number; readonly y: number }) => {
+				glides.push(point);
+			},
+		};
+		const controller = new MacOSInputController(PID, overlay, () => false, undefined, "background", true, true);
+		try {
+			await runInInputScope({ target: { pid: PID, windowId: 31 } }, async () => {
+				controller.aimPointer({ x: 200, y: 200 }, PID);
+				controller.showScrollPointer({ x: 500, y: 300 }, PID);
+				await controller.click({ x: 200, y: 200 });
+			});
+		} finally {
+			controller.close();
+		}
+
+		expect(glides).toEqual([
+			{ x: 200, y: 200 },
+			{ x: 200, y: 200 },
+		]);
+	});
 });

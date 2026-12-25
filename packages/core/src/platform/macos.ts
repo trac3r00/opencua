@@ -2647,6 +2647,14 @@ export class MacOSHostComputer implements ComputerInterface {
 		this.input.showPointer(position, press);
 	}
 
+	async glideScreenPointer(position: Point): Promise<void> {
+		await this.input.glideScreenPointer(position);
+	}
+
+	hideScreenPointer(): void {
+		this.input.hideScreenPointer();
+	}
+
 	async typeIntoFocused(
 		targetPid: number,
 		text: string,

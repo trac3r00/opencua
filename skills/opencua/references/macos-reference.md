@@ -90,8 +90,10 @@ Keep one controller for the desktop.
    ranked matches with their ids and the token for them, or `found: false` with near misses.
    Two fields describe the Mac around the app. `systemPrompts` lists dialogs macOS itself has on
    screen (a permission request, a password sheet, a system alert; `list_windows` reports them
-   too): only the person can answer them, so never click into one — call `ask_user` and name
-   what it asks for. `screenshotNote` means this server lacks Screen Recording, so the answer
+   too). One of kind `permission` or `system-alert` is an app target: observe it with `app` set
+   to its `owner` and its `window_id`, then press its button. Allow only a grant the user asked
+   for, else call `ask_user` and name what it asks for; a password or Touch ID sheet (kind
+   `authentication`) is always the person's. `screenshotNote` means this server lacks Screen Recording, so the answer
    has elements but no image; ask the user to grant it rather than retrying the capture.
    With background delivery an app behind the person's keeps its window commands disabled:
    Cmd+A, Cmd+C and Cmd+V in a text field are done through accessibility, an enabled menu

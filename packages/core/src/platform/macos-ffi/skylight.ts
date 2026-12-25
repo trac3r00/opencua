@@ -3,6 +3,7 @@ import { requireAttendedHostDelivery } from "../../computer/host-interaction-pol
 import { postOwnInput } from "../own-input.js";
 import type { CGEventRef, CGPoint } from "./coregraphics-types.js";
 import { koffi } from "./koffi.js";
+import { eventWindowId } from "./window-shell.js";
 
 export interface SkyLightTargetWindow {
 	readonly id: number;
@@ -200,7 +201,8 @@ export function activateWindowWithoutRaise(window: SkyLightTargetWindow): boolea
  * not change: the records go to that process only. The records are OpenCUA's own input like its events (see
  * own-input.ts): every process's presence reading leaves them out.
  */
-export function setProcessAppActive(psn: Buffer, windowId: number, active: boolean): boolean {
+export function setProcessAppActive(psn: Buffer, drawnWindow: number, active: boolean): boolean {
+	const windowId = eventWindowId(drawnWindow);
 	const record = Buffer.alloc(0xf8);
 	record[0x04] = 0xf8;
 	record[0x08] = 0x0d;

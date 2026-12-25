@@ -296,6 +296,7 @@ export function createMcpServer(
 		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 		delivery: resolvedComputer.delivery ?? "background",
 		probeHost: probeHostCapabilities,
+		cursor: resolvedComputer,
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
 		...options?.systemUi,
 	});

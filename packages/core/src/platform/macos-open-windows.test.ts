@@ -57,6 +57,54 @@ describe("#given a WindowServer listing with app windows and chrome #when it is 
 	});
 });
 
+describe("#given windows an app raises above its normal ones #when mapped for targeting #then the ones to work in survive", () => {
+	const app = () => ({ bundleId: "com.example.draw", path: "/Applications/Draw.app" });
+
+	it("keeps a palette and a modal alert, and drops hidden, transparent, tiny and overlay-level ones", () => {
+		const windows = targetableWindows(
+			[
+				listed({ id: 1, layer: 8, onScreen: true }),
+				listed({ id: 2, layer: 3, onScreen: true }),
+				listed({ id: 3, layer: 3, onScreen: false }),
+				listed({ id: 4, layer: 3, alpha: 0 }),
+				listed({ id: 5, layer: 3, bounds: { x: 0, y: 0, width: 100, height: 4 } }),
+				listed({ id: 6, layer: 20 }),
+				listed({ id: 7, layer: 101 }),
+				listed({ id: 8, layer: 1000 }),
+			],
+			app,
+		);
+
+		expect(windows.map((entry) => [entry.id, entry.layer])).toEqual([
+			[1, 8],
+			[2, 3],
+		]);
+	});
+
+	it("drops a raised window whose owner is no app", () => {
+		expect(targetableWindows([listed({ id: 1, layer: 3 })], () => undefined)).toEqual([]);
+	});
+});
+
+describe("#given a macOS permission request on screen #when mapped for targeting #then its window survives at any layer", () => {
+	const prompts = [listed({ id: 1, layer: 0 }), listed({ id: 2, layer: 8 }), listed({ id: 3, layer: 1000 })];
+
+	it("keeps the system's own request windows", () => {
+		const host = {
+			bundleId: "com.apple.UserNotificationCenter",
+			path: "/System/Library/CoreServices/UserNotificationCenter.app",
+		};
+
+		expect(targetableWindows(prompts, () => host).map((entry) => entry.id)).toEqual([1, 2, 3]);
+	});
+
+	it("does not let an app outside the system folder claim that layer with the same bundle id", () => {
+		const fake = { bundleId: "com.apple.UserNotificationCenter", path: "/Applications/Fake.app" };
+
+		expect(targetableWindows(prompts, () => fake).map((entry) => entry.id)).toEqual([1, 2]);
+	});
+});
+
 describe("#given a Phone call banner #when it is mapped for targeting #then its verified helper window survives", () => {
 	const helper = {
 		bundleId: "com.apple.FaceTime.FaceTimeNotificationExtension",

@@ -189,6 +189,12 @@ export interface ComputerInterface {
 	recognizeWindowText?(targetPid: number, options?: { readonly region?: Rect }): Promise<WindowTextRead>;
 	/** Show the drawn agent cursor at a point (it glides there); never moves the real pointer. */
 	showPointerAt?(position: Point, press: boolean): void;
+	/**
+	 * Take the drawn cursor to a control of the menu bar, the Dock or a system panel (global logical points), over every
+	 * window, and resolve once it is there. Sends nothing; `hideScreenPointer` takes it down.
+	 */
+	glideScreenPointer?(position: Point): Promise<void>;
+	hideScreenPointer?(): void;
 	/** The task ended: release what it held on the apps it drove (activation, window marks, the idle-sleep hold). */
 	endTask?(): void;
 	typeIntoFocused(targetPid: number, text: string, options?: { readonly settleWrite?: boolean }): Promise<boolean>;

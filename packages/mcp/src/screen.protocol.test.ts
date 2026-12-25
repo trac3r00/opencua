@@ -368,6 +368,50 @@ describe("click #given a screen observation #when a point is clicked #then it re
 		expect(computer.targetedInputs).toEqual([]);
 	});
 
+	it("clicks a raised window of an app, such as a permission request, as that app's window", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.windowBounds = { x: 500, y: 300, width: 400, height: 200 };
+		const prompt = listed(80, 5678, "UserNotificationCenter", "", 8, computer.windowBounds);
+		computer.windowId = 80;
+		const harness = await harnessWith(
+			sources({
+				drawnWindows: () => [prompt, ...DRAWN],
+				appWindowIds: () => new Set([80, 71, 72]),
+				ownerAt: () => ({ pid: 5678, windowIds: [80] }),
+			}),
+			computer,
+		);
+		const { payload } = await observeScreen(harness, "screen:1");
+
+		const result = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "screen:1", observation_token: payload["observation_token"], x: 700, y: 400 },
+		});
+
+		expect(windowsOf(payload).find((window) => window.window_id === 80)?.kind).toBe("window");
+		expect(result.isError).not.toBe(true);
+		const clicks = computer.targetedInputs.filter((input) => input.effect.kind === "click");
+		expect(clicks.map((input) => input.pid)).toEqual([5678]);
+	});
+
+	it("clicks the window behind a raised overlay that lets the click through", async () => {
+		const computer = new FakeGuardedComputer();
+		const overlay = listed(81, 5678, "Other", "", 3, { x: 0, y: 0, width: 1440, height: 900 });
+		const harness = await harnessWith(
+			sources({ drawnWindows: () => [overlay, ...DRAWN], appWindowIds: () => new Set([81, 71, 72]) }),
+			computer,
+		);
+		const { payload } = await observeScreen(harness, "screen:1");
+
+		const result = await harness.client.callTool({
+			name: "click",
+			arguments: { app: "screen:1", observation_token: payload["observation_token"], x: 800, y: 550 },
+		});
+
+		expect(result.isError).not.toBe(true);
+		expect(computer.targetedInputs.filter((input) => input.effect.kind === "click")[0]?.pid).toBe(1234);
+	});
+
 	it("refuses an element click and a spent token", async () => {
 		const computer = new FakeGuardedComputer();
 		const harness = await harnessWith(sources(), computer);

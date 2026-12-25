@@ -139,6 +139,36 @@ describe("#given a cursor the overlay does not show yet #when the agent glides i
 	});
 });
 
+describe("#given an overlay that cannot say where its cursor is #when a click's glide is sent #then the cursor still goes to the click", () => {
+	it("places it there without a trajectory when the overlay closes the connection before answering", async () => {
+		directory = await mkdtemp(join(tmpdir(), "opencua-motion-fallback-"));
+		endpoint.path = join(directory, "overlay.sock");
+		const events = new EventEmitter();
+		const commands: string[] = [];
+		server = createServer((socket) => {
+			socket.on("error", () => undefined);
+			socket.on("data", (chunk: Buffer) => {
+				for (const line of chunk.toString("utf8").trim().split("\n")) {
+					commands.push(line);
+					if (line.endsWith("state")) socket.end();
+					if (line.endsWith("hide")) events.emit("hidden");
+				}
+			});
+		});
+		const listening = once(server, "listening", { signal: AbortSignal.timeout(5_000) });
+		server.listen(endpoint.path);
+		await listening;
+		const hidden = once(events, "hidden", { signal: AbortSignal.timeout(5_000) });
+		const overlay = createCursorOverlay(endpointTransport, { style: "classic" });
+
+		await overlay.glide?.({ x: 640, y: 360 }, { x: 40, y: 60 }, 4242);
+		overlay.close();
+		await hidden;
+
+		expect(commands).toEqual(["pid 4242 state", "pid 4242 set 640 360", "pid 4242 hide"]);
+	});
+});
+
 describe("#given configured motion over a real socket #when commands arrive together #then they stay ordered", () => {
 	it("queries state before planning and finishes the trajectory before mode and hide delivery", async () => {
 		directory = await mkdtemp(join(tmpdir(), "opencua-motion-test-"));
@@ -200,7 +230,7 @@ describe("#given configured motion over a real socket #when commands arrive toge
 		});
 	});
 
-	it("rejects malformed state without sending a trajectory and still delivers the next hide", async () => {
+	it("answers malformed state with a move that needs no trajectory and still delivers the next hide", async () => {
 		directory = await mkdtemp(join(tmpdir(), "opencua-motion-test-"));
 		endpoint.path = join(directory, "overlay.sock");
 		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -240,7 +270,7 @@ describe("#given configured motion over a real socket #when commands arrive toge
 		transport.send("hide\n");
 		await hidden;
 
-		expect(commands).toEqual(["state\n", "hide\n"]);
+		expect(commands).toEqual(["state\n", "set 640 360\n", "hide\n"]);
 		expect(stderr).toHaveBeenCalledTimes(1);
 	});
 

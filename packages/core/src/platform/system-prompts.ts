@@ -1,9 +1,13 @@
 import { type ListedWindow, listWindows } from "./macos-ffi/window-list.js";
 
-/** What a person has to do with the dialog: grant a permission, authenticate, or answer an alert. */
+/**
+ * What the dialog asks for: a permission, a password or Touch ID, or an answer to an alert. Only authentication is out
+ * of reach of an app target (see isSystemPromptHost). UserNotificationCenter shows both alerts and permission requests
+ * (Local Network, Microphone, Automation), and its window does not say which: its text does.
+ */
 export type SystemPromptKind = "permission" | "authentication" | "system-alert";
 
-/** A dialog macOS itself put on screen, which only the person at the Mac can answer. */
+/** A dialog macOS itself put on screen, over every app. */
 export interface SystemPrompt {
 	readonly windowId: number;
 	readonly ownerPid: number;
@@ -22,6 +26,8 @@ export interface SystemPrompt {
  */
 const SYSTEM_PROMPT_OWNERS: ReadonlyMap<string, SystemPromptKind> = new Map([
 	["universalAccessAuthWarn", "permission"],
+	["CoreLocationAgent", "permission"],
+	["AuthorizationPromptService", "permission"],
 	["SecurityAgent", "authentication"],
 	["coreautha", "authentication"],
 	["UserNotificationCenter", "system-alert"],
