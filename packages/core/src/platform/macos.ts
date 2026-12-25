@@ -22,7 +22,13 @@ import { currentInputScope } from "../computer/input-scope.js";
 import type { ComputerInterface, ElementHit, ScreenshotResult, WindowTextRead } from "../computer/interface.js";
 import { assertScreenUnlocked } from "../computer/lock-guard.js";
 import { ToolFailure, appNotRunning, windowNotAccessible } from "../computer/tool-failure.js";
-import { type ScreenshotViewport, resolveWindowScreenshotSize, screenRectToScreenshot } from "../computer/viewport.js";
+import {
+	type ScreenshotViewport,
+	resolveWindowScreenshotSize,
+	screenRectToScreenshot,
+	screenshotViewportKey,
+	storedScreenshotViewport,
+} from "../computer/viewport.js";
 import { markSecretContents, namesSecret, secretFrames, tellsOfContent, unreadTexts } from "../knowledge/privacy.js";
 import type { AppApprovalStore } from "../permission/app-approval.js";
 import { blockedUrl, browserUrlScript, isBrowserBundle } from "../permission/url-blocklist.js";
@@ -337,6 +343,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly clipboard = new ClipboardOwnership(pasteboardChangeCount);
 	private readonly unansweredAccessibility = new UnansweredAccessibility();
 	private readonly lastViewportByPid = new Map<number, ScreenshotViewport>();
+	/** Each observed window's screenshot viewport, so a later read of another window of the same pid cannot remap it. */
+	private readonly viewportByWindow = new Map<string, ScreenshotViewport>();
 	/** Each app's latest tree, per cursor where cursors have lanes, like the element ids it describes. */
 	private readonly lastAxTreeByPid = new CursorKeyedObservations<{
 		readonly elements: AXTreeElement[];
@@ -1764,6 +1772,7 @@ export class MacOSHostComputer implements ComputerInterface {
 				screenshotHeight: screenshot.height,
 			};
 			this.lastViewportByPid.set(app.pid, viewport);
+			this.viewportByWindow.set(screenshotViewportKey(app.pid, targetWindow.id), viewport);
 			windowBounds = viewport.windowBounds;
 			elements = tree === undefined ? [] : remapElementFramesToScreenshot(tree.elements, viewport);
 			overlays = overlays?.map((overlay) => ({
@@ -1789,6 +1798,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			}
 		} else {
 			this.lastViewportByPid.delete(app.pid);
+			this.forgetWindowViewports(app.pid);
 		}
 		elements = normalizeAxTree(elements);
 		if (this.elementIds !== undefined && tree !== undefined) {
@@ -2325,13 +2335,15 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async getScreenshotViewport(targetPid: number): Promise<ScreenshotViewport | undefined> {
-		const stored = this.lastViewportByPid.get(targetPid);
+		const scope = currentInputScope()?.target;
+		const windowId = scope?.pid === targetPid && (scope.windowId ?? 0) > 0 ? scope.windowId : undefined;
+		const stored = storedScreenshotViewport(targetPid, windowId, this.viewportByWindow, this.lastViewportByPid);
 		if (stored !== undefined) {
 			return stored;
 		}
-		// No prior get_app_state this session: derive a viewport from the current
-		// target window so a click still maps onto the right screen region.
-		const targetWindow = await this.input.rememberTargetWindow(targetPid);
+		// No prior get_app_state for this window: derive a viewport from the scoped window, or from the
+		// current target window when the call names none, so a click still maps onto the right screen region.
+		const targetWindow = await this.input.rememberTargetWindow(targetPid, windowId);
 		if (targetWindow === undefined) {
 			return undefined;
 		}
@@ -2341,6 +2353,13 @@ export class MacOSHostComputer implements ComputerInterface {
 			screenshotWidth: size.width,
 			screenshotHeight: size.height,
 		};
+	}
+
+	private forgetWindowViewports(pid: number): void {
+		const prefix = `${pid}:`;
+		for (const key of this.viewportByWindow.keys()) {
+			if (key.startsWith(prefix)) this.viewportByWindow.delete(key);
+		}
 	}
 
 	async listAppIdentities(): Promise<AppInfo[]> {

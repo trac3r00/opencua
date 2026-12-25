@@ -118,6 +118,7 @@ const selectTextMock = vi.hoisted(() => ({
 }));
 vi.mock("./macos-ffi/select-text.js", () => selectTextMock);
 
+const { runInInputScope } = await import("../computer/input-scope.js");
 const { MacOSInputController, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { observedWindowForPid, setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 const { AppApprovalStore } = await import("../permission/app-approval.js");
@@ -2467,6 +2468,33 @@ describe("#given a prior get_app_state #when reading the screenshot viewport #th
 		const viewport = await computer.getScreenshotViewport(TARGET_PID);
 
 		expect(viewport).toEqual({ windowBounds: WINDOW_BOUNDS, screenshotWidth: 2560, screenshotHeight: 1600 });
+	});
+
+	it("keeps each window's viewport after another window of the same pid is read", async () => {
+		const otherBounds = { x: 1333, y: 721, width: 370, height: 182 };
+		windowMock.openWindows.mockResolvedValue([
+			{ id: 99, owner: { processId: TARGET_PID }, bounds: WINDOW_BOUNDS },
+			{ id: 42, owner: { processId: TARGET_PID }, bounds: otherBounds },
+		]);
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		try {
+			await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 99 });
+			await computer.getAppState(TARGET_PID, { settleMs: 0, windowId: 42 });
+
+			const unscoped = await computer.getScreenshotViewport(TARGET_PID);
+			const first = await runInInputScope({ target: { pid: TARGET_PID, windowId: 99 } }, () =>
+				computer.getScreenshotViewport(TARGET_PID),
+			);
+			const second = await runInInputScope({ target: { pid: TARGET_PID, windowId: 42 } }, () =>
+				computer.getScreenshotViewport(TARGET_PID),
+			);
+
+			expect(unscoped?.windowBounds).toEqual(otherBounds);
+			expect(first?.windowBounds).toEqual(WINDOW_BOUNDS);
+			expect(second?.windowBounds).toEqual(otherBounds);
+		} finally {
+			await computer.close();
+		}
 	});
 });
 
