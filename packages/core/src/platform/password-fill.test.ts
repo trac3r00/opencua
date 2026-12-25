@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { parsePasswordFill } from "./password-fill.js";
+import { helperAppOf, parsePasswordFill, passwordHelperCommand } from "./password-fill.js";
 
 describe("#given the password helper's answer #when it is read #then only an explicit success counts as filled", () => {
 	it.each([
@@ -9,5 +9,23 @@ describe("#given the password helper's answer #when it is read #then only an exp
 		["", { filled: false, reason: "helper-failed" }],
 	])("%s", (output, answer) => {
 		expect(parsePasswordFill(output)).toEqual(answer);
+	});
+});
+
+describe("#given a server that may run in an SSH or terminal-server session #when it needs the password helper", () => {
+	const app = "/Users/x/.opencua/app/packages/mcp/dist/opencua-mcp.app";
+
+	it("#then the helper is opened as its own instance of the signed app, which runs in the person's login session", () => {
+		const { command, args } = passwordHelperCommand(["fill", "42"], app, "/tmp/answer");
+
+		expect(command).toBe("/usr/bin/open");
+		expect(args.slice(0, 8)).toEqual(["-n", "-g", "-W", "--stdout", "/tmp/answer", "-a", app, "--args"]);
+		expect(args.slice(-2)).toEqual(["fill", "42"]);
+	});
+
+	it("#then the app is the one the server runs in, and a server outside it has none", () => {
+		expect(helperAppOf(`${app}/Contents/Resources/node`)).toBe(app);
+		expect(helperAppOf(`${app}/Contents/MacOS/../Resources/node`)).toBe(app);
+		expect(helperAppOf("/opt/homebrew/bin/node")).toBeUndefined();
 	});
 });

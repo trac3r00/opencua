@@ -1,4 +1,7 @@
 import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** The native helper that holds the saved password; built by native/build.sh. */
@@ -27,13 +30,55 @@ export function parsePasswordFill(output: string): PasswordFillAnswer {
 	return { filled: false, reason: "helper-failed" };
 }
 
+/** Runs the binary named after it and passes its answer on; the helper app's launcher evaluates it. */
+const HOST_SCRIPT = [
+	"const { spawnSync } = require('node:child_process');",
+	"const [binary, ...args] = process.argv.slice(1);",
+	"process.exitCode = spawnSync(binary, args, { stdio: 'inherit' }).status ?? 1;",
+].join(" ");
+
+/** The signed helper app this process runs in, if it does. */
+export function helperAppOf(executable: string): string | undefined {
+	return /^(.*\/opencua-mcp\.app)\/Contents\//.exec(executable)?.[1];
+}
+
+/**
+ * How the helper is started. Opened as an app it runs in the person's login session, whatever session this process
+ * belongs to: macOS keeps the login keychain and Touch ID from one that came in over SSH, as a terminal server's does.
+ * The helper app also holds the Accessibility grant that filling a window needs.
+ */
+export function passwordHelperCommand(
+	args: readonly string[],
+	helperApp: string,
+	outputPath: string,
+): { readonly command: string; readonly args: readonly string[] } {
+	return {
+		command: "/usr/bin/open",
+		args: [
+			...["-n", "-g", "-W", "--stdout", outputPath, "-a", helperApp],
+			...["--args", "-e", HOST_SCRIPT, PASSWORD_FILL_BINARY, ...args],
+		],
+	};
+}
+
+/** What the helper printed for one command (`status`, `set`, `remove`, `fill <window>`); empty when it did not run. */
+export async function runPasswordHelper(args: readonly string[], helperApp: string, timeout?: number): Promise<string> {
+	const directory = await mkdtemp(join(tmpdir(), "opencua-password-"));
+	try {
+		const outputPath = join(directory, "answer");
+		const run = passwordHelperCommand(args, helperApp, outputPath);
+		await new Promise<void>((resolve) => {
+			execFile(run.command, run.args, timeout === undefined ? {} : { timeout }, () => resolve());
+		});
+		return await readFile(outputPath, "utf8").catch(() => "");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+}
+
 /** Has the person approve password window `windowId` with Touch ID, then enters their saved password there. */
-export const fillSavedPassword: PasswordFiller = (windowId) =>
-	new Promise((resolve) => {
-		execFile(
-			PASSWORD_FILL_BINARY,
-			["fill", String(windowId)],
-			{ encoding: "utf8", timeout: FILL_TIMEOUT_MILLISECONDS },
-			(_error, stdout) => resolve(parsePasswordFill(stdout)),
-		);
-	});
+export const fillSavedPassword: PasswordFiller = async (windowId) => {
+	const helperApp = helperAppOf(process.execPath);
+	if (helperApp === undefined) return { filled: false, reason: "helper-app-required" };
+	return parsePasswordFill(await runPasswordHelper(["fill", String(windowId)], helperApp, FILL_TIMEOUT_MILLISECONDS));
+};

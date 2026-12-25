@@ -511,9 +511,12 @@ program
 	)
 	.action(async (action: string) => {
 		if (!["set", "remove", "status"].includes(action)) throw new Error("password takes set, remove or status");
-		const { PASSWORD_FILL_BINARY } = await import("@opencua/core");
-		const { status } = spawnSync(PASSWORD_FILL_BINARY, [action], { stdio: "inherit" });
-		process.exitCode = status ?? 1;
+		const { runPasswordHelper } = await import("@opencua/core");
+		if (action === "set") process.stderr.write("Enter the password in the OpenCUA window on this Mac's screen.\n");
+		const answer = await runPasswordHelper([action], resolveLayout().helperApp);
+		if (answer === "") throw new Error("the OpenCUA helper app did not answer; run opencua doctor");
+		process.stdout.write(answer);
+		if (action === "set" && !answer.includes('"saved":true')) process.exitCode = 1;
 	});
 
 program

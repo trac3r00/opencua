@@ -3,7 +3,7 @@
 // Touch ID. The password never leaves this process except into that window.
 //
 //   password-fill status          {"saved":bool,"touch_id":bool}
-//   password-fill set             asks for it twice at the terminal
+//   password-fill set             asks for it in a window
 //   password-fill remove
 //   password-fill fill <window>   approve, then fill and confirm that window
 //
@@ -14,7 +14,6 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
 #include <libproc.h>
-#include <readpassphrase.h>
 
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *window);
 
@@ -52,23 +51,55 @@ static BOOL touch_id_available(void) {
                                       error:nil];
 }
 
+static NSSecureTextField *password_field(NSString *hint, CGFloat y) {
+  NSSecureTextField *field =
+      [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, y, 260, 24)];
+  field.placeholderString = hint;
+  return field;
+}
+
+// Asks in a window of its own: a terminal may belong to a session macOS keeps
+// the login keychain from (SSH, a terminal server).
+static NSString *ask_password(NSString *note) {
+  [NSApplication sharedApplication];
+  NSApp.activationPolicy = NSApplicationActivationPolicyAccessory;
+  NSAlert *alert = [NSAlert new];
+  alert.messageText = @"Save your Mac password for OpenCUA";
+  alert.informativeText = note;
+  [alert addButtonWithTitle:@"Save"];
+  [alert addButtonWithTitle:@"Cancel"];
+  NSView *fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 260, 56)];
+  NSSecureTextField *first = password_field(@"Mac password", 32);
+  NSSecureTextField *second = password_field(@"Again", 0);
+  first.nextKeyView = second;
+  [fields addSubview:first];
+  [fields addSubview:second];
+  alert.accessoryView = fields;
+  alert.window.initialFirstResponder = first;
+  [NSApp activateIgnoringOtherApps:YES];
+  if ([alert runModal] != NSAlertFirstButtonReturn) return nil;
+  return [first.stringValue isEqualToString:second.stringValue] ? first.stringValue : @"";
+}
+
 static int save_password(void) {
-  char first[512], second[512];
-  BOOL read = readpassphrase("Mac password (hidden): ", first, sizeof(first), RPP_REQUIRE_TTY) &&
-              readpassphrase("Again: ", second, sizeof(second), RPP_REQUIRE_TTY);
-  BOOL same = read && first[0] != '\0' && strcmp(first, second) == 0;
-  OSStatus status = errSecParam;
-  if (same) {
-    SecItemDelete((__bridge CFDictionaryRef)item_query());
+  NSString *note = @"It stays in your login keychain. OpenCUA enters it in a macOS password "
+                   @"window only after you approve that window with Touch ID.";
+  NSString *password = ask_password(note);
+  while (password != nil && password.length == 0) {
+    password = ask_password(@"The two entries were empty or different. Try again.");
+  }
+  if (password == nil) return finish(@{@"saved" : @(is_saved()), @"reason" : @"cancelled"}, 1);
+  NSDictionary *value = @{
+    (__bridge id)kSecValueData : [password dataUsingEncoding:NSUTF8StringEncoding],
+    (__bridge id)kSecAttrLabel : @"OpenCUA: Mac password",
+  };
+  OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)item_query(),
+                                  (__bridge CFDictionaryRef)value);
+  if (status == errSecItemNotFound) {
     NSMutableDictionary *item = item_query();
-    item[(__bridge id)kSecAttrLabel] = @"OpenCUA: Mac password";
-    item[(__bridge id)kSecValueData] = [NSData dataWithBytes:first length:strlen(first)];
+    [item addEntriesFromDictionary:value];
     status = SecItemAdd((__bridge CFDictionaryRef)item, NULL);
   }
-  memset_s(first, sizeof(first), 0, sizeof(first));
-  memset_s(second, sizeof(second), 0, sizeof(second));
-  if (!read) return finish(@{@"saved" : @NO, @"reason" : @"no-terminal"}, 1);
-  if (!same) return finish(@{@"saved" : @NO, @"reason" : @"entries-differ"}, 1);
   return status == errSecSuccess
              ? finish(@{@"saved" : @YES}, 0)
              : finish(@{@"saved" : @NO, @"reason" : @"keychain", @"status" : @(status)}, 1);
