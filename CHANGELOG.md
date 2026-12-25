@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Permission dialogs and raised windows are targets
+
+An agent can read and answer macOS's own requests (Local Network, Accessibility, Screen Recording, Microphone, Location)
+and system alerts: observe the dialog with `app` set to its `owner` in `systemPrompts` and its `window_id`, then press
+its button. Agents are told to allow only a grant you asked for. Password and Touch ID sheets stay yours.
+
+Windows an app raises above its normal ones, such as a tool palette or a modal alert, are listed by `list_windows`, can
+be observed and clicked, and take a click on a `screen` target. Before, they were left out, so a click there was refused.
+
+macOS 27 draws every alert as two windows, a glass shell on screen and the real one inside it that it calls off screen.
+OpenCUA now treats the pair as one window.
+
+### The agent's cursor goes where it clicks
+
+The drawn cursor now travels to the menu bar, the Dock and system panels before it works them, and leaves afterwards. The
+first click of a session waits for the cursor's process to start, up to 0.7 s, instead of landing before the cursor shows.
+A move is also no longer dropped when the overlay cannot say where the cursor is.
+
+### macOS 27 permission lists
+
+`opencua doctor` and `opencua permissions grant` name the Accessibility list as your macOS shows it: Device Control and
+Data Access on macOS 27, System & App Protection Override from 27.3, where the guide also explains Choose Apps.
+
 ### A look no longer holds a window for ten minutes
 
 A session that only observed a window gives way to another session after 30 idle seconds, or sooner

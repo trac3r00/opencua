@@ -32,6 +32,17 @@ export const PRIVACY_PANES = {
 	screenRecording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
 	automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
 } as const;
+/** Whether this macOS asks which apps the helper may control instead of showing one switch (27.3 and later). */
+export function grantsControlPerApp(macosVersion: string): boolean {
+	return versionAtLeast(macosVersion, "27.3");
+}
+
+/** The name System Settings gives the Accessibility list. */
+export function accessibilityPane(macosVersion: string): string {
+	if (grantsControlPerApp(macosVersion)) return "System & App Protection Override";
+	return versionAtLeast(macosVersion, "27.0") ? "Device Control and Data Access" : "Accessibility";
+}
+
 /** The command that walks a person through every permission grant. */
 export const GRANT_COMMAND = "opencua permissions grant";
 const AUTOMATION_STATUSES: readonly AutomationStatus[] = [
@@ -477,7 +488,8 @@ function missingPermission(
 	const identity = facts.helper.identity;
 	const entry = entryState(decision, note, identity);
 	const helper = `"${HELPER_DISPLAY_NAME}"`;
-	const list = `System Settings > Privacy & Security > ${permission.pane}`;
+	const pane = permission === ACCESSIBILITY ? accessibilityPane(facts.macos.version) : permission.pane;
+	const list = `System Settings > Privacy & Security > ${pane}`;
 	const addByHand = `click + under the list, press Command-Shift-G, paste ${showOf(facts)(facts.helper.app)}, choose Open, then switch it on`;
 	const restart = "Restart your MCP client afterwards.";
 	const missing = `${permission.name} not granted to ${helper} (${permission.need})`;
@@ -487,7 +499,7 @@ function missingPermission(
 			: ` (CDHash ${note.cdhash.slice(0, 8)}, now ${identity.cdhash.slice(0, 8)})`;
 	const texts: Readonly<Record<EntryState, { readonly summary: string; readonly fix: string }>> = {
 		"not-listed": {
-			summary: `${missing}: macOS has no entry for it, so it is not in the ${permission.pane} list`,
+			summary: `${missing}: macOS has no entry for it, so it is not in the ${pane} list`,
 			fix: `Add ${helper} to ${list}: run ${GRANT_COMMAND}, which has the helper ask macOS to list it, opens the list and waits until it is on. If it is still not in the list, ${addByHand}. macOS takes this grant only from that list, so one step in System Settings cannot be avoided. ${restart}`,
 		},
 		"earlier-build": {
@@ -495,7 +507,7 @@ function missingPermission(
 			fix: `Grant ${permission.name} to this build of ${helper}: quit System Settings, then run ${GRANT_COMMAND}, which clears the old entry, has the helper ask macOS again, opens ${list} and waits until it is on. While System Settings stays open it clears nothing: switch ${helper} off and on once there instead. ${restart}`,
 		},
 		off: {
-			summary: `${missing}: it is in the ${permission.pane} list, switched off`,
+			summary: `${missing}: it is in the ${pane} list, switched off`,
 			fix: `Switch on ${helper} in ${list}: ${GRANT_COMMAND} opens it and waits until it is on. ${restart}`,
 		},
 		unverified: {
@@ -802,6 +814,11 @@ function readHeader(path: string): Buffer | undefined {
 	}
 }
 
+/** This Mac's macOS version ("27.2.1"), or "unknown". */
+export function readMacosVersion(): string {
+	return commandOutput("/usr/bin/sw_vers", ["-productVersion"]) ?? "unknown";
+}
+
 function commandOutput(file: string, args: readonly string[]): string | undefined {
 	try {
 		return execFileSync(file, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -1087,7 +1104,7 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 	const home = homeDirectory(env);
 	return {
 		macos: {
-			version: commandOutput("/usr/bin/sw_vers", ["-productVersion"]) ?? "unknown",
+			version: readMacosVersion(),
 			hardwareArch: architecture.hardwareArch,
 		},
 		node: {

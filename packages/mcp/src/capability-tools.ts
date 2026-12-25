@@ -73,7 +73,7 @@ function adviceFor(
 	}
 	if (!host.permissions.accessibility) {
 		advice.push(
-			'Accessibility is not granted to the process that launched this server ("opencua-mcp" when it runs through the helper): no observation or input will work. Ask the user to run opencua permissions grant (or switch it on in System Settings > Privacy & Security > Accessibility), then restart the MCP client.',
+			'Accessibility is not granted to the process that launched this server ("opencua-mcp" when it runs through the helper): no observation or input will work. Ask the user to run opencua permissions grant (or switch it on in System Settings > Privacy & Security > Accessibility, which macOS 27 calls Device Control and Data Access and 27.3 System & App Protection Override), then restart the MCP client.',
 		);
 	}
 	if (!host.permissions.screenRecording) {
