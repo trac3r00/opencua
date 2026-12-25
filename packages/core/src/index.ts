@@ -292,6 +292,12 @@ export {
 } from "./platform/system-ui.js";
 export { clickSystemUiPoint, createNativeSystemUiSource } from "./platform/macos-system-ui.js";
 export { targetableWindows } from "./platform/macos-open-windows.js";
+export {
+	PASSWORD_FILL_BINARY,
+	type PasswordFillAnswer,
+	type PasswordFiller,
+	fillSavedPassword,
+} from "./platform/password-fill.js";
 export { type DisplaySpaces, type SpaceEntry, type SpaceKind, layoutSpaces, spaceOfWindow } from "./platform/spaces.js";
 export { readSpacesLayout, showSpaceOfWindow } from "./platform/macos-spaces.js";
 export {

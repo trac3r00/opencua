@@ -7,7 +7,8 @@
 An agent can read and answer macOS's own requests (Local Network, Accessibility, Screen Recording, Microphone, Location)
 and system alerts: observe the dialog with `app` set to its `owner` in `systemPrompts` and its `window_id`, then press
 its button. Agents are told to allow only a grant you asked for. A password window can be read and cancelled, and typing into it is refused: the
-password stays yours.
+password stays yours. The command "opencua password set" keeps your Mac password in your login keychain, and an agent can
+then have it entered with "enter_saved_password" once you approve that window with Touch ID. Without Touch ID you type it.
 
 Windows an app raises above its normal ones, such as a tool palette or a modal alert, are listed by `list_windows`, can
 be observed and clicked, and take a click on a `screen` target. Before, they were left out, so a click there was refused.

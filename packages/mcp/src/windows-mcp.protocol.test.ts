@@ -1206,7 +1206,11 @@ test("publishes agent tools without losing the original Windows spellings", asyn
 	const capabilities = await call("get_capabilities", {});
 	expect(capabilities["desktop"]).toEqual({ status: "interactive", session_id: 1 });
 	expect(capabilities["tools"]).toEqual(expect.arrayContaining(names));
-	expect(TOOL_NAMES.filter((name) => !names.includes(name))).toEqual(["run_goals", "virtual_space"]);
+	expect(TOOL_NAMES.filter((name) => !names.includes(name))).toEqual([
+		"run_goals",
+		"virtual_space",
+		"enter_saved_password",
+	]);
 	expect(capabilities["run_applescript"]).toMatchObject({ mode: "window-queries-only", native_runtime: false });
 	expect(capabilities["find"]).toMatchObject({
 		auto: "accessibility-then-window-ocr",

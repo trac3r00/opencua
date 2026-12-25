@@ -86,6 +86,8 @@
 		"native/voice-input",
 		"native/permission-drag.m",
 		"native/permission-drag",
+		"native/password-fill.m",
+		"native/password-fill",
 		"native/virtual-space.m",
 		"native/virtual-space",
 		"native/surface-pages",

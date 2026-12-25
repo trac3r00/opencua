@@ -505,6 +505,18 @@ program
 	});
 
 program
+	.command("password <action>")
+	.description(
+		"Your Mac password for password windows an agent meets: set, remove or status. Kept in your login keychain and entered only after you approve that window with Touch ID",
+	)
+	.action(async (action: string) => {
+		if (!["set", "remove", "status"].includes(action)) throw new Error("password takes set, remove or status");
+		const { PASSWORD_FILL_BINARY } = await import("@opencua/core");
+		const { status } = spawnSync(PASSWORD_FILL_BINARY, [action], { stdio: "inherit" });
+		process.exitCode = status ?? 1;
+	});
+
+program
 	.command("stop-status")
 	.description("Show whether computer use is stopped")
 	.action(() => {

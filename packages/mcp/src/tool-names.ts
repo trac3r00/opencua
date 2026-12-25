@@ -56,6 +56,7 @@ export const FULL_ONLY_TOOL_NAMES = [
 	"record_window",
 	"run_applescript",
 	"phone",
+	"enter_saved_password",
 ] as const;
 
 /** Every tool this server can register. */
