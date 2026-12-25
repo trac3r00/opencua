@@ -43,6 +43,7 @@ const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const {
 	MacOSInputController,
 	setDropWindowAtForTesting,
+	setStrokeSourcesForTesting,
 	setFocusStealWatcherForTesting,
 	setKeyboardPidResolverForTesting,
 	setKeyboardWindowFocuserForTesting,
@@ -162,6 +163,66 @@ describe("#given window 12 of app 42 bound, with its other window 11 in front of
 				controller.drag({ from: { x: 350, y: 250 }, to: { x: 450, y: 350 }, duration: 0 }),
 			),
 		).rejects.toThrow("window 11");
+		expect(coreGraphicsMock.postMouseEvent).not.toHaveBeenCalled();
+		controller.close();
+	});
+
+	const stroke = {
+		from: { x: 350, y: 250 },
+		waypoints: [
+			{ x: 370, y: 250 },
+			{ x: 370, y: 270 },
+		],
+		to: { x: 350, y: 270 },
+		duration: 0,
+	};
+	const kinds = () => coreGraphicsMock.postMouseEvent.mock.calls.map(([event]) => event.kind);
+
+	it("#when a stroke is drawn under window 11 #then every event goes to window 12", async () => {
+		stacked();
+		setStrokeSourcesForTesting(
+			() => 4,
+			() => true,
+		);
+		const controller = backgroundController();
+
+		await runInInputScope(boundTo(42, 12), () => controller.drag(stroke));
+
+		expect(kinds()).toEqual(["down", "drag", "drag", "drag", "up"]);
+		expect(coreGraphicsMock.postMouseEvent.mock.calls.every(([event]) => event.targetWindow?.id === 12)).toBe(true);
+		expect(coreGraphicsMock.postKeyboardEvent).not.toHaveBeenCalled();
+		controller.close();
+	});
+
+	it("#when the app takes the stroke for a drag and drop #then Escape ends it before the button is let go", async () => {
+		stacked();
+		const order: string[] = [];
+		coreGraphicsMock.postMouseEvent.mockImplementation((event) => void order.push(event.kind));
+		coreGraphicsMock.postKeyboardEvent.mockImplementation((event) => void order.push(`key ${event.keyCode}`));
+		setStrokeSourcesForTesting(
+			() => (order.includes("drag") ? 5 : 4),
+			() => true,
+		);
+		const controller = backgroundController();
+
+		await expect(runInInputScope(boundTo(42, 12), () => controller.drag(stroke))).rejects.toMatchObject({
+			code: "TARGET_COVERED",
+			delivery: "unknown",
+		});
+
+		expect(order).toEqual(["down", "drag", "key 53", "key 53", "up"]);
+		controller.close();
+	});
+
+	it("#when the start is web content or Finder's #then a covered stroke is refused before the button goes down", async () => {
+		stacked();
+		setStrokeSourcesForTesting(
+			() => 4,
+			() => false,
+		);
+		const controller = backgroundController();
+
+		await expect(runInInputScope(boundTo(42, 12), () => controller.drag(stroke))).rejects.toThrow("window 11");
 		expect(coreGraphicsMock.postMouseEvent).not.toHaveBeenCalled();
 		controller.close();
 	});

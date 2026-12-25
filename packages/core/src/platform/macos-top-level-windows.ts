@@ -47,6 +47,8 @@ export interface TopLevelWindow {
 	readonly bounds: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
 	/** Where the window lives among Spaces; absent when the WindowServer places it on none (unknown or on every Space). */
 	readonly space?: WindowSpace;
+	/** Its Space was not asked for (see TopLevelWindowOptions.about), so a missing `space` says nothing. */
+	readonly spaceNotAsked?: true;
 	/** A browser's private (incognito) window; set only for apps listed in privacyFor. */
 	readonly private?: true;
 	/** A password manager's or authentication prompt's window: there, but every capture masks it. */
@@ -143,6 +145,12 @@ export interface TopLevelWindowOptions {
 	readonly withSpaces?: boolean;
 	/** False leaves out whether each app is hidden, which costs a request per app that draws no window. */
 	readonly withHidden?: boolean;
+	/**
+	 * Ask for the Spaces and hidden state only of app `pid`'s windows (a panel service's for it too) and of windows newer
+	 * than `afterId`: each costs a request, and an action on the app changes no other. The rest say `spaceNotAsked`. One
+	 * drawn window is asked about besides, so a listing that names no Space still means the WindowServer named none.
+	 */
+	readonly about?: { readonly pid: number; readonly afterId?: number };
 	/** Apps (by pid) whose private browser windows are marked; one accessibility request per app. */
 	readonly privacyFor?: readonly number[];
 	/**
@@ -195,34 +203,55 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 		options.titlesFor === undefined || screenCaptureAllowed()
 			? wanted
 			: fillWindowTitles(wanted, options.titlesFor, windowTitlesForPid);
-	const titled = markMaskedWindows(
-		options.privacyFor === undefined ? filled : markPrivateWindows(filled, options.privacyFor, windowTitlesForPid),
-		runningBundleId,
-	);
+	const marked =
+		options.privacyFor === undefined ? filled : markPrivateWindows(filled, options.privacyFor, windowTitlesForPid);
+	const titled = options.about === undefined ? markMaskedWindows(marked, runningBundleId) : marked;
 	const appsDrawingWindows = new Set(
 		windows.flatMap((window) => (window.onScreen === true ? [window.owner?.processId] : [])),
 	);
+	const { about } = options;
+	const drawnWindow = windows.find((window) => window.onScreen === true)?.id;
+	const asked =
+		about === undefined
+			? titled
+			: titled.filter(
+					(window) =>
+						window.id === drawnWindow ||
+						window.ownerPid === about.pid ||
+						(about.afterId !== undefined && window.id > about.afterId) ||
+						filePanelServiceClient(window.ownerPid) === about.pid,
+				);
+	const askedIds = new Set(asked.map((window) => window.id));
+	const askedApps = new Set(asked.map((window) => window.ownerPid));
 	const placed =
 		options.withSpaces === true
 			? markHiddenAppWindows(
-					placeOnSpaces(titled, spacesForWindows(titled.map((window) => window.id)), managedDisplaySpaces()),
-					(pid) => options.withHidden !== false && !appsDrawingWindows.has(pid) && applicationIsHidden(pid),
+					placeOnSpaces(titled, spacesForWindows(asked.map((window) => window.id)), managedDisplaySpaces()),
+					(pid) =>
+						options.withHidden !== false &&
+						askedApps.has(pid) &&
+						!appsDrawingWindows.has(pid) &&
+						applicationIsHidden(pid),
 				)
 			: titled;
-	const displayed = options.withDisplays === true ? placeOnDisplays(placed, onlineDisplayInfo()) : placed;
-	const marked =
+	const told =
+		options.withSpaces === true && asked.length < titled.length
+			? placed.map((window) => (askedIds.has(window.id) ? window : { ...window, spaceNotAsked: true as const }))
+			: placed;
+	const displayed = options.withDisplays === true ? placeOnDisplays(told, onlineDisplayInfo()) : told;
+	const focused =
 		options.focusFor === undefined
 			? displayed
 			: markFocusedWindows(displayed, options.focusFor, focusedWindowIdForPid);
 	return options.withStacking === true
 		? markStacking(
-				marked,
+				focused,
 				drawnFrontToBack,
 				frontmostPid(),
 				onlineDisplayBounds() ?? [],
 				new Set(summaries.map((window) => window.id)),
 			)
-		: placed;
+		: focused;
 }
 
 /**

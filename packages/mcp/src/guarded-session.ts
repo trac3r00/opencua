@@ -34,11 +34,13 @@ import {
 	runInInputScope,
 	setElementValue,
 	spaceOfWindow,
+	splitAppByWindow,
 	stillNamesApp,
 	suggestNearMisses,
 	systemUiTargetOf,
 	userPresentWouldRaise,
 	windowLeased,
+	withCursorIdentity,
 	withCursorPurpose,
 	withoutSecret,
 } from "@opencua/core";
@@ -174,6 +176,7 @@ const CLOSING_WINDOW_POLL_MILLISECONDS = 40;
 /** How long Finder may keep listing dragged files where they were after the drag returned (~0.5 s). */
 const DRAG_SETTLE_POLLS = 8;
 const DRAG_SETTLE_POLL_MILLISECONDS = 60;
+const LANE_TURN_MILLISECONDS = 1_500;
 /** How long, at most, the windows an action opened or closed are given to settle before raised_over_user is read. */
 const RAISE_SETTLE_MILLISECONDS = 600;
 const RAISE_SETTLE_POLL_MILLISECONDS = 60;
@@ -853,6 +856,11 @@ export class GuardedSession {
 		}
 	>();
 	private readonly resolvedAppPids = new Map<string, number>();
+	private readonly laneTurns = new Map<
+		number,
+		{ readonly turns: InputTurnKeeper; readonly since: number; users: number }
+	>();
+	private readonly resolvingApps = new Map<string, Promise<number>>();
 	/** The windows behind each pre-action baseline of window ids, kept as long as the baseline: what can have closed. */
 	private readonly baselineWindows = new WeakMap<readonly number[], readonly TopLevelWindow[]>();
 	/** The newest listing read after the action that started from each baseline. */
@@ -1105,6 +1113,16 @@ export class GuardedSession {
 		return { pid, windows: await this.windowsForPid(pid) };
 	}
 
+	async inScriptWindow<T>(app: string, windowId: number, work: () => Promise<T>): Promise<T> {
+		const pid = await this.resolvePid(app, windowId);
+		const release = splitAppByWindow(pid);
+		try {
+			return await withCursorIdentity(`script:${pid}:${windowId}`, work);
+		} finally {
+			release();
+		}
+	}
+
 	/**
 	 * The window an observation of `app` would be scoped to (`windowId` when given), for a tool that reads that window
 	 * outside an observation, like a recording. It passes the observation guard (app lane, screen lock, host app
@@ -1151,7 +1169,7 @@ export class GuardedSession {
 	}
 
 	async observe(request: ObserveRequest): Promise<ToolResult> {
-		const targetPid = await this.resolvePid(request.app);
+		const targetPid = await this.resolvePid(request.app, request.windowId);
 		const viaOwner = await this.throughOwner(request.appOnly === true ? undefined : request.windowId, (windowId) =>
 			this.observe({ ...request, windowId }),
 		);
@@ -1435,7 +1453,7 @@ export class GuardedSession {
 				this.aimAt(targetPid, observation, target.frame);
 				// A path an earlier action took while the person was away is that action's to report, not this one's.
 				this.computer.takeUserAway?.(targetPid);
-				const beforeActionPromise = this.captureWindowBaseline();
+				const beforeActionPromise = this.captureWindowBaseline(targetPid);
 				const preflight = await this.computer.preflightInput(observation);
 				if (!preflight.ok) {
 					this.clearTokenFor(targetPid);
@@ -1992,7 +2010,7 @@ export class GuardedSession {
 		return this.enqueueInput(this.laneForRequestedToken(token), {}, async () => {
 			// This is read-only and independent of the token/preflight work; start it now so the
 			// action never waits for a second listing after the safety gate has already passed.
-			const beforeActionPromise = this.captureWindowBaseline();
+			const beforeActionPromise = this.captureWindowBaseline(this.laneForRequestedToken(token));
 			const learn = options.learn ?? UNLEARNABLE_STEP;
 			this.knowledge?.taintStep(learn);
 			let expected: Awaited<ReturnType<typeof this.beginMutation>>;
@@ -2381,7 +2399,7 @@ export class GuardedSession {
 		// A batch that only waits sends nothing, so it holds no turn other agents would wait for.
 		const sendsInput = steps.some((step) => driver.wait(step) === undefined);
 		return this.enqueueInput(this.laneForRequestedToken(token), { control, sendsInput }, async () => {
-			const beforeActionPromise = this.captureWindowBaseline();
+			const beforeActionPromise = this.captureWindowBaseline(this.laneForRequestedToken(token));
 			for (const step of steps) {
 				this.knowledge?.taintStep(learnableStep(step));
 			}
@@ -2807,6 +2825,7 @@ export class GuardedSession {
 						delivery: dispatch.delivery,
 						...(dispatch.fallback === undefined ? {} : { fallback: dispatch.fallback }),
 						...(dispatch.clipboard === undefined ? {} : { clipboard: dispatch.clipboard }),
+						...(dispatch.stroke === true ? { stroke: true as const } : {}),
 						...(dispatch.confirmed === undefined ? {} : { evidence: dispatch.confirmed }),
 						...(resolvedElement === undefined ? {} : { resolved_element: resolvedElement }),
 						...(foundEvidence === undefined ? {} : { found: foundEvidence }),
@@ -3036,7 +3055,9 @@ export class GuardedSession {
 			const trackWindowSideEffects = request.chunks.some(
 				(chunk) => chunk.pointer.length > 0 || chunk.keyboard.some((step) => step.type !== "type_text"),
 			);
-			const beforeActionPromise = trackWindowSideEffects ? this.captureWindowBaseline() : Promise.resolve(undefined);
+			const beforeActionPromise = trackWindowSideEffects
+				? this.captureWindowBaseline(this.laneForRequestedToken(request.token))
+				: Promise.resolve(undefined);
 			let expected: Awaited<ReturnType<typeof this.beginMutation>>;
 			try {
 				expected = await this.beginMutation(
@@ -4180,6 +4201,9 @@ export class GuardedSession {
 	 * script made runs in the turn the script keeps (`control.turns`). A computer that takes no turns just runs it.
 	 */
 	private async inInputTurn<T>(pid: number, control: RunControl, work: () => Promise<T>): Promise<T> {
+		if (control.turns === undefined && hasCursorLanes(pid)) {
+			return await this.inLaneTurn(pid, work, control.signal);
+		}
 		const turns = control.turns ?? this.computer.keepInputTurns?.();
 		if (turns === undefined) {
 			return await work();
@@ -4189,6 +4213,30 @@ export class GuardedSession {
 		} finally {
 			if (control.turns === undefined) {
 				await turns.release();
+			}
+		}
+	}
+
+	/**
+	 * The turn on app `pid` shared by this session's callers in its different windows, so their work overlaps. One that
+	 * has been held for LANE_TURN_MILLISECONDS takes no more of them: the next queues behind the agents already waiting.
+	 */
+	private async inLaneTurn<T>(pid: number, work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		const turns = this.computer.keepInputTurns?.();
+		if (turns === undefined) return await work();
+		let shared = this.laneTurns.get(pid);
+		if (shared === undefined || performance.now() - shared.since > LANE_TURN_MILLISECONDS) {
+			shared = { turns, since: performance.now(), users: 0 };
+			this.laneTurns.set(pid, shared);
+		}
+		shared.users += 1;
+		try {
+			return await shared.turns.turn(pid, work, signal);
+		} finally {
+			shared.users -= 1;
+			if (shared.users === 0) {
+				if (this.laneTurns.get(pid) === shared) this.laneTurns.delete(pid);
+				await shared.turns.release();
 			}
 		}
 	}
@@ -4595,15 +4643,20 @@ export class GuardedSession {
 	 * listing on no Space, and AppKit shows a reused sheet or panel (Go to Folder) again under that same id: counting the
 	 * lingering id as open made its next opening read as no opening at all.
 	 */
-	private async captureWindowBaseline(): Promise<readonly number[] | undefined> {
+	private async captureWindowBaseline(targetPid?: number): Promise<readonly number[] | undefined> {
 		if (this.windowProbe === undefined) {
 			return undefined;
 		}
 		const probe = this.windowProbe;
 		try {
-			const listed = await timed("windowProbe.before", () => probe({ withSpaces: true, withHidden: false }));
-			const placed = listed.some((window) => window.space !== undefined);
-			const open = listed.filter((window) => !placed || window.space !== undefined);
+			const listed = await timed("windowProbe.before", () =>
+				probe({
+					withSpaces: true,
+					withHidden: false,
+					...(targetPid === undefined ? {} : { about: { pid: targetPid } }),
+				}),
+			);
+			const open = windowsOnSpaces(listed);
 			const baseline = open.map((window) => window.id);
 			this.baselineWindows.set(baseline, open);
 			// Background delivery's listing holds every window on every Space, so a held window missing from it has closed.
@@ -4714,13 +4767,14 @@ export class GuardedSession {
 		}
 		// As in openWindowIds: once the listing places windows on Spaces, one on none is a window AppKit has just closed,
 		// still listed ordered out for a moment (Finder's File > Close read as nothing happening while it lingered).
-		const placed = after.some((window) => window.space !== undefined);
-		const open = new Set(after.filter((window) => !placed || window.space !== undefined).map((window) => window.id));
+		const open = new Set(windowsOnSpaces(after).map((window) => window.id));
+		const others = this.windowsOfOtherLanes(targetPid, this.laneKey(targetPid), after);
 		return before
 			.filter(
 				(window) =>
 					window.ownerPid === targetPid &&
 					!open.has(window.id) &&
+					!others.has(window.id) &&
 					window.bounds.width >= MIN_NEW_WINDOW_EDGE &&
 					window.bounds.height >= MIN_NEW_WINDOW_EDGE,
 			)
@@ -4822,7 +4876,9 @@ export class GuardedSession {
 			const known = new Set(baseline);
 			const newestKnown = Math.max(0, ...baseline);
 			const probe = this.windowProbe;
-			const listed = await timed("windowProbe.after", () => probe({ withSpaces: true }));
+			const listed = await timed("windowProbe.after", () =>
+				probe({ withSpaces: true, about: { pid: targetPid, afterId: newestKnown } }),
+			);
 			this.listingsAfter.set(baseline, listed);
 			const placed = listed.some((window) => window.space !== undefined);
 			const lane = this.laneKey(targetPid);
@@ -5521,18 +5577,30 @@ export class GuardedSession {
 	}
 
 	/** Resolve an app name to a pid, remembering the answer for later requests naming the same app. */
-	private async resolvePid(app: string): Promise<number> {
+	private async resolvePid(app: string, windowId?: number): Promise<number> {
 		if (systemUiTargetOf(app) !== undefined) {
 			throw systemUiTargetOnly(app);
 		}
-		const known = this.resolvedAppPids.get(appKey(app));
-		const pid = await timed("resolveAppPid", async () =>
-			known !== undefined && (await stillNamesApp(this.computer, app, known))
-				? known
-				: await resolveAppPid(this.computer, app),
-		);
-		this.resolvedAppPids.set(appKey(app), pid);
-		return pid;
+		const key = appKey(app);
+		const pending = this.resolvingApps.get(key);
+		if (pending !== undefined) return pending;
+		const known = this.resolvedAppPids.get(key);
+		const resolving = timed("resolveAppPid", async () => {
+			if (known !== undefined && (await stillNamesApp(this.computer, app, known))) return known;
+			if (windowId !== undefined && this.computer.appWithPid !== undefined && !Number.isSafeInteger(Number(app))) {
+				const owner = this.computer.screenStack?.()?.windows.find((window) => window.id === windowId)?.ownerPid;
+				if (owner !== undefined && (await stillNamesApp(this.computer, app, owner))) return owner;
+			}
+			return await resolveAppPid(this.computer, app);
+		});
+		this.resolvingApps.set(key, resolving);
+		try {
+			const pid = await resolving;
+			this.resolvedAppPids.set(key, pid);
+			return pid;
+		} finally {
+			this.resolvingApps.delete(key);
+		}
 	}
 
 	/**
@@ -6413,4 +6481,13 @@ function rectsEqual(left: Rect, right: Rect): boolean {
 function hasAxChange(state: AppState): boolean {
 	const summary = state.axChangeSummary;
 	return summary !== undefined && summary.added + summary.removed + summary.changed > 0;
+}
+
+/**
+ * The windows of a listing that are open: once it places windows on Spaces, one asked about and on none is a window
+ * AppKit has just closed, still listed ordered out for a moment.
+ */
+function windowsOnSpaces(listed: readonly TopLevelWindow[]): readonly TopLevelWindow[] {
+	const placed = listed.some((window) => window.space !== undefined);
+	return placed ? listed.filter((window) => window.space !== undefined || window.spaceNotAsked === true) : listed;
 }

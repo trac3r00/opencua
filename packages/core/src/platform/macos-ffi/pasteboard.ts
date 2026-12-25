@@ -196,6 +196,20 @@ export function pasteboardChangeCount(): number {
 	return msgInteger(generalPasteboard(), requireSelector("changeCount"));
 }
 
+/** The change count of the pasteboard AppKit fills when an app begins a drag and drop. Read-only. */
+export function dragPasteboardChangeCount(): number {
+	const name = toCFString("Apple CFPasteboard drag");
+	try {
+		const pasteboard = msgPointerObject(requireClass("NSPasteboard"), requireSelector("pasteboardWithName:"), name);
+		if (pasteboard === null) {
+			throw new Error("the drag pasteboard is unavailable");
+		}
+		return msgInteger(pasteboard, requireSelector("changeCount"));
+	} finally {
+		cfRelease(name);
+	}
+}
+
 function nativeTypes(): string[] {
 	const array = msgPointer(generalPasteboard(), requireSelector("types"));
 	if (array === null) {

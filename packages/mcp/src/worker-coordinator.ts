@@ -7,6 +7,7 @@ import {
 	withCursorIdentity,
 } from "@opencua/core";
 import type { ClaimHolderScope, CursorOwner, GuardedComputerInterface } from "@opencua/core";
+import { AppInputLane } from "./app-input-lane.js";
 import type { GuardedSession, MutationOptions, RunControl, RunStepDriver, VerifyRequest } from "./guarded-session.js";
 import { notificationsEnabled, postNotification } from "./notify.js";
 import { createRunStepDriver } from "./step-actions.js";
@@ -135,8 +136,8 @@ export class WorkerCoordinator {
 	private readonly workers = new Map<string, WorkerState>();
 	private readonly adopted = new Set<string>();
 	private attendedTail: Promise<void> = Promise.resolve();
-	/** The last input step queued per app pid: window workers of one app send input one step at a time. */
-	private readonly inputTails = new Map<number, Promise<void>>();
+	/** Window workers of one app send input one step at a time. */
+	private readonly inputLane = new AppInputLane<number>();
 	private closed = false;
 	private closePromise: Promise<void> | undefined;
 
@@ -531,7 +532,7 @@ export class WorkerCoordinator {
 				: AbortSignal.any([executionOptions.signal, activeRun.signal]);
 		try {
 			const bare = createRunStepDriver(this.computer);
-			const driver = this.inputTurns(
+			const driver = this.inputLane.driver(
 				sharedRun === undefined ? bare : this.leasedDriver(bare, worker, sharedRun),
 				worker.pid,
 			);
@@ -655,31 +656,6 @@ export class WorkerCoordinator {
 				const result = await driver.dispatch(step, targetPid, observation, actions, options);
 				if (step.type !== "reveal" && step.type !== "wait_for") dispatched = true;
 				return result;
-			},
-		};
-	}
-
-	/**
-	 * The driver whose input steps take turns per app: background keystrokes reach the app's key window, not a chosen
-	 * one, and a click or press in another window of the app can make that window key, so workers on different windows
-	 * of one app never send input at the same time.
-	 */
-	private inputTurns(driver: RunStepDriver, pid: number): RunStepDriver {
-		return {
-			...driver,
-			dispatch: (step, targetPid, observation, actions, options) => {
-				const send = () => driver.dispatch(step, targetPid, observation, actions, options);
-				if (INPUTLESS_STEP_TYPES.has(step.type)) return send();
-				const turn = (this.inputTails.get(pid) ?? Promise.resolve()).then(send);
-				const tail = turn.then(
-					() => undefined,
-					() => undefined,
-				);
-				this.inputTails.set(pid, tail);
-				void tail.then(() => {
-					if (this.inputTails.get(pid) === tail) this.inputTails.delete(pid);
-				});
-				return turn;
 			},
 		};
 	}

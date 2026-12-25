@@ -413,7 +413,11 @@ export async function drag(
 			...(modifiers.length === 0 ? {} : { modifiers }),
 		});
 	});
-	return { route: "synthetic_events", delivery: syntheticDelivery(computer) };
+	return {
+		route: "synthetic_events",
+		delivery: syntheticDelivery(computer),
+		...((waypoints?.length ?? 0) > 0 ? { stroke: true as const } : {}),
+	};
 }
 
 /**

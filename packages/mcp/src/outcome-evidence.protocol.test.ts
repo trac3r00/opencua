@@ -180,6 +180,25 @@ describe("#given a Go to Folder sheet over a Save sheet, whose closing leaves th
 		expect(payload["closed_windows"]).toEqual([{ window_id: 90, title: "Go to Folder" }]);
 	});
 
+	it("#when another app's window was listed without asking for its Space #then only the closed window is named", async () => {
+		const shown = { spaceIds: [1], current: true };
+		const other: TopLevelWindow = { ...window(12, "Other", 500), ownerPid: 5678, spaceNotAsked: true };
+		let open: TopLevelWindow[] = [
+			other,
+			{ ...window(71, "Documents", 500), space: shown },
+			{ ...window(90, "Go to Folder", 460), space: shown },
+		];
+		const harness = await start(async () => open);
+		const token = await observe(harness);
+		harness.computer.inputGate = async () => {
+			open = [other, { ...window(71, "Documents", 500), space: shown }, window(90, "Go to Folder", 460)];
+		};
+
+		const payload = await call(harness, "press_keys", { observation_token: token, keys: "return" });
+
+		expect(payload["closed_windows"]).toEqual([{ window_id: 90, title: "Go to Folder" }]);
+	});
+
 	it("#when the app is hidden after the action and a window left the listing #then no window is said to have closed", async () => {
 		let open: TopLevelWindow[] = [window(71, "Documents", 500), window(90, "Go to Folder", 460)];
 		const harness = await start(async () => open);

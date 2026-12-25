@@ -44,6 +44,26 @@ export function findShell(
 	return undefined;
 }
 
+/** How long a prompt is looked at for a second window inside it; one that has none by then never gets one. */
+const PROMPT_CONTENT_MILLISECONDS = 3_000;
+const promptFirstSeen = new Map<number, number>();
+
+/** Pair each prompt on screen with the window inside it, so an event reaches its buttons before any walk of it. */
+export function matchPromptShells(prompts: readonly { readonly windowId: number }[]): void {
+	const now = Date.now();
+	const unpaired = prompts.filter(({ windowId }) => {
+		const seen = promptFirstSeen.get(windowId) ?? now;
+		promptFirstSeen.set(windowId, seen);
+		return !contentByShell.has(windowId) && now - seen < PROMPT_CONTENT_MILLISECONDS;
+	});
+	const windows = unpaired.length === 0 ? undefined : listWindows({ onScreenOnly: false });
+	for (const { windowId } of unpaired) {
+		const inside = (windows ?? []).filter((window) => findShell(window.id, windows ?? [])?.id === windowId);
+		const [content] = inside;
+		if (content !== undefined && inside.length === 1) drawnWindowId(content.id);
+	}
+}
+
 export function drawnWindowId(windowId: number): number {
 	const known = shellByContent.get(windowId);
 	if (known !== undefined) return known;

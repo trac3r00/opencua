@@ -1,7 +1,7 @@
 import type { Point } from "../types/index.js";
 import { dragProfile, lognormalProgress, smoothstepProgress } from "./drag-profile.js";
 
-const DEFAULT_DRAG_FRAME_MILLISECONDS = 16;
+export const DRAG_FRAME_MILLISECONDS = 16;
 /** Matches the public drag contract; bounds both held-button time and event count. */
 const MAX_DRAG_DURATION_MILLISECONDS = 30_000;
 
@@ -18,7 +18,7 @@ export function dragSteps(duration: number): number {
 	if (duration <= 0) {
 		return 1;
 	}
-	return Math.max(1, Math.ceil(duration / DEFAULT_DRAG_FRAME_MILLISECONDS));
+	return Math.max(1, Math.ceil(duration / DRAG_FRAME_MILLISECONDS));
 }
 
 function interpolatePoint(from: Point, to: Point, progress: number): Point {

@@ -83,7 +83,11 @@ const filePanel = vi.hoisted(() => ({
 }));
 const keyboardFence = vi.hoisted(() => ({
 	awaitKeyboardFence: vi.fn(async (_lastInput: number | undefined) => ({ waited: false, events: 0, elapsedMs: 0 })),
-	awaitAccessibilityWriteSettled: async () => ({ waited: false, events: 0, elapsedMs: 0 }),
+	PendingWrites: class {
+		note(): void {}
+		async settle(): Promise<void> {}
+		clear(): void {}
+	},
 }));
 
 const windowField = vi.hoisted(() => ({

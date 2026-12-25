@@ -27,6 +27,8 @@ Check the live `tools/list` schema first. Use only tools and fields it advertise
    - a short known path: `run_steps` with `expect` (up to 20 steps)
    - loops, branches or reads: `run_script`; use `app.watch` for timed changes, `waitFor` for a known target
    - independent apps: use `observe_apps` + `run_parallel` when advertised, otherwise one `run_script` with `Promise.all`.
+   - several windows of one app: one `apple.app(name, { window })` handle per window in `run_script`, with `Promise.all`.
+   - drawing: `drag` with `waypoints`; it works in a covered window. Check the result with a screenshot.
      Serialize work sharing a process or resource, even across windows.
    - `run_goals` only for explicit routes and checks where you need alternatives, skipping satisfied goals or verified dependencies
 3. **Verify** with `expect` or `verify_state`. Done means verified, not "input was sent".

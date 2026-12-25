@@ -4,7 +4,7 @@ import { dragProfile } from "./drag-profile.js";
 import { humanCurvePoint } from "./human-motion.js";
 import type { MouseButton } from "./macos-ffi/coregraphics.js";
 import type { SkyLightTargetWindow } from "./macos-ffi/skylight.js";
-import { dragSteps, pointerTravelDuration } from "./macos-input-drag.js";
+import { DRAG_FRAME_MILLISECONDS, dragSteps, pointerTravelDuration } from "./macos-input-drag.js";
 import type { GestureSleepOptions } from "./macos-targeted-gesture.js";
 
 /** `flags` is the held-modifier CGEventFlags mask to stamp on the event; undefined leaves the flags alone. */
@@ -112,8 +112,11 @@ export async function postDoubleClick(
 	await postClick(post, position, "left", 2, targetWindow, flags);
 }
 
+/** Called before every move of a drag, and with `releasing` before the button is let go. */
+export type DragCheckpoint = (releasing: boolean) => void | Promise<void>;
+
 /**
- * Press at `from`, move to `to` and release. `checkpoint` is called before every move and throws to stop the drag:
+ * Press at `from`, move to `to` and release. `checkpoint` throws to stop the drag:
  * the button is then released where the pointer is, and nothing else is sent, so the app is never left mid-drag.
  */
 export async function postDragSequence(
@@ -121,7 +124,7 @@ export async function postDragSequence(
 	options: DragOptions,
 	targetWindow: SkyLightTargetWindow | undefined,
 	flags?: number,
-	checkpoint: () => void = () => undefined,
+	checkpoint: DragCheckpoint = () => undefined,
 ): Promise<void> {
 	const button = options.button ?? "left";
 	const points = [options.from, ...(options.waypoints ?? []), options.to];
@@ -130,16 +133,22 @@ export async function postDragSequence(
 		return previous === undefined ? 0 : Math.hypot(point.x - previous.x, point.y - previous.y);
 	});
 	const totalDistance = distances.reduce((total, distance) => total + distance, 0);
-	const duration = options.duration ?? pointerTravelDuration({ x: 0, y: 0 }, { x: totalDistance, y: 0 });
+	// slop-ok: AppKit coalesces closely spaced drag events before the view receives them.
+	const pointMilliseconds = options.duration === undefined && distances.length > 1 ? DRAG_FRAME_MILLISECONDS : 0;
+	const duration =
+		options.duration ??
+		Math.max(pointerTravelDuration({ x: 0, y: 0 }, { x: totalDistance, y: 0 }), pointMilliseconds * distances.length);
 	const stepsForDuration = dragSteps(duration);
 	const segmentSteps = distances.map((distance) => {
 		const fraction = totalDistance === 0 ? 1 / distances.length : distance / totalDistance;
-		return Math.max(1, Math.ceil(stepsForDuration * fraction));
+		const steps = stepsForDuration * fraction;
+		return Math.max(1, pointMilliseconds > 0 ? Math.floor(steps) : Math.ceil(steps));
 	});
 	const totalSteps = segmentSteps.reduce((total, steps) => total + steps, 0);
 	await post("down", options.from, button, 1, targetWindow, flags);
 	const started = performance.now();
 	let completedSteps = 0;
+	let sentAt = started;
 	let at = options.from;
 	try {
 		for (let segment = 0; segment < segmentSteps.length; segment += 1) {
@@ -153,19 +162,23 @@ export async function postDragSequence(
 				completedSteps += 1;
 				// Pace against one gesture clock. Sub-ms intervals and native posting time must not
 				// accumulate a minimum 1ms timer for every waypoint or every sample.
-				const remaining = started + (duration * completedSteps) / totalSteps - performance.now();
+				const due = Math.max(started + (duration * completedSteps) / totalSteps, sentAt + pointMilliseconds);
+				const remaining = due - performance.now();
 				if (remaining > 0) {
 					await sleep(Math.ceil(remaining));
 				}
-				checkpoint();
+				await checkpoint(false);
+				sentAt = performance.now();
 				const position = humanCurvePoint(from, to, step / steps, {
 					profile: dragProfile(),
 					bounds: targetWindow?.bounds,
+					...(options.waypoints === undefined || options.waypoints.length === 0 ? {} : { bowRatio: 0 }),
 				});
 				await post("drag", position, button, 1, targetWindow, flags);
 				at = position;
 			}
 		}
+		await checkpoint(true);
 	} catch (error: unknown) {
 		await post("up", at, button, 1, targetWindow, flags);
 		throw error;

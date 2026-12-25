@@ -108,6 +108,19 @@ describe("listTopLevelWindows #given an all-windows listing whose order differs 
 		expect(native.hiddenAskedFor).toEqual([]);
 	});
 
+	it("asks for Spaces and hidden state of the acting app and any newly opened windows only, and says which it left out", async () => {
+		native.hiddenAskedFor.length = 0;
+		native.spacesAskedFor.length = 0;
+		const options = { includeOffscreen: true, withSpaces: true };
+		await listTopLevelWindows({ ...options, about: { pid: 10, afterId: 4 } });
+		expect(native.hiddenAskedFor).toEqual([]);
+		await listTopLevelWindows({ ...options, about: { pid: 10, afterId: 3 } });
+		const listed = await listTopLevelWindows({ ...options, about: { pid: 40, afterId: 4 } });
+		expect(native.hiddenAskedFor).toEqual([40, 40]);
+		expect(listed.filter((window) => window.spaceNotAsked !== true).map((window) => window.id)).toEqual([3, 4]);
+		expect(listed).toHaveLength(4);
+	});
+
 	it("#when every app is asked for #then only an app that draws no window is asked whether it is hidden, and none when nobody wants to know", async () => {
 		native.hiddenAskedFor.length = 0;
 

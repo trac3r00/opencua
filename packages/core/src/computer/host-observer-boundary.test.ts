@@ -5,6 +5,7 @@ import * as ts from "typescript";
 import { UnansweredAccessibility } from "../platform/ax-unanswered.js";
 import { ClipboardOwnership } from "../platform/clipboard-ownership.js";
 import { CursorKeyedObservations } from "../platform/cursor-observations.js";
+import { PendingWrites } from "../platform/keyboard-fence.js";
 import { isPasswordPromptHost } from "../platform/macos-call-helpers.js";
 import { isPathLike, savePanelPathRefused } from "../platform/save-panel-name.js";
 
@@ -44,6 +45,9 @@ function fixture() {
 			UnansweredAccessibility,
 			pasteboardChangeCount: () => 0,
 			CursorKeyedObservations,
+			PendingWrites,
+			watchAxEvents: () => null,
+			KEYBOARD_FENCE_CLOCK: { now: () => 0, sleep: async () => undefined },
 			isPasswordPromptHost,
 			TextReader: class {},
 			InputLock: class {

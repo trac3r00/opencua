@@ -219,6 +219,8 @@ const stepBuilders = Object.freeze({
 		to_x: pick(to, "x"),
 		to_y: pick(to, "y"),
 		...defined({
+			waypoints: pick(options, "waypoints"),
+			mouse_button: pick(options, "mouseButton") ?? pick(options, "mouse_button"),
 			duration_ms: pick(options, "durationMs") ?? pick(options, "duration_ms"),
 			modifiers: pick(options, "modifiers"),
 		}),

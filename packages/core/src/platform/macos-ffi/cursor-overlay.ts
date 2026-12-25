@@ -384,7 +384,7 @@ function safeTransport(
  * for the cursor to arrive before its input goes out, so this sets the floor of every click; the glide stays
  * visible without slowing the agent the way a human-paced (Fitts) glide of 300 to 450 ms did.
  */
-export const AGENT_GLIDE_MILLISECONDS = 110;
+export const AGENT_GLIDE_MILLISECONDS = 67;
 
 /** A motion with no explicit duration glides at agent pace; an explicit duration or fixed timing is kept. */
 export function agentPaced(motion: CursorMotionConfig | undefined): CursorMotionConfig | undefined {

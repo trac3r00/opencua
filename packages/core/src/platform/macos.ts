@@ -51,7 +51,7 @@ import { hostOfHelperWindow } from "./field-editor-host.js";
 import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
 import { classifyIphoneMirroringState, isIphoneMirroringBundle } from "./iphone-mirroring.js";
-import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
+import { type KeyboardFenceClock, PendingWrites, awaitKeyboardFence } from "./keyboard-fence.js";
 import { isPasswordPromptHost } from "./macos-call-helpers.js";
 import {
 	accessibilitySnapshotPids,
@@ -340,6 +340,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly unansweredAccessibility = new UnansweredAccessibility();
 	private readonly lastViewportByPid = new Map<number, ScreenshotViewport>();
 	private captureAllowedUntil = 0;
+	private readonly pendingWrites = new PendingWrites(watchAxEvents, KEYBOARD_FENCE_CLOCK);
 	/** Each app's latest tree, per cursor where cursors have lanes, like the element ids it describes. */
 	private readonly lastAxTreeByPid = new CursorKeyedObservations<{
 		readonly elements: AXTreeElement[];
@@ -355,9 +356,9 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly checkedWindows = new Set<number>();
 	private readonly latestElementsByPid = new CursorKeyedObservations<readonly AXTreeElement[]>(hasCursorLanes);
 	/** The element whose edit the latest value write to each app began, until it is asked for (see takeBegunEdit). */
-	private readonly begunEdits = new Map<number, number>();
+	private readonly begunEdits = new CursorKeyedObservations<number>(hasCursorLanes);
 	/** The keys the latest value write to each app left to be typed, until they are asked for (see takeValueKeys). */
-	private readonly valueKeys = new Map<number, string>();
+	private readonly valueKeys = new CursorKeyedObservations<string>(hasCursorLanes);
 	private readonly observedAxPids = new Set<number>();
 	private windowStates?: WindowStateController;
 	private readonly appApproval: AppApprovalStore | undefined;
@@ -434,6 +435,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	/** The task ended: release what it held (apps told active, window marks, the idle-sleep hold). */
 	endTask(): void {
 		this.windowStates?.clear();
+		this.pendingWrites.clear();
 		this.input.endTask();
 		this.cancelObservationFrameReleases();
 		for (const pid of this.framedPids) {
@@ -539,11 +541,11 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async rightClick(position: Point, options?: PointerOptions): Promise<void> {
-		await this.inputLock.run(() => this.input.click(position, "right", options?.modifiers));
+		await this.sendInput(() => this.input.click(position, "right", options?.modifiers));
 	}
 
 	async middleClick(position: Point, options?: PointerOptions): Promise<void> {
-		await this.inputLock.run(() => this.input.click(position, "middle", options?.modifiers));
+		await this.sendInput(() => this.input.click(position, "middle", options?.modifiers));
 	}
 
 	async doubleClick(position: Point, options?: PointerOptions): Promise<void> {
@@ -581,7 +583,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			throw savePanelPathRefused("type_text", text);
 		}
 		await this.emptySaveNameForGoToFolder(pid, text);
-		await this.inputLock.run(() => this.input.typeText(text));
+		await this.sendInput(() => this.input.typeText(text));
 	}
 
 	/**
@@ -593,7 +595,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	private async emptySaveNameForGoToFolder(pid: number | undefined, text: string): Promise<void> {
 		if (pid === undefined || text !== "/") return;
 		if (emptyFocusedSavePanelName(pid, this.inputWindowId(pid))) {
-			await this.settleAccessibilityWrite(pid);
+			this.pendingWrites.note(pid);
+			await this.pendingWrites.settle(pid);
 		}
 	}
 
@@ -625,6 +628,7 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	private async pressChord(key: string, options: KeyOptions | undefined): Promise<void> {
 		const pid = this.input.currentTargetPid;
+		await this.pendingWrites.settle(pid);
 		const modifiers = options?.modifiers ?? [];
 		if (this.delivery === "background" && pid !== undefined && commandChordMask(modifiers) !== undefined) {
 			await this.assertBackgroundFinderCommand(pid, { key, modifiers });
@@ -727,6 +731,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	): Promise<InvokeMenuResult> {
 		const normalized = normalizeMenuPath(path);
 		const use = clipboardUseOfMenuPath(normalized);
+		await this.pendingWrites.settle(targetPid);
 		return await this.clipboard.guard(use, normalized.join(" > "), () =>
 			use === "write"
 				? this.copyingFrom(targetPid, () => this.runMenuCommand(targetPid, normalized, options))
@@ -1062,7 +1067,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			);
 		}
 		if (command === "Cut" || command === "Paste") {
-			await this.settleAccessibilityWrite(pid);
+			this.pendingWrites.note(pid);
 		}
 		this.input.showKeyboard(command);
 		return report;
@@ -1265,7 +1270,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					if (!replaceSelectionInFocusedTextElement(pid, "")) {
 						return false;
 					}
-					await this.settleAccessibilityWrite(pid);
+					this.pendingWrites.note(pid);
 				}
 				return true;
 			}
@@ -1328,11 +1333,11 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async scroll(options: ScrollOptions): Promise<void> {
-		await this.inputLock.run(() => this.input.scroll(options));
+		await this.sendInput(() => this.input.scroll(options));
 	}
 
 	async pinch(options: PinchOptions): Promise<void> {
-		await this.inputLock.run(() => this.input.pinch(options));
+		await this.sendInput(() => this.input.pinch(options));
 	}
 
 	async drag(options: DragOptions): Promise<void> {
@@ -1351,7 +1356,11 @@ export class MacOSHostComputer implements ComputerInterface {
 	private pointerBurst<T>(burst: () => Promise<T>, modifiers?: readonly string[]): Promise<T> {
 		const pid = this.input.currentTargetPid;
 		const ownLane = pid !== undefined && isOwnedSurfacePid(pid) && (modifiers?.length ?? 0) === 0;
-		return ownLane ? burst() : this.inputLock.run(burst);
+		return ownLane ? burst() : this.sendInput(burst);
+	}
+	private async sendInput<T>(send: () => Promise<T>): Promise<T> {
+		await this.pendingWrites.settle(this.input.currentTargetPid);
+		return await this.inputLock.run(send);
 	}
 
 	async getCursorPosition(): Promise<Point> {
@@ -2127,8 +2136,8 @@ export class MacOSHostComputer implements ComputerInterface {
 	 * the capture does rather than before it: when no change arrives from the app's last event through the end of the
 	 * capture, and that span covers the quiet window, the capture already shows a settled UI. The app's observer is
 	 * kept between reads, so an app that has been quiet since an earlier read is captured without waiting. When something
-	 * changed, the observation waits for quiet (within `settleMs`, as before) and captures again. Without the observer,
-	 * polling the tree before the capture stays as the fallback.
+	 * changed, the observation captures again, during the quiet window when a capture fits in it and else after it
+	 * (within `settleMs`). Without the observer, polling the tree before the capture stays as the fallback.
 	 */
 	private async captureSettledObservation(request: ObservationCaptureRequest): Promise<CapturedObservation> {
 		const { pid, settleMs, walkOptions } = request;
@@ -2143,24 +2152,34 @@ export class MacOSHostComputer implements ComputerInterface {
 			const started = Date.now();
 			// Deliver what the app sent since the last read, so the time of its last event is current before the capture.
 			waiter.drain(0);
-			const captured = await this.captureObservation(request);
-			const quietRemainder = Math.max(0, AX_SETTLE_QUIET_MILLISECONDS - (Date.now() - waiter.lastEventAt()));
-			if (waiter.drain(quietRemainder) === 0) {
+			let captured = await this.captureObservation(request);
+			const captureTook = Date.now() - started;
+			const quietSinceCapture = (): boolean =>
+				waiter.drain(Math.max(0, AX_SETTLE_QUIET_MILLISECONDS - (Date.now() - waiter.lastEventAt()))) === 0;
+			if (quietSinceCapture()) {
 				return captured;
+			}
+			const first = captured.tree;
+			const again =
+				walkOptions?.subtreeOf === undefined || first === undefined || first.elements.length === 0
+					? request
+					: {
+							...request,
+							walkOptions: { ...walkOptions, subtreeOf: SUBTREE_ROOT, subtreeAskedAs: walkOptions.subtreeOf },
+						};
+			if (captureTook < AX_SETTLE_QUIET_MILLISECONDS) {
+				waiter.drain(0);
+				captured = await this.captureObservation(again);
+				if (quietSinceCapture()) {
+					return captured;
+				}
 			}
 			waitForAxQuiet(waiter, {
 				quietMs: AX_SETTLE_QUIET_MILLISECONDS,
 				deadlineMs: settleMs - (Date.now() - started),
 				now: () => Date.now(),
 			});
-			const first = captured.tree;
-			if (walkOptions?.subtreeOf === undefined || first === undefined || first.elements.length === 0) {
-				return await this.captureObservation(request);
-			}
-			return await this.captureObservation({
-				...request,
-				walkOptions: { ...walkOptions, subtreeOf: SUBTREE_ROOT, subtreeAskedAs: walkOptions.subtreeOf },
-			});
+			return await this.captureObservation(again);
 		} finally {
 			waiter.release();
 		}
@@ -2427,7 +2446,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		);
 		if (written.beganEdit) this.begunEdits.set(targetPid, elementIndex);
 		if (written.keys !== undefined) this.valueKeys.set(targetPid, written.keys);
-		await this.settleAccessibilityWrite(targetPid);
+		this.pendingWrites.note(targetPid);
 	}
 
 	takeValueKeys(pid: number): string | undefined {
@@ -2447,6 +2466,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		elementIndex: number,
 		options: SelectTextOptions,
 	): Promise<{ readonly verified: boolean }> {
+		await this.pendingWrites.settle(targetPid);
 		await this.showKeyboardOn("Select text", targetPid, elementIndex);
 		const verified =
 			this.onElement(targetPid, elementIndex, (walkId) => selectTextByIndex(targetPid, walkId, options)) === true;
@@ -2454,6 +2474,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async performAction(targetPid: number, elementIndex: number, action: string): Promise<void> {
+		await this.pendingWrites.settle(targetPid);
 		await this.unansweredAccessibility.run(targetPid, action, () =>
 			this.performElementAction(targetPid, elementIndex, action),
 		);
@@ -2574,6 +2595,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async pressAtPosition(targetPid: number, position: Point): Promise<boolean> {
+		await this.pendingWrites.settle(targetPid);
 		// The drawn cursor arrives first, so the press happens where the cursor is.
 		await this.input.glidePointer(position, targetPid);
 		this.input.showPointer(position, true, targetPid);
@@ -2698,6 +2720,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		// Keys posted just before (Cmd+A) still wait in the app's event queue, while this write lands at
 		// once: without the fence the text lands at the old caret instead of replacing the selection.
+		await this.pendingWrites.settle(targetPid);
 		await awaitKeyboardFence(
 			this.input.lastKeyboardInputAt(targetPid),
 			() => createAxEventWaiter(targetPid),
@@ -2714,19 +2737,9 @@ export class MacOSHostComputer implements ComputerInterface {
 		}
 		// The keyboard cue shows at the caret the text ended on, or on the focused element.
 		this.input.showKeyboard(TYPING_INTENT, "focus");
-		if (options?.settleWrite !== false) {
-			await this.settleAccessibilityWrite(targetPid);
-		}
+		this.pendingWrites.note(targetPid);
+		if (options?.settleWrite === true) await this.pendingWrites.settle(targetPid);
 		return true;
-	}
-
-	/**
-	 * A text write over accessibility returns before the app has taken it in (TextEdit marks the
-	 * document edited ~100 ms later); a key posted meanwhile acts on the old state. Wait for the app's
-	 * own change notifications, bounded, so the next action sees the write.
-	 */
-	private async settleAccessibilityWrite(targetPid: number): Promise<void> {
-		await awaitAccessibilityWriteSettled(() => createAxEventWaiter(targetPid), KEYBOARD_FENCE_CLOCK);
 	}
 
 	getInputObservation(targetPid: number): InputObservation | undefined {
@@ -2870,6 +2883,7 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	async close(): Promise<void> {
 		this.textReader.close();
+		this.pendingWrites.clear();
 		try {
 			this.cancelObservationFrameReleases();
 			this.input.close();

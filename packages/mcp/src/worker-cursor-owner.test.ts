@@ -5,6 +5,7 @@ import * as ts from "typescript";
 import { z } from "zod/v4";
 import { currentCursorOwner, withCursorIdentity } from "../../core/src/computer/cursor-scope.js";
 import { withClaimHolder } from "../../core/src/platform/window-claims.js";
+import { AppInputLane } from "./app-input-lane.js";
 
 // Run the real coordinator class with explicitly supplied fake boundaries.
 // Its native package imports are not loaded or executed.
@@ -58,6 +59,7 @@ describe("#given named workers #when assigned #then virtual cursor ownership use
 				randomUUID: () => `test-id-${++nextId}`,
 				withCursorIdentity,
 				withClaimHolder,
+				AppInputLane,
 				currentCursorIdentity: () => undefined,
 				WorkerLeaseRefusal: class extends Error {},
 				setTimeout,

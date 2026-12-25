@@ -1,4 +1,5 @@
 import { type ListedWindow, listWindows } from "./macos-ffi/window-list.js";
+import { matchPromptShells } from "./macos-ffi/window-shell.js";
 
 /**
  * What the dialog asks for: a permission, a password or Touch ID, or an answer to an alert. An agent may
@@ -60,17 +61,19 @@ export function classifySystemPrompts(windows: readonly ListedWindow[]): readonl
 	return prompts;
 }
 
-let windowSource: () => readonly ListedWindow[] | undefined = () => listWindows({ onScreenOnly: true });
+let windowSource: (() => readonly ListedWindow[] | undefined) | undefined;
 
 /** Test seam: production reads the live window server; a test pins the windows it reasons about. */
 export function setSystemPromptWindowSourceForTesting(
 	source: (() => readonly ListedWindow[] | undefined) | undefined,
 ): void {
-	windowSource = source ?? (() => listWindows({ onScreenOnly: true }));
+	windowSource = source;
 }
 
 /** System dialogs on screen right now; an unreadable window list is reported as none rather than failing. */
 export function currentSystemPrompts(): readonly SystemPrompt[] {
-	const windows = windowSource();
-	return windows === undefined ? [] : classifySystemPrompts(windows);
+	const windows = windowSource === undefined ? listWindows({ onScreenOnly: true }) : windowSource();
+	const prompts = windows === undefined ? [] : classifySystemPrompts(windows);
+	if (windowSource === undefined) matchPromptShells(prompts);
+	return prompts;
 }

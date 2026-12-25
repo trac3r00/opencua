@@ -92,15 +92,15 @@ export const WRITE_SETTLE_DEADLINE_MS = 400;
 export async function awaitAccessibilityWriteSettled(
 	openWaiter: () => AxEventWaiter | null,
 	clock: KeyboardFenceClock,
+	started = clock.now(),
 ): Promise<KeyboardFenceOutcome> {
-	const started = clock.now();
 	const waiter = openWaiter();
 	if (waiter === null) {
-		await clock.sleep(WRITE_SETTLE_REACTION_MS);
+		await clock.sleep(Math.max(0, WRITE_SETTLE_REACTION_MS - (clock.now() - started)));
 		return { waited: true, events: 0, elapsedMs: clock.now() - started };
 	}
 	try {
-		let events = 0;
+		let events = waiter.drain(0);
 		while (events === 0) {
 			const remaining = WRITE_SETTLE_REACTION_MS - (clock.now() - started);
 			if (remaining <= 0) {
@@ -119,5 +119,43 @@ export async function awaitAccessibilityWriteSettled(
 		return { waited: true, events, elapsedMs: clock.now() - started };
 	} finally {
 		waiter.release();
+	}
+}
+
+/**
+ * The text writes apps may still be taking in. The wait for one (see awaitAccessibilityWriteSettled) is due before the
+ * next input to that app and no sooner, so a write that is followed by a read, or by nothing, costs no wait.
+ */
+export class PendingWrites {
+	private readonly pending = new Map<number, { readonly at: number; readonly waiter: AxEventWaiter | null }>();
+
+	constructor(
+		private readonly openWaiter: (pid: number) => AxEventWaiter | null,
+		private readonly clock: KeyboardFenceClock,
+	) {}
+
+	note(pid: number): void {
+		this.forget(pid);
+		this.pending.set(pid, { at: this.clock.now(), waiter: this.openWaiter(pid) });
+	}
+
+	async settle(pid: number | undefined): Promise<void> {
+		const write = pid === undefined ? undefined : this.pending.get(pid);
+		if (pid === undefined || write === undefined) return;
+		if (this.clock.now() - write.at >= WRITE_SETTLE_DEADLINE_MS) {
+			this.forget(pid);
+			return;
+		}
+		this.pending.delete(pid);
+		await awaitAccessibilityWriteSettled(() => write.waiter, this.clock, write.at);
+	}
+
+	clear(): void {
+		for (const pid of [...this.pending.keys()]) this.forget(pid);
+	}
+
+	private forget(pid: number): void {
+		this.pending.get(pid)?.waiter?.release();
+		this.pending.delete(pid);
 	}
 }

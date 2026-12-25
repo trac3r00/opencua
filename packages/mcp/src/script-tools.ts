@@ -19,6 +19,7 @@ import type {
 	TopLevelWindow,
 } from "@opencua/core";
 import { z } from "zod/v4";
+import { AppInputLane } from "./app-input-lane.js";
 import type { AppleScriptGuardSession } from "./applescript-session.js";
 import { cleanupDeps, cleanupLedger } from "./cleanup-ledger.js";
 import type { DockGuardSession } from "./dock-session.js";
@@ -134,18 +135,18 @@ const runScriptSchema = z.object({
 	include_screenshot: z.boolean().optional(),
 });
 
-const RUN_SCRIPT_DESCRIPTION = `Run trusted async JavaScript with guarded actions; no persistent state or require/process/import (not a security sandbox).
+const RUN_SCRIPT_DESCRIPTION = `Run trusted async JavaScript with guarded actions; no persistent state or require/process/import (no security sandbox).
 const app=apple.app("Finder",{window:"unique title or id"}); await apple.apps(); await apple.windows("App").
-app.observe(options); app.find(query); app.click(target,options); app.hover(target); app.pinch(scale,target?,options?); app.setValue(target,value); app.type(text); app.press(keys); app.selectText(target,text,options); app.secondaryAction(target,action); app.menu(path); app.scroll(target,direction,pages); app.drag(from,to,options).
+app.observe(options); app.find(query); app.click(target,options); app.hover(target); app.pinch(scale,target?,options?); app.setValue(target,value); app.type(text); app.press(keys); app.selectText(target,text,options); app.secondaryAction(target,action); app.menu(path); app.scroll(target,direction,pages); app.drag(from,to,{waypoints}).
 Targets: id, unique query {role,label,label_contains,value_contains,text,index}, or {x,y} for click/hover/pinch. Observe/find before ids or points. Queries, keyboard and menu auto-observe. No scroll modifiers.
 app.waitFor(target|{window_title},options); app.watch({timeoutMs,intervalMs,until(e),frames}): timed added/removed/changed events; app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast); app.reveal(query,findOptions) scrolls only. app.windowState("minimize"|"maximize"|"restore") when away.
 app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{},intent:{keyboard,pointer,vision},expect}...]},{expect}): serial chunks, parallel lanes. Pointer needs observed ids or x/y. intent labels cursors. Failed expect stops later chunks (hands.stoppedEarly).
 Find options: scrollWithin,maxPages,vision,direction. OCR needs Screen Recording; finds click targets only.
 const dock=apple.dock(); await dock.observe(); dock.click/showMenu/cancel(target). Dock/menubar actions show on screen: attended, or person away.
-apple.terminal(): run/read; approval required. apple.osascript(source,{language,args,timeoutMs}): AppleScript/JXA; screen-taking statements refused.
-apple.arrange([a,b]) tiles windows; use Promise.all, then apple.cleanUp({keep}) (also cancels session Open/Save panels).
+apple.terminal(): run/read; needs approval. apple.osascript(source,{language,args,timeoutMs}): AppleScript/JXA; screen-taking statements refused.
+apple.arrange([a,b]) tiles windows; Promise.all over apps/windows, then apple.cleanUp({keep}) (also cancels session Open/Save panels).
 apple.spaces(): active()/displays()/layout(); show(windowId) switches Space (attended or away). apple.menubar(): observe(), press(observedId).
-Check pre-send refusals: {ok:false,refused,message,hint}. Other errors throw ScriptActionError. read_only forbids mutations. Timeout stops input. Returns {ok,value,log,actions}.`;
+Pre-send refusals: {ok:false,refused,message,hint}. Others throw ScriptActionError. read_only forbids mutations. Timeout stops input. Returns {ok,value,log,actions}.`;
 
 class ScriptActionError extends Error {
 	readonly kind: string;
@@ -463,6 +464,7 @@ class ScriptRun {
 	private menubarToken: string | undefined;
 	private menubarItems: readonly { readonly id: number }[] | undefined;
 	private readonly tails = new Map<string, Promise<unknown>>();
+	private readonly inputLane = new AppInputLane<string>();
 	private nextAction: number;
 
 	constructor(
@@ -894,6 +896,30 @@ class ScriptRun {
 		return next;
 	}
 
+	/**
+	 * Queue `work` on a handle's window: windows of one app overlap, and only their input waits for each other. `step`
+	 * work sends its one input through driverFor, `whole` work holds the app's input from its first step to its last.
+	 */
+	private queueTarget<T>(target: AppTarget, kind: "read" | "step" | "whole", work: () => Promise<T>): Promise<T> {
+		const { app, window } = target;
+		if (!this.options.parallelApps) return this.queue(app, work);
+		const alone = kind === "whole" ? () => this.inputLane.exclusive(app.toLowerCase(), work) : work;
+		if (window === undefined) return this.queue(app, alone);
+		return this.queue(JSON.stringify([app, window]), async () => {
+			const id = await this.windowIdFor(target);
+			return id === undefined ? await alone() : await this.session.inScriptWindow(app, id, alone);
+		});
+	}
+
+	/** The driver of a single step, whose input waits its turn among the app's other windows. */
+	private driverFor(app: string): RunStepDriver {
+		return this.options.parallelApps ? this.inputLane.driver(this.driver, app.toLowerCase()) : this.driver;
+	}
+
+	private tokenKey(app: string, windowId: number | undefined): string {
+		return JSON.stringify([app.toLowerCase(), this.options.parallelApps ? windowId : undefined]);
+	}
+
 	private async exec(
 		app: string,
 		kind: string,
@@ -903,7 +929,7 @@ class ScriptRun {
 		if (this.signal.aborted) {
 			throw this.stopped();
 		}
-		const key = app.toLowerCase();
+		const key = this.tokenKey(app, scope.windowId);
 		const n = this.nextAction++;
 		const startedAt = Date.now();
 		const record = (status: string): ActionRecord => {
@@ -966,7 +992,7 @@ class ScriptRun {
 	}
 
 	private async tokenFor(target: AppTarget, needsIds: boolean): Promise<string> {
-		const key = target.app.toLowerCase();
+		const key = this.tokenKey(target.app, target.windowId);
 		const existing = this.tokens.get(key);
 		if (existing !== undefined && sameBinding(target, existing.windowId)) {
 			return existing.token;
@@ -977,7 +1003,7 @@ class ScriptRun {
 				{ kind: "refused", refused: "needs-observation" },
 			);
 		}
-		const windowId = await this.windowIdFor(target);
+		const windowId = target.windowId ?? (await this.windowIdFor(target));
 		await this.exec(
 			target.app,
 			"observe",
@@ -990,7 +1016,7 @@ class ScriptRun {
 				}),
 			{ windowId },
 		);
-		const fresh = this.tokens.get(key);
+		const fresh = this.tokens.get(this.tokenKey(target.app, windowId));
 		if (fresh === undefined) {
 			throw new ScriptActionError(`observing ${describeTarget(target)} returned no observation token`, {
 				kind: "refused",
@@ -1075,8 +1101,8 @@ class ScriptRun {
 		}
 		const { diffOnly, maxElements, includeScreenshot, includeMenuBar, subtreeOf, visibleOnly, elementFormat, frame } =
 			parsed.data;
-		return this.queue(target.app, async () => {
-			const windowId = await this.windowIdFor(target);
+		return this.queueTarget(target, "read", async () => {
+			const windowId = target.windowId ?? (await this.windowIdFor(target));
 			return await this.exec(
 				target.app,
 				"observe",
@@ -1101,8 +1127,8 @@ class ScriptRun {
 	find(target: AppTarget, query: unknown, options: unknown): Promise<unknown> {
 		const maxResults = pick(options, "maxResults");
 		const maxElements = pick(options, "maxElements");
-		return this.queue(target.app, async () => {
-			const windowId = await this.windowIdFor(target);
+		return this.queueTarget(target, "read", async () => {
+			const windowId = target.windowId ?? (await this.windowIdFor(target));
 			return await this.exec(
 				target.app,
 				"find",
@@ -1173,6 +1199,7 @@ class ScriptRun {
 		steps: readonly RunStep[],
 		expectOptions: unknown,
 		pace?: RunPace,
+		driver: RunStepDriver = this.driver,
 	): Promise<unknown> {
 		const expectInput = pick(expectOptions, "expect");
 		const expectation =
@@ -1187,7 +1214,7 @@ class ScriptRun {
 					target.app,
 					steps,
 					expectation,
-					this.driver,
+					driver,
 					{ fullState: false, includeScreenshot: this.options.includeScreenshot, retainTree: true },
 					{ ...this.control(), ...(pace === undefined ? {} : { pace }) },
 				),
@@ -1196,9 +1223,9 @@ class ScriptRun {
 	}
 
 	step(target: AppTarget, raw: StepObject, expectOptions?: unknown): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "step", async () => {
 			const step = this.parseStep(target.app, raw);
-			return await this.runParsed(target, step.type, [step], expectOptions);
+			return await this.runParsed(target, step.type, [step], expectOptions, undefined, this.driverFor(target.app));
 		});
 	}
 
@@ -1207,7 +1234,7 @@ class ScriptRun {
 	 * With pace "fast" they dispatch back to back, guarded by cheap checks instead of a read before each step.
 	 */
 	batch(target: AppTarget, raws: unknown, options?: unknown, forcedPace?: RunPace): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "whole", async () => {
 			const requested = pick(options, "pace");
 			if (requested !== undefined && requested !== "fast" && requested !== "verified") {
 				throw invalid('pace is "verified" or "fast"');
@@ -1228,7 +1255,7 @@ class ScriptRun {
 
 	/** run_hands from a script: each chunk's keyboard, pointer and vision lanes run at once, chunk after chunk. */
 	hands(target: AppTarget, spec: unknown, options?: unknown): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "whole", async () => {
 			const parsed = handsSpecSchema.safeParse(spec);
 			if (!parsed.success) {
 				throw invalid(
@@ -1278,7 +1305,7 @@ class ScriptRun {
 	}
 
 	verify(target: AppTarget, checks: unknown, options: unknown): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "read", async () => {
 			const request = verifyRequestFrom(checks, options);
 			const token = await this.tokenFor(target, request.checks !== undefined && request.checks.length > 0);
 			return await this.exec(target.app, "verify", () => this.session.verify(token, target.app, request), {

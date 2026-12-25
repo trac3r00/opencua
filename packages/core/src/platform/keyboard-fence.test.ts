@@ -5,6 +5,7 @@ import {
 	KEYBOARD_FENCE_DEADLINE_MS,
 	KEYBOARD_FENCE_QUIET_MS,
 	KEYBOARD_FENCE_REACTION_MS,
+	PendingWrites,
 	WRITE_SETTLE_DEADLINE_MS,
 	WRITE_SETTLE_REACTION_MS,
 	awaitAccessibilityWriteSettled,
@@ -142,5 +143,45 @@ describe("#given a text write made through accessibility #when the next action i
 		await awaitAccessibilityWriteSettled(() => app.waiter, app.clock);
 
 		expect(app.clock.now()).toBeLessThanOrEqual(WRITE_SETTLE_DEADLINE_MS + KEYBOARD_FENCE_QUIET_MS);
+	});
+});
+
+describe("#given a text write that no wait followed #when the next input to that app is about to go out", () => {
+	it("#then input right after it waits until the app has taken the write in", async () => {
+		const app = simulatedApp([100]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+		app.advance(30);
+
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBeGreaterThanOrEqual(100 + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.released()).toBe(1);
+	});
+
+	it("#then the time a read already took counts, and an app that stayed silent through it holds nothing back", async () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+		app.advance(WRITE_SETTLE_REACTION_MS + 20);
+
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(WRITE_SETTLE_REACTION_MS + 20);
+		expect(app.released()).toBe(1);
+	});
+
+	it("#then input to another app does not wait, and a write is waited for once", async () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+
+		await writes.settle(8);
+		expect(app.clock.now()).toBe(0);
+		await writes.settle(7);
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(WRITE_SETTLE_REACTION_MS);
+		expect(app.released()).toBe(1);
 	});
 });

@@ -3140,7 +3140,22 @@ function containingWindowIds(element: AXUIElementRef): number[] {
  * undefined when accessibility cannot tell.
  */
 export function windowIdsAtScreenPoint(pid: number, x: number, y: number): readonly number[] | undefined {
-	if (!AXIsProcessTrusted() || !isRunning(pid) || AXUIElementGetWindowSpi === null) {
+	return AXUIElementGetWindowSpi === null ? undefined : readElementAtScreenPoint(pid, x, y, containingWindowIds);
+}
+
+/** Whether what `pid` shows at a screen point is part of a web page; undefined when accessibility cannot tell. */
+export function webContentAtScreenPoint(pid: number, x: number, y: number): boolean | undefined {
+	return readElementAtScreenPoint(pid, x, y, isInsideWebArea);
+}
+
+/** `read` applied to the element `pid` itself reports at a screen point, whatever covers it there. */
+function readElementAtScreenPoint<T>(
+	pid: number,
+	x: number,
+	y: number,
+	read: (element: AXUIElementRef) => T,
+): T | undefined {
+	if (!AXIsProcessTrusted() || !isRunning(pid)) {
 		return undefined;
 	}
 	let app: AXUIElementRef | null = null;
@@ -3155,7 +3170,7 @@ export function windowIdsAtScreenPoint(pid: number, x: number, y: number): reado
 			return undefined;
 		}
 		try {
-			return containingWindowIds(element);
+			return read(element);
 		} finally {
 			releaseAXElement(element);
 		}

@@ -62,6 +62,24 @@ function wellFormed(events: readonly Recorded[]): void {
 
 const intPoint: Gen<Point> = gen.record({ x: gen.int(-2000, 2000), y: gen.int(-2000, 2000) });
 
+it("paces dense default paths without collapsing corners after a delayed post", async () => {
+	resetClock();
+	const sent: number[] = [];
+	const from = { x: 0, y: 0 };
+	const waypoints = Array.from({ length: 20 }, (_, x) => ({ x, y: x % 2 }));
+	await postDragSequence(
+		async (kind) => {
+			if (kind !== "drag") return;
+			sent.push(clock);
+			if (sent.length === 2) clock += 40;
+		},
+		{ from, waypoints, to: from },
+		undefined,
+	);
+	expect(sent.length).toBeGreaterThanOrEqual(21);
+	for (const [i, time] of sent.entries()) expect(time - (sent[i - 1] ?? 0)).toBeGreaterThanOrEqual(16);
+});
+
 it("#given drag options with waypoints and a fake gesture clock #when postDragSequence runs #then sleep stays within duration plus one tick and bad durations reject before pressing (fix 329256f)", async () => {
 	const run = await forAllAsync(
 		gen.record({
@@ -241,4 +259,16 @@ it("#given a drag that completes or is stopped by checkpoint or a failing drag p
 		{ cases: 200 },
 	);
 	expect(run.cases).toBe(200);
+});
+
+it("keeps the lines between waypoints straight", async () => {
+	resetClock();
+	const { events, post } = recorder();
+	await postDragSequence(
+		post,
+		dragOptions({ x: 0, y: 0 }, { x: 300, y: 300 }, [{ x: 300, y: 0 }], undefined),
+		undefined,
+	);
+	const offLine = events.map(({ position }) => Math.min(Math.abs(position.y), Math.abs(position.x - 300)));
+	expect(Math.max(...offLine)).toBe(0);
 });

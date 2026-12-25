@@ -25,11 +25,23 @@ A move is also no longer dropped when the overlay cannot say where the cursor is
 ### Faster actions
 
 The check before each action looks up its one app directly instead of listing every running app, which took about 90 ms
-on a busy Mac. The drawn cursor travels in 110 ms instead of 160 ms.
+on a busy Mac. The drawn cursor travels in 67 ms instead of 160 ms.
 
 Pressing a button in one app no longer holds up work in the others: a native button keeps its press for about 100 ms, and
 that wait now happens beside the server's other work. Listing the windows around each action asks each app only for what
 can have changed. On one busy Mac, three clicks in each of four apps at once took about 2 s instead of 5 s or more.
+
+Windows of one app now work side by side too: in `run_script`, handles made with `apple.app(name, { window })` keep their
+own observations, so `Promise.all` over them works, and only the moment of input waits its turn. Three clicks in each of
+four windows took 2 s instead of 4.2 s. Setting a field no longer waits 150 ms after the write; the wait happens only if
+input follows at once.
+
+### Drawing
+
+A drag with `waypoints` and no duration reaches every point: it used to lose corners by up to 65 points, and long lines
+came out bowed. It also works in a window other windows cover. If the app takes the stroke for a drag and drop, it is cancelled before the
+drop, which would land on the window on top. `app.drag` in `run_script` now takes `waypoints` and `mouseButton`; it
+dropped them silently before.
 
 ### macOS 27 permission lists
 

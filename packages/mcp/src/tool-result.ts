@@ -142,6 +142,8 @@ export interface ActionDispatch {
 	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved" | "window_state";
 	/** The key equivalent of the menu item a menu command pressed, as the app publishes it. */
 	readonly shortcut?: string;
+	/** The input drew a stroke: pixels, which no accessibility tree describes. */
+	readonly stroke?: true;
 }
 
 export interface ActionFallback {
@@ -405,6 +407,7 @@ export interface RunStepReport {
 	readonly delivery?: ActionDelivery;
 	readonly fallback?: ActionFallback;
 	readonly clipboard?: ActionDispatch["clipboard"];
+	readonly stroke?: true;
 	/** What the step read back itself that proves it took effect (see ActionDispatch.confirmed). */
 	readonly evidence?: NonNullable<ActionDispatch["confirmed"]>;
 	/** The app answered the step with this AX error, yet the read after it shows the step took effect. */
@@ -1025,9 +1028,11 @@ function actionEnvelope(input: {
 					? "no_change"
 					: input.windowChanged
 						? "observed_change"
-						: input.menuCommand === true && input.observationStatus === "unchanged"
+						: input.menuCommand === true &&
+								input.observationStatus === "unchanged" &&
+								input.dispatch?.stroke !== true
 							? "no_change"
-							: input.observationStatus === "unchanged"
+							: input.observationStatus === "unchanged" && input.dispatch?.stroke !== true
 								? "suspected_noop"
 								: input.observationStatus === "changed"
 									? "observed_change"
@@ -1256,7 +1261,7 @@ export function observedRunStepsResult(
 					? "refused"
 					: windowsChanged || readBack.length > 0
 						? "observed_change"
-						: seen === "unchanged"
+						: seen === "unchanged" && !report.steps.some((step) => step.stroke === true)
 							? "suspected_noop"
 							: seen === "changed"
 								? "observed_change"
