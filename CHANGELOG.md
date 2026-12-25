@@ -38,8 +38,9 @@ input follows at once.
 
 ### Drawing
 
-A drag with `waypoints` and no duration reaches every point: it used to lose corners by up to 65 points, and long lines
-came out bowed. It also works in a window other windows cover. If the app takes the stroke for a drag and drop, it is cancelled before the
+A drag with `waypoints` and no duration gives each point its own display frame, so it goes through its points: it used to
+miss corners by up to 65 points, and long lines came out bowed. An app too busy to keep up can still merge two points. It
+also works in a window other windows cover. If the app takes the stroke for a drag and drop, it is cancelled before the
 drop, which would land on the window on top. `app.drag` in `run_script` now takes `waypoints` and `mouseButton`; it
 dropped them silently before.
 
