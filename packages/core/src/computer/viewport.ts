@@ -77,6 +77,26 @@ export function screenRectToScreenshot(frame: Rect, viewport: ScreenshotViewport
 	};
 }
 
+export function screenshotViewportKey(pid: number, windowId: number): string {
+	return `${pid}:${windowId}`;
+}
+
+/**
+ * Viewport a screenshot point maps through. A scoped window uses that window's stored observation, even when another
+ * window of the same process was read later. An unscoped call uses the process's last observation.
+ */
+export function storedScreenshotViewport(
+	pid: number,
+	windowId: number | undefined,
+	byWindow: ReadonlyMap<string, ScreenshotViewport>,
+	lastByPid: ReadonlyMap<number, ScreenshotViewport>,
+): ScreenshotViewport | undefined {
+	if (windowId !== undefined && windowId > 0) {
+		return byWindow.get(screenshotViewportKey(pid, windowId));
+	}
+	return lastByPid.get(pid);
+}
+
 function assertPositiveFinite(value: number, name: string): number {
 	if (!Number.isFinite(value) || value <= 0) {
 		throw new Error(`${name} must be a positive finite number`);

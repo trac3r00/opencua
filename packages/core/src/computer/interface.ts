@@ -69,8 +69,11 @@ export interface ComputerInterface {
 	 */
 	assertObservationCurrent(targetPid: number, observationKey: string): void;
 	/**
-	 * Viewport that maps the most recent `get_app_state` window screenshot for
-	 * `targetPid` onto global logical screen coordinates, or undefined when no
+	 * Viewport that maps a window screenshot onto global logical screen coordinates.
+	 * Inside an input scope bound to a window, this is that window's observation, not
+	 * the last window any session read for `targetPid`. Unscoped, it is the most recent
+	 * `get_app_state` screenshot for `targetPid`. When no observation is stored, the
+	 * host may derive a viewport from the live target window. Undefined when no
 	 * window-scoped screenshot is available.
 	 */
 	getScreenshotViewport(targetPid: number): Promise<ScreenshotViewport | undefined>;
