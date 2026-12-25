@@ -49,9 +49,11 @@ export function drawnWindowId(windowId: number): number {
 	if (known !== undefined) return known;
 	const now = Date.now();
 	if ((withoutShellUntil.get(windowId) ?? 0) > now) return windowId;
-	const shell = findShell(windowId, listWindows({ onScreenOnly: false }) ?? []);
+	const windows = listWindows({ onScreenOnly: false }) ?? [];
+	const shell = findShell(windowId, windows);
 	if (shell === undefined) {
-		withoutShellUntil.set(windowId, now + NO_SHELL_MILLISECONDS);
+		const drawnItself = windows.some((window) => window.id === windowId && window.onScreen === true);
+		withoutShellUntil.set(windowId, drawnItself ? Number.POSITIVE_INFINITY : now + NO_SHELL_MILLISECONDS);
 		return windowId;
 	}
 	withoutShellUntil.delete(windowId);

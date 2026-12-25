@@ -5,6 +5,7 @@ import { listWindows } from "./macos-ffi/window-list.js";
 import { findRunningApplication } from "./macos-ffi/workspace.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { isOwnedSurfacePid } from "./owned-surfaces.js";
+import { isSystemPromptOwner } from "./system-prompts.js";
 import { DOCK_LAYER } from "./window-stacking.js";
 
 const OPEN_WINDOWS_ATTEMPTS = 3;
@@ -52,6 +53,7 @@ function isTargetableOffNormalLayer(window: ListedWindow, applicationForPid: App
 	) {
 		return false;
 	}
+	if (window.layer >= DOCK_LAYER && !isSystemPromptOwner(window.ownerName)) return false;
 	const application = applicationForPid(window.ownerPid);
 	if (application === undefined) return false;
 	return window.layer < DOCK_LAYER || isSystemPromptHost(application.bundleId, application.path);

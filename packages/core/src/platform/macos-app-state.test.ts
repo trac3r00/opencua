@@ -2470,6 +2470,27 @@ describe("#given a prior get_app_state #when reading the screenshot viewport #th
 	});
 });
 
+describe("#given a password window was observed #when text or a key is sent to it #then it is refused before anything is sent", () => {
+	it("refuses set_value and focused typing, and leaves other apps alone", async () => {
+		childProcessMock.execFile.mockReset();
+		childProcessMock.execFile.mockImplementation((_file, _args, _options, callback) => {
+			callback(
+				null,
+				JSON.stringify([
+					{ name: "SecurityAgent", bundleId: "com.apple.SecurityAgent", pid: TARGET_PID, isActive: false },
+				]),
+				"",
+			);
+		});
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+
+		await expect(computer.setValue(TARGET_PID, 0, "hunter2")).rejects.toMatchObject({ code: "PASSWORD_PROMPT" });
+		await expect(computer.typeIntoFocused(TARGET_PID, "hunter2")).rejects.toMatchObject({ code: "PASSWORD_PROMPT" });
+		await computer.close();
+	});
+});
+
 describe("#given no prior get_app_state #when reading the screenshot viewport #then it derives one from the current window", () => {
 	it("derives the viewport from the live target window", async () => {
 		const computer = new MacOSHostComputer();

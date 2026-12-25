@@ -230,18 +230,19 @@ export function createCursorOverlay(
 		}
 	}
 
-	const unresponsive = new WeakSet<OverlayTransport>();
+	const lastGlideAt = new WeakMap<OverlayTransport, number>();
 
 	/**
-	 * Resolves once the overlay has taken what was sent, so a glide is timed from when it starts: the first one of a
-	 * session has to wait for the overlay's process to come up. An overlay that does not is waited for once.
+	 * Resolves once the overlay's process is up, so that a glide is timed from when it starts. The first glide waits, and
+	 * one after a pause as long as the overlay's idle exit; in between it takes a command within a few milliseconds.
 	 */
-	async function delivered(): Promise<void> {
+	async function overlayStarted(): Promise<void> {
 		const transport = transportsByIdentity.get(currentCursorIdentity());
-		if (transport?.flush === undefined || unresponsive.has(transport)) return;
-		const started = performance.now();
+		if (transport?.flush === undefined) return;
+		const last = lastGlideAt.get(transport);
+		lastGlideAt.set(transport, performance.now());
+		if (last !== undefined && performance.now() - last < taskHoldMilliseconds()) return;
 		await transport.flush(OVERLAY_START_WAIT_MILLISECONDS);
-		if (performance.now() - started >= OVERLAY_START_WAIT_MILLISECONDS) unresponsive.add(transport);
 	}
 
 	return {
@@ -266,7 +267,7 @@ export function createCursorOverlay(
 					: `set ${Math.round(point.x)} ${Math.round(point.y)} ${Math.round(from.x)} ${Math.round(from.y)}\n`,
 				pid,
 			);
-			await delivered();
+			await overlayStarted();
 			// Motion off (configuration undefined) draws the cursor in place: there is nothing to wait for.
 			if (configuration !== undefined) await delay(glideWaitMilliseconds(configuration, from, point));
 		},
@@ -383,7 +384,7 @@ function safeTransport(
  * for the cursor to arrive before its input goes out, so this sets the floor of every click; the glide stays
  * visible without slowing the agent the way a human-paced (Fitts) glide of 300 to 450 ms did.
  */
-export const AGENT_GLIDE_MILLISECONDS = 160;
+export const AGENT_GLIDE_MILLISECONDS = 110;
 
 /** A motion with no explicit duration glides at agent pace; an explicit duration or fixed timing is kept. */
 export function agentPaced(motion: CursorMotionConfig | undefined): CursorMotionConfig | undefined {

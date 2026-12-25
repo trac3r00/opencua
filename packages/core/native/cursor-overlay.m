@@ -1315,7 +1315,8 @@ static BOOL same_rect(CGRect a, CGRect b) {
 // window it follows, a Save panel's service window included). A window raised
 // above the normal ones (a palette, a modal alert, a permission request) counts
 // only where it holds the marker and no normal window does: a raised overlay
-// lies over the person's windows too, and the marker would follow it there. With
+// lies over the person's windows too, and the marker would follow it there. On
+// its way to a raised window the marker rides on the app's window frame. With
 // `exactBounds` it is the app's window at exactly `markerRect`: the window a
 // frame command means when it names none.
 static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
@@ -1327,14 +1328,17 @@ static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
   CGPoint centre = CGPointMake(NSMidX(markerRect), NSMidY(markerRect));
   CGWindowID frontmost = kCGNullWindowID;
   CGWindowID raised = kCGNullWindowID;
+  CGWindowID framed = kCGNullWindowID;
   for (NSDictionary *info in windows) {
     WindowEntry window;
     if (!window_entry(info, &window)) {
       continue;
     }
-    if (!exactBounds && frame != kCGNullWindowID && window.number == frame &&
-        CGRectContainsPoint(window.bounds, centre)) {
-      return frame;
+    if (!exactBounds && frame != kCGNullWindowID && window.number == frame) {
+      if (CGRectContainsPoint(window.bounds, centre)) {
+        return frame;
+      }
+      framed = frame;
     }
     if (window.owner != pid || window.layer < 0) {
       continue;
@@ -1362,7 +1366,10 @@ static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
   if (exactBounds) {
     return kCGNullWindowID;
   }
-  return raised != kCGNullWindowID ? raised : frontmost;
+  if (raised != kCGNullWindowID) {
+    return raised;
+  }
+  return frontmost != kCGNullWindowID ? frontmost : framed;
 }
 
 // The level a marker takes to sit right above window `number`: that window's.

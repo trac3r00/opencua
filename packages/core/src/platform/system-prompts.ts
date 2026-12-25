@@ -1,8 +1,8 @@
 import { type ListedWindow, listWindows } from "./macos-ffi/window-list.js";
 
 /**
- * What the dialog asks for: a permission, a password or Touch ID, or an answer to an alert. Only authentication is out
- * of reach of an app target (see isSystemPromptHost). UserNotificationCenter shows both alerts and permission requests
+ * What the dialog asks for: a permission, a password or Touch ID, or an answer to an alert. An agent may
+ * read and cancel a password window, never fill it (see isPasswordPromptHost). UserNotificationCenter shows both alerts and permission requests
  * (Local Network, Microphone, Automation), and its window does not say which: its text does.
  */
 export type SystemPromptKind = "permission" | "authentication" | "system-alert";
@@ -33,6 +33,10 @@ const SYSTEM_PROMPT_OWNERS: ReadonlyMap<string, SystemPromptKind> = new Map([
 	["UserNotificationCenter", "system-alert"],
 	["CoreServicesUIAgent", "system-alert"],
 ]);
+
+export function isSystemPromptOwner(ownerName: string): boolean {
+	return SYSTEM_PROMPT_OWNERS.has(ownerName);
+}
 
 /** A window this small is a placeholder the agent keeps around, not a dialog anyone can see. */
 const MIN_PROMPT_EDGE = 20;

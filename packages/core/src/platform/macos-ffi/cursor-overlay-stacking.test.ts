@@ -72,6 +72,7 @@ describe("#given a background cursor marker #when choosing where to stack it #th
 		expect(await decisions()).toMatchObject({
 			"cursor-prompt": "12 level 8",
 			"cursor-off-prompt": "0",
+			"cursor-toward-prompt": "50",
 			"cursor-palette": "13",
 		});
 	});

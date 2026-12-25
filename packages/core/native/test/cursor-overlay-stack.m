@@ -93,6 +93,9 @@ int main(void) {
            marker_level(prompt, 12));
     printf("cursor-off-prompt=%u\n",
            marker_target_window(prompt, 40, cursorInMainOnly, NO, 0));
+    NSArray *framedPrompt = @[ entry(kOverlay, 8, kFrame, dialog), prompt[0] ];
+    printf("cursor-toward-prompt=%u\n",
+           marker_target_window(framedPrompt, 40, cursorNowhere, NO, kFrame));
     printf("cursor-palette=%u\n",
            marker_target_window(palette, 20, cursorInSide, NO, 0));
 

@@ -6,7 +6,8 @@
 
 An agent can read and answer macOS's own requests (Local Network, Accessibility, Screen Recording, Microphone, Location)
 and system alerts: observe the dialog with `app` set to its `owner` in `systemPrompts` and its `window_id`, then press
-its button. Agents are told to allow only a grant you asked for. Password and Touch ID sheets stay yours.
+its button. Agents are told to allow only a grant you asked for. A password window can be read and cancelled, and typing into it is refused: the
+password stays yours.
 
 Windows an app raises above its normal ones, such as a tool palette or a modal alert, are listed by `list_windows`, can
 be observed and clicked, and take a click on a `screen` target. Before, they were left out, so a click there was refused.
@@ -19,6 +20,11 @@ OpenCUA now treats the pair as one window.
 The drawn cursor now travels to the menu bar, the Dock and system panels before it works them, and leaves afterwards. The
 first click of a session waits for the cursor's process to start, up to 0.7 s, instead of landing before the cursor shows.
 A move is also no longer dropped when the overlay cannot say where the cursor is.
+
+### Faster actions
+
+The check before each action looks up its one app directly instead of listing every running app, which took about 90 ms
+on a busy Mac. The drawn cursor travels in 110 ms instead of 160 ms.
 
 ### macOS 27 permission lists
 

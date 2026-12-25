@@ -13,6 +13,7 @@ const menu = vi.hoisted(() => ({
 }));
 
 vi.mock("./app-list.js", () => ({
+	findRunningApp: async (pid: number) => (pid === 4242 ? { pid, bundleId: state.bundleId } : undefined),
 	getRunningMacOSApps: async () => [
 		{
 			pid: 4242,

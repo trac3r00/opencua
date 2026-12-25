@@ -87,7 +87,12 @@ describe("#given windows an app raises above its normal ones #when mapped for ta
 });
 
 describe("#given a macOS permission request on screen #when mapped for targeting #then its window survives at any layer", () => {
-	const prompts = [listed({ id: 1, layer: 0 }), listed({ id: 2, layer: 8 }), listed({ id: 3, layer: 1000 })];
+	const ownerName = "UserNotificationCenter";
+	const prompts = [
+		listed({ id: 1, layer: 0, ownerName }),
+		listed({ id: 2, layer: 8, ownerName }),
+		listed({ id: 3, layer: 1000, ownerName }),
+	];
 
 	it("keeps the system's own request windows", () => {
 		const host = {

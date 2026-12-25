@@ -52,6 +52,7 @@ import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
 import { classifyIphoneMirroringState, isIphoneMirroringBundle } from "./iphone-mirroring.js";
 import { type KeyboardFenceClock, awaitAccessibilityWriteSettled, awaitKeyboardFence } from "./keyboard-fence.js";
+import { isPasswordPromptHost } from "./macos-call-helpers.js";
 import {
 	accessibilitySnapshotPids,
 	appFocusInWebArea,
@@ -547,7 +548,19 @@ export class MacOSHostComputer implements ComputerInterface {
 		await this.pointerBurst(() => this.input.doubleClick(position, options?.modifiers), options?.modifiers);
 	}
 
+	/** A password goes from the person to macOS: no agent text or key reaches a window that asks for one. */
+	private refusePasswordPrompt(pid: number | undefined): void {
+		if (pid === undefined || !isPasswordPromptHost(this.inputObservations.get(pid)?.bundleId)) return;
+		throw new ToolFailure("This window asks for a password, which only the person at the Mac enters.", {
+			code: "PASSWORD_PROMPT",
+			delivery: "not_sent",
+			retry: "never",
+			hint: "Nothing was sent. Tell the person which app asks and what for (read the window's text) and let them enter it, or press Cancel.",
+		});
+	}
+
 	async type(text: string): Promise<void> {
+		this.refusePasswordPrompt(this.input.currentTargetPid);
 		// A lone slash or tilde in a Save panel's name field opens Go to Folder; a path typed there is saved as one name.
 		const pid = this.input.currentTargetPid;
 		if (pid !== undefined && text !== "/" && text !== "~" && isPathLike(text) && savePanelNameFieldFocused(pid)) {
@@ -571,6 +584,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async key(key: string, options?: KeyOptions): Promise<void> {
+		this.refusePasswordPrompt(this.input.currentTargetPid);
 		const modifiers = options?.modifiers ?? [];
 		await this.clipboard.guard(clipboardUseOfChord(key, modifiers), [...modifiers, key].join("+"), () =>
 			this.pressChord(key, options),
@@ -924,9 +938,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		if (!chord && command.path === undefined) {
 			return;
 		}
-		const bundleId =
-			this.inputObservations.get(pid)?.bundleId ??
-			(await getRunningMacOSApps()).find((app) => app.pid === pid)?.bundleId;
+		const bundleId = this.inputObservations.get(pid)?.bundleId ?? (await findRunningApp(pid))?.bundleId;
 		if (bundleId !== "com.apple.finder") {
 			return;
 		}
@@ -2392,6 +2404,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	async setValue(targetPid: number, elementIndex: number, value: string): Promise<void> {
+		this.refusePasswordPrompt(targetPid);
 		await this.showKeyboardOn(TYPING_INTENT, targetPid, elementIndex);
 		this.begunEdits.delete(targetPid);
 		this.valueKeys.delete(targetPid);
@@ -2660,6 +2673,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		text: string,
 		options?: { readonly settleWrite?: boolean },
 	): Promise<boolean> {
+		this.refusePasswordPrompt(targetPid);
 		// The element the app calls focused is wherever its keys go: its key window, or a field editor over any of its
 		// windows (Finder's rename field, while the app names no focused window at all). A call bound to a window writes
 		// there only while that focus is the window's own; otherwise it types by keys, which make its window key first or
@@ -2756,16 +2770,15 @@ export class MacOSHostComputer implements ComputerInterface {
 			return { ok: false, reason: "observation-replaced" };
 		}
 
-		let apps: readonly RunningAppInfo[];
+		let app: RunningAppInfo | undefined;
 		try {
-			apps = await getRunningMacOSApps();
+			app = await findRunningApp(expected.pid);
 		} catch (error) {
 			if (error instanceof Error) {
 				return { ok: false, reason: "app-not-frontmost" };
 			}
 			throw error;
 		}
-		const app = apps.find((candidate) => candidate.pid === expected.pid);
 		// A window the user is not looking at is a legal target in either mode: background delivery routes every
 		// action to the target process, and attended delivery brings the app forward itself before its input.
 		if (app === undefined) {

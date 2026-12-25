@@ -29,9 +29,10 @@ describe("#given an alert macOS 27 draws in a glass shell #when its two windows 
 
 	it("leaves a window that is drawn itself alone", () => {
 		const window = listed(77, { x: 0, y: 0, width: 800, height: 600 });
-		vi.spyOn(windowListing, "listWindows").mockReturnValue([window]);
+		const list = vi.spyOn(windowListing, "listWindows").mockReturnValue([window]);
 
-		expect(drawnWindowId(77)).toBe(77);
+		expect([drawnWindowId(77), drawnWindowId(77)]).toEqual([77, 77]);
+		expect(list).toHaveBeenCalledTimes(1);
 		expect(eventWindow(window)).toBe(window);
 	});
 
