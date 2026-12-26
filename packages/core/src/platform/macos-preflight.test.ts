@@ -530,6 +530,20 @@ describe("MacOSHostComputer preflightInput", () => {
 		expect(getRunningApplications).not.toHaveBeenCalled();
 	});
 
+	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
+		const processInfo = await import("./macos-ffi/process-info.js");
+		const started = vi.spyOn(processInfo, "processStartTime").mockReturnValue("100.1");
+		try {
+			const computer = approvedComputer({ delivery: "background" });
+			const expected = await observe(computer);
+			expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+			started.mockReturnValue("100.2");
+			expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		} finally {
+			started.mockRestore();
+		}
+	});
+
 	it("rejects approval revoked after the observation", async () => {
 		const approval = new AppApprovalStore([BUNDLE_ID]);
 		const computer = new MacOSHostComputer({ appApproval: approval, overlay: NOOP_POINTER_OVERLAY });
