@@ -35,7 +35,13 @@ import {
 	toPixelPoint,
 	unrotateNormalizedFromHid,
 } from "./index.js";
-import type { PhoneAxElement, PhoneOrientation } from "./types.js";
+import type {
+	PhoneActionRequest,
+	PhoneAxElement,
+	PhoneAxScreen,
+	PhoneOrientation,
+	PhoneTextVisibility,
+} from "./index.js";
 
 const tempDirs: string[] = [];
 
@@ -371,6 +377,119 @@ describe("devicectl, simctl, and agent-iphone CLI backend parsers", () => {
 			results: [{ outcome: "sent", expectation: { after: "screen_unreadable" } }],
 		});
 		expect(backend.recordedActions).toHaveLength(1);
+	});
+
+	it("refuses a blind tap if neither the snapshot nor accessibility identifies the foreground app", async () => {
+		const backend = new MockPhoneBackend();
+		const { foregroundApp: _, ...snapshot } = await backend.getSnapshot();
+		backend.getSnapshot = async () => snapshot;
+		backend.readAxScreen = async () => {
+			throw new Error("AX unavailable");
+		};
+		const client = new PhoneClient({ backend, allowControl: true });
+		await expect(client.act({ action: "tap", x: 100, y: 400 })).rejects.toThrow("AX unavailable");
+		expect(backend.recordedActions).toEqual([]);
+	});
+
+	it("sends a coordinate action when the screen cannot be read but still refuses a selector", async () => {
+		const backend = new MockPhoneBackend();
+		backend.readAxScreen = async () => {
+			throw new Error("AX unavailable");
+		};
+		const client = new PhoneClient({ backend, allowControl: true });
+		const unreadable: PhoneTextVisibility = "screen_unreadable";
+		await expect(client.act({ action: "tap", target: "General" })).rejects.toThrow("AX unavailable");
+		expect(backend.recordedActions).toEqual([]);
+
+		expect(await client.act({ action: "tap", x: 100, y: 400 })).toMatchObject({ ok: true, outcome: "sent" });
+		expect(await client.act({ action: "tap", x: 100, y: 400, expectText: "Off" })).toMatchObject({
+			ok: false,
+			outcome: "sent",
+			expectation: { before: unreadable, after: unreadable },
+		});
+		expect(backend.recordedActions).toHaveLength(2);
+	});
+
+	it("keeps the observed incoming-call guard when the fresh baseline read fails", async () => {
+		const backend = new MockPhoneBackend();
+		backend.setSimulatedState({ incomingCall: true });
+		const client = new PhoneClient({ backend, allowControl: true });
+		await client.observe();
+		backend.readAxScreen = async () => {
+			throw new Error("AX unavailable");
+		};
+		await expect(client.act({ action: "tap", x: 100, y: 400, expectText: "Off" })).rejects.toThrow(PhoneGuardError);
+		expect(backend.recordedActions).toEqual([]);
+	});
+
+	it("keeps the observation usable after a request with missing or invalid fields", async () => {
+		const backend = new MockPhoneBackend();
+		const client = new PhoneClient({ backend, allowControl: true });
+		const { observationId } = await client.observe();
+		const invalid: readonly PhoneActionRequest[] = [
+			{ action: "tap" },
+			{ action: "drag", fromX: 1, fromY: 1, toX: 2 },
+			{ action: "drag", fromX: Number.NaN, fromY: 1, toX: 2, toY: 2 },
+			{ action: "type_text" },
+			{ action: "press_key" },
+			{ action: "launch_app" },
+			{ action: "terminate_app" },
+			{ action: "open_url" },
+			{ action: "unknown" },
+		];
+		for (const request of invalid) {
+			await expect(client.act(request)).rejects.toThrow();
+			expect((await client.status()).lastObservationId).toBe(observationId);
+		}
+		expect(backend.recordedActions).toEqual([]);
+		await client.act({ action: "tap", target: "@e3", expectedObservationId: observationId });
+		expect(backend.recordedActions).toHaveLength(1);
+	});
+
+	it("never verifies text whose screen or frame coordinates are not finite", async () => {
+		const malformed: ReadonlyArray<(screen: PhoneAxScreen) => PhoneAxScreen> = [
+			(screen) => ({ ...screen, widthPt: Number.NaN }),
+			(screen) => ({ ...screen, heightPt: Number.POSITIVE_INFINITY }),
+			...(["x", "y", "width", "height"] as const).map((key) => (screen: PhoneAxScreen) => ({
+				...screen,
+				elements: screen.elements.map((el) => ({ ...el, frame: { ...el.frame, [key]: Number.NaN } })),
+			})),
+		];
+		for (const corrupt of malformed) {
+			const backend = new MockPhoneBackend();
+			const read = backend.readAxScreen.bind(backend);
+			backend.readAxScreen = async () => (backend.recordedActions.length ? corrupt(await read()) : read());
+			const client = new PhoneClient({ backend, allowControl: true });
+			const action = { action: "tap", target: "role=switch", expectText: "Off", expectTimeoutMs: 0 };
+			expect(await client.act(action)).toMatchObject({
+				ok: false,
+				outcome: "sent",
+				expectation: { before: "not_visible", after: "screen_unreadable" },
+			});
+		}
+	});
+
+	it("stops at the expectation deadline on a hung read and sends nothing when that read settles later", async () => {
+		const backend = new MockPhoneBackend();
+		const read = backend.readAxScreen.bind(backend);
+		const hung = Promise.withResolvers<PhoneAxScreen>();
+		backend.readAxScreen = () => (backend.recordedActions.length ? hung.promise : read());
+		const client = new PhoneClient({ backend, allowControl: true });
+		const result = await client.batch([
+			{ action: "tap", target: "role=switch", expectText: "Off", expectTimeoutMs: 0, observeAfter: true },
+			{ action: "home" },
+		]);
+		expect(result).toMatchObject({
+			ok: false,
+			stoppedAtStep: 0,
+			results: [{ outcome: "sent", expectation: { before: "not_visible", after: "screen_unreadable" } }],
+		});
+		expect(result.results[0]?.observation).toBeUndefined();
+
+		hung.resolve(await read());
+		await hung.promise;
+		expect(backend.recordedActions).toHaveLength(1);
+		expect((await client.status()).lastObservationId).toBeUndefined();
 	});
 
 	it("routes explicit transports to agent-iphone without changing the read-only default", async () => {

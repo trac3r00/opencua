@@ -87,6 +87,7 @@ export {
 	type PhonePoint,
 	type PhoneRect,
 	type PhoneStatus,
+	type PhoneTextVisibility,
 	type PhoneTransportKind,
 	type PhoneUiElement,
 	canonicalPhoneAxRole,

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MockPhoneBackend, PhoneClient } from "@opencua/core";
+import { DeviceCtlSimctlBackend, MockPhoneBackend, PhoneClient } from "@opencua/core";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
 
@@ -143,6 +143,85 @@ describe("phone MCP tool (adapted from agent-iphone)", () => {
 		];
 		const reply = await harness.client.callTool({ name: "phone", arguments: { op: "batch", args: { steps } } });
 		expect(jsonPayload(reply)).toMatchObject({ ok: false, stoppedAtStep: 0, results: [{ outcome: "sent" }] });
+	});
+
+	it("reports not_sent before dispatch and stays uncertain once the backend was asked to act", async () => {
+		const backend = new MockPhoneBackend();
+		const phoneClient = new PhoneClient({ backend, allowControl: true, leasePath: tempLeasePath() });
+		const harness = await createHarness(new FakeGuardedComputer(), undefined, undefined, {
+			serverOptions: { toolset: "full", phoneClient },
+		});
+		closeHarness = harness.close;
+		const call = async (op: string, args: Record<string, unknown> = {}) =>
+			jsonPayload(await harness.client.callTool({ name: "phone", arguments: { op, args } }));
+		const notSent = { ok: false, disposition: { delivery: "not_sent" } };
+		const unknown = { ok: false, disposition: { delivery: "unknown", retry: "never" } };
+
+		expect(await call("act")).toMatchObject(notSent);
+		expect(await call("batch", { steps: [] })).toMatchObject(notSent);
+		expect(await call("act", { action: "type_text" })).toMatchObject(notSent);
+		for (const bad of [
+			{ expect_text: null },
+			{ expect_text: null, expectText: "Settings" },
+			{ expect_text: "Settings", expectText: null },
+			{ expect_text: "Settings", expect_timeout_ms: null },
+			{ expect_text: "Settings", expect_timeout_ms: null, expectTimeoutMs: 0 },
+		]) {
+			expect(await call("act", { action: "home", ...bad })).toMatchObject({ ...notSent, code: "INVALID_ARGUMENT" });
+		}
+		expect(backend.recordedActions).toEqual([]);
+		expect(await call("act", { action: "home", expectText: "SpringBoard", expectTimeoutMs: 0 })).toMatchObject({
+			ok: true,
+			outcome: "verified",
+		});
+
+		backend.pressKey = async () => {
+			throw new Error("Connection lost");
+		};
+		expect(await call("act", { action: "press_key", key: "return" })).toMatchObject(unknown);
+		const steps = [{ action: "home" }, { action: "press_key", key: "return" }];
+		expect(await call("batch", { steps })).toMatchObject({ ...unknown, results: [{ outcome: "sent" }] });
+		expect(await call("batch", { steps: [{ action: "home" }, { action: "type_text" }] })).toMatchObject({
+			disposition: { delivery: "sent", retry: "never" },
+			results: [{ outcome: "sent" }],
+		});
+
+		const snapshot = backend.getSnapshot.bind(backend);
+		backend.getSnapshot = async () => {
+			throw new Error("Disconnected");
+		};
+		expect(await call("status")).toMatchObject(notSent);
+		expect(await call("observe")).toMatchObject(notSent);
+		expect(await call("act", { action: "home" })).toMatchObject(notSent);
+
+		const sentBefore = backend.recordedActions.length;
+		backend.getSnapshot = async () => {
+			if (backend.recordedActions.length > sentBefore) throw new Error("Disconnected");
+			return snapshot();
+		};
+		expect(await call("act", { action: "home", observe_after: true })).toMatchObject(unknown);
+		expect(backend.recordedActions).toHaveLength(sentBefore + 1);
+	});
+
+	it("reports not_sent when the simulator backend has no touch input", async () => {
+		const simulator = { udid: "SIM-1", name: "iPhone 18 Pro", state: "Booted" };
+		const simulators = JSON.stringify({ devices: { "iOS-27-0": [simulator] } });
+		const backend = new DeviceCtlSimctlBackend({
+			exec: async (_, args) => ({ stdout: args.includes("simctl") ? simulators : "", stderr: "" }),
+		});
+		const phoneClient = new PhoneClient({ backend, allowControl: true, leasePath: tempLeasePath() });
+		const harness = await createHarness(new FakeGuardedComputer(), undefined, undefined, {
+			serverOptions: { toolset: "full", phoneClient },
+		});
+		closeHarness = harness.close;
+		const reply = await harness.client.callTool({
+			name: "phone",
+			arguments: { op: "act", args: { action: "tap", x: 10, y: 10 } },
+		});
+		expect(jsonPayload(reply)).toMatchObject({
+			code: "UNSUPPORTED_ACTION",
+			disposition: { delivery: "not_sent" },
+		});
 	});
 
 	it("refuses mutations by default when allowControl is false", async () => {

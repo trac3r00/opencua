@@ -8,8 +8,10 @@ import {
 	PhoneGuardError,
 	PhonePolicyError,
 	PhoneSelectorError,
+	type ToolFailureFields,
 } from "@opencua/core/light";
 import { z } from "zod";
+import { failurePayload } from "./tool-errors.js";
 
 const PHONE_TOOL_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true } as const;
 
@@ -29,14 +31,16 @@ function toPhoneActionRequest(raw: Record<string, unknown>): PhoneActionRequest 
 	const confirmRisky = raw["confirm_risky"] ?? raw["confirmRisky"];
 	const observeAfter = raw["observe_after"] ?? raw["observeAfter"];
 	const sessionKey = raw["session_key"] ?? raw["sessionKey"];
-	const expectText = raw["expect_text"] ?? raw["expectText"];
-	const expectTimeoutMs = raw["expect_timeout_ms"] ?? raw["expectTimeoutMs"];
-	if (expectText !== undefined && typeof expectText !== "string") {
+	const [expectText] = [raw["expect_text"], raw["expectText"]].flatMap((value) => {
+		if (value === undefined) return [];
+		if (typeof value === "string") return [value];
 		throw new PhoneSelectorError("INVALID_ARGUMENT", "expect_text must be a string");
-	}
-	if (expectTimeoutMs !== undefined && typeof expectTimeoutMs !== "number") {
+	});
+	const [expectTimeoutMs] = [raw["expect_timeout_ms"], raw["expectTimeoutMs"]].flatMap((value) => {
+		if (value === undefined) return [];
+		if (typeof value === "number") return [value];
 		throw new PhoneSelectorError("INVALID_ARGUMENT", "expect_timeout_ms must be a number");
-	}
+	});
 
 	return {
 		action,
@@ -88,8 +92,10 @@ function jsonReply(
 
 type CompletedStep = Awaited<ReturnType<PhoneClient["act"]>>;
 
-function errorReply(error: unknown, completed: readonly CompletedStep[]) {
-	const sent = completed.some((step) => !step.dryRun);
+/** The client throws a ToolFailure once it asked the backend to act; any other error came before that. */
+function phoneFailure(error: unknown, message: string): ToolFailureFields {
+	const { failure } = failurePayload(error);
+	if (failure !== undefined) return failure;
 	if (error instanceof PhonePolicyError || error instanceof PhoneGuardError || error instanceof PhoneSelectorError) {
 		const retry =
 			error.code === "STALE_OBSERVATION" || error.code === "RATE_LIMITED" || error.code === "PUSH_BANNER_BLOCKING"
@@ -97,27 +103,21 @@ function errorReply(error: unknown, completed: readonly CompletedStep[]) {
 				: "never";
 		const evidence = "details" in error && error.details !== undefined ? error.details : undefined;
 		return {
-			isError: true as const,
-			content: [
-				{
-					type: "text" as const,
-					text: JSON.stringify({
-						ok: false,
-						error: error.message,
-						...(sent ? { results: completed } : {}),
-						failure: {
-							code: error.code,
-							delivery: sent ? "sent" : "not_sent",
-							retry: sent ? "never" : retry,
-							hint: error.message,
-							...(evidence === undefined ? {} : { evidence }),
-						},
-					}),
-				},
-			],
+			code: error.code,
+			delivery: "not_sent",
+			retry,
+			hint: message,
+			...(evidence === undefined ? {} : { evidence }),
 		};
 	}
+	return { code: "PHONE_ERROR", delivery: "not_sent", retry: "never", hint: message };
+}
+
+function errorReply(error: unknown, completed: readonly CompletedStep[]) {
+	const sent = completed.some((step) => !step.dryRun);
 	const message = error instanceof Error ? error.message : String(error);
+	const failure = phoneFailure(error, message);
+	const delivery = sent && failure.delivery === "not_sent" ? "sent" : failure.delivery;
 	return {
 		isError: true as const,
 		content: [
@@ -127,12 +127,7 @@ function errorReply(error: unknown, completed: readonly CompletedStep[]) {
 					ok: false,
 					error: message,
 					...(sent ? { results: completed } : {}),
-					failure: {
-						code: "PHONE_ERROR",
-						delivery: "unknown",
-						retry: "never",
-						hint: message,
-					},
+					failure: { ...failure, delivery, retry: sent ? "never" : failure.retry },
 				}),
 			},
 		],
