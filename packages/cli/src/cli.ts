@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ComputerInterface, KeyOptions, PointerMode, ScrollOptions } from "@opencua/core";
 import { Command } from "commander";
+import { registerBrowserCommands } from "./browser-commands.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
 import { resolveLayout } from "./layout.js";
 import { registerPhoneCommands } from "./phone-commands.js";
@@ -548,6 +549,7 @@ registerSpaceCommands(program, {
 	entryScript: fileURLToPath(import.meta.url),
 });
 registerPhoneCommands(program);
+registerBrowserCommands(program);
 
 // Refuse input commands while the stop switch is on, before any command code can send input.
 program.hook("preAction", (_program, actionCommand) => {
