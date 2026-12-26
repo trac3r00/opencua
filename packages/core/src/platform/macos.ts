@@ -52,7 +52,7 @@ import { parseImageDimensions, sniffImageMimeType } from "./image-format.js";
 import { InputLock } from "./input-lock.js";
 import { classifyIphoneMirroringState, isIphoneMirroringBundle } from "./iphone-mirroring.js";
 import { type KeyboardFenceClock, PendingWrites, awaitKeyboardFence } from "./keyboard-fence.js";
-import { isPasswordPromptHost } from "./macos-call-helpers.js";
+import { isPasswordPromptHost, isSystemPromptHost } from "./macos-call-helpers.js";
 import {
 	accessibilitySnapshotPids,
 	appFocusInWebArea,
@@ -1452,25 +1452,29 @@ export class MacOSHostComputer implements ComputerInterface {
 		everySpace: () => Promise<readonly MacOSWindowInfo[]>,
 	): Promise<SkyLightTargetWindow | undefined> {
 		const listed = await everySpace().catch(() => []);
-		const onscreen = new Set(currentOnscreenWindowIds() ?? []);
+		const drawnIds = currentOnscreenWindowIds();
+		if (requestedWindowId === undefined) {
+			const drawn = resolveTargetWindow(listed, pid, drawnIds, undefined, undefined, { requireDrawnEvidence: true });
+			if (drawn.kind === "resolved") return this.input.rememberTargetWindow(pid, drawn.window.id, listed);
+		}
+		const onscreen = new Set(drawnIds ?? []);
 		const candidates = visibleWindowsForPid(listed, pid).filter(
 			(window) => (window.layer ?? 0) === 0 && !onscreen.has(window.id),
 		);
-		const preferredId = requestedWindowId ?? focusedWindowIdsForObservationPid(pid).focusedWindowId;
-		// Without a requested id, a window accessibility can reach comes before one it cannot (a helper panel, a window
-		// still closing), so the read lands on a window it can walk.
-		const reachable =
-			requestedWindowId === undefined && !appIsHidden(pid)
-				? candidates.filter((window) => offscreenWindowState(pid, window.id).accessible)
-				: [];
+		if (requestedWindowId !== undefined) {
+			const exact = candidates.find((window) => window.id === requestedWindowId);
+			return exact === undefined ? undefined : toTargetWindow(exact);
+		}
+		const focused = focusedWindowIdsForObservationPid(pid).focusedWindowId;
+		const preferred = candidates.find((window) => window.id === focused);
+		const reachable = candidates.filter((window) => offscreenWindowState(pid, window.id).accessible);
 		const chosen =
-			candidates.find((window) => window.id === preferredId) ??
-			(requestedWindowId === undefined
-				? (reachable.find((window) => windowOnHiddenSpace(window.id) === true) ??
-					reachable[0] ??
-					candidates.find((window) => windowOnHiddenSpace(window.id) === true) ??
-					candidates[0])
-				: undefined);
+			reachable.find((window) => window.id === focused) ??
+			reachable.find((window) => windowOnHiddenSpace(window.id) === true) ??
+			reachable[0] ??
+			preferred ??
+			candidates.find((window) => windowOnHiddenSpace(window.id) === true) ??
+			candidates[0];
 		if (chosen === undefined) {
 			return undefined;
 		}
@@ -1517,15 +1521,20 @@ export class MacOSHostComputer implements ComputerInterface {
 		this.assertAppApproved(app);
 		// An app-only read is the app's menu bar, bound to none of its windows, so nothing waits for, reads or raises one.
 		const appOnly = options?.appOnly === true;
-		const requireWindow = options?.requireWindow === true && !appOnly;
+		const requireWindow =
+			!appOnly &&
+			(options?.requireWindow === true || (this.delivery === "background" && options?.windowId !== undefined));
 		await this.assertBrowserUrlAllowed(app, requireWindow);
 		let windows = await openWindowsForTargeting();
 		// Finding the window and listing the app's windows both look past this Space: one read of the WindowServer serves
 		// both, and a later look at the windows (the wait below) reads it again.
 		let everySpace = appWindowsOnEverySpaceOnce(app.pid);
-		let targetWindow = appOnly
-			? undefined
-			: await this.resolveObservationWindow(app.pid, options?.windowId, windows, everySpace);
+		const locate = async () => {
+			const target = await this.resolveObservationWindow(app.pid, options?.windowId, windows, everySpace);
+			if (target !== undefined || !requireWindow || this.delivery !== "background") return target;
+			return this.offscreenWindowFor(app.pid, options?.windowId, windows, everySpace);
+		};
+		let targetWindow = appOnly ? undefined : await locate();
 		if (requireWindow && targetWindow === undefined && this.delivery === "attended") {
 			// Attended delivery drives the app like a person: an app whose windows are hidden, behind its own
 			// Space or on another display is brought forward, which puts a window on screen for the wait below. As attended
@@ -1535,11 +1544,6 @@ export class MacOSHostComputer implements ComputerInterface {
 			if (hiddenWindowId !== undefined) {
 				raiseWindowInApp(app.pid, hiddenWindowId);
 			}
-		}
-		// An app whose window no display shows (another Space, minimized, hidden) still has that window. Background
-		// delivery reads it where it is, before any wait for a new window: nothing raises it or switches the person's Space.
-		if (requireWindow && targetWindow === undefined && this.delivery === "background") {
-			targetWindow = await this.offscreenWindowFor(app.pid, options?.windowId, windows, everySpace);
 		}
 		// A window that was just opened (open_app, a new document, a reopened app) can take a moment to
 		// reach the window server. Wait a bounded time for it instead of failing the first observation.
@@ -1555,7 +1559,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			refreshWindowListSnapshot();
 			windows = await openWindowsForTargeting();
 			everySpace = appWindowsOnEverySpaceOnce(app.pid);
-			targetWindow = await this.resolveObservationWindow(app.pid, options?.windowId, windows, everySpace);
+			targetWindow = await locate();
 		}
 		// An app with no window at all (launched hidden, or its last window closed) is still an app: its menu bar is
 		// app-level, so it is observed without a window and without an image. Only a requested window that is gone fails.
@@ -1590,11 +1594,13 @@ export class MacOSHostComputer implements ComputerInterface {
 		// macOS can keep an inactive app's window on another Space out of accessibility. Nothing is read in its place:
 		// the app's root or another of its windows would come back labelled as this window.
 		const outOfReach = offscreen?.onHiddenSpace === true && !offscreen.accessible;
-		// A hidden app shows no window to accessibility at all: say so at once, before any capture or settle wait, instead
-		// of walking a window that cannot resolve and calling it one that may be closing.
-		const hiddenOutOfReach =
-			offscreen !== undefined && !offscreen.accessible && !offscreen.onHiddenSpace && appIsHidden(app.pid);
-		if (hiddenOutOfReach && targetWindow !== undefined && options?.includeAccessibilityTree !== false) {
+		if (
+			windowOffscreen === "hidden" &&
+			!offscreen?.accessible &&
+			targetWindow !== undefined &&
+			options?.includeAccessibilityTree !== false &&
+			!isAccessibilityWindow(app.pid, targetWindow.id)
+		) {
 			throw windowNotAccessible({ app: app.name, windowId: targetWindow.id }, "app-hidden");
 		}
 		const recorded = this.lastViewportByPid.get(app.pid)?.windowBounds;
@@ -2499,11 +2505,30 @@ export class MacOSHostComputer implements ComputerInterface {
 		// (Finder's Undo did not undo): the item is run the way invoke_menu runs it.
 		const menuPath =
 			action === "AXPress" && elements !== undefined ? menuBarPathOf(elements, elementIndex) : undefined;
-		if (menuPath !== undefined) {
+		const observation = this.inputObservations.get(targetPid);
+		if (menuPath !== undefined && !observation?.minimized) {
 			await this.invokeMenu(targetPid, menuPath);
 			return;
 		}
-		const observation = this.inputObservations.get(targetPid);
+		if (observation?.minimized) {
+			if (
+				this.delivery !== "background" ||
+				action !== "AXPress" ||
+				element?.role !== "AXButton" ||
+				!element.actions.includes("AXPress") ||
+				this.isLocked() ||
+				(await this.isWebElement(targetPid, elementIndex))
+			) {
+				throw new Error("Minimized input requires a native button with AXPress");
+			}
+			await this.onElement(targetPid, elementIndex, (walkId) =>
+				performActionByIndex(targetPid, walkId, action, {
+					offThread: true,
+					minimizedWindowId: observation.windowId,
+				}),
+			);
+			return;
+		}
 		const window =
 			this.delivery === "background" && observation !== undefined
 				? { id: observation.windowId, bounds: observation.windowBounds }
@@ -2830,16 +2855,32 @@ export class MacOSHostComputer implements ComputerInterface {
 				: { ok: false, reason: "window-missing", detail: WINDOWLESS_INPUT_DETAIL };
 		}
 		if (stored.minimized && !options?.restoreMinimized) {
-			return { ok: false, reason: "window-missing", detail: "Observed minimized; restore it or observe again." };
+			const id = options?.minimizedPress;
+			const button = this.lastAxTreeByPid.get(expected.pid)?.elements.find((element) => element.id === id);
+			if (
+				this.delivery !== "background" ||
+				this.isLocked() ||
+				isPasswordPromptHost(app.bundleId) ||
+				isSystemPromptHost(app.bundleId, app.path) ||
+				id === undefined ||
+				!stored.observedElementIds.has(id) ||
+				button?.role !== "AXButton" ||
+				!button.actions.includes("AXPress")
+			) {
+				return {
+					ok: false,
+					reason: "window-missing",
+					detail: `Window ${stored.windowId} is minimized. Only a single native button press is available. Otherwise restore while away, then observe the same id again.`,
+				};
+			}
 		}
 
 		let targetWindow: Awaited<ReturnType<typeof queryVisibleTargetWindow>>;
 		try {
 			// Off-Space windows stay legal targets in both modes: attended input brings the app forward first, and another
 			// app's activation (a parallel batch) can move an observed window off the current Space.
-			const restore =
-				options?.restoreMinimized === true && stored.minimized === true && this.delivery === "background";
-			targetWindow = await queryVisibleTargetWindow(expected.pid, expected.windowId, true, restore);
+			const requireMinimized = stored.minimized === true && this.delivery === "background";
+			targetWindow = await queryVisibleTargetWindow(expected.pid, expected.windowId, true, requireMinimized);
 		} catch (error) {
 			if (error instanceof Error) {
 				return { ok: false, reason: "window-missing" };
@@ -2930,19 +2971,27 @@ function appWindowsOnEverySpaceOnce(pid: number): () => Promise<readonly MacOSWi
 	};
 }
 
-async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOffscreen = false, restore = false) {
+async function queryVisibleTargetWindow(
+	pid: number,
+	windowId?: number,
+	allowOffscreen = false,
+	requireMinimized = false,
+) {
 	let windows = await openWindowsForTargeting();
 	const onscreen = currentOnscreenWindowIds();
 	if (windowId !== undefined) {
 		let requested = resolveTargetWindow(windows, pid, onscreen, undefined, windowId);
 		if (requested.kind !== "resolved" && allowOffscreen) {
 			windows = await appWindowsOnEverySpace(pid);
-			requested = resolveTargetWindow(windows, pid, onscreen, undefined, windowId, { allowOffscreen: true });
+			requested = resolveTargetWindow(windows, pid, onscreen, undefined, windowId, {
+				allowOffscreen: true,
+				requireDrawnEvidence: true,
+			});
 		}
 		if (requested.kind !== "resolved") {
 			return undefined;
 		}
-		if (restore) return windowMinimizedForPid(pid, windowId) === true ? requested.window : undefined;
+		if (requireMinimized) return windowMinimizedForPid(pid, windowId) === true ? requested.window : undefined;
 		if (allowOffscreen && !onscreen?.includes(windowId) && windowMinimizedState(pid, windowId) !== false) {
 			return undefined;
 		}
@@ -2953,7 +3002,7 @@ async function queryVisibleTargetWindow(pid: number, windowId?: number, allowOff
 }
 
 const UNSHOWN_WINDOW_DETAIL =
-	"the observed window is still open but no display shows it and its minimized state cannot be read (minimized, a tab behind another tab of its window, or out of reach on another Space), so input cannot be sent to it; bring it into view or observe another window of the app";
+	"the observed window is still open but its visibility or minimized state is uncertain. Check list_windows for this app and observe the same window_id again before input.";
 
 /** Whether the WindowServer still lists `windowId` for `pid`, on any Space; false when the listing cannot be read. */
 async function windowStillOpen(pid: number, windowId: number): Promise<boolean> {

@@ -60,11 +60,11 @@ const WINDOW_NOT_ACCESSIBLE_TEXT: Record<
 > = {
 	"other-space": (named, app) => ({
 		message: `${named} is on another Space, and macOS keeps it out of accessibility there while ${app} is not active on that Space: none of its controls can be read or acted on from here.`,
-		hint: "Nothing was sent. The window is on a Space the person is not looking at: ask them to bring it to their Space (or call ask_user), then observe it again. list_windows shows which windows are on the current Space.",
+		hint: "Nothing was sent. Check list_windows for the same id. Continue independent work without switching Spaces; observe again when that window becomes accessible.",
 	}),
 	"app-hidden": (named, app) => ({
-		message: `${app} is hidden (the person hid it, Cmd-H), and a hidden app shows none of its windows to accessibility, so ${named} cannot be read.`,
-		hint: `Nothing was sent. Background delivery never unhides an app, since that would put its windows over the person's screen: ask them to show ${app} (click its Dock icon, or call ask_user), then observe it again.`,
+		message: `${app} is hidden (Cmd-H) and does not expose ${named} to accessibility.`,
+		hint: `Nothing was sent. Check list_windows for ${app}. Keep the app hidden and continue independent work; observe the same window_id when accessible.`,
 	}),
 	"not-in-ax": (named, app) => ({
 		message: `${named} is not among the windows ${app} exposes over accessibility (it may be closing or still opening).`,

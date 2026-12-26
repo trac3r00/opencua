@@ -817,11 +817,11 @@ interface LiveToken {
 
 /** What reaches a window parked on another Space, so an agent plans its route instead of learning by refusal. */
 const OFF_SPACE_NOTE =
-	"space \"other\": the window is on a Space not shown now. Only while its app shows it to accessibility there (usually while it is the app's focused window) can it be read and its controls pressed in the background; otherwise get_app_state and find_elements refuse it (WINDOW_NOT_ACCESSIBLE, other-space) and nothing reaches it, so ask the person to bring it to their Space. Keys reach it only while it is its app's focused window. Background delivery never brings it forward.";
+	'space "other": observe by window_id in place. Accessible controls can be pressed in the background. Keys require the app’s focused window. If WINDOW_NOT_ACCESSIBLE, check list_windows for the exact id; do not switch Spaces or substitute another document.';
 
 /** Why a window on the current Space can still be out of reach: its app is hidden. */
 const HIDDEN_NOTE =
-	"hidden: the person hid that app (Cmd-H), so its windows are drawn nowhere, whatever their space says. Keys and window commands are refused until the person shows it again (its Dock icon).";
+	"hidden: the app is hidden (Cmd-H). Try get_app_state by window_id without raising it. Read exposed controls in place; do not send keys or unhide it.";
 
 /**
  * The windows in front of a listed window, as `{app: [window ids]}` in the order the apps first cover it. Naming each
@@ -887,8 +887,7 @@ export class GuardedSession {
 	private readonly openers = new Map<number, number>();
 	/** Every window a read reported as the app's focused sheet or dialog, so its close is told as a dialog's. */
 	private readonly dialogWindows = new Set<number>();
-	/** The dialogs among them that are AppKit's Open panel: one that closes on Open leaves the documents it opened. */
-	private readonly openPanels = new Set<number>();
+	private readonly filePanels = new Map<number, "open" | "save">();
 	/** The lane each reported new window went to, so two lanes of one app that see it appear never both claim it. */
 	private readonly windowClaims = new Map<number, LaneKey>();
 	/** The windows a call named by window_id: chosen on purpose, so a read that names none may return to them. */
@@ -989,6 +988,7 @@ export class GuardedSession {
 						...(window.private === true ? { private: true } : {}),
 						...(window.masked === true ? { masked: true } : {}),
 						...(window.hidden === true ? { hidden: true } : {}),
+						...(window.minimized === true ? { minimized: true } : {}),
 						bounds: window.bounds,
 						...(window.focused === true ? { focused: true } : {}),
 						...(window.displayId === undefined ? {} : { display_id: window.displayId }),
@@ -1454,7 +1454,10 @@ export class GuardedSession {
 				// A path an earlier action took while the person was away is that action's to report, not this one's.
 				this.computer.takeUserAway?.(targetPid);
 				const beforeActionPromise = this.captureWindowBaseline(targetPid);
-				const preflight = await this.computer.preflightInput(observation);
+				const preflight = await this.computer.preflightInput(
+					observation,
+					observation.minimized ? { minimizedPress: target.id } : undefined,
+				);
 				if (!preflight.ok) {
 					this.clearTokenFor(targetPid);
 					return preflight.failure === undefined
@@ -2022,6 +2025,8 @@ export class GuardedSession {
 					options.screenPoints === true,
 					options.appLevel === true,
 					options.targetElement,
+					false,
+					options.targetElement !== undefined && learn.type === "click",
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -2419,8 +2424,9 @@ export class GuardedSession {
 					},
 					steps.some(needsSameBounds),
 					steps.every((step) => APP_LEVEL_STEP_TYPES.has(step.type)),
-					undefined,
+					control.admit === undefined ? firstClickAim(steps[0], driver) : undefined,
 					steps[0]?.type === "window_state" && steps[0].action === "restore",
+					steps.length === 1 && steps[0]?.type === "click" && !steps[0].context,
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -3070,6 +3076,8 @@ export class GuardedSession {
 						}
 					},
 					allSteps.some(needsSameBounds),
+					false,
+					firstClickAim(request.chunks[0]?.pointer[0], driver),
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -3965,8 +3973,9 @@ export class GuardedSession {
 		screenPoints: boolean,
 		appLevel = false,
 		/** The observed element the action presses, when it names one: the drawn cursor heads for it at once. */
-		aim?: number,
+		aim?: number | StepTarget,
 		restoreMinimized = false,
+		allowMinimizedButton = false,
 	): Promise<{
 		readonly pid: number;
 		readonly observation: InputObservation;
@@ -4006,16 +4015,27 @@ export class GuardedSession {
 				error instanceof Error ? error.message : undefined,
 			);
 		}
-		if (aim !== undefined) {
-			// Hand and eyes together, as click_target does: the cursor travels while the window checks run, instead of the
-			// press waiting for its whole glide after them. Nothing is sent to the app.
-			this.aimAt(targetPid, active.observation, active.elements?.get(aim)?.frame);
+		let minimizedPress: number | undefined;
+		if (aim !== undefined && !active.deferred) {
+			const id =
+				typeof aim === "number"
+					? aim
+					: active.read && Date.now() - active.read.at <= FRESH_TOKEN_MILLISECONDS
+						? matchElements(active.read.elements, aim.query)[aim.index]?.element.id
+						: undefined;
+			const target = id === undefined ? undefined : active.elements?.get(id);
+			if (active.observation.minimized) {
+				if (allowMinimizedButton && target?.role === "AXButton" && target.actions.includes(AX_PRESS_ACTION)) {
+					minimizedPress = id;
+				}
+			} else this.aimAt(targetPid, active.observation, target?.frame);
 		}
 		const preflight = await timed("preflightInput", () =>
 			this.computer.preflightInput(active.observation, {
 				requireSameBounds: screenPoints,
 				...(appLevel ? { appLevel } : {}),
 				...(restoreMinimized ? { restoreMinimized } : {}),
+				...(minimizedPress === undefined ? {} : { minimizedPress }),
 			}),
 		);
 		if (!preflight.ok) {
@@ -4109,7 +4129,7 @@ export class GuardedSession {
 	 * needs a point at all.
 	 */
 	private aimAt(pid: number, observation: InputObservation, frame: Rect | undefined): void {
-		if (frame === undefined || !(frame.width > 0 && frame.height > 0)) {
+		if (observation.minimized || frame === undefined || !(frame.width > 0 && frame.height > 0)) {
 			return;
 		}
 		const centre = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
@@ -5075,6 +5095,7 @@ export class GuardedSession {
 		}
 		this.claims?.release(windowId);
 		const owner = this.cameFrom(windowId).find((id) => openWindowIds.includes(id));
+		if (this.filePanels.delete(windowId)) cleanupLedger.forgetPanel(pid, windowId);
 		this.dialogOwners.delete(windowId);
 		if (owner !== undefined) {
 			this.boundWindows.set(pid, owner);
@@ -5179,6 +5200,7 @@ export class GuardedSession {
 			open = await this.openWindowIds(pid, releasedId);
 		}
 		const wasDialog = this.dialogOwners.has(closedId) || this.dialogWindows.has(closedId);
+		const panel = this.filePanels.get(closedId);
 		const next = open === undefined ? undefined : this.releaseClosedWindow(pid, closedId, open);
 		if (open === undefined || next === undefined) {
 			return undefined;
@@ -5191,7 +5213,7 @@ export class GuardedSession {
 		// An Open panel closed by anything but its Cancel opened the documents chosen in it, which reach the WindowServer's
 		// listing a while after the panel left it (read live: about 3 s). The newest of them is where the work goes on, so
 		// they are waited for, bounded, before the window the panel came from is followed instead.
-		const awaitsDocuments = this.openPanels.delete(closedId) && mayHaveOpened && newestBefore !== undefined;
+		const awaitsDocuments = panel === "open" && mayHaveOpened && newestBefore !== undefined;
 		const documentsDeadline = Date.now() + OPENED_DOCUMENTS_WAIT_MILLISECONDS;
 		// A dialog that closed with no window to return to usually opened one (the documents chosen in an Open panel),
 		// which reaches the WindowServer's listing a moment after the dialog left it: that listing is waited for, bounded.
@@ -5213,7 +5235,9 @@ export class GuardedSession {
 							)
 							.sort((left, right) => right - left);
 			const awaiting = awaitsDocuments && Date.now() < documentsDeadline;
-			for (const successor of awaiting ? openedByAction : [...owners, ...own, ...openedByAction]) {
+			const successors =
+				panel === "save" ? owners : awaiting ? openedByAction : [...owners, ...own, ...openedByAction];
+			for (const successor of successors) {
 				if (!listed.includes(successor)) {
 					continue;
 				}
@@ -5236,7 +5260,7 @@ export class GuardedSession {
 					closed: { window_id: closedId, reason },
 				};
 			}
-			if (!awaiting && (!wasDialog || newestBefore === undefined || Date.now() >= deadline)) {
+			if (!awaiting && (panel === "save" || !wasDialog || newestBefore === undefined || Date.now() >= deadline)) {
 				break;
 			}
 			await delayMilliseconds(CLOSING_WINDOW_POLL_MILLISECONDS);
@@ -5318,9 +5342,7 @@ export class GuardedSession {
 			return undefined;
 		}
 		this.dialogWindows.add(dialog.windowId);
-		if (dialog.filePanel === "open") {
-			this.openPanels.add(dialog.windowId);
-		}
+		if (dialog.filePanel !== undefined) this.filePanels.set(dialog.windowId, dialog.filePanel);
 		// A file panel this session's action opened is its to close: a clean-up cancels it if it is left open. Panels left
 		// open pile up in the app, which lays every one out again and stops answering.
 		if (dialog.filePanel !== undefined && opened(dialog.windowId)) {
@@ -6047,6 +6069,11 @@ function withinHalfOpen(value: number, start: number, extent: number): number {
 	if (value < end) return value;
 	const last = previousDouble(end);
 	return last >= start ? last : start;
+}
+
+function firstClickAim(step: RunStep | undefined, driver: RunStepDriver): number | StepTarget | undefined {
+	if (step?.type !== "click" || step.find !== undefined || step.control !== undefined) return undefined;
+	return driver.elementIndex(step) ?? driver.target(step);
 }
 
 /** Where a click step's target sat in an earlier read of the tree, if it can be found there. */

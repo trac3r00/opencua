@@ -44,6 +44,16 @@ import type {
 } from "./tool-schemas.js";
 
 export function validateClick(input: ClickActionInput, observation: InputObservation): void {
+	if (
+		observation.minimized &&
+		(input.element_index === undefined ||
+			input.hover_first ||
+			(input.click_count ?? 1) !== 1 ||
+			(input.mouse_button ?? "left") !== "left" ||
+			(input.modifiers?.length ?? 0) !== 0)
+	) {
+		throw new Error("Minimized windows take only one plain press of an observed native button");
+	}
 	if (input.element_index !== undefined) {
 		validateElement(observation, parseElementIndex(input.element_index));
 		return;
@@ -61,6 +71,14 @@ export async function click(
 	const pressCount = Math.max(1, Math.trunc(input.click_count ?? 1));
 	const button = input.mouse_button ?? "left";
 	const modifiers = normalizeModifiers(input.modifiers);
+	if (observation.minimized) {
+		validateClick(input, observation);
+		if (computer.delivery !== "background" || !input.element_index || !actions?.includes(AX_PRESS_ACTION)) {
+			throw new Error("No background AXPress for this minimized control");
+		}
+		await computer.performAction(targetPid, parseElementIndex(input.element_index), AX_PRESS_ACTION);
+		return { route: "accessibility", delivery: "background" };
+	}
 	if (input.element_index !== undefined) {
 		const index = parseElementIndex(input.element_index);
 		if (computer.delivery === "attended") {
@@ -317,6 +335,21 @@ export async function clickResolvedTarget(
 ): Promise<ActionDispatch> {
 	const pressCount = Math.max(1, Math.trunc(target.clickCount ?? 1));
 	const button: ComputerUseMouseButton = target.mouseButton ?? "left";
+	if (observation.minimized) {
+		if (target.press === "pointer") throw new Error("Pointer clicks require a non-minimized window");
+		return click(
+			computer,
+			targetPid,
+			observation,
+			{
+				element_index: String(target.elementIndex),
+				click_count: pressCount,
+				mouse_button: button,
+				hover_first: target.hoverFirst ?? false,
+			},
+			target.actions,
+		);
+	}
 	// Attended delivery clicks with the real pointer unless the caller explicitly asked for the accessibility press.
 	const attendedPointer = computer.delivery === "attended" && target.press !== "accessibility";
 	if (

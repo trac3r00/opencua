@@ -71,12 +71,29 @@ vi.mock("./macos-ffi/display-list.js", () => ({
 	onlineDisplayBounds: () => [{ x: 0, y: 0, width: 180, height: 1000 }],
 }));
 
+const minimized = vi.fn((_pid: number, id: number) => id === parked.id);
+const accessibility = { ...(await import("./macos-ffi/accessibility.js")) };
+vi.mock("./macos-ffi/accessibility.js", () => ({
+	...accessibility,
+	windowMinimizedForPid: minimized,
+	focusedWindowIdForPid: () => undefined,
+}));
 const { listTopLevelWindows } = await import("./macos-top-level-windows.js");
 
 describe("listTopLevelWindows #given an all-windows listing whose order differs from the on-screen front-to-back order", () => {
 	const bar = { id: 5, app: "Window Server", unlistedOwnerPid: 430 };
 	const byFront = { id: 1, app: "app 10" };
 	const byMiddle = { id: 2, app: "app 20" };
+
+	it("checks only undrawn windows of the requested app for minimization, never the whole desktop", async () => {
+		minimized.mockClear();
+		await listTopLevelWindows({ includeOffscreen: true });
+		await listTopLevelWindows({ includeOffscreen: true, ownerPid: 20, focusFor: [20] });
+		expect(minimized).not.toHaveBeenCalled();
+		const found = await listTopLevelWindows({ includeOffscreen: true, ownerPid: 40, focusFor: [40] });
+		expect(found).toMatchObject([{ id: 4, minimized: true }]);
+		expect(minimized.mock.calls).toEqual([[40, 4]]);
+	});
 
 	it("#when stacking is asked with off-Space windows #then z, covers and the on-display share follow the on-screen order, menu bar included", async () => {
 		const windows = await listTopLevelWindows({ includeOffscreen: true, withStacking: true });

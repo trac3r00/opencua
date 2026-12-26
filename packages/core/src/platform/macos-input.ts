@@ -219,7 +219,7 @@ export function appIsHidden(pid: number): boolean {
 function refuseIfAppHidden(pid: number, action: string): void {
 	if (appHiddenSource(pid)) {
 		throw new Error(
-			`${action} input refused: app hidden (the person hid it, Cmd-H), so none of its windows is drawn and it takes no keys or window commands. Ask the person to show it (click its Dock icon), then observe it again.`,
+			`${action} input refused: app hidden (Cmd-H). Read the same window by id without showing it. Keys and window commands must wait until the app is visible again; do not click its Dock icon.`,
 		);
 	}
 }
@@ -3071,16 +3071,17 @@ export class MacOSInputController {
 		if (currentResolution.kind === "resolved") {
 			return currentResolution.window;
 		}
-		if (!allowOffscreen || onscreenIds?.includes(windowId)) {
+		if (!allowOffscreen || onscreenIds === undefined) {
 			return undefined;
 		}
 		const resolution = resolveTargetWindow(await everySpace(), pid, onscreenIds, undefined, windowId, {
 			allowOffscreen: true,
+			requireDrawnEvidence: true,
 		});
-		if (resolution.kind !== "resolved" || windowMinimizedState(pid, windowId) !== false) {
-			return undefined;
-		}
-		return resolution.window;
+		if (resolution.kind !== "resolved") return undefined;
+		return onscreenIds.includes(windowId) || windowMinimizedState(pid, windowId) === false
+			? resolution.window
+			: undefined;
 	}
 
 	private requirePointerWindow(call: InputCall, targetWindow: SkyLightTargetWindow | undefined): void {

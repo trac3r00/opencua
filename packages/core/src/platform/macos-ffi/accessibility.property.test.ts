@@ -489,6 +489,41 @@ describe("AXValue writability evidence", () => {
 });
 
 describe("accessibility properties", () => {
+	it.each([
+		{ walk: ax.readAccessibilityTree, delay: 10_000, attempts: 1 },
+		{ walk: ax.extractAccessibilityTree, delay: 10_000, attempts: 1 },
+		{ walk: ax.readAccessibilityTree, delay: 1_510, attempts: 2 },
+		{ walk: ax.extractAccessibilityTree, delay: 1_510, attempts: 2 },
+	])(
+		"stops after a failed recovery that consumed the read budget and releases outstanding references",
+		async ({ walk, delay, attempts }) => {
+			const all: AxNode[] = [];
+			const button = makeNode(all, "AXButton");
+			const window = makeNode(all, "AXWindow", [button, makeNode(all, "AXButton")], 41);
+			const app = makeNode(all, "AXApplication", [window]);
+			app.windows = [window];
+			const world = { app, all, target: button };
+			install(world);
+			fake.op = "batch";
+			fake.target = button;
+			const clock = Date.now;
+			const start = clock();
+			try {
+				Date.now = () => start + fake.timeouts * delay;
+				const tree = await walk(PID, { windowId: 41, readBudgetMs: 1500 });
+				expect(fake.timeouts).toBe(attempts);
+				expect(tree.timedOut).toBe(true);
+				expect(tree.elements.map((entry) => entry.role)).toEqual(["AXWindow", "AXUnknown"]);
+				expect(fake.inFlight).toBe(0);
+			} finally {
+				Date.now = clock;
+				fake.op = "";
+				ax.releaseAccessibilitySnapshot(PID);
+			}
+			assertBalanced(world);
+		},
+	);
+
 	it("#given a fake AX tree and one read that keeps timing out #when extractAccessibilityTree walks it #then a slow scope aborts after one call, a slow control costs two, and every retain is balanced (fix 7568b07)", () => {
 		const run = forAll(
 			gen.tuple(

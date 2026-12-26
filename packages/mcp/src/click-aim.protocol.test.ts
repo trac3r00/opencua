@@ -47,6 +47,36 @@ describe("#given a click on an observed element #when its window checks are stil
 		expect(computer.effects).toContainEqual({ kind: "performAction", pid: 1234, id: 9, action: "AXPress" });
 	});
 
+	it.each([
+		{ allowed: true, target: { element_index: "9" } },
+		{ allowed: false, target: { element_index: "9" } },
+		{ allowed: true, target: { target: { label: "Open" } } },
+		{ allowed: true, target: { element_index: "9" }, hands: true },
+	])("starts the first batch glide during preflight: %j", async ({ allowed, target, hands }) => {
+		const computer = new CursorComputer();
+		computer.delivery = "background";
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		const entered = new Deferred<void>();
+		const gate = new Deferred<PreflightResult>();
+		computer.preflightEntered = entered;
+		computer.preflightGate = gate;
+		const steps = [{ type: "click", ...target }];
+		const clicked = harness.client.callTool({
+			name: hands ? "run_hands" : "run_steps",
+			arguments: { app: "Finder", observation_token: token, ...(hands ? { pointer: steps } : { steps }) },
+		});
+		await entered.promise;
+		const aims = [...computer.aims];
+		const early = [...computer.effects];
+		gate.resolve(allowed ? { ok: true } : { ok: false, reason: "window-changed" });
+		await clicked;
+		expect(early).toEqual([]);
+		expect(computer.effects).toEqual(allowed ? [{ kind: "performAction", pid: 1234, id: 9, action: "AXPress" }] : []);
+		expect(aims).toEqual([{ x: 350, y: 230 }]);
+	});
+
 	it("aims nowhere for a click at coordinates, whose route decides whether a pointer is needed", async () => {
 		const computer = new CursorComputer();
 		const harness = await createHarness(computer);

@@ -2693,6 +2693,28 @@ function actOnGoToFolder(element: AXUIElementRef, sheet: AXUIElementRef, action:
 	return true;
 }
 
+function assertMinimizedButton(element: AXUIElementRef, windowId: number): void {
+	const owner = copyOptionalAttributeValue(element, "AXWindow") as AXUIElementRef | null;
+	let minimized: CFTypeRef | null = null;
+	try {
+		if (
+			owner === null ||
+			windowIdOf(owner) !== windowId ||
+			copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) !== "AXButton" ||
+			TITLE_BAR_BUTTON_SUBROLES.has(copyStringAttribute(element, K_AX_SUBROLE_ATTRIBUTE) ?? "")
+		) {
+			throw new Error("The minimized button no longer belongs to the observed document");
+		}
+		minimized = copyOptionalAttributeValue(owner, "AXMinimized");
+		if (minimized === null || !isCFBoolean(minimized) || !fromCFBoolean(minimized)) {
+			throw new Error("Minimized window changed; observe again");
+		}
+	} finally {
+		cfRelease(minimized);
+		cfRelease(owner);
+	}
+}
+
 /**
  * With `offThread` the press of a control goes out off this thread and a promise says when the app is done with it: a
  * native button holds its press for about 100 ms while it shows it, and every other app this process drives would
@@ -2702,13 +2724,21 @@ export function performActionByIndex(
 	pid: number,
 	elementIndex: number,
 	requested: string,
-	options: { readonly offThread?: boolean } = {},
+	options: { readonly offThread?: boolean; readonly minimizedWindowId?: number } = {},
 ): void | Promise<void> {
 	const element = refetchElement(pid, elementIndex);
 	let handedOver = false;
 	try {
 		if (!requested.startsWith("AXScroll")) {
 			assertNotUnderOpenSheet(element);
+		}
+		if (options.minimizedWindowId !== undefined) {
+			if (requested !== K_AX_PRESS_ACTION || !copyActionNames(element).includes(K_AX_PRESS_ACTION)) {
+				throw new Error("Minimized window requires AXPress");
+			}
+			assertMinimizedButton(element, options.minimizedWindowId);
+			handedOver = true;
+			return performActionOffThread(element, K_AX_PRESS_ACTION).finally(() => releaseAXElement(element));
 		}
 		const add = ROW_SELECTION_ACTIONS[requested];
 		if (add !== undefined) {
@@ -3985,6 +4015,11 @@ function readWalkedElementPatiently(
 	firstAttempt = 1,
 ): WalkedElement | undefined {
 	for (let attempt = firstAttempt; ; attempt += 1) {
+		if (attempt > 1 && Date.now() >= state.deadline + state.extensionMs) {
+			state.timedOut = true;
+			state.skippedSlowElements += 1;
+			return undefined;
+		}
 		const startedAt = Date.now();
 		try {
 			const read = readWalkedElement(element, depth, state);
@@ -3996,6 +4031,7 @@ function readWalkedElementPatiently(
 			}
 			state.slowReply = true;
 			if (attempt === 2) {
+				if (Date.now() >= state.deadline) state.timedOut = true;
 				state.skippedSlowElements += 1;
 				return undefined;
 			}
@@ -4180,7 +4216,9 @@ class ElementReadAhead {
 		]);
 		releaseAXElement(held);
 		this.inFlight -= 1;
-		this.fill();
+		if (facts.factsError !== AX_ERROR_CANNOT_COMPLETE && actions.actionsError !== AX_ERROR_CANNOT_COMPLETE) {
+			this.fill();
+		}
 		return { ...facts, ...actions, elapsedMs: Date.now() - startedAt };
 	}
 }

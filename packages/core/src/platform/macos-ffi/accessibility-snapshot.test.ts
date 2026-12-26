@@ -489,6 +489,30 @@ describe("#given an app that stops answering after its root probe", () => {
 	});
 });
 
+it("refuses a minimized press when the button has moved, belongs to the title bar or was restored", async () => {
+	const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+	const button = koffiMock.targetButton;
+	const attributes = button.attributes;
+	if (!attributes) throw new Error("button attributes missing");
+	const tree = extractAccessibilityTree(process.pid, { windowId: 42 });
+	const target = tree.elements.find((entry) => entry.label === "Target Button");
+	if (!target) throw new Error("missing target");
+	const press = () => performActionByIndex(process.pid, target.id, "AXPress", { minimizedWindowId: 42 });
+	try {
+		button.window = koffiMock.hiddenWindowElement;
+		expect(press).toThrow(/observed document/);
+		button.window = koffiMock.windowElement;
+		attributes["AXSubrole"] = "AXCloseButton";
+		expect(press).toThrow(/observed document/);
+		Reflect.deleteProperty(attributes, "AXSubrole");
+		expect(press).toThrow(/window changed/);
+		expect(koffiMock.accessibilityFunctions.AXUIElementPerformAction).not.toHaveBeenCalled();
+	} finally {
+		Reflect.deleteProperty(attributes, "AXSubrole");
+		button.window = undefined;
+	}
+});
+
 describe("#given an app whose replies are slow under load", () => {
 	const buttons = ["b0", "b1", "b2", "b3"].map((title) => ({
 		type: "ax",

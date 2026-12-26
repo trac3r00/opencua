@@ -1,7 +1,7 @@
 import type { DisplayInventoryEntry } from "../accessibility/types.js";
 import { maskedCaptureWindows } from "./capture-mask.js";
 import { displayOverlaps } from "./display-placement.js";
-import { focusedWindowIdForPid, windowTitlesForPid } from "./macos-ffi/accessibility.js";
+import { focusedWindowIdForPid, windowMinimizedForPid, windowTitlesForPid } from "./macos-ffi/accessibility.js";
 import { onlineDisplayBounds, onlineDisplayInfo } from "./macos-ffi/display-list.js";
 import { filePanelServiceClient } from "./macos-ffi/file-panel-service.js";
 import { screenCaptureAllowed } from "./macos-ffi/screenshot.js";
@@ -55,6 +55,7 @@ export interface TopLevelWindow {
 	readonly masked?: true;
 	/** Its app is hidden (the person hid it): drawn on no display, though its Space may be the one shown. */
 	readonly hidden?: true;
+	readonly minimized?: true;
 	/** Its place among the app windows drawn now; absent for a window not drawn (another Space, minimized, hidden). */
 	readonly stacking?: WindowStacking;
 	/** The display holding most of the window, and its backing scale; set only where more than one display is online. */
@@ -187,6 +188,12 @@ export async function listTopLevelWindows(options: TopLevelWindowOptions = {}): 
 			ownerPid,
 			ownerName: window.owner?.name ?? "",
 			title: window.title ?? "",
+			...(window.onScreen === false &&
+			options.ownerPid === ownerPid &&
+			options.focusFor?.includes(ownerPid) &&
+			windowMinimizedForPid(ownerPid, window.id) === true
+				? { minimized: true as const }
+				: {}),
 			bounds: {
 				x: Math.round(window.bounds.x),
 				y: Math.round(window.bounds.y),

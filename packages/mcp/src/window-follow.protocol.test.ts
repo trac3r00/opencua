@@ -293,6 +293,41 @@ describe("#given an agent bound to a dialog it observed directly, never followed
 });
 
 describe("#given an agent bound to a sheet or dialog of a document", () => {
+	it("returns to the originating document after clicking Save even when another document takes focus", async () => {
+		const { harness, computer } = await start();
+		computer.openWindow(83, "notes.txt");
+		computer.focused = DOCUMENT;
+		const document = await observeWindow(harness, DOCUMENT);
+		computer.onKey = () => computer.openWindow(81, "Save", { role: "AXWindow", title: "Save", filePanel: "save" });
+		const panel = await pressKeys(harness, document["observation_token"], "cmd+s");
+		computer.onKey = () => computer.closeWindow(81, 83);
+		const closed = jsonPayload(
+			await harness.client.callTool({
+				name: "click",
+				arguments: { app: "Finder", observation_token: panel["observation_token"], element_index: 9 },
+			}),
+		);
+		expect(closed).toMatchObject({ windowId: DOCUMENT, followed_window: { window_id: DOCUMENT } });
+		expect(computer.stateOptions.some((options) => options?.windowId === 83)).toBe(false);
+	});
+
+	it("does not follow a new unrelated document when Save closes with its owner", async () => {
+		const { harness, computer } = await start();
+		const observed = await observeWindow(harness, DOCUMENT);
+		computer.onKey = () => computer.openWindow(81, "Save", { role: "AXWindow", title: "Save", filePanel: "save" });
+		const panel = await pressKeys(harness, observed["observation_token"], "cmd+s");
+		expect(panel).toMatchObject({ followed_window: { window_id: 81 } });
+		computer.onKey = () => {
+			computer.closeWindow(81, DOCUMENT);
+			computer.closeWindow(DOCUMENT, 0);
+			computer.openWindow(94, "unrelated.txt");
+		};
+		const closed = await pressKeys(harness, panel["observation_token"], "Return");
+		expect(closed["bound_window_closed"]).toMatchObject({ window_id: 81 });
+		expect(closed).not.toHaveProperty("followed_window");
+		expect(computer.stateOptions.some((options) => options?.windowId === 94)).toBe(false);
+	});
+
 	it("#when its action closes the sheet #then the outcome is read and verified on the owner without pausing", async () => {
 		const { harness, computer } = await start();
 		computer.openWindow(81, "Save", { role: "AXSheet", title: "Save", ownerWindowId: DOCUMENT });

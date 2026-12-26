@@ -20,6 +20,23 @@ function probeWith(windows: readonly TopLevelWindow[]): () => Promise<readonly T
 
 const WINDOW_REF = expect.stringMatching(/^w-[0-9a-f]{8}$/);
 describe("window discovery #given a machine with on-screen windows #when the agent asks what it can target #then it gets ids and geometry", () => {
+	it("identifies a minimized document by id without marking a covered sibling minimized", async () => {
+		const app = { ownerPid: 1234, ownerName: "Finder", title: "same", bounds: WINDOW_BOUNDS };
+		const harness = await createHarness(
+			undefined,
+			probeWith([
+				{ ...app, id: 80, minimized: true },
+				{ ...app, id: 81 },
+			]),
+		);
+		closeHarness = harness.close;
+		const result = jsonPayload(await harness.client.callTool({ name: "list_windows", arguments: { app: "Finder" } }));
+		expect(result["windows"]).toEqual([
+			expect.objectContaining({ window_id: 80, minimized: true }),
+			expect.not.objectContaining({ minimized: true }),
+		]);
+	});
+
 	it("lists window id, pid, app, title and bounds", async () => {
 		const harness = await createHarness(
 			undefined,

@@ -963,6 +963,7 @@ export function observedActionResult(
 	const setValue = extra["setValue"];
 	const envelope = actionEnvelope({
 		dispatch,
+		minimized: state.windowOffscreen === "minimized",
 		observationStatus,
 		menuCommand,
 		windowChanged:
@@ -1004,6 +1005,7 @@ export function observedActionResult(
 
 function actionEnvelope(input: {
 	readonly dispatch: ActionDispatch | undefined;
+	readonly minimized?: boolean;
 	/** A batch knows its outcome across all steps, not just the last AX observation. */
 	readonly batchEffect?: ActionEffect;
 	readonly observationStatus: "changed" | "unchanged" | "unavailable" | "context-changed";
@@ -1037,7 +1039,8 @@ function actionEnvelope(input: {
 								: input.observationStatus === "changed"
 									? "observed_change"
 									: "unverifiable";
-	const effect = input.batchEffect ?? observedEffect;
+	const reported = input.batchEffect ?? observedEffect;
+	const effect = input.minimized && reported === "suspected_noop" ? "unverifiable" : reported;
 	const evidence: ActionEvidence[] = [];
 	if (input.readbackConfirmed === true && effect === "confirmed") {
 		evidence.push({ kind: "value_readback" });
@@ -1056,7 +1059,7 @@ function actionEnvelope(input: {
 		route: input.dispatch?.route ?? "unknown",
 		delivery: input.dispatch?.delivery ?? "unknown",
 		evidence,
-		...escalationFor(effect, input.dispatch),
+		...(input.minimized ? {} : escalationFor(effect, input.dispatch)),
 		...(input.dispatch?.fallback === undefined ? {} : { fallback: input.dispatch.fallback }),
 	};
 }
@@ -1278,6 +1281,7 @@ export function observedRunStepsResult(
 			delivery: deliveries.size === 1 ? ([...deliveries][0] ?? "unknown") : "unknown",
 		},
 		batchEffect: effect,
+		minimized: state.windowOffscreen === "minimized",
 		observationStatus: seen,
 		windowChanged: windowsChanged,
 		readbackConfirmed: verification?.verified === true,
@@ -1366,7 +1370,7 @@ const OFFSCREEN_WINDOW_NOTES: Readonly<Record<NonNullable<AppState["windowOffscr
 	"other-space":
 		"this window is on a Space no display shows. Its controls were read over accessibility where it is, and background input reaches it without switching the person's Space; if its image is missing, see screenshotNote.",
 	minimized:
-		"this window is minimized into the Dock. Its controls were read over accessibility without restoring it, so reading and verifying work, but there is no image and input to it is refused: a minimized window ignores input. To act on it, ask the person to restore it.",
+		'Minimized in the Dock. Read in place. A single plain click on an observed native AXButton offering AXPress can work without restoring; verify the result. No coordinates, keys or title-bar buttons. For other input only while the person is away, use windowState("restore") alone and observe the same window_id again.',
 	hidden:
 		"this window is not on screen because its app is hidden. Its controls were read over accessibility where it is, without unhiding the app; if its image is missing, see screenshotNote.",
 	offscreen:
