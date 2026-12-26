@@ -46,6 +46,7 @@ export interface AxEventWaiter {
 	 * events that arrived since the previous drain, including any that another run-loop turn delivered in between.
 	 */
 	drain(milliseconds: number): number;
+	quietForMs?(): number;
 	release(): void;
 }
 
@@ -128,6 +129,7 @@ export class AxEventWatches {
 				return seen;
 			},
 			lastEventAt: () => held.lastEventAt,
+			quietForMs: () => Math.max(0, this.now() - held.lastEventAt),
 			release: (): void => {
 				if (released) {
 					return;
@@ -393,7 +395,12 @@ function openAxObserver(pid: number, onEvent: () => void): AxObserverHandle | nu
 
 export function waitForAxQuiet(
 	waiter: AxEventWaiter,
-	options: { readonly quietMs: number; readonly deadlineMs: number; readonly now: () => number },
+	options: {
+		readonly quietMs: number;
+		readonly deadlineMs: number;
+		readonly now: () => number;
+		readonly alreadyQuietMs?: number;
+	},
 ): AxQuietOutcome {
 	const started = options.now();
 	let events = 0;
@@ -402,7 +409,9 @@ export function waitForAxQuiet(
 		return { quiet: true, events, elapsedMs: 0 };
 	}
 	while (true) {
-		const window = Math.max(1, Math.min(options.quietMs, remaining));
+		const quietNeeded = options.quietMs - (events === 0 ? (options.alreadyQuietMs ?? 0) : 0);
+		if (quietNeeded <= 0) return { quiet: true, events, elapsedMs: 0 };
+		const window = Math.max(1, Math.min(quietNeeded, remaining));
 		const seen = waiter.drain(window);
 		events += seen;
 		const elapsed = options.now() - started;

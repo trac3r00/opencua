@@ -61,6 +61,18 @@ describe("#given a waiter that reports no events #when the quiet period runs #th
 });
 
 describe("#given a waiter that keeps reporting events #when the deadline elapses #then it reports the busy outcome", () => {
+	it("starts a full quiet window when activity interrupts the remaining wait", () => {
+		const clock = { value: 0 };
+		const waiter = scriptedWaiter([1, 0], clock);
+		const outcome = waitForAxQuiet(waiter, {
+			quietMs: 40,
+			alreadyQuietMs: 15,
+			deadlineMs: 300,
+			now: () => clock.value,
+		});
+		expect(outcome).toEqual({ quiet: true, events: 1, elapsedMs: 65 });
+	});
+
 	it("keeps waiting until the deadline and reports not quiet", () => {
 		const clock = { value: 0 };
 		const waiter = scriptedWaiter([1, 1, 1, 1, 1, 1], clock);

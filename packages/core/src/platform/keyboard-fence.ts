@@ -112,6 +112,7 @@ export async function awaitAccessibilityWriteSettled(
 			const budget = WRITE_SETTLE_DEADLINE_MS - (clock.now() - started);
 			events += waitForAxQuiet(waiter, {
 				quietMs: KEYBOARD_FENCE_QUIET_MS,
+				alreadyQuietMs: waiter.quietForMs?.() ?? 0,
 				deadlineMs: budget,
 				now: clock.now,
 			}).events;

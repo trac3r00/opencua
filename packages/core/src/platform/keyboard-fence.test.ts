@@ -11,6 +11,7 @@ import {
 	awaitAccessibilityWriteSettled,
 	awaitKeyboardFence,
 } from "./keyboard-fence.js";
+import { AxEventWatches } from "./macos-ffi/ax-observer.js";
 
 /** A simulated app: its accessibility notifications fire at the given times on a virtual clock. */
 function simulatedApp(eventTimes: readonly number[]) {
@@ -155,8 +156,35 @@ describe("#given a text write that no wait followed #when the next input to that
 
 		await writes.settle(7);
 
-		expect(app.clock.now()).toBeGreaterThanOrEqual(100 + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.clock.now()).toBe(100 + KEYBOARD_FENCE_QUIET_MS);
 		expect(app.released()).toBe(1);
+	});
+
+	it.each([15, 75])("credits %i ms of quiet since a read delivered the write event", async (quiet) => {
+		const app = simulatedApp([]);
+		let pending = true;
+		const watches = new AxEventWatches(
+			(_pid, notify) => ({
+				drain(ms) {
+					app.advance(ms);
+					if (pending) notify();
+					pending = false;
+				},
+				close() {},
+			}),
+			() => 1_000_000 + app.clock.now(),
+		);
+		const writes = new PendingWrites((pid) => watches.watch(pid), app.clock);
+		writes.note(7);
+		app.advance(100);
+		const reader = watches.watch(7);
+		expect(reader?.drain(0)).toBe(1);
+		reader?.release();
+		app.advance(quiet);
+
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(100 + Math.max(quiet, KEYBOARD_FENCE_QUIET_MS));
 	});
 
 	it("#then the time a read already took counts, and an app that stayed silent through it holds nothing back", async () => {
