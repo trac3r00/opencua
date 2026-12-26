@@ -1,5 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { PASSWORD_FILL_BINARY, helperAppOf, parsePasswordFill, passwordHelperCommand } from "./password-fill.js";
+import {
+	PASSWORD_FILL_BINARY,
+	fillSavedPassword,
+	helperAppOf,
+	parsePasswordFill,
+	passwordHelperCommand,
+	runPasswordHelper,
+} from "./password-fill.js";
 
 describe("#given the password helper's answer #when it is read #then only an explicit success counts as filled", () => {
 	it.each([
@@ -14,6 +21,13 @@ describe("#given the password helper's answer #when it is read #then only an exp
 
 describe("#given a server that may run in an SSH or terminal-server session #when it needs the password helper", () => {
 	const app = "/Users/x/.opencua/app/packages/mcp/dist/opencua-mcp.app";
+
+	it("returns cancellation before checking the host or starting a helper", async () => {
+		const signal = AbortSignal.abort();
+		const result = { filled: false, reason: "cancelled" };
+		expect(parsePasswordFill(await runPasswordHelper(["fill", "42"], app, undefined, signal))).toEqual(result);
+		expect(await fillSavedPassword(42, signal)).toEqual(result);
+	});
 
 	it("#then the helper is opened as its own instance of the signed app, which runs in the person's login session", () => {
 		const { command, args } = passwordHelperCommand(["fill", "42"], app, "/tmp/answer");

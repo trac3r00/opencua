@@ -69,7 +69,7 @@ export async function runPasswordHelper(
 	timeout?: number,
 	signal?: AbortSignal,
 ): Promise<string> {
-	if (signal?.aborted) return "";
+	if (signal?.aborted) return JSON.stringify({ filled: false, reason: "cancelled" });
 	const directory = await mkdtemp(join(tmpdir(), "opencua-password-"));
 	try {
 		const outputPath = join(directory, "answer");
@@ -89,6 +89,7 @@ export async function runPasswordHelper(
 
 /** Has the person approve password window `windowId` with Touch ID, then enters their saved password there. */
 export const fillSavedPassword: PasswordFiller = async (windowId, signal) => {
+	if (signal?.aborted) return { filled: false, reason: "cancelled" };
 	const helperApp = helperAppOf(process.execPath);
 	if (helperApp === undefined) return { filled: false, reason: "helper-app-required" };
 	return parsePasswordFill(
