@@ -383,6 +383,9 @@ describe("AppSession.live #given a bound window #when frames are pulled #then ea
 		const session = await sessionOver(computer);
 		const invalid = [
 			{ intervalMs: -1 },
+			{ intervalMs: 0, maxIntervalMs: 10 },
+			{ intervalMs: 10, maxIntervalMs: 5 },
+			{ maxIntervalMs: Number.NaN },
 			{ intervalMs: Number.NaN },
 			{ maxDurationMs: 0 },
 			{ maxDurationMs: Number.POSITIVE_INFINITY },
@@ -920,6 +923,26 @@ describe("LiveStream latest delivery", () => {
 			},
 		};
 	}
+
+	it("backs off on repeated reads, delivers a handoff and resumes fast despite a slow consumer", async () => {
+		const { clock, stream, computer } = latest(
+			[state(0), state(1), state(1), state(1), state(1), state(1, { systemPrompts: SECURITY_PROMPT }), state(2)],
+			{ maxIntervalMs: 40, onlyOnChange: true },
+		);
+		const reads: number[] = [];
+		computer.onObserve = () => reads.push(clock.now());
+		const iterator = stream[Symbol.asyncIterator]();
+		try {
+			await iterator.next();
+			for (let tick = 0; tick < 5; tick++) await clock.tick();
+			expect((await iterator.next()).value?.handoffReason).toBe("system_prompt");
+			await clock.tick();
+			expect((await iterator.next()).value?.needsHandoff).toBe(false);
+			expect(reads).toEqual([0, 10, 20, 40, 80, 120, 130]);
+		} finally {
+			await iterator.return?.();
+		}
+	});
 
 	it("reconstructs the latest frame from the last shared delivery after a worker stalls", async () => {
 		const { clock, stream } = latest([state(0), state(1), state(2)], { maxFrames: 2 });
