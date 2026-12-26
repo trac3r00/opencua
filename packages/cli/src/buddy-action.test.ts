@@ -48,6 +48,7 @@ function fixture(snapshots: readonly AppState[], overrides: TestDeps = {}) {
 		.exitOverride()
 		.configureOutput({ writeErr: () => {} })
 		.option("--json")
+		.option("--no-cursor")
 		.option("--target-pid <pid>")
 		.option("--target-bundle-id <id>");
 	let reads = 0;
@@ -360,6 +361,15 @@ it("does not verify a drag from geometry or unrelated text changes and never rep
 
 	expect(computer.drag).toHaveBeenCalledTimes(1);
 	expect(output).toEqual([]);
+});
+
+it("returns a verified window for the next step and honors the cursor setting", async () => {
+	for (const cursor of [true, false]) {
+		const { run, createComputer, output } = fixture([state([element(1, "Run")]), state([element(2, "Complete")])]);
+		await run(["--receipt-window", "--", ...PRESS_ARGS], cursor ? ["--json"] : ["--json", "--no-cursor"]);
+		expect(createComputer).toHaveBeenCalledWith(expect.objectContaining({ cursorRequested: cursor }));
+		expect(JSON.parse(output.join(""))).toMatchObject({ verified: true, windowId: WINDOW_ID });
+	}
 });
 
 it("binds the initial observation, press and readback to --window-id", async () => {

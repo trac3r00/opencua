@@ -649,19 +649,21 @@ static void buddy_clear_attachment(void) {
 
 static NSMutableSet<NSString *> *pendingBuddyJobs;
 
-static NSString *buddy_finished_jobs(void) {
-  if (!pendingBuddyJobs.count) return nil;
+static NSString *buddy_finished_jobs(BOOL *needsAttention) {
   NSData *data = [NSData dataWithContentsOfFile:opencua_state_path(@"buddy/jobs.json")];
   NSArray *rows = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
   if (![rows isKindOfClass:NSArray.class]) return nil;
+  if (!pendingBuddyJobs) pendingBuddyJobs = [NSMutableSet new];
   NSMutableArray *lines = [NSMutableArray new];
   for (NSDictionary *job in rows) {
     if (![job isKindOfClass:NSDictionary.class]) continue;
     NSString *key = opencua_string(job, @"id");
     NSString *state = opencua_string(job, @"status");
+    if (key && [state isEqual:@"running"]) [pendingBuddyJobs addObject:key];
     if (!key || ![pendingBuddyJobs containsObject:key] || job[@"attempt"] ||
         ![@[@"done", @"failed", @"stopped", @"needs-user"] containsObject:state]) continue;
     [pendingBuddyJobs removeObject:key];
+    if ([state isEqual:@"needs-user"] || [state isEqual:@"failed"]) *needsAttention = YES;
     [lines addObject:[NSString stringWithFormat:@"%@ · %@ · %@", key, job[@"agent"], state]];
   }
   return lines.count ? [lines componentsJoinedByString:@"\n"] : nil;
@@ -855,6 +857,10 @@ static void buddy_observe_demo(CGPoint point, BOOL initial) {
     NSString *transition = buddy_demo_transition(prior, current, origin, point);
     if (transition)
       [recording addObject:[NSString stringWithFormat:@"[%@] %@", learningApp, transition]];
+    NSString *detail = transition ? [NSString stringWithFormat:@"%lu/12", (unsigned long)recording.count]
+                                  : buddy_t(@"Step not recorded. Check the window and try again.");
+    opencua_write_json(opencua_state_path(@"hud/current.json"),
+        @{@"state":transition ? @"working" : @"error", @"text":buddy_t(@"Recording"), @"detail":detail});
   });
 }
 
@@ -903,26 +909,33 @@ static NSString *buddy_learning_command(NSString *text, NSString *app) {
   return answer ?: buddy_t(@"Provide a workflow name.");
 }
 
-static void buddy_run_plan(NSArray<NSArray<NSString *> *> *plan, NSUInteger index,
+static void buddy_run_plan(NSArray<NSArray<NSString *> *> *plan, NSMutableDictionary *windows, NSUInteger index,
                            NSUInteger revision, void (^finish)(BOOL, NSString *)) {
   if (revision != actionRevision || opencua_control_mode() != OpencuaControlAgent) {
     finish(NO, [NSString stringWithFormat:buddy_t(@"Stopped after %lu verified steps."), (unsigned long)index]);
     return;
   }
   NSArray<NSString *> *step = plan[index];
-  NSMutableArray *args = [@[@"--json", @"--background", @"--no-cursor", @"buddy-action"] mutableCopy];
+  NSMutableArray *args = [@[@"--json", @"--background", @"buddy-action", @"--receipt-window"] mutableCopy];
+  opencua_write_json(opencua_state_path(@"hud/current.json"),
+      @{@"state":@"working", @"text":step[0],
+        @"detail":[NSString stringWithFormat:@"%lu/%lu · %@", (unsigned long)index + 1,
+                   (unsigned long)plan.count, step[1]]});
   NSString *kind = step.count >= 4 ? step[3] : @"press";
   if (![kind isEqual:@"press"]) [args addObjectsFromArray:@[@"--kind", kind]];
-  if (step.count == 5) [args addObjectsFromArray:@[@"--window-id", step[4]]];
+  NSString *window = step.count == 5 ? step[4] : windows[step[0]];
+  if (window) [args addObjectsFromArray:@[@"--window-id", window]];
   [args addObjectsFromArray:@[@"--", step[0], step[1], step[2]]];
   buddy_cli(args, ^(BOOL ok, NSString *output) {
     NSDictionary *r = ok ? [NSJSONSerialization JSONObjectWithData:
         [output dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
     if (![r isKindOfClass:NSDictionary.class] || ![r[@"verified"] isEqual:@YES] || ![r[@"mode"] isEqual:kind] ||
         ![r[@"bundleId"] isEqual:step[0]] || ![r[@"buttonLabel"] isEqual:step[1]] ||
-        ![r[@"expectedVisibleText"] isEqual:step[2]]) {
+        ![r[@"expectedVisibleText"] isEqual:step[2]] || ![r[@"windowId"] isKindOfClass:NSNumber.class] ||
+        (window && ![window isEqual:[r[@"windowId"] stringValue]])) {
       finish(NO, [NSString stringWithFormat:@"%lu/%lu · %@: %@\n%@",
-          (unsigned long)index + 1, (unsigned long)plan.count, step[0], step[1], output]);
+          (unsigned long)index + 1, (unsigned long)plan.count, step[0], step[1],
+          [kind isEqual:@"field"] ? buddy_t(@"Field not verified") : output]);
       return;
     }
     if (revision != actionRevision) {
@@ -932,8 +945,9 @@ static void buddy_run_plan(NSArray<NSArray<NSString *> *> *plan, NSUInteger inde
     NSString *tag = [kind isEqual:@"press"] ? @"" : [NSString stringWithFormat:@"{%@} ", kind];
     NSString *result = [kind isEqual:@"field"] ? @"$input" : step[2];
     [learnedSteps addObject:[NSString stringWithFormat:@"[%@] %@%@ | %@", step[0], tag, step[1], result]];
+    windows[step[0]] = [r[@"windowId"] stringValue];
     if (index + 1 < plan.count)
-      buddy_run_plan(plan, index + 1, revision, finish);
+      buddy_run_plan(plan, windows, index + 1, revision, finish);
     else
       finish(YES, [NSString stringWithFormat:@"%lu/%lu · %@ → %@",
           (unsigned long)plan.count, (unsigned long)plan.count, step[1], result]);
@@ -1013,7 +1027,7 @@ static void buddy_goal_turn(NSString *goal, NSString *app, NSUInteger revision,
             [rejected arrayByAddingObject:button ?: @"invalid response"], finish);
         return;
       }
-      buddy_run_plan(@[@[app, button, expected, @"press", [state[@"windowId"] stringValue]]], 0, revision, ^(BOOL done, NSString *result) {
+      buddy_run_plan(@[@[app, button, expected, @"press", [state[@"windowId"] stringValue]]], [NSMutableDictionary new], 0, revision, ^(BOOL done, NSString *result) {
         if (!done) {
           // A press may already have landed. Never repeat it on missing evidence.
           finish(NO, result);
@@ -1393,7 +1407,20 @@ static NSString *buddy_stream_prefix(NSData *data) {
 // neither a queued partial nor the eventual exit can overwrite its successor.
 static BuddyAgentRun *buddyActiveRun;
 
+static BOOL buddy_stop_request(NSString *text) {
+  return buddy_matches(text, @"^\\s*(?:stop(?: actions)?|(?:실행\\s*)?(?:중지|중단)|멈춰(?:\\s*줘)?|그만)[.!?。！？\\s]*$");
+}
+
+static NSArray<NSString *> *buddy_workflow_parts(NSString *text) {
+  if ([text containsString:@" :: "]) return [text componentsSeparatedByString:@" :: "];
+  NSArray *parts = [text componentsSeparatedByString:@" 입력값 "];
+  NSString *name;
+  if (parts.count > 1 && buddy_memory_parse(parts[0], &name) == BuddyMemoryRun) return parts;
+  return @[text];
+}
+
 static void buddy_interrupt(BOOL save) {
+  if (buddyActing) actionRevision++;
   BuddyAgentRun *run = buddyActiveRun;
   if (!run) return;
   buddyActiveRun = nil;
@@ -1418,17 +1445,19 @@ static void opencua_dispatch_prompt_to_agent(
                                                   .whitespaceAndNewlineCharacterSet];
   if (trimmed.length == 0)
     return;
+  NSArray<NSString *> *inputParts = buddy_workflow_parts(trimmed);
+  NSString *historyPrompt = inputParts.count > 1 ? inputParts.firstObject : prompt;
   buddy_interrupt(YES);
   // Typed and transcribed prompts meet here, before workflow expansion or routing.
   __block NSString *responder = agentId;
   NSUInteger session = buddySession;
   void (^onReply)(NSString *) = ^(NSString *reply) {
-    buddy_deliver_reply(responder, prompt, reply, showReply);
+    buddy_deliver_reply(responder, historyPrompt, reply, showReply);
   };
   void (^onStatus)(NSString *, NSString *, NSString *) =
       ^(NSString *state, NSString *title, NSString *body) {
         if (session != buddySession) return;
-        if ([state isEqual:@"error"]) buddy_history_error(responder, prompt, title, body);
+        if ([state isEqual:@"error"]) buddy_history_error(responder, historyPrompt, title, body);
         if (showStatus) showStatus(state, title, body);
       };
   NSRunningApplication *frontRunning = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -1454,8 +1483,7 @@ static void opencua_dispatch_prompt_to_agent(
     if (onReply) onReply(buddy_t(@"New chat started."));
     return;
   }
-  if (buddy_matches(trimmed, @"^(stop actions|실행 중지)$")) {
-    actionRevision++;
+  if (buddy_stop_request(trimmed)) {
     if (onReply) onReply(buddy_t(@"No further steps will run."));
     return;
   }
@@ -1469,7 +1497,6 @@ static void opencua_dispatch_prompt_to_agent(
     return;
   }
   NSString *workflowName;
-  NSArray *inputParts = [trimmed componentsSeparatedByString:@" :: "];
   NSString *workflow = buddy_recall_workflow(inputParts[0], frontBundleId);
   if (workflow) trimmed = workflow;
   else if (buddy_memory_parse(inputParts[0], &workflowName) == BuddyMemoryRun) {
@@ -1500,7 +1527,8 @@ static void opencua_dispatch_prompt_to_agent(
       if (step.count != 4 || ![step[3] isEqual:@"field"]) continue;
       if (!workflow || ![step[2] isEqual:@"$input"] || input >= inputParts.count ||
           ![inputParts[input] length]) {
-        if (onStatus) onStatus(@"error", buddy_t(@"Input required"), buddy_t(@"Run workflow NAME :: text"));
+        if (onStatus) onStatus(@"error", buddy_t(@"Input required"),
+            [NSString stringWithFormat:buddy_t(@"%@ · Run workflow NAME :: text"), step[1]]);
         return;
       }
       bound[i] = @[step[0], step[1], inputParts[input++], step[3]];
@@ -1530,9 +1558,10 @@ static void opencua_dispatch_prompt_to_agent(
     }
     buddyActing = YES;
     if (onStatus) onStatus(@"working", goal ? frontBundleId : plan[0][0], goal ?: plan[0][1]);
+    NSUInteger revision = ++actionRevision;
     void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *answer) {
       buddyActing = NO;
-      if (session != buddySession) return;
+      if (session != buddySession || revision != actionRevision) return;
       if (!success) {
         if (onStatus) onStatus(@"error", buddy_t(@"Sequence stopped"), answer);
         return;
@@ -1542,8 +1571,8 @@ static void opencua_dispatch_prompt_to_agent(
       buddy_record_turn(trimmed, answer);
       if (onReply) onReply(answer);
     };
-    if (goal) buddy_goal_turn(goal, frontBundleId, ++actionRevision, @[], @[], finish);
-    else buddy_run_plan(plan, 0, ++actionRevision, finish);
+    if (goal) buddy_goal_turn(goal, frontBundleId, revision, @[], @[], finish);
+    else buddy_run_plan(plan, [NSMutableDictionary new], 0, revision, finish);
     return;
   }
   NSString *history = [buddyTurns componentsJoinedByString:@"\n"] ?: @"";
@@ -2374,6 +2403,7 @@ static NSTimeInterval buddy_motion(NSTimeInterval duration) {
         return;
       }
       buddy_interrupt(YES);
+      [weakSelf stopSpeaking];
       [weakSelf hideBubble];
     };
     bv.onNavigate = ^(BuddyBubbleButton button) {
@@ -2417,6 +2447,7 @@ static NSTimeInterval buddy_motion(NSTimeInterval duration) {
     self.bubbleView = bv;
   }
   self.bubbleView.state = state ?: @"done";
+  self.bubbleView.runningSteps = buddyActing && [state isEqual:@"working"];
   self.bubbleView.screenOmitted = screenOmitted;
   self.bubbleView.suggestions = questions;
   self.bubbleView.title = title ?: buddy_t(@"OpenCUA Buddy");
@@ -2697,6 +2728,13 @@ static NSTimeInterval buddy_motion(NSTimeInterval duration) {
   buddy_cli(args, finished);
 }
 - (void)routeText:(NSString *)text mode:(NSString *)mode agent:(NSString *)agent {
+  if (![mode isEqual:@"dictate"] && buddy_stop_request(text)) {
+    buddy_interrupt(YES);
+    [self stopSpeaking];
+    buddy_end_guide();
+    [self showBubbleState:@"done" title:@"Buddy" body:buddy_t(@"No further steps will run.") followCursor:NO ttl:3];
+    return;
+  }
   NSString *prompt = writing_route(mode, text);
   if (!prompt.length || opencua_stop_engaged()) return;
   if (![mode isEqual:@"agent"]) {
@@ -5252,12 +5290,16 @@ static int run_status(NSString *feed, NSString *placementOverride) {
                                       if (demoDeadline && demoDeadline.timeIntervalSinceNow <= 0) {
                                         demoSnapshot = nil;
                                         demoDeadline = nil;
+                                        [controller showBubbleState:@"done" title:buddy_t(@"Recording")
+                                            body:buddy_t(@"Recording finished. Say “show recording” to review.")
+                                            followCursor:NO ttl:6];
                                       }
                                       if (opencua_control_mode() == OpencuaControlAgent) {
                                         if (!controller.bubbleVisible && !controller.expanded && !guideGoal) {
-                                          NSString *results = buddy_finished_jobs();
+                                          BOOL needsAttention = NO;
+                                          NSString *results = buddy_finished_jobs(&needsAttention);
                                           if (results.length)
-                                            [controller showBubbleState:@"done" title:buddy_t(@"Buddy · Jobs")
+                                            [controller showBubbleState:needsAttention ? @"error" : @"done" title:buddy_t(@"Buddy · Jobs")
                                                 body:results followCursor:NO ttl:10];
                                         }
                                         buddy_watch_tick(^(NSString *task) {
