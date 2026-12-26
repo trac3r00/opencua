@@ -8,6 +8,7 @@ import type { LeaseRefusalCode } from "./window-lease.js";
 
 export interface InputObservation {
 	readonly generation: number;
+	readonly processStart?: string;
 	readonly pid: number;
 	readonly bundleId: string;
 	readonly windowId: number;

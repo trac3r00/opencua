@@ -514,8 +514,34 @@ describe("MacOSHostComputer preflightInput", () => {
 	it("approves an unchanged, approved current context using read-only queries", async () => {
 		const computer = approvedComputer();
 		const expected = await observe(computer);
+		const app = { name: "Finder", bundleId: BUNDLE_ID, pid: TARGET_PID, isActive: false, path: "/Finder.app" };
+		const getRunningApplications = vi.fn(() => [app]);
+		let current = app;
+		setRunningApplicationLookupForTesting({
+			getRunningApplications,
+			findRunningApplication: (pid) => (pid === TARGET_PID ? current : undefined),
+		});
 
 		expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+		current = { ...app, bundleId: "other.bundle" };
+		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		current = { ...app, pid: TARGET_PID + 1 };
+		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		expect(getRunningApplications).not.toHaveBeenCalled();
+	});
+
+	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
+		const processInfo = await import("./macos-ffi/process-info.js");
+		const started = vi.spyOn(processInfo, "processStartTime").mockReturnValue("100.1");
+		try {
+			const computer = approvedComputer({ delivery: "background" });
+			const expected = await observe(computer);
+			expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+			started.mockReturnValue("100.2");
+			expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		} finally {
+			started.mockRestore();
+		}
 	});
 
 	it("rejects approval revoked after the observation", async () => {

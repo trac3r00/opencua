@@ -1504,6 +1504,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		this.input.touchTask();
 		const settleMs = options?.settleMs ?? DEFAULT_APP_STATE_SETTLE_MILLISECONDS;
 		const app = await resolveObservedApp(targetPid);
+		const processStart = processStartTime(app.pid);
 		this.assertAppApproved(app);
 		// An app-only read is the app's menu bar, bound to none of its windows, so nothing waits for, reads or raises one.
 		const appOnly = options?.appOnly === true;
@@ -1999,6 +2000,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			const bounds = targetWindow?.bounds ?? NO_WINDOW_BOUNDS;
 			this.inputObservations.set(app.pid, {
 				generation: this.observationGeneration,
+				...(processStart === undefined ? {} : { processStart }),
 				pid: app.pid,
 				bundleId: app.bundleId,
 				windowId: targetWindow?.id ?? NO_WINDOW_ID,
@@ -2821,7 +2823,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		if (app === undefined) {
 			return { ok: false, reason: "app-not-frontmost" };
 		}
-		if (app.bundleId !== expected.bundleId) {
+		if (app.pid !== expected.pid || app.bundleId !== expected.bundleId || processChanged(stored)) {
 			return { ok: false, reason: "observation-replaced" };
 		}
 		if (this.appApproval?.decide(app.bundleId) !== "approved") {
@@ -2878,7 +2880,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			throw error;
 		}
 		const current = this.inputObservations.get(expected.pid);
-		if (current === undefined || !sameObservation(current, expected)) {
+		if (current === undefined || !sameObservation(current, expected) || processChanged(current)) {
 			return { ok: false, reason: "observation-replaced" };
 		}
 		if (this.appApproval?.decide(app.bundleId) !== "approved") {
@@ -3035,9 +3037,14 @@ async function readCurrentBrowserUrl(bundleId: string): Promise<string | undefin
 	}
 }
 
+function processChanged(observation: InputObservation): boolean {
+	return observation.processStart !== undefined && processStartTime(observation.pid) !== observation.processStart;
+}
+
 function sameObservation(left: InputObservation, right: InputObservation): boolean {
 	return (
 		left.generation === right.generation &&
+		left.processStart === right.processStart &&
 		left.pid === right.pid &&
 		left.bundleId === right.bundleId &&
 		left.windowId === right.windowId &&

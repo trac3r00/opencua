@@ -243,6 +243,11 @@ function deliverWorkspaceUpdates(): void {
 
 export function getRunningApplications(): WorkspaceRunningApplication[] {
 	deliverWorkspaceUpdates();
+	return readCurrentApplications();
+}
+
+/** Read within the run-loop turn started by getRunningApplications or workspaceGeneration. */
+export function readCurrentApplications(): WorkspaceRunningApplication[] {
 	return withAutoreleasePool(() => {
 		const applications = msgPointer(sharedWorkspace(), runningApplicationsSelector);
 		if (applications === null) {
