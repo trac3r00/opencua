@@ -66,22 +66,26 @@ export async function readBrowserPages(urls: string[], options: ReadOptions, inv
 	const sessions = targets.map(async (target) => {
 		const scope = `opencua-${randomUUID()}`;
 		const call = (...args: string[]) => invoke(["--scope", scope, ...args]);
+		const read = async () => {
+			try {
+				const opened = await call("open", "--browser", browser, "--no-focus", "--max-tokens", "300", target);
+				const tab = record(opened) ? opened["tab_id"] : undefined;
+				if (typeof tab !== "number" || !Number.isSafeInteger(tab)) throw new Error("No agent tab was opened");
+				const reply = await call("read", "--tab-id", String(tab), "--selector", options.selector ?? "h1");
+				return { ok: true, browser, ...extractPage(reply, tab) };
+			} catch (error) {
+				return { ok: false, browser, target, error: String(error) };
+			}
+		};
+		const page = await read();
 		try {
-			const opened = await call("open", "--browser", browser, "--no-focus", "--max-tokens", "300", target);
-			const tab = record(opened) ? opened["tab_id"] : undefined;
-			if (typeof tab !== "number" || !Number.isSafeInteger(tab)) throw new Error("No agent tab was opened");
-			const reply = await call("read", "--tab-id", String(tab), "--selector", options.selector ?? "h1");
-			return { ok: true, browser, ...extractPage(reply, tab) };
-		} finally {
 			await call("close");
+			return page;
+		} catch (error) {
+			return { ...page, cleanupError: String(error) };
 		}
 	});
-	const settled = await Promise.allSettled(sessions);
-	return settled.map((result, index) =>
-		result.status === "fulfilled"
-			? result.value
-			: { ok: false, browser, target: targets[index], error: String(result.reason) },
-	);
+	return await Promise.all(sessions);
 }
 
 export function registerBrowserCommands(program: Command): void {

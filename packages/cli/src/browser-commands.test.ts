@@ -46,3 +46,36 @@ it("isolates concurrent tabs, rejects a wrong-tab reply and cleans up both scope
 	expect(results).toMatchObject([{ ok: true, tab: 1, text: ["Alpha"] }, { ok: false }]);
 	expect(closed).toEqual(new Set(scopes.keys()));
 });
+
+it("keeps each read's own outcome when its session fails to close, and reports the cleanup beside it", async () => {
+	const urls = ["https://read.test/", "https://broken.test/", "https://clean.test/"];
+	const opened = new Map<string, string>();
+	const results = await readBrowserPages(urls, {}, async (args) => {
+		if (args[0] === "browsers") return [brave];
+		const scope = args[1] ?? "";
+		if (args.includes("open")) {
+			opened.set(scope, args.at(-1) ?? "");
+			return { tab_id: 1 };
+		}
+		const url = opened.get(scope);
+		if (args.includes("close")) {
+			if (url !== "https://clean.test/") throw new Error(`close failed for ${url}`);
+			return {};
+		}
+		if (url === "https://broken.test/") throw new Error("read failed");
+		return { tab_id: 1, page_url: url, items: [{ values: { text: "Alpha" } }] };
+	});
+
+	const read = { ok: true, browser: "br", tab: 1, text: ["Alpha"], truncated: false };
+	expect(results).toEqual([
+		{ ...read, url: "https://read.test/", cleanupError: "Error: close failed for https://read.test/" },
+		{
+			ok: false,
+			browser: "br",
+			target: "https://broken.test/",
+			error: "Error: read failed",
+			cleanupError: "Error: close failed for https://broken.test/",
+		},
+		{ ...read, url: "https://clean.test/" },
+	]);
+});

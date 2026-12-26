@@ -228,13 +228,11 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 			throw invalid("Live intervalMs must be a finite number of milliseconds, 0 or more");
 		}
 		const { maxIntervalMs } = options;
-		if (
-			maxIntervalMs !== undefined &&
-			(!Number.isFinite(maxIntervalMs) || intervalMs === 0 || maxIntervalMs < intervalMs)
-		) {
-			throw invalid("Live maxIntervalMs must be finite and at least intervalMs, which must be positive");
+		const cadenceRatio = maxIntervalMs === undefined ? 1 : maxIntervalMs / intervalMs;
+		if (!Number.isFinite(cadenceRatio) || cadenceRatio < 1) {
+			throw invalid("Live maxIntervalMs must be at least intervalMs, which must be positive, by a finite ratio");
 		}
-		this.maxStride = maxIntervalMs === undefined ? 1 : Math.floor(maxIntervalMs / intervalMs);
+		this.maxStride = Math.floor(cadenceRatio);
 		const maxDurationMs = options.maxDurationMs ?? 60_000;
 		if (!Number.isFinite(maxDurationMs) || maxDurationMs <= 0 || maxDurationMs > LIVE_MAX_DURATION_MS) {
 			throw invalid(`Live maxDurationMs must be more than 0 and at most ${LIVE_MAX_DURATION_MS}`);

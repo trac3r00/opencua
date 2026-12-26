@@ -905,9 +905,11 @@ library or the window itself is not capturable.
 reads up to four HTTP(S) pages through the connected OpenCUA Browser extension. Use `bsk browsers` to see profiles.
 Each URL gets a fresh background session, an explicit tab ID and its own result. The command closes its sessions,
 not your tabs. A missing selector or wrong tab fails that page without retrying an action or falling back to desktop input.
+If cleanup fails, the page result includes `cleanupError` alongside the original text or error.
 
 For a phone tap, `--expect-text "Done"` checks the accessible screen after delivery. The MCP `phone` action accepts
-`expect_text` and `expect_timeout_ms` in its arguments. `verified` means the text appeared after input; `sent` alone
+`expect_text` and `expect_timeout_ms` in its arguments. `verified` requires text absent before input and visible afterward.
+Text already visible before the action does not establish a change. `sent` alone
 does not prove a change. A missing result stops the batch before the next step. `OPENCUA_PHONE_TRANSPORT=usb` or
 `wifi` selects the physical backend for MCP without granting input permission. A saved Wi-Fi pairing is not a connection.
 
