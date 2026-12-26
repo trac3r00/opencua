@@ -50,6 +50,7 @@
 		"dist",
 		"vendor",
 		"native/sckit.m",
+		"native/workspace-generation.m",
 		"native/build.sh",
 		"native/outputs.txt",
 		"native/build-inputs.sha256",

@@ -24,7 +24,7 @@ availability_errors=(-Werror=unguarded-availability -Werror=unguarded-availabili
 
 # cursor-overlay.m and buddy-hud.m share opencua-control.h; buddy-hud.m also includes buddy-lasso.h, buddy-pill-view.h, buddy-draw.h, buddy-settings-window.h, buddy-callout-view.h, buddy-cursor-view.h.
 sources=(sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m voice-input.m permission-drag.m virtual-space.m password-fill.m opencua-control.h buddy-lasso.h buddy-pill-view.h buddy-draw.h buddy-settings-window.h buddy-callout-view.h buddy-cursor-view.h buddy-bubble-view.h buddy-history.h buddy-strings.h buddy-stream.h buddy-secrets.h buddy-memory.h buddy-watch.h buddy-info.plist voice-input-info.plist
-	buddy-build.sh buddy-writing.h buddy-writing-store.h buddy-writing-field.h buddy-writing-controller.h buddy-writing-model.swift)
+	buddy-build.sh buddy-writing.h buddy-writing-store.h buddy-writing-field.h buddy-writing-controller.h buddy-writing-model.swift workspace-generation.m)
 for source in "${sources[@]}"; do
 	if [[ ! -f "${native_dir}/${source}" ]]; then
 		echo "error: missing ${native_dir}/${source}" >&2
@@ -48,6 +48,8 @@ clang \
 	-framework Foundation \
 	-framework ImageIO \
 	-framework CoreServices \
+	-framework AppKit \
+	"${native_dir}/workspace-generation.m" \
 	"${native_dir}/sckit.m" \
 	-o "${native_dir}/libsckit.dylib"
 echo "built ${native_dir}/libsckit.dylib ($(lipo -archs "${native_dir}/libsckit.dylib"))"
