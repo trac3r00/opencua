@@ -499,7 +499,8 @@ export class AgentIphoneCliBackend implements PhoneBackend {
 					productType ?? (typeof d["name"] === "string" ? d["name"] : undefined),
 				),
 				transport,
-				state: "connected",
+				state:
+					d["connection_type"] === "Wi-Fi (saved)" ? (d["paired"] === true ? "paired" : "unknown") : "connected",
 				...(productType === undefined ? {} : { productType }),
 				...(typeof d["ios_version"] === "string" ? { iosVersion: d["ios_version"] } : {}),
 				...(typeof d["address"] === "string" ? { address: d["address"] } : {}),

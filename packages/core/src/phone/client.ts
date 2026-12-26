@@ -21,6 +21,7 @@ import {
 	toHidPoint,
 	toPixelPoint,
 } from "./coordinates.js";
+import { validateExpectation, verifyText } from "./expectation.js";
 import { PhoneGuardError, assertFreshObservation, evaluatePhoneGuards } from "./guards.js";
 import { PhoneControlPolicy, type PhoneControlPolicyOptions, normalizePhoneActionName } from "./policy.js";
 import { findPhoneElements, resolveOnePhoneElement } from "./selector.js";
@@ -47,6 +48,7 @@ export interface PhoneClientOptions extends PhoneControlPolicyOptions {
 	readonly deviceClass?: "iphone" | "ipad";
 	readonly udid?: string;
 	readonly agentIphoneBin?: string;
+	readonly transport?: "usb" | "wifi" | "tunneld";
 	readonly leasePath?: string;
 	readonly exec?: ExecCommandFn;
 }
@@ -72,6 +74,7 @@ export class PhoneClient {
 		});
 		this.defaultUdid = options.udid;
 		this.agentIphoneProbe = new AgentIphoneCliBackend({
+			...(options.transport === undefined ? {} : { transport: options.transport }),
 			...(options.agentIphoneBin === undefined ? {} : { binary: options.agentIphoneBin }),
 			...(options.udid === undefined ? {} : { udid: options.udid }),
 			allowControl: this.policy.allowControl,
@@ -89,7 +92,7 @@ export class PhoneClient {
 				...(options.udid === undefined ? {} : { udid: options.udid }),
 			});
 		} else {
-			this.backend = this.simctlProbe;
+			this.backend = options.transport === undefined ? this.simctlProbe : this.agentIphoneProbe;
 		}
 	}
 
@@ -347,13 +350,14 @@ export class PhoneClient {
 	}
 
 	async act(request: PhoneActionRequest, udid?: string): Promise<PhoneActionResult> {
+		validateExpectation(request);
 		const action = normalizePhoneActionName(request.action);
 		const targetUdid = udid ?? this.defaultUdid;
-		assertFreshObservation(request.expectedObservationId, this.lastObservation?.observationId);
-
 		const snap = await this.backend.getSnapshot(targetUdid);
+		const cached = this.lastObservation?.udid === snap.udid ? this.lastObservation : undefined;
+		assertFreshObservation(request.expectedObservationId, cached?.observationId);
 		const axScreen =
-			this.lastObservation?.axScreen ?? (await this.backend.readAxScreen(targetUdid).catch(() => undefined));
+			(request.expectText === undefined ? cached?.axScreen : undefined) ?? (await this.readAx(targetUdid));
 		const guards = evaluatePhoneGuards(axScreen);
 		if (guards.incomingCall && action !== "home" && action !== "press_button") {
 			throw new PhoneGuardError("INCOMING_CALL_ACTIVE", "Incoming call detected; refusing automated touch/input.", {
@@ -361,9 +365,9 @@ export class PhoneClient {
 			});
 		}
 
-		const liveWidthPx = this.lastObservation?.widthPx ?? snap.widthPx;
-		const liveHeightPx = this.lastObservation?.heightPx ?? snap.heightPx;
-		const liveScale = this.lastObservation?.scaleFactor ?? snap.scaleFactor;
+		const liveWidthPx = cached?.widthPx ?? snap.widthPx;
+		const liveHeightPx = cached?.heightPx ?? snap.heightPx;
+		const liveScale = cached?.scaleFactor ?? snap.scaleFactor;
 		const geometry: PhoneScreenGeometry = {
 			widthPx: liveWidthPx,
 			heightPx: liveHeightPx,
@@ -372,9 +376,7 @@ export class PhoneClient {
 		};
 
 		const needsPoint = action === "tap" || action === "double_tap" || action === "long_press" || action === "pinch";
-		const resolved = needsPoint
-			? this.resolveTargetPoint(request, geometry, this.lastObservation, axScreen)
-			: undefined;
+		const resolved = needsPoint ? this.resolveTargetPoint(request, geometry, cached, axScreen) : undefined;
 
 		const foregroundBundleId = snap.foregroundApp?.bundleId ?? axScreen?.bundleId;
 		const foregroundAppName = snap.foregroundApp?.name ?? axScreen?.appName;
@@ -400,6 +402,7 @@ export class PhoneClient {
 
 		let detail: string | undefined;
 		if (!this.policy.dryRun) {
+			this.lastObservation = undefined;
 			switch (action) {
 				case "tap":
 					if (resolved !== undefined) await this.backend.tap(resolved.hid.x, resolved.hid.y, targetUdid);
@@ -497,6 +500,9 @@ export class PhoneClient {
 			}
 		}
 
+		const result = this.policy.dryRun
+			? { ok: true, outcome: "dry_run" as const }
+			: await verifyText(request, axScreen, () => this.readAx(targetUdid));
 		const observation = request.observeAfter
 			? await this.observe({
 					...(targetUdid === undefined ? {} : { udid: targetUdid }),
@@ -504,7 +510,7 @@ export class PhoneClient {
 				})
 			: undefined;
 		return {
-			ok: true,
+			...result,
 			action,
 			dryRun: this.policy.dryRun,
 			...(resolved === undefined
@@ -523,14 +529,20 @@ export class PhoneClient {
 	async batch(
 		steps: readonly PhoneActionRequest[],
 		options: { readonly udid?: string; readonly observeAfter?: boolean } = {},
+		onResult?: (result: PhoneActionResult) => void,
 	): Promise<{
 		readonly ok: boolean;
+		readonly stoppedAtStep?: number;
 		readonly results: readonly PhoneActionResult[];
 		readonly observation?: PhoneObservation;
 	}> {
+		for (const step of steps) validateExpectation(step);
 		const results: PhoneActionResult[] = [];
 		for (const step of steps) {
-			results.push(await this.act(step, options.udid));
+			const result = await this.act(step, options.udid);
+			results.push(result);
+			onResult?.(result);
+			if (!result.ok) return { ok: false, results, stoppedAtStep: results.length - 1 };
 		}
 		const observation = options.observeAfter
 			? await this.observe({
@@ -552,7 +564,7 @@ export class PhoneClient {
 			name: "agent-iphone CLI (USB/Wi-Fi CoreDevice iOS 27+)",
 			ok: agentIphoneOk,
 			detail: agentIphoneOk
-				? "agent-iphone binary found on PATH (physical iPhone/iPad CoreDevice HID + RemoteAX ready)"
+				? "agent-iphone installed; device connectivity and input require separate verification"
 				: "not installed; install with `cargo install agent-iphone` for physical USB/Wi-Fi CoreDevice iPhone & iPad control",
 		});
 

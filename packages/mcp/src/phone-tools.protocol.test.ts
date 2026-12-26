@@ -131,6 +131,20 @@ describe("phone MCP tool (adapted from agent-iphone)", () => {
 		expect(doctor["ok"]).toBe(true);
 	});
 
+	it("stops before a dependent action when a sent action missed its screen expectation", async () => {
+		const phoneClient = new PhoneClient({ mock: true, allowControl: true, leasePath: tempLeasePath() });
+		const harness = await createHarness(new FakeGuardedComputer(), undefined, undefined, {
+			serverOptions: { toolset: "full", phoneClient },
+		});
+		closeHarness = harness.close;
+		const steps = [
+			{ action: "home", expect_text: "missing destination", expect_timeout_ms: 0 },
+			{ action: "tap", target: "Pay Now" },
+		];
+		const reply = await harness.client.callTool({ name: "phone", arguments: { op: "batch", args: { steps } } });
+		expect(jsonPayload(reply)).toMatchObject({ ok: false, stoppedAtStep: 0, results: [{ outcome: "sent" }] });
+	});
+
 	it("refuses mutations by default when allowControl is false", async () => {
 		const phoneClient = new PhoneClient({ mock: true, allowControl: false, leasePath: tempLeasePath() });
 		const harness = await createHarness(new FakeGuardedComputer(), undefined, undefined, {

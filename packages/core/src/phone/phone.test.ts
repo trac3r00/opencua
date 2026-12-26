@@ -330,6 +330,66 @@ describe("phone safety policy, cooperative control lock, and guards", () => {
 });
 
 describe("devicectl, simctl, and agent-iphone CLI backend parsers", () => {
+	it("distinguishes a changed switch from a successful transport with unchanged text", async () => {
+		const backend = new MockPhoneBackend();
+		const client = new PhoneClient({ backend, allowControl: true });
+		const action = { action: "tap", target: "role=switch", expectText: "Wi-Fi, Off", expectTimeoutMs: 0 };
+		expect(await client.act(action)).toMatchObject({ ok: true, outcome: "verified" });
+		const steps = [{ action: "home", expectText: "About", expectTimeoutMs: 0 }, { action: "rotate" }];
+		expect(await client.batch(steps)).toMatchObject({ ok: false, stoppedAtStep: 0, results: [{ outcome: "sent" }] });
+		expect(backend.recordedActions).toHaveLength(2);
+	});
+
+	it("never sends input on invalid expectations or reports simulated actions as verified", async () => {
+		const backend = new MockPhoneBackend();
+		const dry = new PhoneClient({ backend, allowControl: true, dryRun: true });
+		expect((await dry.act({ action: "home", expectText: "About" })).outcome).toBe("dry_run");
+		const client = new PhoneClient({ backend, allowControl: true });
+		for (const bad of [{ expectText: " " }, { expectTimeoutMs: -1 }]) {
+			await expect(client.batch([{ action: "home" }, { action: "tap", ...bad }])).rejects.toThrow(
+				PhoneSelectorError,
+			);
+		}
+		expect(backend.recordedActions).toEqual([]);
+	});
+
+	it("reports a lost readback without repeating a delivered tap or running the next step", async () => {
+		const backend = new MockPhoneBackend();
+		const read = backend.readAxScreen.bind(backend);
+		backend.readAxScreen = async () => {
+			if (backend.recordedActions.length) throw new Error("Disconnected");
+			return read();
+		};
+		const client = new PhoneClient({ backend, allowControl: true });
+		const result = await client.batch([
+			{ action: "tap", target: "role=switch", expectText: "Off" },
+			{ action: "home" },
+		]);
+		expect(result).toMatchObject({
+			ok: false,
+			stoppedAtStep: 0,
+			results: [{ outcome: "sent", expectation: { after: "screen_unreadable" } }],
+		});
+		expect(backend.recordedActions).toHaveLength(1);
+	});
+
+	it("routes explicit transports to agent-iphone without changing the read-only default", async () => {
+		for (const transport of ["wifi", "usb"] as const) {
+			const calls: string[][] = [];
+			const client = new PhoneClient({
+				transport,
+				exec: async (_, args) => {
+					calls.push([...args]);
+					return { stdout: "{}", stderr: "" };
+				},
+			});
+			await client.readAx();
+			expect(calls).toEqual([["--transport", transport, "read"]]);
+			await expect(client.act({ action: "home" })).rejects.toThrow(PhonePolicyError);
+			expect(calls.flat()).not.toContain("--allow-control");
+		}
+	});
+
 	it("parses physical iPhones/iPads from devicectl JSON and simulators from simctl JSON", () => {
 		const physical = parseDevicectlJson(
 			JSON.stringify({
@@ -397,6 +457,7 @@ describe("devicectl, simctl, and agent-iphone CLI backend parsers", () => {
 									transport: "usb",
 									paired: true,
 								},
+								{ udid: "saved", transport: "wifi", paired: true, connection_type: "Wi-Fi (saved)" },
 							],
 						}),
 						stderr: "",
@@ -408,6 +469,8 @@ describe("devicectl, simctl, and agent-iphone CLI backend parsers", () => {
 
 		const devices = await backend.listDevices();
 		expect(devices[0]?.deviceClass).toBe("ipad");
+		expect(devices[0]?.state).toBe("connected");
+		expect(devices[1]?.state).toBe("paired");
 		await backend.tap(32000, 16000);
 		expect(calls[1]?.args).toEqual([
 			"--allow-control",
