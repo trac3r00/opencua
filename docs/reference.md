@@ -1032,7 +1032,7 @@ export OPENCUA_CURSOR_MOTION=comet_swoop              # override for subsequentl
 
 - **Styles:** `signature_arc`, `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`.
 - **Timing:** `native` (the chosen Cua style's timing), `fitts` or `fixed`. A motion that names no `glideDurationMs`
-  and no `fixed` timing glides at agent pace (110 ms), since every click waits for the cursor to arrive.
+  and no `fixed` timing glides at agent pace (67 ms), since every click waits for the cursor to arrive.
 - **Fields** (JSON object; only `style` is required, unknown fields and non-finite numbers are rejected): `glideDurationMs`
   0 to 5000, `startHandle` and `endHandle` 0 to 1, `arcSize` 0 to 1, `arcFlow` -1 to 1, `spring` 0.3 to 1,
   `turnRadius` 1 to 1000.
