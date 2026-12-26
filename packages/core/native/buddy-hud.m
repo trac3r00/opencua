@@ -1446,7 +1446,7 @@ static void opencua_dispatch_prompt_to_agent(
   if (trimmed.length == 0)
     return;
   NSArray<NSString *> *inputParts = buddy_workflow_parts(trimmed);
-  NSString *historyPrompt = inputParts.count > 1 ? inputParts.firstObject : prompt;
+  __block NSString *historyPrompt = prompt;
   buddy_interrupt(YES);
   // Typed and transcribed prompts meet here, before workflow expansion or routing.
   __block NSString *responder = agentId;
@@ -1498,7 +1498,10 @@ static void opencua_dispatch_prompt_to_agent(
   }
   NSString *workflowName;
   NSString *workflow = buddy_recall_workflow(inputParts[0], frontBundleId);
-  if (workflow) trimmed = workflow;
+  if (workflow) {
+    historyPrompt = inputParts.firstObject;
+    trimmed = workflow;
+  }
   else if (buddy_memory_parse(inputParts[0], &workflowName) == BuddyMemoryRun) {
     if (onReply) onReply(buddy_t(@"Workflow not found for this app."));
     return;
@@ -5290,9 +5293,11 @@ static int run_status(NSString *feed, NSString *placementOverride) {
                                       if (demoDeadline && demoDeadline.timeIntervalSinceNow <= 0) {
                                         demoSnapshot = nil;
                                         demoDeadline = nil;
-                                        [controller showBubbleState:@"done" title:buddy_t(@"Recording")
-                                            body:buddy_t(@"Recording finished. Say “show recording” to review.")
-                                            followCursor:NO ttl:6];
+                                        if (!controller.bubbleVisible && !controller.expanded && !guideGoal && !buddyActing) {
+                                          [controller showBubbleState:@"done" title:buddy_t(@"Recording")
+                                              body:buddy_t(@"Recording finished. Say “show recording” to review.")
+                                              followCursor:NO ttl:6];
+                                        }
                                       }
                                       if (opencua_control_mode() == OpencuaControlAgent) {
                                         if (!controller.bubbleVisible && !controller.expanded && !guideGoal) {

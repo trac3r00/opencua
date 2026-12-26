@@ -10,6 +10,8 @@ import {
 } from "@opencua/core/light";
 import type { Command } from "commander";
 import { approvalFromEnv } from "./host-computer.js";
+import { resolveLayout } from "./layout.js";
+import { resolveCursorMotion } from "./lifecycle-commands.js";
 import type { GlobalOptions } from "./read-commands.js";
 
 type BuddyComputer = Pick<
@@ -173,8 +175,11 @@ async function createBuddyComputer({
 	disableBackgroundActivation,
 	...spec
 }: BuddyComputerSpec): Promise<BuddyComputer> {
-	const { MacOSHostComputer, NOOP_POINTER_OVERLAY } = await import("@opencua/core");
-	const options = cursorRequested ? spec : { ...spec, overlay: NOOP_POINTER_OVERLAY };
+	const { MacOSHostComputer, NOOP_POINTER_OVERLAY, agentCursorEnabled } = await import("@opencua/core");
+	const options =
+		cursorRequested && agentCursorEnabled()
+			? { ...spec, cursorMotion: resolveCursorMotion(resolveLayout().configPath) }
+			: { ...spec, overlay: NOOP_POINTER_OVERLAY };
 	if (!disableBackgroundActivation) return new MacOSHostComputer(options);
 	// The controller reads this once, synchronously, when constructed. A drag must not prime a key window.
 	const previous = process.env["OPENCUA_BACKGROUND_ACTIVATION"];
