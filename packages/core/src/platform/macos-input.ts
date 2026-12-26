@@ -808,16 +808,17 @@ const ESCAPE_KEY_CODE = 53;
 /** How long the app takes to end a drag and drop on Escape, before the button is let go. */
 const DRAG_CANCEL_MILLISECONDS = 60;
 let dragsBegunSource: () => number = dragPasteboardChangeCount;
-let drawsStrokesAt = (pid: number, point: Point): boolean =>
+const appDrawsStrokesAt = (pid: number, point: Point): boolean =>
 	runningBundleId(pid) !== "com.apple.finder" && webContentAtScreenPoint(pid, point.x, point.y) === false;
+let drawsStrokesAt = appDrawsStrokesAt;
 
 /** Test seam: how many drags and drops have begun, and whether a point draws; undefined restores the system's own. */
 export function setStrokeSourcesForTesting(
-	dragsBegun: () => number,
-	draws: (pid: number, point: Point) => boolean,
+	dragsBegun: (() => number) | undefined,
+	draws: ((pid: number, point: Point) => boolean) | undefined,
 ): void {
-	dragsBegunSource = dragsBegun;
-	drawsStrokesAt = draws;
+	dragsBegunSource = dragsBegun ?? dragPasteboardChangeCount;
+	drawsStrokesAt = draws ?? appDrawsStrokesAt;
 }
 
 /**
@@ -2632,6 +2633,7 @@ export class MacOSInputController {
 				throw new Error("drag waypoint is outside the target window; observe the destination window first");
 			}
 			let guard: DropGuard | undefined;
+			let covered = false;
 			let at = options.from;
 			const dropWindow = await this.pointerWindow(call, options.to);
 			if (targetWindow !== undefined && !containsPoint(targetWindow, options.to)) {
@@ -2639,11 +2641,10 @@ export class MacOSInputController {
 			}
 			if (this.isBackground && call.pid !== undefined && call.windowId !== undefined && targetWindow !== undefined) {
 				const stroke = (options.waypoints?.length ?? 0) > 0 && drawsStrokesAt(call.pid, options.from);
-				const covered = [
+				covered = [
 					assertDragEndReaches(call.pid, targetWindow, options.from, "start", stroke),
 					assertDragEndReaches(call.pid, dropWindow ?? targetWindow, options.to, "drop", stroke),
-				];
-				if (covered.includes(true)) guard = this.dropGuard(call.pid, targetWindow, options.from);
+				].includes(true);
 			}
 			this.checkpoint(call);
 			this.showDragPointer(options.from, call.pid);
@@ -2655,29 +2656,31 @@ export class MacOSInputController {
 					this.trackPointer(position, call.pid);
 				}
 			};
-			// Read between drag steps; a stopped drag lets go of the button where it is and sends nothing more.
 			const checkpoint: DragCheckpoint = async (releasing) => {
 				this.checkpoint(call);
+				if (!covered) return;
 				await guard?.check(at, releasing);
+				this.checkpoint(call);
+			};
+			const cancelDrag = async (): Promise<void> => {
+				await guard?.cancel();
 			};
 			if (call.pid !== undefined && targetWindow !== undefined) await this.bringForward(call.pid, targetWindow);
 			await this.holdModifiers(call, options.modifiers, targetWindow, "pointer", async (flags) => {
 				if (call.pid === undefined) {
 					await this.postMove(call, options.from);
-					await postDragSequence(post, options, targetWindow, flags, checkpoint);
-				} else if (targetWindow !== undefined) {
-					if (this.isBackground || isOwnedSurfacePid(call.pid)) {
-						this.showPointer(options.from, false, call.pid);
-						await postDragSequence(post, options, targetWindow, flags, checkpoint);
-						return;
-					}
-					await this.postMove(call, options.from);
-					await postDragSequence(post, options, targetWindow, flags, checkpoint);
+				} else {
+					if (targetWindow === undefined) return;
+					if (this.isBackground || isOwnedSurfacePid(call.pid)) this.showPointer(options.from, false, call.pid);
+					else await this.postMove(call, options.from);
+					guard = this.dropGuard(call.pid, targetWindow, options.from);
 				}
+				await postDragSequence(post, options, targetWindow, flags, checkpoint, cancelDrag);
 			});
 		});
 	}
 
+	/** Escape goes to the target's own process, never to the HID tap, which hands it to whichever app is in front. */
 	private dropGuard(pid: number, targetWindow: SkyLightTargetWindow, start: Point): DropGuard {
 		const sendEscape = (keyDown: boolean): void =>
 			postKeyboardEvent({
@@ -2685,7 +2688,7 @@ export class MacOSInputController {
 				keyDown,
 				flags: 0,
 				text: undefined,
-				targetPid: this.routedPid(pid),
+				targetPid: pid,
 				targetWindow,
 			});
 		return new DropGuard(start, {

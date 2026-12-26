@@ -196,4 +196,32 @@ describe("#given a drag path #when it traverses waypoints #then one selected but
 		expect(events.at(-1)).toMatchObject({ kind: "up", button: "middle", x: 50, y: 0 });
 		expect(events.some((event) => event.kind === "drag")).toBe(true);
 	});
+
+	it("finishes cancelling a failed drag before the release, and releases even when the cancel fails", async () => {
+		for (const cancelFails of [false, true]) {
+			const order: string[] = [];
+			const post: MousePost = async (kind) => {
+				order.push(kind);
+				if (kind === "drag") throw new Error("post failed");
+			};
+
+			await expect(
+				postDragSequence(
+					post,
+					{ from: { x: 0, y: 0 }, to: { x: 50, y: 0 }, duration: 0 },
+					undefined,
+					undefined,
+					undefined,
+					async () => {
+						order.push("cancel");
+						await Promise.resolve();
+						order.push("cancelled");
+						if (cancelFails) throw new Error("cancel failed");
+					},
+				),
+			).rejects.toThrow(cancelFails ? "cancel failed" : "post failed");
+
+			expect(order).toEqual(["down", "drag", "cancel", "cancelled", "up"]);
+		}
+	});
 });

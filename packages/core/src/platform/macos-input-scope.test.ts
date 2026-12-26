@@ -39,6 +39,8 @@ vi.mock("./macos-ffi/skylight.js", () => ({
 const { currentCursorIdentity, withCursorIdentity } = await import("../computer/cursor-scope.js");
 const { InputInterrupted, runInInputScope } = await import("../computer/input-scope.js");
 const accessibility = await import("./macos-ffi/accessibility.js");
+const pasteboard = await import("./macos-ffi/pasteboard.js");
+const workspace = await import("./macos-ffi/workspace.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const {
 	MacOSInputController,
@@ -117,11 +119,17 @@ beforeEach(() => {
 	setFocusStealWatcherForTesting(() => undefined);
 	setPointWindowIdsForTesting(() => undefined);
 	setDropWindowAtForTesting(() => undefined);
+	setStrokeSourcesForTesting(
+		() => 4,
+		() => true,
+	);
 });
 
 afterEach(() => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
+	setDropWindowAtForTesting(undefined);
+	setStrokeSourcesForTesting(undefined, undefined);
 });
 
 describe("#given window 12 of app 42 bound, with its other window 11 in front of it where the two overlap", () => {
@@ -211,6 +219,84 @@ describe("#given window 12 of app 42 bound, with its other window 11 in front of
 		});
 
 		expect(order).toEqual(["down", "drag", "key 53", "key 53", "up"]);
+		expect(
+			coreGraphicsMock.postKeyboardEvent.mock.calls.map(([event]) => [event.targetPid, event.targetWindow]),
+		).toEqual([
+			[42, window12],
+			[42, window12],
+		]);
+		controller.close();
+	});
+
+	it("#when an unrelated drag and drop begins before the button goes down #then the stroke is drawn without Escape", async () => {
+		stacked();
+		let begun = 4;
+		setStrokeSourcesForTesting(
+			() => begun,
+			() => true,
+		);
+		const setMode = vi.fn(() => {
+			begun = 5;
+		});
+		const controller = new MacOSInputController(
+			undefined,
+			{ ...NOOP_POINTER_OVERLAY, setMode },
+			() => false,
+			NO_SLEEP,
+			"background",
+		);
+
+		await runInInputScope(boundTo(42, 12), () => controller.drag(stroke));
+
+		expect(setMode).toHaveBeenCalled();
+		expect(kinds()).toEqual(["down", "drag", "drag", "drag", "up"]);
+		expect(coreGraphicsMock.postKeyboardEvent).not.toHaveBeenCalled();
+		controller.close();
+	});
+
+	it("#when a stop comes while the stroke waits for the app #then no further move goes out", async () => {
+		stacked();
+		let reads = 0;
+		setStrokeSourcesForTesting(
+			() => {
+				reads += 1;
+				return 4;
+			},
+			() => true,
+		);
+		const controller = backgroundController();
+
+		await expect(
+			runInInputScope(
+				boundTo(42, 12, () => (reads >= 3 ? "stopped" : undefined)),
+				() => controller.drag(stroke),
+			),
+		).rejects.toThrow(new InputInterrupted("stopped"));
+
+		expect(kinds()).toEqual(["down", "drag", "up"]);
+		expect(coreGraphicsMock.postKeyboardEvent).not.toHaveBeenCalled();
+		controller.close();
+	});
+
+	it("#when the stroke test sources are reset #then the system's own counter and app checks are read again", async () => {
+		stacked();
+		const counter = vi.spyOn(pasteboard, "dragPasteboardChangeCount").mockReturnValue(4);
+		const bundle = vi.spyOn(workspace, "runningBundleId").mockReturnValue("com.example.draw");
+		const webContent = vi.spyOn(accessibility, "webContentAtScreenPoint").mockReturnValue(false);
+		const replaced = vi.fn(() => 9);
+		const replacedDraws = vi.fn(() => false);
+		setStrokeSourcesForTesting(replaced, replacedDraws);
+		setStrokeSourcesForTesting(undefined, undefined);
+		const controller = backgroundController();
+
+		await runInInputScope(boundTo(42, 12), () => controller.drag(stroke));
+
+		expect(kinds()).toEqual(["down", "drag", "drag", "drag", "up"]);
+		expect(counter).toHaveBeenCalled();
+		expect(bundle).toHaveBeenCalledWith(42);
+		expect(webContent).toHaveBeenCalledWith(42, 350, 250);
+		expect(replaced).not.toHaveBeenCalled();
+		expect(replacedDraws).not.toHaveBeenCalled();
 		controller.close();
 	});
 
@@ -788,8 +874,52 @@ describe("#given a stop arrives while input is going out #when the call is mid-w
 		expect(posted[3]?.position).toEqual(posted[2]?.position);
 		const lastPosition = await runInInputScope(boundTo(42, 12), async () => controller.getCursorPosition());
 		expect(lastPosition).toEqual(posted[2]?.position);
+		expect(coreGraphicsMock.postKeyboardEvent).not.toHaveBeenCalled();
 		controller.close();
 	});
+
+	it.each([
+		["background", "before the stop", 2],
+		["background", "while the app still handles the last move", 3],
+		["attended", "before the stop", 2],
+	] as const)(
+		"#when a %s drag is stopped and a drag and drop began %s #then Escape reaches only the target app before the button is let go",
+		async (delivery, _when, begunFromRead) => {
+			focusedWindows.set(42, 12);
+			const order: string[] = [];
+			coreGraphicsMock.postMouseEvent.mockImplementation((event) => {
+				if (event.kind !== "move") order.push(event.kind);
+			});
+			coreGraphicsMock.postKeyboardEvent.mockImplementation((event) => {
+				order.push(`key ${event.keyCode} ${event.keyDown ? "down" : "up"}`);
+			});
+			let reads = 0;
+			setStrokeSourcesForTesting(
+				() => {
+					reads += 1;
+					return reads >= begunFromRead ? 5 : 4;
+				},
+				() => true,
+			);
+			const controller = new MacOSInputController(undefined, NOOP_POINTER_OVERLAY, () => false, NO_SLEEP, delivery);
+
+			await expect(
+				runInInputScope(
+					boundTo(42, 12, () => (order.includes("drag") ? "stopped" : undefined)),
+					() => controller.drag({ from: { x: 150, y: 150 }, to: { x: 450, y: 350 }, duration: 160 }),
+				),
+			).rejects.toThrow(new InputInterrupted("stopped"));
+
+			expect(order).toEqual(["down", "drag", "key 53 down", "key 53 up", "up"]);
+			expect(
+				coreGraphicsMock.postKeyboardEvent.mock.calls.map(([event]) => [event.targetPid, event.targetWindow]),
+			).toEqual([
+				[42, window12],
+				[42, window12],
+			]);
+			controller.close();
+		},
+	);
 
 	it("#when background drag samples post with cues enabled by default #then the logical pointer follows and the drawn marker shows the drag cue", async () => {
 		const overlay = { set: vi.fn(), highlight: vi.fn(), setMode: vi.fn(), hide: vi.fn(), close: vi.fn() };

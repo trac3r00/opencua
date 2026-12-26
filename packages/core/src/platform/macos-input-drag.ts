@@ -3,7 +3,7 @@ import { dragProfile, lognormalProgress, smoothstepProgress } from "./drag-profi
 
 export const DRAG_FRAME_MILLISECONDS = 16;
 /** Matches the public drag contract; bounds both held-button time and event count. */
-const MAX_DRAG_DURATION_MILLISECONDS = 30_000;
+export const MAX_DRAG_DURATION_MILLISECONDS = 30_000;
 
 /** Distance-based travel time in milliseconds, bounded so large displays do not create long gestures. */
 export function pointerTravelDuration(from: Point, to: Point): number {
