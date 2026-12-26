@@ -2821,7 +2821,7 @@ export class MacOSHostComputer implements ComputerInterface {
 		if (app === undefined) {
 			return { ok: false, reason: "app-not-frontmost" };
 		}
-		if (app.bundleId !== expected.bundleId) {
+		if (app.pid !== expected.pid || app.bundleId !== expected.bundleId) {
 			return { ok: false, reason: "observation-replaced" };
 		}
 		if (this.appApproval?.decide(app.bundleId) !== "approved") {
