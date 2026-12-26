@@ -409,6 +409,13 @@ describe("AppSession.live #given a bound window #when frames are pulled #then ea
 		expect(computer.log).toEqual([]);
 	});
 
+	it.each(["1000", 1000n])("rejects a non-number maxIntervalMs from JavaScript: %s", async (maxIntervalMs) => {
+		const computer = new ScriptedComputer([]);
+		const session = await sessionOver(computer);
+		expect(() => Reflect.apply(session.live, session, [{ maxIntervalMs }])).toThrow(SdkError);
+		expect(computer.log).toEqual([]);
+	});
+
 	it("omits the image when asked and reports why a frame has none", async () => {
 		const computer = new ScriptedComputer([
 			state(0, { screenshotBase64: "" }),
