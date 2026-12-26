@@ -60,7 +60,12 @@ describe("get_app_state #given a window no display shows, read over accessibilit
 			{ pointer: [{ ...step, context: true }] },
 			{ pointer: [{ type: "click", x: 20, y: 30 }] },
 		]) {
-			await call("run_hands", lanes);
+			const result = await call("run_hands", lanes);
+			expect(jsonPayload(result)).toMatchObject({
+				actionDispatched: false,
+				effect: "refused",
+				disposition: { delivery: "not_sent" },
+			});
 		}
 		expect(computer.effects).toEqual([]);
 		const single = await call("click", element);
