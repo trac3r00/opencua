@@ -82,6 +82,7 @@ const fixture = vi.hoisted(() => ({
 		{ text: "pixels", confidence: 0.9, box: { x: 0, y: 0, width: 10, height: 10 } },
 	]),
 	raiseWindowInApp: vi.fn(() => true),
+	performActionByIndex: vi.fn((_pid: number, _id: number, _action: string) => {}),
 }));
 
 vi.mock("./macos-open-windows.js", () => ({
@@ -113,7 +114,7 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedWindowShowsFilePanel: vi.fn(() => false),
 	isWebElementByIndex: vi.fn(() => false),
 	isAccessibilityWindow: (pid: number, id: number) => pid === PID && fixture.axWindowWithoutMinimized === id,
-	performActionByIndex: vi.fn(),
+	performActionByIndex: fixture.performActionByIndex,
 	pressElementAtScreenPoint: vi.fn(),
 	raiseWindowInApp: fixture.raiseWindowInApp,
 	rebaselineObservedElement: vi.fn(),
@@ -172,7 +173,8 @@ vi.mock("./macos-ffi/cursor-overlay.js", () => ({
 const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
-const { setAppHiddenSourceForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
+const { setAppHiddenSourceForTesting, setFocusStealWatcherForTesting, setOnscreenWindowIdsSourceForTesting } =
+	await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 const { setUserPresenceSourceForTesting } = await import("./user-presence.js");
@@ -524,10 +526,18 @@ describe("#given an app whose only window is minimized #when the background host
 			if (!observation) throw new Error("missing minimized observation");
 			expect((await computer.preflightInput(observation, { minimizedPress: 0 })).ok).toBe(false);
 			expect((await computer.preflightInput(observation, { minimizedPress: 1 })).ok).toBe(true);
+			const order: string[] = [];
+			setFocusStealWatcherForTesting((window) => order.push(`guard:${window.id}`));
+			fixture.performActionByIndex.mockImplementationOnce((pid, id, action) => {
+				order.push(`${action}:${pid}:${id}`);
+			});
+			await computer.performAction(PID, 1, "AXPress");
+			expect(order).toEqual([`guard:${MINIMIZED_ID}`, `AXPress:${PID}:1`]);
 			fixture.minimizedById.set(MINIMIZED_ID, false);
 			expect((await computer.preflightInput(observation, { minimizedPress: 1 })).ok).toBe(false);
 			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
 		} finally {
+			setFocusStealWatcherForTesting(() => {});
 			await computer.close();
 		}
 	});

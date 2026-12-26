@@ -2521,6 +2521,7 @@ export class MacOSHostComputer implements ComputerInterface {
 			) {
 				throw new Error("Minimized input requires a native button with AXPress");
 			}
+			guardAgainstFocusSteal({ id: observation.windowId, bounds: observation.windowBounds });
 			await this.onElement(targetPid, elementIndex, (walkId) =>
 				performActionByIndex(targetPid, walkId, action, {
 					offThread: true,
