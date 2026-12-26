@@ -36,7 +36,16 @@ describe("enter_saved_password #given a password window #when the agent asks for
 		const { asked, payload } = await enter({ filled: true });
 
 		expect(asked).toEqual([42]);
-		expect(payload).toMatchObject({ filled: true });
+		expect(payload).toEqual({
+			filled: true,
+			trace_id: expect.any(String),
+			timing_ms: {
+				bytes: expect.any(Number),
+				format: expect.any(Number),
+				handler: expect.any(Number),
+				total: expect.any(Number),
+			},
+		});
 	});
 
 	it("#then without Touch ID the person is asked to enter it", async () => {
@@ -47,8 +56,43 @@ describe("enter_saved_password #given a password window #when the agent asks for
 	});
 
 	it("#then nothing is asked while the person has stopped computer use", async () => {
-		const { asked } = await enter({ filled: true }, true);
+		const { asked, payload } = await enter({ filled: true }, true);
 
 		expect(asked).toEqual([]);
+		expect(payload).toMatchObject({ actionDispatched: false, effect: "refused", reason: "user-stopped" });
+	});
+
+	it("cancels a pending approval if the person stops during it", async () => {
+		let stopped = false;
+		const harness = await createHarness(undefined, undefined, undefined, {
+			stopSwitch: {
+				status: () =>
+					stopped
+						? { stopped: true, stoppedAt: "2026-12-25T00:00:00Z", reason: "stop", source: "api" }
+						: { stopped: false },
+			},
+			serverOptions: {
+				toolset: "full",
+				passwordFiller: async (_windowId, signal) => {
+					if (!signal) throw new Error("missing cancellation signal");
+					stopped = true;
+					await new Promise<void>((resolve, reject) => {
+						const timer = setTimeout(() => reject(new Error("approval was not cancelled")), 1500);
+						signal.addEventListener(
+							"abort",
+							() => {
+								clearTimeout(timer);
+								resolve();
+							},
+							{ once: true },
+						);
+					});
+					return { filled: false, reason: "cancelled" };
+				},
+			},
+		});
+		close = harness.close;
+		const reply = await harness.client.callTool({ name: "enter_saved_password", arguments: { window_id: 42 } });
+		expect(jsonPayload(reply)).toMatchObject({ filled: false, reason: "user-stopped" });
 	});
 });

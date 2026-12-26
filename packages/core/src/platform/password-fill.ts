@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { StopSwitch } from "./stop-switch.js";
 
 /** The native helper that holds the saved password; built by native/build.sh. */
 export const PASSWORD_FILL_BINARY = fileURLToPath(new URL("../../native/password-fill", import.meta.url));
@@ -15,7 +16,7 @@ export interface PasswordFillAnswer {
 	readonly reason?: string;
 }
 
-export type PasswordFiller = (windowId: number) => Promise<PasswordFillAnswer>;
+export type PasswordFiller = (windowId: number, signal?: AbortSignal) => Promise<PasswordFillAnswer>;
 
 export function parsePasswordFill(output: string): PasswordFillAnswer {
 	try {
@@ -62,13 +63,23 @@ export function passwordHelperCommand(
 }
 
 /** What the helper printed for one command (`status`, `set`, `remove`, `fill <window>`); empty when it did not run. */
-export async function runPasswordHelper(args: readonly string[], helperApp: string, timeout?: number): Promise<string> {
+export async function runPasswordHelper(
+	args: readonly string[],
+	helperApp: string,
+	timeout?: number,
+	signal?: AbortSignal,
+): Promise<string> {
+	if (signal?.aborted) return "";
 	const directory = await mkdtemp(join(tmpdir(), "opencua-password-"));
 	try {
 		const outputPath = join(directory, "answer");
-		const run = passwordHelperCommand(args, helperApp, outputPath);
+		const request =
+			args[0] === "fill"
+				? [...args, directory, new StopSwitch().path, String(Date.now() + (timeout ?? FILL_TIMEOUT_MILLISECONDS))]
+				: args;
+		const run = passwordHelperCommand(request, helperApp, outputPath);
 		await new Promise<void>((resolve) => {
-			execFile(run.command, run.args, timeout === undefined ? {} : { timeout }, () => resolve());
+			execFile(run.command, run.args, { timeout, signal }, () => resolve());
 		});
 		return await readFile(outputPath, "utf8").catch(() => "");
 	} finally {
@@ -77,8 +88,10 @@ export async function runPasswordHelper(args: readonly string[], helperApp: stri
 }
 
 /** Has the person approve password window `windowId` with Touch ID, then enters their saved password there. */
-export const fillSavedPassword: PasswordFiller = async (windowId) => {
+export const fillSavedPassword: PasswordFiller = async (windowId, signal) => {
 	const helperApp = helperAppOf(process.execPath);
 	if (helperApp === undefined) return { filled: false, reason: "helper-app-required" };
-	return parsePasswordFill(await runPasswordHelper(["fill", String(windowId)], helperApp, FILL_TIMEOUT_MILLISECONDS));
+	return parsePasswordFill(
+		await runPasswordHelper(["fill", String(windowId)], helperApp, FILL_TIMEOUT_MILLISECONDS, signal),
+	);
 };

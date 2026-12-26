@@ -93,7 +93,9 @@ Keep one controller for the desktop.
    too). One of kind `permission` or `system-alert` is an app target: observe it with `app` set
    to its `owner` and its `window_id`, then press its button. Allow only a grant the user asked
    for, else call `ask_user` and name what it asks for; a password or Touch ID sheet (kind
-   `authentication`) is always the person's. `screenshotNote` means this server lacks Screen Recording, so the answer
+   `authentication`) needs the person. If `enter_saved_password` is available, pass the observed SecurityAgent
+   window ID for per-use Touch ID approval. Never request or type a password. If approval is unavailable,
+   leave entry to the person. `screenshotNote` means this server lacks Screen Recording, so the answer
    has elements but no image; ask the user to grant it rather than retrying the capture.
    With background delivery an app behind the person's keeps its window commands disabled:
    Cmd+A, Cmd+C and Cmd+V in a text field are done through accessibility, an enabled menu
@@ -426,8 +428,8 @@ hidden, or every window closed) is observed at app level: `get_app_state` answer
 `windowless: true` and a token that menu commands (`invoke_menu`, a script's `menu()`) accept, such as File > New
 Window; other input is refused until a window is open and observed. A window that exists but is not on screen (on another
 Space, minimized, or hidden with its app) is not that case: background delivery reads it where it is and marks it
-with `windowOffscreen`, without raising, restoring or moving it. Apple's own accessory processes (permission, password and
-alert prompts) stay out of reach unless listed below.
+with `windowOffscreen`, without raising, restoring or moving it. For permission, password and alert prompts,
+follow the `systemPrompts` rules above.
 
 On macOS 26, the top-right "Click to Call" banner is composited by
 `com.apple.notificationcenterui`, with background FaceTime helpers behind it.

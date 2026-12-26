@@ -147,7 +147,12 @@ static BOOL is_security_agent(pid_t pid) {
 static Prompt *read_prompt(CGWindowID number) {
   NSArray *windows = CFBridgingRelease(
       CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, number));
-  pid_t pid = [[windows.firstObject objectForKey:(__bridge id)kCGWindowOwnerPID] intValue];
+  pid_t pid = 0;
+  for (NSDictionary *row in windows) {
+    if ([row[(__bridge id)kCGWindowNumber] unsignedIntValue] != number) continue;
+    pid = [row[(__bridge id)kCGWindowOwnerPID] intValue];
+    break;
+  }
   if (pid <= 0 || !is_security_agent(pid)) return nil;
   id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
   for (id window in (NSArray *)attribute((__bridge AXUIElementRef)application,
@@ -167,7 +172,10 @@ static Prompt *read_prompt(CGWindowID number) {
   return nil;
 }
 
-static BOOL approved(NSString *question) {
+typedef BOOL (^StillRequested)(void);
+
+static BOOL approved(NSString *question, StillRequested requested) {
+  if (!requested()) return NO;
   LAContext *context = [LAContext new];
   context.localizedFallbackTitle = @"";
   dispatch_semaphore_t answered = dispatch_semaphore_create(0);
@@ -179,27 +187,29 @@ static BOOL approved(NSString *question) {
                       yes = success;
                       dispatch_semaphore_signal(answered);
                     }];
-  if (dispatch_semaphore_wait(
-          answered, dispatch_time(DISPATCH_TIME_NOW,
-                                  (int64_t)(kApprovalSeconds * NSEC_PER_SEC))) != 0) {
-    [context invalidate];
-    return NO;
+  NSTimeInterval end = NSProcessInfo.processInfo.systemUptime + kApprovalSeconds;
+  while (requested() && NSProcessInfo.processInfo.systemUptime < end) {
+    if (dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC)) == 0)
+      return yes && requested();
   }
-  return yes;
+  [context invalidate];
+  return NO;
 }
 
-static int fill(CGWindowID number) {
+static int fill(CGWindowID number, StillRequested requested) {
+  if (!requested()) return refuse(@"cancelled");
   if (!AXIsProcessTrusted()) return refuse(@"accessibility-permission-required");
   if (!is_saved()) return refuse(@"no-saved-password");
   if (!touch_id_available()) return refuse(@"touch-id-unavailable");
   Prompt *asked = read_prompt(number);
   if (asked == nil) return refuse(@"not-a-password-window");
   NSString *words = [asked.words componentsJoinedByString:@" "];
-  if (!approved([@"enter your Mac password here: " stringByAppendingString:words])) {
-    return refuse(@"not-approved");
+  if (!approved([@"enter your Mac password here: " stringByAppendingString:words], requested)) {
+    return refuse(requested() ? @"not-approved" : @"cancelled");
   }
   Prompt *now = read_prompt(number);
   if (now == nil || ![now.words isEqual:asked.words]) return refuse(@"window-changed");
+  if (!requested()) return refuse(@"cancelled");
 
   NSMutableDictionary *query = item_query();
   query[(__bridge id)kSecReturnData] = @YES;
@@ -212,11 +222,15 @@ static int fill(CGWindowID number) {
   }
   NSString *password = [[NSString alloc] initWithData:CFBridgingRelease(data)
                                              encoding:NSUTF8StringEncoding];
+  if (!requested()) return refuse(@"cancelled");
   if (password == nil ||
       AXUIElementSetAttributeValue((__bridge AXUIElementRef)now.fields.firstObject,
                                    kAXValueAttribute,
-                                   (__bridge CFTypeRef)password) != kAXErrorSuccess ||
-      AXUIElementPerformAction((__bridge AXUIElementRef)now.confirm, kAXPressAction) !=
+                                   (__bridge CFTypeRef)password) != kAXErrorSuccess) {
+    return refuse(@"window-refused-input");
+  }
+  if (!requested()) return refuse(@"cancelled");
+  if (AXUIElementPerformAction((__bridge AXUIElementRef)now.confirm, kAXPressAction) !=
           kAXErrorSuccess) {
     return refuse(@"window-refused-input");
   }
@@ -239,10 +253,17 @@ int main(int argc, const char *argv[]) {
       BOOL gone = status == errSecSuccess || status == errSecItemNotFound;
       return finish(@{@"saved" : @(!gone)}, gone ? 0 : 1);
     }
-    if ([command isEqual:@"fill"] && argc == 3) {
-      return fill((CGWindowID)strtoul(argv[2], NULL, 10));
+    if ([command isEqual:@"fill"] && argc == 6) {
+      NSTimeInterval deadline = [@(argv[5]) doubleValue] / 1000.0;
+      NSString *requestDir = @(argv[3]);
+      NSString *stop = @(argv[4]);
+      return fill((CGWindowID)strtoul(argv[2], NULL, 10), ^BOOL {
+        return NSDate.date.timeIntervalSince1970 < deadline &&
+            [NSFileManager.defaultManager fileExistsAtPath:requestDir] &&
+            access(stop.fileSystemRepresentation, F_OK) != 0 && errno == ENOENT;
+      });
     }
-    fprintf(stderr, "usage: password-fill status | set | remove | fill <window id>\n");
+    fprintf(stderr, "usage: password-fill status | set | remove | fill <window id> <request dir> <stop file> <deadline ms>\n");
     return 2;
   }
 }

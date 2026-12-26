@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { helperAppOf, parsePasswordFill, passwordHelperCommand } from "./password-fill.js";
+import { PASSWORD_FILL_BINARY, helperAppOf, parsePasswordFill, passwordHelperCommand } from "./password-fill.js";
 
 describe("#given the password helper's answer #when it is read #then only an explicit success counts as filled", () => {
 	it.each([
@@ -20,7 +20,13 @@ describe("#given a server that may run in an SSH or terminal-server session #whe
 
 		expect(command).toBe("/usr/bin/open");
 		expect(args.slice(0, 8)).toEqual(["-n", "-g", "-W", "--stdout", "/tmp/answer", "-a", app, "--args"]);
-		expect(args.slice(-2)).toEqual(["fill", "42"]);
+		expect(args.slice(8)).toEqual([
+			"-e",
+			expect.stringContaining("spawnSync(binary, args"),
+			PASSWORD_FILL_BINARY,
+			"fill",
+			"42",
+		]);
 	});
 
 	it("#then the app is the one the server runs in, and a server outside it has none", () => {

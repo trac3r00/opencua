@@ -117,6 +117,7 @@ clang \
 	"${availability_errors[@]}" \
 	-framework AppKit \
 	-framework ApplicationServices \
+	-framework CoreGraphics \
 	-framework LocalAuthentication \
 	-framework Security \
 	"${native_dir}/password-fill.m" \

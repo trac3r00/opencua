@@ -517,7 +517,17 @@ program
 		const answer = await runPasswordHelper([action], resolveLayout().helperApp);
 		if (answer === "") throw new Error("the OpenCUA helper app did not answer; run opencua doctor");
 		process.stdout.write(answer);
-		if (action === "set" && !answer.includes('"saved":true')) process.exitCode = 1;
+		const result: unknown = JSON.parse(answer);
+		if (
+			typeof result !== "object" ||
+			result === null ||
+			!("saved" in result) ||
+			typeof result.saved !== "boolean" ||
+			"reason" in result ||
+			(action !== "status" && result.saved !== (action === "set"))
+		) {
+			process.exitCode = 1;
+		}
 	});
 
 program
