@@ -5,6 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { ToolFailure } from "../computer/tool-failure.js";
 import {
 	type PhoneAppEntry,
 	type PhoneAxElement,
@@ -499,7 +500,8 @@ export class AgentIphoneCliBackend implements PhoneBackend {
 					productType ?? (typeof d["name"] === "string" ? d["name"] : undefined),
 				),
 				transport,
-				state: "connected",
+				state:
+					d["connection_type"] === "Wi-Fi (saved)" ? (d["paired"] === true ? "paired" : "unknown") : "connected",
 				...(productType === undefined ? {} : { productType }),
 				...(typeof d["ios_version"] === "string" ? { iosVersion: d["ios_version"] } : {}),
 				...(typeof d["address"] === "string" ? { address: d["address"] } : {}),
@@ -1016,8 +1018,14 @@ export class DeviceCtlSimctlBackend implements PhoneBackend {
 	}
 
 	private unsupportedHid(action: string): never {
-		throw new Error(
+		throw new ToolFailure(
 			`Action "${action}" requires CoreDevice HID touch/keyboard support. Install agent-iphone (\`cargo install agent-iphone\`) or drive iPhone Mirroring via OpenCUA.`,
+			{
+				code: "UNSUPPORTED_ACTION",
+				delivery: "not_sent",
+				retry: "never",
+				hint: "Nothing was sent: this backend cannot perform the action. Use agent-iphone or iPhone Mirroring.",
+			},
 		);
 	}
 

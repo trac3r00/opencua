@@ -5,6 +5,7 @@ import {
 	GRANT_COMMAND,
 	HELPER_DISPLAY_NAME,
 	PRIVACY_PANES,
+	accessibilityPane,
 	evaluateDoctor,
 	formatDoctorReport,
 } from "./doctor.js";
@@ -95,9 +96,9 @@ export interface FixOutcome {
 	readonly report: DoctorReport;
 }
 
-function paneFor(checkId: string): { readonly url: string; readonly pane: string } | undefined {
+function paneFor(checkId: string, macosVersion: string): { readonly url: string; readonly pane: string } | undefined {
 	if (checkId === "permission:accessibility") {
-		return { url: PRIVACY_PANES.accessibility, pane: "Accessibility" };
+		return { url: PRIVACY_PANES.accessibility, pane: accessibilityPane(macosVersion) };
 	}
 	if (checkId === "permission:screen-recording") {
 		return { url: PRIVACY_PANES.screenRecording, pane: "Screen & System Audio Recording" };
@@ -204,7 +205,7 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 				const panes = before.checks
 					.filter((item) => item.status === "fail" && item.id.startsWith("permission:"))
 					.flatMap((item) => {
-						const pane = paneFor(item.id);
+						const pane = paneFor(item.id, facts.macos.version);
 						return pane === undefined ? [] : [pane];
 					});
 				const missing = panes.filter((pane, index) => panes.findIndex((other) => other.url === pane.url) === index);

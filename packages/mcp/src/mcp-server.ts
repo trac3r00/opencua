@@ -8,6 +8,7 @@ import {
 	StopSwitch,
 	currentSystemPrompts,
 	fileControlStateSource,
+	fillSavedPassword,
 	getRunningApplications,
 	listWindows,
 	onlineDisplaysWithSpaces,
@@ -58,6 +59,7 @@ import {
 } from "./native-policy.js";
 import { profileDefaults } from "./observation-profile.js";
 import { registerParallelTools } from "./parallel-tools.js";
+import { registerPasswordTools } from "./password-tools.js";
 import { registerPhoneTools } from "./phone-tools.js";
 import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
@@ -296,6 +298,7 @@ export function createMcpServer(
 		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 		delivery: resolvedComputer.delivery ?? "background",
 		probeHost: probeHostCapabilities,
+		cursor: resolvedComputer,
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
 		...options?.systemUi,
 	});
@@ -563,6 +566,13 @@ export function createMcpServer(
 				(computer === undefined ? nativeVirtualSpaceSource(resolveStateDir()) : undefined),
 		);
 		registerPhoneTools(server, options?.phoneClient);
+		registerPasswordTools(server, {
+			fill:
+				options?.passwordFiller ??
+				(computer === undefined ? fillSavedPassword : async () => ({ filled: false, reason: "helper-failed" })),
+			allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
+			...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
+		});
 	}
 	registerHumanTools(server, session);
 	registerVisualTools(server, session);

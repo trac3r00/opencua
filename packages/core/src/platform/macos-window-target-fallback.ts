@@ -22,7 +22,13 @@ export async function selectAccessibilityTargetWindow(
 	position?: Point,
 	framesOf: AccessibilityWindowFrames = windowFramesForPid,
 ): Promise<SkyLightTargetWindow | undefined> {
-	if (windows.length === 0) {
+	const candidates = windows.filter(
+		(window) =>
+			(window.owner?.processId === undefined || window.owner.processId === pid) &&
+			window.onScreen !== false &&
+			isVisible(window),
+	);
+	if (candidates.length === 0) {
 		return undefined;
 	}
 	const frames = framesOf(pid);
@@ -33,7 +39,7 @@ export async function selectAccessibilityTargetWindow(
 	if (matchedBounds === undefined) {
 		return undefined;
 	}
-	const matchedWindow = windows.find((window) => isVisible(window) && boundsMatch(window.bounds, matchedBounds));
+	const matchedWindow = candidates.find((window) => boundsMatch(window.bounds, matchedBounds));
 	if (matchedWindow === undefined) {
 		return undefined;
 	}

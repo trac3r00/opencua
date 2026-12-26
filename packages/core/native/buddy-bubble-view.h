@@ -35,6 +35,7 @@ static const CGFloat kBuddyScreenNoteHeight = 20;
 @property(nonatomic) BuddyBubbleButton hovered;
 @property(nonatomic) BOOL copiedFlash;
 @property(nonatomic) BOOL speaking;
+@property(nonatomic) BOOL runningSteps;
 @property(nonatomic, copy) void (^onCopy)(void);
 @property(nonatomic, copy) void (^onSpeech)(void);
 @property(nonatomic, copy) void (^onStop)(void);
@@ -165,7 +166,8 @@ static NSRect buddy_bubble_frame_near_point(NSPoint cursorPoint, NSSize size,
   if (button == BuddyBubbleButtonClose) {
     return NSMakeRect(NSMaxX(b) - 28, 9, 20, 20);
   }
-  if (button == BuddyBubbleButtonStop && ([self.state isEqual:@"answering"] || [self.state isEqual:@"listening"]))
+  if (button == BuddyBubbleButtonStop &&
+      (self.runningSteps || [self.state isEqual:@"answering"] || [self.state isEqual:@"listening"]))
     return NSMakeRect(NSMaxX(b) - 78, 9, 46, 20);
   if (self.question) {
     if (button == BuddyBubbleButtonPrevious && self.hasPrevious)

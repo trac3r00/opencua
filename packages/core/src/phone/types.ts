@@ -205,11 +205,15 @@ export interface PhoneActionRequest {
 	readonly expectedObservationId?: string;
 	readonly confirmRisky?: boolean;
 	readonly observeAfter?: boolean;
+	readonly expectText?: string;
+	readonly expectTimeoutMs?: number;
 	readonly sessionKey?: string;
 }
 
 export interface PhoneActionResult {
 	readonly ok: boolean;
+	readonly outcome: "dry_run" | "sent" | "verified";
+	readonly expectation?: { readonly before: PhoneTextVisibility; readonly after: PhoneTextVisibility };
 	readonly action: string;
 	readonly dryRun: boolean;
 	readonly resolvedPointPx?: PhonePoint;
@@ -219,6 +223,8 @@ export interface PhoneActionResult {
 	readonly detail?: string;
 	readonly observation?: PhoneObservation;
 }
+
+export type PhoneTextVisibility = "visible" | "not_visible" | "screen_unreadable";
 
 export interface PhoneDoctorCheck {
 	readonly name: string;

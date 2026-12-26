@@ -1,15 +1,17 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
 import {
 	KEYBOARD_FENCE_DEADLINE_MS,
 	KEYBOARD_FENCE_QUIET_MS,
 	KEYBOARD_FENCE_REACTION_MS,
+	PendingWrites,
 	WRITE_SETTLE_DEADLINE_MS,
 	WRITE_SETTLE_REACTION_MS,
 	awaitAccessibilityWriteSettled,
 	awaitKeyboardFence,
 } from "./keyboard-fence.js";
+import { AxEventWatches } from "./macos-ffi/ax-observer.js";
 
 /** A simulated app: its accessibility notifications fire at the given times on a virtual clock. */
 function simulatedApp(eventTimes: readonly number[]) {
@@ -100,7 +102,7 @@ describe("#given text typed through accessibility after keyboard input", () => {
 
 		await awaitKeyboardFence(0, () => app.waiter, app.clock);
 
-		expect(app.clock.now()).toBeLessThanOrEqual(KEYBOARD_FENCE_DEADLINE_MS + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.clock.now()).toBe(KEYBOARD_FENCE_DEADLINE_MS);
 		expect(app.released()).toBe(1);
 	});
 
@@ -141,6 +143,109 @@ describe("#given a text write made through accessibility #when the next action i
 
 		await awaitAccessibilityWriteSettled(() => app.waiter, app.clock);
 
-		expect(app.clock.now()).toBeLessThanOrEqual(WRITE_SETTLE_DEADLINE_MS + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.clock.now()).toBe(WRITE_SETTLE_DEADLINE_MS);
+	});
+});
+
+describe("#given a text write that no wait followed #when the next input to that app is about to go out", () => {
+	it("#then input right after it waits until the app has taken the write in", async () => {
+		const app = simulatedApp([100]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+		app.advance(30);
+
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(100 + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.released()).toBe(1);
+	});
+
+	it.each([15, 75])("credits %i ms of quiet since a read delivered the write event", async (quiet) => {
+		const app = simulatedApp([]);
+		let pending = true;
+		const watches = new AxEventWatches(
+			(_pid, notify) => ({
+				drain(ms) {
+					app.advance(ms);
+					if (pending) notify();
+					pending = false;
+				},
+				close() {},
+			}),
+			() => 1_000_000 + app.clock.now(),
+		);
+		const writes = new PendingWrites((pid) => watches.watch(pid), app.clock);
+		writes.note(7);
+		app.advance(100);
+		const reader = watches.watch(7);
+		expect(reader?.drain(0)).toBe(1);
+		reader?.release();
+		app.advance(quiet);
+
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(100 + Math.max(quiet, KEYBOARD_FENCE_QUIET_MS));
+	});
+
+	it("#then the time a read already took counts, and an app that stayed silent through it holds nothing back", async () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+		app.advance(WRITE_SETTLE_REACTION_MS + 20);
+
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(WRITE_SETTLE_REACTION_MS + 20);
+		expect(app.released()).toBe(1);
+	});
+
+	it("#then input to another app does not wait, and a write is waited for once", async () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+
+		await writes.settle(8);
+		expect(app.clock.now()).toBe(0);
+		await writes.settle(7);
+		await writes.settle(7);
+
+		expect(app.clock.now()).toBe(WRITE_SETTLE_REACTION_MS);
+		expect(app.released()).toBe(1);
+	});
+});
+
+describe("#given a text write #when no input to that app follows it", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("#then its waiter is released at the deadline without another call", () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+
+		vi.advanceTimersByTime(WRITE_SETTLE_DEADLINE_MS - 1);
+		expect(app.released()).toBe(0);
+		vi.advanceTimersByTime(1);
+
+		expect(app.released()).toBe(1);
+	});
+
+	it("#then a later write keeps its waiter for its own deadline, not the earlier write's", () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+		vi.advanceTimersByTime(WRITE_SETTLE_DEADLINE_MS - 1);
+		writes.note(7);
+		expect(app.released()).toBe(1);
+
+		vi.advanceTimersByTime(WRITE_SETTLE_DEADLINE_MS - 1);
+		expect(app.released()).toBe(1);
+		vi.advanceTimersByTime(1);
+
+		expect(app.released()).toBe(2);
 	});
 });

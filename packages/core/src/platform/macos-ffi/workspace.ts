@@ -372,6 +372,13 @@ function readProcessIdentity(reference: object, pid: number): { readonly bundleI
 	return { bundleId, path };
 }
 
+/** The bundle id of process `pid`, from memory for as long as that same process runs. */
+export function runningBundleId(pid: number): string | undefined {
+	const known = processIdentities.get(pid);
+	if (known !== undefined && known.startTime === processStartTime(pid)) return known.bundleId;
+	return findRunningApplication(pid)?.bundleId;
+}
+
 function resolveBundleIdentifier(bundleIdOrName: string): string | undefined {
 	if (bundleIdOrName.length === 0) {
 		return undefined;

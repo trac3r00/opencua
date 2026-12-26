@@ -4,7 +4,9 @@ import {
 	HELPER_DISPLAY_NAME,
 	PRIVACY_PANES,
 	type PermissionDecisions,
+	accessibilityPane,
 	automationAppName,
+	grantsControlPerApp,
 } from "./doctor.js";
 import { type DragPanel, type DragPanelLauncher, type DragPanelOptions, nativeDragPanel } from "./permission-drag.js";
 import {
@@ -55,6 +57,8 @@ export interface GrantDependencies {
 	readonly identity: () => CodeIdentity | undefined;
 	/** opencua's notes of the helper build each permission entry belongs to. */
 	readonly notes: { readonly read: () => EntryNotes; readonly write: (notes: EntryNotes) => void };
+	/** This Mac's macOS version, which decides what System Settings calls each list. */
+	readonly macosVersion: () => string;
 	/** Whether System Settings is running: its privacy lists keep what they read when it opened. */
 	readonly settingsRunning: () => boolean;
 	/** Quits System Settings; true once it is gone. Called only after the person said yes to `confirm`. */
@@ -126,7 +130,7 @@ const ENTRY_TEXT: Readonly<Record<EntryState, string>> = {
 
 interface RequiredGrant {
 	readonly label: string;
-	readonly pane: string;
+	readonly pane: (macosVersion: string) => string;
 	readonly url: string;
 	readonly kind: string;
 	readonly tccService: TccService;
@@ -138,7 +142,7 @@ interface RequiredGrant {
 const REQUIRED_GRANTS: readonly RequiredGrant[] = [
 	{
 		label: "Accessibility",
-		pane: "Accessibility",
+		pane: accessibilityPane,
 		url: PRIVACY_PANES.accessibility,
 		kind: "accessibility",
 		tccService: "Accessibility",
@@ -148,7 +152,7 @@ const REQUIRED_GRANTS: readonly RequiredGrant[] = [
 	},
 	{
 		label: "Screen Recording",
-		pane: "Screen & System Audio Recording",
+		pane: () => "Screen & System Audio Recording",
 		url: PRIVACY_PANES.screenRecording,
 		kind: "screen-recording",
 		tccService: "ScreenCapture",
@@ -168,6 +172,7 @@ const REQUIRED_GRANTS: readonly RequiredGrant[] = [
  */
 export async function grantPermissions(options: GrantOptions, deps: GrantDependencies): Promise<GrantOutcome> {
 	const state = deps.read();
+	const macosVersion = deps.macosVersion();
 	const granted: string[] = [];
 	const missing: string[] = [];
 	const optionalMissing: string[] = [];
@@ -361,7 +366,7 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 						? "dismiss or close each popup, then open each pane listed below in order."
 						: "it only adds the entry, and the switch stays yours to turn on.";
 			deps.print(
-				`Asking macOS to list ${NAME} under ${asked.map((step) => step.grant.pane).join(" and ")}. macOS may show a popup for each: ${dialogAdvice}`,
+				`Asking macOS to list ${NAME} under ${asked.map((step) => step.grant.pane(macosVersion)).join(" and ")}. macOS may show a popup for each: ${dialogAdvice}`,
 			);
 			deps.request(asked.map((step) => step.grant.kind));
 			for (const step of asked) {
@@ -405,12 +410,17 @@ export async function grantPermissions(options: GrantOptions, deps: GrantDepende
 		const stepPrefix = totalSteps > 1 ? `Step ${stepNumber}/${totalSteps}: ` : "";
 		const mayBeStale = leftAlone.has(grant.tccService);
 		deps.print(`\n${stepPrefix}${grant.label} lets ${NAME} ${grant.why}.`);
-		await open(grant.url, grant.pane);
+		await open(grant.url, grant.pane(macosVersion));
 		deps.print(
 			mayBeStale
 				? `  If the switch of ${NAME} already shows on, macOS made it for an earlier build and refuses this one: switch it off and on once.`
 				: `  Switch on ${NAME} in that list.`,
 		);
+		if (grant.kind === "accessibility" && grantsControlPerApp(macosVersion)) {
+			deps.print(
+				`  If macOS asks which apps ${NAME} may control: Choose Apps limits agents to the apps you pick, and Bypass System Protections lets them work in every app.`,
+			);
+		}
 		if (grant.kind === "screen-recording") {
 			deps.print(
 				`  If macOS then offers to Quit & Reopen ${NAME}, choose Later: this guide checks with a fresh process, and agents that are already running get Screen Recording once you restart your MCP clients.`,

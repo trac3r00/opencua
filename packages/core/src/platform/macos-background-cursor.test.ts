@@ -67,6 +67,7 @@ const {
 	setKeyboardWindowFocuserForTesting,
 	setOnscreenWindowIdsSourceForTesting,
 	setScreenLayoutSourceForTesting,
+	setStrokeSourcesForTesting,
 } = await import("./macos-input.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 
@@ -80,6 +81,10 @@ beforeEach(() => {
 	}));
 	setKeyboardWindowFocuserForTesting(async () => undefined);
 	setFocusStealWatcherForTesting(() => undefined);
+	setStrokeSourcesForTesting(
+		() => 0,
+		() => false,
+	);
 	// The target window is on top wherever the drag goes: the WindowServer hands the drop to it.
 	setDropWindowAtForTesting(() => ({ id: 31, ownerPid: PID, ownerName: "Target", title: "", bounds: WINDOW.bounds }));
 });
@@ -88,6 +93,7 @@ afterEach(() => {
 	setOpenWindowsSourceForTesting(undefined);
 	setOnscreenWindowIdsSourceForTesting(() => []);
 	setDropWindowAtForTesting(undefined);
+	setStrokeSourcesForTesting(undefined, undefined);
 });
 
 describe("#given background delivery #when the agent clicks, drags and scrolls a target app #then the real cursor is never touched", () => {
@@ -177,5 +183,30 @@ describe("#given a click aimed ahead of time #when the click follows #then the h
 		expect(glides).toEqual([{ x: 200, y: 200 }]);
 		const firstPost = order.indexOf("post");
 		expect(firstPost).toBeGreaterThan(order.indexOf("arrived"));
+	});
+
+	it("travels again when the cursor went elsewhere between the aim and the click", async () => {
+		const glides: { readonly x: number; readonly y: number }[] = [];
+		const overlay = {
+			...NOOP_POINTER_OVERLAY,
+			glide: async (point: { readonly x: number; readonly y: number }) => {
+				glides.push(point);
+			},
+		};
+		const controller = new MacOSInputController(PID, overlay, () => false, undefined, "background", true, true);
+		try {
+			await runInInputScope({ target: { pid: PID, windowId: 31 } }, async () => {
+				controller.aimPointer({ x: 200, y: 200 }, PID);
+				controller.showScrollPointer({ x: 500, y: 300 }, PID);
+				await controller.click({ x: 200, y: 200 });
+			});
+		} finally {
+			controller.close();
+		}
+
+		expect(glides).toEqual([
+			{ x: 200, y: 200 },
+			{ x: 200, y: 200 },
+		]);
 	});
 });

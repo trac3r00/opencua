@@ -12,34 +12,43 @@ const coreGraphicsMock = vi.hoisted(() => ({
 }));
 
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
+vi.mock("./user-presence.js", () => ({ readUserPresence: () => ({ present: false, thresholdSeconds: 0 }) }));
+vi.mock("./window-minimized.js", () => ({ windowMinimizedState: () => false }));
+vi.mock("koffi", () => {
+	throw new Error("The mirroring keyboard fixture must not load native bindings");
+});
 
 const FAKE_MIRROR_PID = 777;
 const FAKE_OTHER_PID = 888;
 const FAKE_WINDOW_ID = 909;
 
-const actualWorkspace = { ...(await import("./macos-ffi/workspace.js")) };
 vi.mock("./macos-ffi/workspace.js", () => ({
-	...actualWorkspace,
 	activateApplication: vi.fn(() => true),
+	applicationIsHidden: () => false,
+	runningBundleId: (pid: number) => (pid === FAKE_MIRROR_PID ? IPHONE_MIRRORING_BUNDLE_ID : "com.apple.TextEdit"),
 }));
 
-const actualSkyLight = { ...(await import("./macos-ffi/skylight.js")) };
 vi.mock("./macos-ffi/skylight.js", () => ({
-	...actualSkyLight,
 	focusGuardFor: () => null,
 }));
 
-const actualAccessibility = { ...(await import("./macos-ffi/accessibility.js")) };
 vi.mock("./macos-ffi/accessibility.js", () => ({
-	...actualAccessibility,
 	raiseWindowInApp: vi.fn(() => true),
 	focusedWindowIdForPid: (pid: number) =>
-		pid === FAKE_MIRROR_PID
-			? FAKE_WINDOW_ID
-			: pid === FAKE_OTHER_PID
-				? FAKE_WINDOW_ID + 1
-				: actualAccessibility.focusedWindowIdForPid(pid),
+		pid === FAKE_MIRROR_PID ? FAKE_WINDOW_ID : pid === FAKE_OTHER_PID ? FAKE_WINDOW_ID + 1 : undefined,
+	focusedCaretFrame: () => undefined,
+	focusedElementFrame: () => undefined,
+	focusedWindowIsModal: () => false,
+	focusedWindowShowsFilePanel: () => false,
+	panelWindowsForPid: () => [],
 }));
+vi.mock("./macos-ffi/file-panel-service.js", () => ({ filePanelServicePid: () => undefined }));
+vi.mock("./macos-ffi/process-info.js", () => ({ processStartTime: () => undefined }));
+vi.mock("./macos-ffi/display-list.js", () => ({ onlineDisplayBounds: () => [] }));
+vi.mock("./macos-ffi/pasteboard.js", () => ({ dragPasteboardChangeCount: () => 0 }));
+vi.mock("./macos-ffi/window-text-field.js", () => ({ selectedListItemNames: () => [] }));
+vi.mock("./macos-ffi/power.js", () => ({ NOOP_DISPLAY_SLEEP: { acquire() {}, release() {} } }));
+vi.mock("./macos-focus-watch.js", () => ({ startFocusStealWatch: () => undefined }));
 
 const FAKE_WINDOWS = [
 	{
@@ -50,7 +59,7 @@ const FAKE_WINDOWS = [
 		bounds: { x: 100, y: 100, width: 390, height: 844 },
 		layer: 0,
 		alpha: 1,
-		isOnscreen: true,
+		onScreen: true,
 	},
 	{
 		id: FAKE_WINDOW_ID + 1,
@@ -60,7 +69,7 @@ const FAKE_WINDOWS = [
 		bounds: { x: 500, y: 100, width: 500, height: 400 },
 		layer: 0,
 		alpha: 1,
-		isOnscreen: true,
+		onScreen: true,
 	},
 ];
 
@@ -85,11 +94,12 @@ vi.mock("./macos-ffi/coregraphics.js", () => ({
 describe("MacOSInputController for iPhone Mirroring", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
-		process.env["OPENCUA_TYPE_DELAY_MS"] = "0";
-		process.env["OPENCUA_TYPING_RHYTHM"] = "uniform";
+		vi.stubEnv("OPENCUA_TYPE_DELAY_MS", "0");
+		vi.stubEnv("OPENCUA_TYPING_RHYTHM", "uniform");
 	});
 
 	afterEach(async () => {
+		vi.unstubAllEnvs();
 		const { setPidBundleIdResolverForTesting } = await import("./macos-input.js");
 		setPidBundleIdResolverForTesting(undefined);
 	});

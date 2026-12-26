@@ -55,6 +55,7 @@ const natives: Record<string, unknown> = {
 	},
 };
 
+mock.module("./window-list.js", () => ({ listWindows: () => [] }));
 mock.module("./corefoundation.js", () => ({
 	cfArrayLength: (v: Ref) => (v.kind === "arr" ? v.items.length : 0),
 	cfArrayValueAt: (v: Ref, i: number) => (v.kind === "arr" ? (v.items[i] ?? null) : null),

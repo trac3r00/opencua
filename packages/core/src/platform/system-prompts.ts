@@ -1,9 +1,14 @@
 import { type ListedWindow, listWindows } from "./macos-ffi/window-list.js";
+import { matchPromptShells } from "./macos-ffi/window-shell.js";
 
-/** What a person has to do with the dialog: grant a permission, authenticate, or answer an alert. */
+/**
+ * What the dialog asks for: a permission, a password or Touch ID, or an answer to an alert. An agent may
+ * read and cancel a password window, never fill it (see isPasswordPromptHost). UserNotificationCenter shows both alerts and permission requests
+ * (Local Network, Microphone, Automation), and its window does not say which: its text does.
+ */
 export type SystemPromptKind = "permission" | "authentication" | "system-alert";
 
-/** A dialog macOS itself put on screen, which only the person at the Mac can answer. */
+/** A dialog macOS itself put on screen, over every app. */
 export interface SystemPrompt {
 	readonly windowId: number;
 	readonly ownerPid: number;
@@ -22,11 +27,17 @@ export interface SystemPrompt {
  */
 const SYSTEM_PROMPT_OWNERS: ReadonlyMap<string, SystemPromptKind> = new Map([
 	["universalAccessAuthWarn", "permission"],
+	["CoreLocationAgent", "permission"],
+	["AuthorizationPromptService", "permission"],
 	["SecurityAgent", "authentication"],
 	["coreautha", "authentication"],
 	["UserNotificationCenter", "system-alert"],
 	["CoreServicesUIAgent", "system-alert"],
 ]);
+
+export function isSystemPromptOwner(ownerName: string): boolean {
+	return SYSTEM_PROMPT_OWNERS.has(ownerName);
+}
 
 /** A window this small is a placeholder the agent keeps around, not a dialog anyone can see. */
 const MIN_PROMPT_EDGE = 20;
@@ -50,17 +61,19 @@ export function classifySystemPrompts(windows: readonly ListedWindow[]): readonl
 	return prompts;
 }
 
-let windowSource: () => readonly ListedWindow[] | undefined = () => listWindows({ onScreenOnly: true });
+let windowSource: (() => readonly ListedWindow[] | undefined) | undefined;
 
 /** Test seam: production reads the live window server; a test pins the windows it reasons about. */
 export function setSystemPromptWindowSourceForTesting(
 	source: (() => readonly ListedWindow[] | undefined) | undefined,
 ): void {
-	windowSource = source ?? (() => listWindows({ onScreenOnly: true }));
+	windowSource = source;
 }
 
 /** System dialogs on screen right now; an unreadable window list is reported as none rather than failing. */
 export function currentSystemPrompts(): readonly SystemPrompt[] {
-	const windows = windowSource();
-	return windows === undefined ? [] : classifySystemPrompts(windows);
+	const windows = windowSource === undefined ? listWindows({ onScreenOnly: true }) : windowSource();
+	const prompts = windows === undefined ? [] : classifySystemPrompts(windows);
+	if (windowSource === undefined) matchPromptShells(prompts);
+	return prompts;
 }

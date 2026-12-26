@@ -4,7 +4,12 @@ import { dragProfile } from "./drag-profile.js";
 import { humanCurvePoint } from "./human-motion.js";
 import type { MouseButton } from "./macos-ffi/coregraphics.js";
 import type { SkyLightTargetWindow } from "./macos-ffi/skylight.js";
-import { dragSteps, pointerTravelDuration } from "./macos-input-drag.js";
+import {
+	DRAG_FRAME_MILLISECONDS,
+	MAX_DRAG_DURATION_MILLISECONDS,
+	dragSteps,
+	pointerTravelDuration,
+} from "./macos-input-drag.js";
 import type { GestureSleepOptions } from "./macos-targeted-gesture.js";
 
 /** `flags` is the held-modifier CGEventFlags mask to stamp on the event; undefined leaves the flags alone. */
@@ -112,16 +117,37 @@ export async function postDoubleClick(
 	await postClick(post, position, "left", 2, targetWindow, flags);
 }
 
+/** Called before every move of a drag, and with `releasing` before the button is let go. */
+export type DragCheckpoint = (releasing: boolean) => void | Promise<void>;
+
 /**
- * Press at `from`, move to `to` and release. `checkpoint` is called before every move and throws to stop the drag:
- * the button is then released where the pointer is, and nothing else is sent, so the app is never left mid-drag.
+ * Moves per segment of a path: one for each, so every corner is posted, and the rest of `steps` shared out by length.
+ * They add up to `steps`, or to the segment count when that is larger, so rounding never lengthens the drag.
+ */
+function stepsPerSegment(distances: readonly number[], totalDistance: number, steps: number): number[] {
+	const spare = Math.max(0, steps - distances.length);
+	let fraction = 0;
+	let shared = 0;
+	return distances.map((distance) => {
+		fraction += totalDistance === 0 ? 1 / distances.length : distance / totalDistance;
+		const sharedNow = Math.round(spare * fraction);
+		const segment = 1 + sharedNow - shared;
+		shared = sharedNow;
+		return segment;
+	});
+}
+
+/**
+ * Press at `from`, move to `to` and release. `checkpoint` throws to stop the drag: `cancelDrag` then ends a drag and
+ * drop the app may have begun, and the button is released where the pointer is, so the app is never left mid-drag.
  */
 export async function postDragSequence(
 	post: MousePost,
 	options: DragOptions,
 	targetWindow: SkyLightTargetWindow | undefined,
 	flags?: number,
-	checkpoint: () => void = () => undefined,
+	checkpoint: DragCheckpoint = () => undefined,
+	cancelDrag: () => Promise<void> = async () => undefined,
 ): Promise<void> {
 	const button = options.button ?? "left";
 	const points = [options.from, ...(options.waypoints ?? []), options.to];
@@ -130,16 +156,24 @@ export async function postDragSequence(
 		return previous === undefined ? 0 : Math.hypot(point.x - previous.x, point.y - previous.y);
 	});
 	const totalDistance = distances.reduce((total, distance) => total + distance, 0);
-	const duration = options.duration ?? pointerTravelDuration({ x: 0, y: 0 }, { x: totalDistance, y: 0 });
-	const stepsForDuration = dragSteps(duration);
-	const segmentSteps = distances.map((distance) => {
-		const fraction = totalDistance === 0 ? 1 / distances.length : distance / totalDistance;
-		return Math.max(1, Math.ceil(stepsForDuration * fraction));
-	});
+	// slop-ok: AppKit coalesces closely spaced drag events before the view receives them.
+	const cornersDuration = distances.length > 1 ? DRAG_FRAME_MILLISECONDS * distances.length : 0;
+	const pointMilliseconds =
+		options.duration === undefined && cornersDuration > 0 && cornersDuration <= MAX_DRAG_DURATION_MILLISECONDS
+			? DRAG_FRAME_MILLISECONDS
+			: 0;
+	const duration =
+		options.duration ??
+		Math.min(
+			MAX_DRAG_DURATION_MILLISECONDS,
+			Math.max(pointerTravelDuration({ x: 0, y: 0 }, { x: totalDistance, y: 0 }), cornersDuration),
+		);
+	const segmentSteps = stepsPerSegment(distances, totalDistance, dragSteps(duration));
 	const totalSteps = segmentSteps.reduce((total, steps) => total + steps, 0);
 	await post("down", options.from, button, 1, targetWindow, flags);
 	const started = performance.now();
 	let completedSteps = 0;
+	let sentAt = started;
 	let at = options.from;
 	try {
 		for (let segment = 0; segment < segmentSteps.length; segment += 1) {
@@ -153,21 +187,32 @@ export async function postDragSequence(
 				completedSteps += 1;
 				// Pace against one gesture clock. Sub-ms intervals and native posting time must not
 				// accumulate a minimum 1ms timer for every waypoint or every sample.
-				const remaining = started + (duration * completedSteps) / totalSteps - performance.now();
+				const due = Math.min(
+					started + MAX_DRAG_DURATION_MILLISECONDS,
+					Math.max(started + (duration * completedSteps) / totalSteps, sentAt + pointMilliseconds),
+				);
+				const remaining = due - performance.now();
 				if (remaining > 0) {
 					await sleep(Math.ceil(remaining));
 				}
-				checkpoint();
+				await checkpoint(false);
+				sentAt = performance.now();
 				const position = humanCurvePoint(from, to, step / steps, {
 					profile: dragProfile(),
 					bounds: targetWindow?.bounds,
+					...(options.waypoints === undefined || options.waypoints.length === 0 ? {} : { bowRatio: 0 }),
 				});
 				await post("drag", position, button, 1, targetWindow, flags);
 				at = position;
 			}
 		}
+		await checkpoint(true);
 	} catch (error: unknown) {
-		await post("up", at, button, 1, targetWindow, flags);
+		try {
+			await cancelDrag();
+		} finally {
+			await post("up", at, button, 1, targetWindow, flags);
+		}
 		throw error;
 	}
 	await post("up", options.to, button, 1, targetWindow, flags);

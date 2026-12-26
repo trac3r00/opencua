@@ -39,6 +39,7 @@ import {
 	evaluateDoctor,
 	formatDoctorReport,
 	gatherDoctorFacts,
+	readMacosVersion,
 	requestHelperPermissions,
 	runSelfCheck,
 } from "./doctor.js";
@@ -823,6 +824,7 @@ function grantDependencies(layout: Layout, say: Say, open: boolean, mode: GrantM
 				saveEntryNotes(layout, notes);
 			},
 		},
+		macosVersion: readMacosVersion,
 		settingsRunning: systemSettingsRunning,
 		quitSettings: quitSystemSettings,
 		confirm,

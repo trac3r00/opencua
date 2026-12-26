@@ -84,6 +84,20 @@ int main(void) {
            marker_target_window(@[ entry(0, 0, 4, main) ], 0, main, NO, 0));
     printf("malformed=%u\n",
            marker_target_window(malformed, 20, main, NO, 0));
+    // A permission request: a raised window of a process with no normal one,
+    // over the person's window. And an app's palette beside its document.
+    NSArray *prompt = @[ entry(40, 8, 12, dialog), entry(10, 0, 5, main) ];
+    NSArray *palette = @[ entry(20, 3, 13, side), entry(20, 0, 8, main) ];
+    printf("cursor-prompt=%u level %d\n",
+           marker_target_window(prompt, 40, cursorInDialog, NO, 0),
+           marker_level(prompt, 12));
+    printf("cursor-off-prompt=%u\n",
+           marker_target_window(prompt, 40, cursorInMainOnly, NO, 0));
+    NSArray *framedPrompt = @[ entry(kOverlay, 8, kFrame, dialog), prompt[0] ];
+    printf("cursor-toward-prompt=%u\n",
+           marker_target_window(framedPrompt, 40, cursorNowhere, NO, kFrame));
+    printf("cursor-palette=%u\n",
+           marker_target_window(palette, 20, cursorInSide, NO, 0));
 
     // The cursor rides on its app's frame where that frame is the front of
     // the app's windows (the frame is above a Save panel's service window and

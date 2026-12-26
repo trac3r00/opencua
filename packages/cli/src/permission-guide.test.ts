@@ -105,6 +105,7 @@ function fake(mac: FakeMac) {
 				notes = next;
 			},
 		},
+		macosVersion: () => "26.4",
 		settingsRunning: () => false,
 		quitSettings: async () => true,
 		confirm: async () => false,

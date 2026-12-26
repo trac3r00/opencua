@@ -30,6 +30,7 @@ vi.mock("./macos-ffi/screenshot.js", () => ({
 	...actualScreenshot,
 	captureWindowImage: sckitMock.captureWindowImage,
 	captureWindowImageAsync: async () => sckitMock.captureWindowImage(),
+	screenCaptureAllowed: () => true,
 }));
 
 const { parseRunningApps } = await import("./app-list.js");

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { forAll, gen } from "@opencua/test-support";
-import { detectArchitecture, macosSupported } from "./doctor.js";
+import { accessibilityPane, detectArchitecture, macosSupported } from "./doctor.js";
 
 const hwValues: readonly (string | undefined)[] = [undefined, "1", "1\n", " 1 ", "0", "", "10", "01", "１", "x"];
 const translatedValues: readonly (string | undefined)[] = [undefined, "1", "1\n", "0", "", " 1", "2"];
@@ -77,5 +77,19 @@ describe("#given macOS version strings #when macosSupported runs #then macOS 15,
 		for (const rejected of ["14.7.1", "14.99", "0", "", "unknown", "26abc", "27.beta", "27.", "27.-1", "26..1"]) {
 			expect(macosSupported(rejected)).toBe(false);
 		}
+	});
+});
+
+describe("#given System Settings renamed its Accessibility list #when a person is sent there #then it is named as their macOS shows it", () => {
+	it.each([
+		["15.7", "Accessibility"],
+		["26.4", "Accessibility"],
+		["27.0", "Device Control and Data Access"],
+		["27.2.1", "Device Control and Data Access"],
+		["27.3", "System & App Protection Override"],
+		["28.0", "System & App Protection Override"],
+		["unknown", "Accessibility"],
+	])("on macOS %s it is %s", (version, pane) => {
+		expect(accessibilityPane(version)).toBe(pane);
 	});
 });

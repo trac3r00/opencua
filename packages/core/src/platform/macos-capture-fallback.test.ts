@@ -13,6 +13,7 @@ const captureMocks = vi.hoisted(() => ({
 	assertWindowCaptureNotMasked: vi.fn(),
 	captureWindowImage: vi.fn(),
 	execFile: vi.fn<ExecFileMock>(),
+	screenCaptureAllowed: vi.fn(() => true),
 }));
 
 vi.mock("node:child_process", () => ({
@@ -28,7 +29,7 @@ vi.mock("./macos-ffi/screenshot.js", () => ({
 	getMainDisplayId: vi.fn(),
 	getMainDisplayLogicalSize: vi.fn(),
 	getMainDisplayNativePixelSize: vi.fn(),
-	screenCaptureAllowed: vi.fn(() => true),
+	screenCaptureAllowed: captureMocks.screenCaptureAllowed,
 }));
 
 const { captureMacOSScreenshot, classifyCaptureFailure } = await import("./macos.js");
@@ -46,6 +47,7 @@ beforeEach(() => {
 	captureMocks.assertWindowCaptureNotMasked.mockReset();
 	captureMocks.captureWindowImage.mockReset();
 	captureMocks.execFile.mockReset();
+	captureMocks.screenCaptureAllowed.mockReset().mockReturnValue(true);
 });
 
 describe("#given window adapter error text #when classifying failures #then native NULL is transient", () => {
@@ -110,6 +112,24 @@ describe("#given repeated transient native failure #when retry also fails #then 
 			`window capture failed (transient): ${failure}`,
 		);
 		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(2);
+		expect(captureMocks.execFile).not.toHaveBeenCalled();
+	});
+});
+
+describe("#given Screen Recording revoked while a window is captured #when the capture fails #then nothing that would raise the prompt runs", () => {
+	it.each([
+		["unavailable", "libsckit.dylib not found (looked in /native/libsckit.dylib)"],
+		["transient", "Native ScreenCaptureKit window capture failed for window 42"],
+	])("neither tries again nor runs the command after an %s failure", async (_kind, failure) => {
+		captureMocks.captureWindowImage.mockImplementation(() => {
+			captureMocks.screenCaptureAllowed.mockReturnValue(false);
+			throw new Error(failure);
+		});
+
+		await expect(captureMacOSScreenshot({ width: 1920, height: 1080 }, 42)).rejects.toMatchObject({
+			name: "ScreenRecordingRefusedError",
+		});
+		expect(captureMocks.captureWindowImage).toHaveBeenCalledTimes(1);
 		expect(captureMocks.execFile).not.toHaveBeenCalled();
 	});
 });

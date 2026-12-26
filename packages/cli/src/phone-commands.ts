@@ -165,6 +165,8 @@ export function registerPhoneCommands(program: Command, deps: PhoneCommandDeps =
 		.option("--coord-space <space>", "pixel, point, normalized, or hid", "pixel")
 		.option("--confirm-risky", "Confirm risky action label")
 		.option("--observe-after", "Re-observe after tapping")
+		.option("--expect-text <text>", "Check for visible text after tapping without repeating input")
+		.option("--expect-timeout-ms <ms>", "Limit the wait for text", Number)
 		.action(
 			async (
 				target: string | undefined,
@@ -174,6 +176,8 @@ export function registerPhoneCommands(program: Command, deps: PhoneCommandDeps =
 					coordSpace?: PhoneCoordinateSpace;
 					confirmRisky?: boolean;
 					observeAfter?: boolean;
+					expectText?: string;
+					expectTimeoutMs?: number;
 				},
 			) => {
 				const client = await createClient(optsOf());
@@ -188,6 +192,8 @@ export function registerPhoneCommands(program: Command, deps: PhoneCommandDeps =
 					...(cmdOpts.coordSpace === undefined ? {} : { coordSpace: cmdOpts.coordSpace }),
 					...(cmdOpts.confirmRisky === true ? { confirmRisky: true } : {}),
 					...(cmdOpts.observeAfter === true ? { observeAfter: true } : {}),
+					...(cmdOpts.expectText === undefined ? {} : { expectText: cmdOpts.expectText }),
+					...(cmdOpts.expectTimeoutMs === undefined ? {} : { expectTimeoutMs: cmdOpts.expectTimeoutMs }),
 				};
 				const result = await client.act(req);
 				emit(result);

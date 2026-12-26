@@ -156,6 +156,7 @@ function guide(tcc: FakeTcc, run: GuideRun) {
 				notes = next;
 			},
 		},
+		macosVersion: () => "26.4",
 		settingsRunning: () => tcc.settingsRunning,
 		quitSettings: async () => {
 			calls.push("quit System Settings");

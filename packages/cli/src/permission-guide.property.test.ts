@@ -45,6 +45,7 @@ function baseDeps(state: MutableState, switches: boolean[], calls: string[]): Gr
 		},
 		identity: () => THIS_BUILD,
 		notes: { read: () => ({}), write: () => {} },
+		macosVersion: () => "26.4",
 		settingsRunning: () => false,
 		quitSettings: async () => true,
 		confirm: async () => false,
@@ -99,6 +100,7 @@ function entriesMac(start: Readonly<Record<TccService, Entry>>, startNotes: Entr
 				notes = next;
 			},
 		},
+		macosVersion: () => "26.4",
 		settingsRunning: () => open,
 		quitSettings: async () => {
 			calls.push("quit");

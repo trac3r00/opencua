@@ -63,6 +63,7 @@ export interface PreflightOptions {
 	/** The input acts on the app, not a window (a menu command), so a windowless observation may authorize it. */
 	readonly appLevel?: boolean;
 	readonly restoreMinimized?: boolean;
+	readonly minimizedPress?: number;
 }
 
 export interface GuardedComputerInterface extends ComputerInterface {

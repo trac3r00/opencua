@@ -1,17 +1,23 @@
-import { isSystemCallHost } from "./macos-call-helpers.js";
+import { isSystemCallHost, isSystemPromptHost } from "./macos-call-helpers.js";
 import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
 import type { ListedWindow } from "./macos-ffi/window-list.js";
 import { listWindows } from "./macos-ffi/window-list.js";
 import { findRunningApplication } from "./macos-ffi/workspace.js";
 import type { MacOSWindowInfo } from "./macos-window-target.js";
 import { isOwnedSurfacePid } from "./owned-surfaces.js";
+import { isSystemPromptOwner } from "./system-prompts.js";
+import { DOCK_LAYER } from "./window-stacking.js";
 
 const OPEN_WINDOWS_ATTEMPTS = 3;
 const OPEN_WINDOWS_RETRY_DELAY_MILLISECONDS = 30;
 /** The helper binary gets a deadline because it can hang, not only fail, when macOS refuses it. */
 const BINARY_LISTING_TIMEOUT_MILLISECONDS = 5_000;
-/** App windows live at layer 0; menu bar items, Control Centre and drag helpers sit above them. */
+/** Most app windows live at layer 0; menu bar items, Control Centre and drag helpers sit above every app window. */
 const NORMAL_WINDOW_LAYER = 0;
+/** Apple's call banners. */
+const NOTIFICATION_WINDOW_LAYER = 21;
+/** A raised window smaller than this is a placeholder or a badge, not something to work in. */
+const MIN_RAISED_WINDOW_EDGE = 20;
 /** opencua-owned surfaces sit one level below normal windows so agent input never raises them over the person's work. */
 const OWNED_SURFACE_LAYER = -1;
 
@@ -24,30 +30,49 @@ export interface OpenWindowsSources {
 	readonly listBinary: () => Promise<readonly MacOSWindowInfo[]>;
 }
 
+type ApplicationForPid = (pid: number) => { readonly bundleId: string; readonly path: string } | undefined;
+
 /**
- * Normal app windows plus Apple's call-banner helpers at notification layer 21.
+ * Whether a window above or below the normal layer is one to work in. An app raises some of its own, a tool palette (3)
+ * or a modal alert (8), and stays below the Dock; from there up are the Dock, the menu bar, open menus and overlays,
+ * and of those only macOS's own requests count.
+ */
+function isTargetableOffNormalLayer(window: ListedWindow, applicationForPid: ApplicationForPid): boolean {
+	if (window.layer < NORMAL_WINDOW_LAYER) {
+		return window.layer === OWNED_SURFACE_LAYER && isOwnedSurfacePid(window.ownerPid);
+	}
+	if (window.layer === NOTIFICATION_WINDOW_LAYER) {
+		const application = applicationForPid(window.ownerPid);
+		if (application !== undefined && isSystemCallHost(application.bundleId, application.path)) return true;
+	}
+	if (
+		window.onScreen === false ||
+		window.alpha === 0 ||
+		window.bounds.width < MIN_RAISED_WINDOW_EDGE ||
+		window.bounds.height < MIN_RAISED_WINDOW_EDGE
+	) {
+		return false;
+	}
+	if (window.layer >= DOCK_LAYER && !isSystemPromptOwner(window.ownerName)) return false;
+	const application = applicationForPid(window.ownerPid);
+	if (application === undefined) return false;
+	return window.layer < DOCK_LAYER || isSystemPromptHost(application.bundleId, application.path);
+}
+
+/**
+ * Normal app windows, the ones an app raises above them (a tool palette, a modal alert), macOS's permission requests
+ * and alerts at whatever layer they are shown, and Apple's call-banner helpers at notification layer 21.
  * Bundle identity and system path prove the helper, never its localized owner label.
  * Approval and observation guards still apply to the helper's own pid and bundle ID.
  */
 export function targetableWindows(
 	listed: readonly ListedWindow[],
-	applicationForPid: (
-		pid: number,
-	) => { readonly bundleId: string; readonly path: string } | undefined = findRunningApplication,
+	applicationForPid: ApplicationForPid = findRunningApplication,
 ): readonly MacOSWindowInfo[] {
 	const windows: MacOSWindowInfo[] = [];
 	for (const window of listed) {
-		if (window.layer !== NORMAL_WINDOW_LAYER) {
-			const ownedSurface = window.layer === OWNED_SURFACE_LAYER && isOwnedSurfacePid(window.ownerPid);
-			if (window.layer !== 21 && !ownedSurface) {
-				continue;
-			}
-			if (!ownedSurface) {
-				const application = applicationForPid(window.ownerPid);
-				if (application === undefined || !isSystemCallHost(application.bundleId, application.path)) {
-					continue;
-				}
-			}
+		if (window.layer !== NORMAL_WINDOW_LAYER && !isTargetableOffNormalLayer(window, applicationForPid)) {
+			continue;
 		}
 		windows.push({
 			id: window.id,

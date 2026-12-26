@@ -49,6 +49,7 @@ export type TargetWindowResolution =
 
 export interface TargetWindowPolicy {
 	readonly allowOffscreen?: boolean;
+	readonly requireDrawnEvidence?: boolean;
 }
 
 /**
@@ -58,7 +59,8 @@ export interface TargetWindowPolicy {
  * same app. Without an id, only on-screen windows are candidates, `onscreenWindowIds` is in
  * the WindowServer's front-to-back order, so a position picks the frontmost window under it (where
  * windows overlap, the one the person sees there) and the fallback is the app's front window, never
- * whatever order the listing returned.
+ * whatever order the listing returned. A tool palette floats in front of the document it serves, so that fallback
+ * takes a raised window only when the app shows no normal one.
  */
 export function resolveTargetWindow(
 	windows: readonly MacOSWindowInfo[],
@@ -76,12 +78,17 @@ export function resolveTargetWindow(
 	}
 	const frontToBack = new Map(onscreenWindowIds.map((id, index) => [id, index] as const));
 	const visibleWindows = visibleWindowsForPid(windows, pid);
-	const onscreen = visibleWindows.filter((window) => frontToBack.has(window.id));
+	const drawn = (window: MacOSWindowInfo) =>
+		policy.requireDrawnEvidence ? window.onScreen === true : window.onScreen !== false;
+	const onscreen = visibleWindows.filter((window) => drawn(window) && frontToBack.has(window.id));
 
 	if (windowId !== undefined) {
 		const requested = visibleWindows.find((window) => window.id === windowId);
 		if (requested === undefined) {
 			return { kind: "unavailable", reason: `window ${windowId} is no longer open for this app` };
+		}
+		if (frontToBack.has(windowId) && !drawn(requested)) {
+			return { kind: "unavailable", reason: `window ${windowId} changed visibility; observe it again` };
 		}
 		if (!frontToBack.has(windowId) && policy.allowOffscreen !== true) {
 			return {
@@ -104,7 +111,7 @@ export function resolveTargetWindow(
 			(frontToBack.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (frontToBack.get(right.id) ?? Number.MAX_SAFE_INTEGER),
 	);
 	const containing = position === undefined ? undefined : ordered.find((window) => containsPoint(window, position));
-	const target = containing ?? ordered[0];
+	const target = containing ?? ordered.find((window) => (window.layer ?? 0) <= 0) ?? ordered[0];
 	if (target === undefined) {
 		return { kind: "unavailable", reason: "this app has no window on the current space" };
 	}

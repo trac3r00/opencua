@@ -65,7 +65,14 @@ vi.mock("./macos-ffi/corefoundation.js", () => ({
 	toCFString: (value: string) => value,
 	withCFString: <T>(value: string, use: (s: string) => T) => use(value),
 }));
-vi.mock("./keyboard-fence.js", () => ({ awaitAccessibilityWriteSettled: async () => undefined }));
+vi.mock("./keyboard-fence.js", () => ({
+	awaitKeyboardFence: async () => ({ waited: false, events: 0, elapsedMs: 0 }),
+	PendingWrites: class {
+		note(): void {}
+		async settle(): Promise<void> {}
+		clear(): void {}
+	},
+}));
 
 const { MacOSInputController } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");

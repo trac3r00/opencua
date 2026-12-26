@@ -68,6 +68,15 @@ describe("#given a background cursor marker #when choosing where to stack it #th
 		});
 	});
 
+	it("sits on a permission request or a palette that holds it, at that window's level, and nowhere once it is outside", async () => {
+		expect(await decisions()).toMatchObject({
+			"cursor-prompt": "12 level 8",
+			"cursor-off-prompt": "0",
+			"cursor-toward-prompt": "50",
+			"cursor-palette": "13",
+		});
+	});
+
 	it("rides on its app's window frame where that frame is in front, and on a sheet in front of the frame", async () => {
 		expect(await decisions()).toMatchObject({
 			"cursor-on-frame": "50",

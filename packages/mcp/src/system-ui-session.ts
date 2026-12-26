@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+	ComputerInterface,
 	ElementQuery,
 	HostCapabilities,
 	InputDelivery,
@@ -62,6 +63,8 @@ export interface SystemUiSessionOptions extends SystemUiSeams {
 	readonly allowedBundleIds: readonly string[] | undefined;
 	readonly probeHost: () => HostCapabilities;
 	readonly stopSwitch?: StopStatusSource;
+	/** Draws the agent's cursor where an action lands; without it nothing is drawn. */
+	readonly cursor?: Pick<ComputerInterface, "glideScreenPointer" | "hideScreenPointer">;
 }
 
 interface Observation {
@@ -248,6 +251,39 @@ export class SystemUiSession {
 			this.requireAwayToShow(systemUiActionShows(element, action), `${action} on ${describe(element)}`, "system-ui");
 		const away = checkPresence();
 		const sent = { route: "accessibility", action };
+		if (systemUiActionShows(element, action) && element.frame.width > 0 && element.frame.height > 0) {
+			return await this.underCursor(centre(element.frame), () =>
+				this.dispatch(snapshot, element, action, checkPresence, sent, away),
+			);
+		}
+		return await this.dispatch(snapshot, element, action, checkPresence, sent, away);
+	}
+
+	/** Runs `act` with the drawn cursor on `point`: it is there before the action, and gone once the result is read. */
+	private async underCursor(point: Point, act: () => Promise<ToolResult>): Promise<ToolResult> {
+		try {
+			await this.options.cursor?.glideScreenPointer?.(point);
+			return await act();
+		} finally {
+			this.options.cursor?.hideScreenPointer?.();
+		}
+	}
+
+	private async dispatch(
+		snapshot: SystemUiSnapshot,
+		element: SystemUiElement,
+		action: string,
+		checkPresence: () => boolean,
+		sent: Record<string, unknown>,
+		away: boolean,
+	): Promise<ToolResult> {
+		let refusal: ToolResult | undefined;
+		const beforeDispatch = (): boolean => {
+			refusal = this.policyRefusal(snapshot.target, true);
+			if (refusal !== undefined) return false;
+			checkPresence();
+			return true;
+		};
 		if (snapshot.target === "notificationcenter") {
 			const center = snapshot.notifications;
 			const item = center?.items.find((item) =>
@@ -256,18 +292,12 @@ export class SystemUiSession {
 			if (center?.status !== "open" || item === undefined) {
 				throw invalid("Choose one observed element_index and action from notifications.items.");
 			}
-			// The full identity walk may take time. Check the stop switch, host policy and presence again at dispatch.
-			let refusal: ToolResult | undefined;
-			await this.source.act(snapshot, element.id, action, () => {
-				refusal = this.policyRefusal(snapshot.target, true);
-				if (refusal !== undefined) return false;
-				checkPresence();
-				return true;
-			});
+			await this.source.act(snapshot, element.id, action, beforeDispatch);
 			if (refusal !== undefined) return refusal;
 			return await this.outcome(snapshot, element, sent, away, item.id);
 		}
-		await this.source.act(snapshot, element.id, action);
+		await this.source.act(snapshot, element.id, action, beforeDispatch);
+		if (refusal !== undefined) return refusal;
 		return await this.outcome(snapshot, element, sent, away);
 	}
 
@@ -277,9 +307,15 @@ export class SystemUiSession {
 		point: Point,
 		button: "left" | "right",
 	): Promise<ToolResult> {
-		const away = this.requireAwayToShow(true, `A pointer click on ${describe(element)}`, "pointer");
-		await this.pointerClick(point, button);
-		return await this.outcome(snapshot, element, { route: "pointer", point }, away);
+		const checkPresence = () => this.requireAwayToShow(true, `A pointer click on ${describe(element)}`, "pointer");
+		checkPresence();
+		return await this.underCursor(point, async () => {
+			const refusal = this.policyRefusal(snapshot.target, true);
+			if (refusal !== undefined) return refusal;
+			const away = checkPresence();
+			await this.pointerClick(point, button);
+			return await this.outcome(snapshot, element, { route: "pointer", point }, away);
+		});
 	}
 
 	/**

@@ -82,6 +82,10 @@ console.log(stream.endReason); // "frames" | "duration" | "stopped" | "aborted" 
 - Guarded: a read of another pid, app or window, or one not bound to a window, ends the stream with
   `SdkError("OBSERVATION_REQUIRED")`. One stream runs per session at a time (`STREAM_ACTIVE`).
 
+For a quiet window, set `maxIntervalMs` above a positive `intervalMs` to double the gap between identical reads,
+up to that cap in whole ticks. A change returns to the base cadence. A change during a gap, including a new
+prompt, is detected on the next read. Omit the cap for fixed-rate capture.
+
 Use `delivery: "latest"` for a slow consumer. The stream keeps probing, replaces pending changes with
 the newest one and preserves handoff frames. `maxFrames` counts deliveries. These snapshots are for
 perception, not input: use a separate action session or end the stream and observe again for fresh IDs.
@@ -95,7 +99,7 @@ returns `undefined`. Call `reader.reset()` on shutdown; copy bytes before retain
 import { forwardSharedFrames } from "@opencua/sdk";
 
 await forwardSharedFrames(
-  preview.live({ delivery: "latest", intervalMs: 100, onlyOnChange: true, signal }),
+  preview.live({ delivery: "latest", intervalMs: 100, maxIntervalMs: 400, onlyOnChange: true, signal }),
   sendAndAwaitWorkerAck,
   { consent: hasLocalSharingConsent },
 );

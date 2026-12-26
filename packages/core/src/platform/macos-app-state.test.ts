@@ -1978,7 +1978,9 @@ describe("#given a server that keeps element ids across reads #when a window's t
 
 		await computer.performAction(TARGET_PID, 1, "AXPress");
 
-		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 2, "AXPress");
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 2, "AXPress", {
+			offThread: true,
+		});
 		await computer.close();
 	});
 
@@ -2144,7 +2146,9 @@ describe("#given a server that keeps element ids across reads #when a window's t
 		await computer.performAction(TARGET_PID, 1, "AXPress");
 
 		expect(ids(second)).toEqual({ Replace: 0, Save: 1, Cancel: 2 });
-		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 1, "AXPress");
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 1, "AXPress", {
+			offThread: true,
+		});
 		await computer.close();
 	});
 });
@@ -2310,7 +2314,9 @@ describe("#given a noisy accessibility tree #when get_app_state runs #then non-d
 
 		expect(state.elements.map((element) => element.id)).toEqual([5]);
 		await computer.performAction(TARGET_PID, state.elements[0]?.id ?? -1, "AXPress");
-		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, "AXPress");
+		expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, "AXPress", {
+			offThread: true,
+		});
 	});
 });
 
@@ -2470,6 +2476,31 @@ describe("#given a prior get_app_state #when reading the screenshot viewport #th
 	});
 });
 
+describe("#given a password window was observed #when text or a key is sent to it #then it is refused before anything is sent", () => {
+	it("refuses set_value and focused typing, and leaves other apps alone", async () => {
+		childProcessMock.execFile.mockReset();
+		childProcessMock.execFile.mockImplementation((_file, _args, _options, callback) => {
+			callback(
+				null,
+				JSON.stringify([
+					{ name: "SecurityAgent", bundleId: "com.apple.SecurityAgent", pid: TARGET_PID, isActive: false },
+				]),
+				"",
+			);
+		});
+		const computer = new MacOSHostComputer({ delivery: "background" });
+		await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+		accessibilityMock.setValueByIndex.mockClear();
+		accessibilityMock.typeIntoFocusedAXElement.mockClear();
+
+		await expect(computer.setValue(TARGET_PID, 0, "hunter2")).rejects.toMatchObject({ code: "PASSWORD_PROMPT" });
+		await expect(computer.typeIntoFocused(TARGET_PID, "hunter2")).rejects.toMatchObject({ code: "PASSWORD_PROMPT" });
+		expect(accessibilityMock.setValueByIndex).not.toHaveBeenCalled();
+		expect(accessibilityMock.typeIntoFocusedAXElement).not.toHaveBeenCalled();
+		await computer.close();
+	});
+});
+
 describe("#given no prior get_app_state #when reading the screenshot viewport #then it derives one from the current window", () => {
 	it("derives the viewport from the live target window", async () => {
 		const computer = new MacOSHostComputer();
@@ -2616,7 +2647,9 @@ describe("#given an inactive observed app #when opening a native menu #then the 
 				expect.any(Function),
 				"menu",
 			);
-			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, action);
+			expect(accessibilityMock.performActionByIndex).toHaveBeenCalledWith(TARGET_PID, 5, action, {
+				offThread: true,
+			});
 			expect(held).toBe(false);
 		} finally {
 			activation.mockRestore();

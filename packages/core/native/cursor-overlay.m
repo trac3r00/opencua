@@ -1267,8 +1267,8 @@ static NSBezierPath *drag_anchor_path(void) {
 @end
 
 // Background markers never float above the user's work. Each one is stacked
-// directly above the frontmost on-screen normal window of the app it drives, so
-// any window the user brings in front of that app also covers its cursor, and a
+// directly above the frontmost on-screen window of the app it drives, so any
+// window the user brings in front of that app also covers its cursor, and a
 // target with no on-screen window (hidden, minimized, another Space) hides it.
 // `windows` is a front-to-back CGWindowListCopyWindowInfo result.
 typedef struct {
@@ -1312,7 +1312,11 @@ static BOOL same_rect(CGRect a, CGRect b) {
 // (top-left origin): the frontmost of the app's normal windows that holds the
 // marker's centre, or `frame`, the app's own window frame, where that is in
 // front of them there (a frame is already above everything drawn for the
-// window it follows, a Save panel's service window included). With
+// window it follows, a Save panel's service window included). A window raised
+// above the normal ones (a palette, a modal alert, a permission request) counts
+// only where it holds the marker and no normal window does: a raised overlay
+// lies over the person's windows too, and the marker would follow it there. On
+// its way to a raised window the marker rides on the app's window frame. With
 // `exactBounds` it is the app's window at exactly `markerRect`: the window a
 // frame command means when it names none.
 static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
@@ -1323,16 +1327,27 @@ static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
   }
   CGPoint centre = CGPointMake(NSMidX(markerRect), NSMidY(markerRect));
   CGWindowID frontmost = kCGNullWindowID;
+  CGWindowID raised = kCGNullWindowID;
+  CGWindowID framed = kCGNullWindowID;
   for (NSDictionary *info in windows) {
     WindowEntry window;
     if (!window_entry(info, &window)) {
       continue;
     }
-    if (!exactBounds && frame != kCGNullWindowID && window.number == frame &&
-        CGRectContainsPoint(window.bounds, centre)) {
-      return frame;
+    if (!exactBounds && frame != kCGNullWindowID && window.number == frame) {
+      if (CGRectContainsPoint(window.bounds, centre)) {
+        return frame;
+      }
+      framed = frame;
     }
-    if (window.owner != pid || window.layer != 0) {
+    if (window.owner != pid || window.layer < 0) {
+      continue;
+    }
+    if (window.layer > 0) {
+      if (raised == kCGNullWindowID &&
+          CGRectContainsPoint(window.bounds, centre)) {
+        raised = window.number;
+      }
       continue;
     }
     if (exactBounds) {
@@ -1348,7 +1363,24 @@ static CGWindowID marker_target_window(NSArray<NSDictionary *> *windows,
       return window.number;
     }
   }
-  return exactBounds ? kCGNullWindowID : frontmost;
+  if (exactBounds) {
+    return kCGNullWindowID;
+  }
+  if (raised != kCGNullWindowID) {
+    return raised;
+  }
+  return frontmost != kCGNullWindowID ? frontmost : framed;
+}
+
+// The level a marker takes to sit right above window `number`: that window's.
+static int marker_level(NSArray<NSDictionary *> *windows, CGWindowID number) {
+  for (NSDictionary *info in windows) {
+    WindowEntry window;
+    if (window_entry(info, &window) && window.number == number) {
+      return window.layer;
+    }
+  }
+  return NSNormalWindowLevel;
 }
 
 // Whether process `owner` draws windows for app `app`. AppKit's Save and Open
@@ -1446,7 +1478,8 @@ static void stack_marker_window(NSWindow *window, NSNumber *key,
   }
   // Stacked just above the window the agent works in: visible exactly where
   // that window is, and covered with it by whatever the person keeps in front.
-  [window setLevel:target == frameNumber ? frame.level : NSNormalWindowLevel];
+  [window setLevel:target == frameNumber ? frame.level
+                                         : marker_level(windows, target)];
   [window orderWindow:NSWindowAbove relativeTo:(NSInteger)target];
 }
 
@@ -3068,9 +3101,10 @@ int main(int argc, const char *argv[]) {
     [gWindow setBackgroundColor:[NSColor clearColor]];
     [gWindow setHasShadow:NO];
     [gWindow setIgnoresMouseEvents:YES];
-    // Stay above notification banners while remaining a non-interactive,
-    // non-activating overlay.
-    [gWindow setLevel:NSStatusWindowLevel];
+    // Stay above notification banners, open menus and the system's panels, which
+    // it is drawn over when the agent works in them, while remaining a
+    // non-interactive, non-activating overlay.
+    [gWindow setLevel:NSPopUpMenuWindowLevel + 1];
     [gWindow
         setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces |
                               NSWindowCollectionBehaviorStationary |

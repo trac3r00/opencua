@@ -17,7 +17,7 @@ mock.module("node:timers/promises", () => ({
 }));
 
 const { postDragSequence, primerPosition, gesturePrimerSettleMilliseconds } = await import("./macos-input-pointer.js");
-const { dragSteps } = await import("./macos-input-drag.js");
+const { dragSteps, pointerTravelDuration } = await import("./macos-input-drag.js");
 
 const nowSpy = spyOn(performance, "now").mockImplementation(() => clock);
 
@@ -60,7 +60,83 @@ function wellFormed(events: readonly Recorded[]): void {
 	expect(events.slice(1, -1).every((event) => event.kind === "drag")).toBe(true);
 }
 
+/** The moves reach every corner exactly, in path order; other samples may lie between two corners. */
+function expectCornersInOrder(events: readonly Recorded[], corners: readonly Point[]): void {
+	let reached = 0;
+	for (const { kind, position } of events) {
+		const corner = corners[reached];
+		if (kind === "drag" && position.x === corner?.x && position.y === corner.y) reached += 1;
+	}
+	expect(reached).toBe(corners.length);
+}
+
 const intPoint: Gen<Point> = gen.record({ x: gen.int(-2000, 2000), y: gen.int(-2000, 2000) });
+
+it("paces dense default paths without collapsing corners after a delayed post", async () => {
+	resetClock();
+	const sent: number[] = [];
+	const { events, post } = recorder();
+	const from = { x: 0, y: 0 };
+	const waypoints = Array.from({ length: 20 }, (_, x) => ({ x, y: x % 2 }));
+	await postDragSequence(
+		async (...event) => {
+			await post(...event);
+			if (event[0] !== "drag") return;
+			sent.push(clock);
+			if (sent.length === 2) clock += 40;
+		},
+		{ from, waypoints, to: from },
+		undefined,
+	);
+	expect(sent.length).toBeGreaterThanOrEqual(21);
+	for (const [i, time] of sent.entries()) expect(time - (sent[i - 1] ?? 0)).toBeGreaterThanOrEqual(16);
+	expectCornersInOrder(events, [...waypoints, from]);
+});
+
+it("does not stretch a default path of many short segments and one long one", async () => {
+	resetClock();
+	const { events, post } = recorder();
+	const waypoints = Array.from({ length: 20 }, (_, index) => ({ x: index + 1, y: index % 2 }));
+	const to = { x: 200, y: 0 };
+	await postDragSequence(post, { from: { x: 0, y: 0 }, waypoints, to }, undefined);
+	expect(clock).toBe(336);
+	expectCornersInOrder(events, [...waypoints, to]);
+});
+
+it.each([1875, 1876, 4000])("keeps a default path of %i segments within the 30 second limit", async (segments) => {
+	resetClock();
+	const { events, post } = recorder();
+	const corners = Array.from({ length: segments }, (_, index) => ({ x: index + 1, y: index % 2 }));
+	const to = { x: segments, y: (segments - 1) % 2 };
+	await postDragSequence(post, { from: { x: 0, y: 0 }, waypoints: corners.slice(0, -1), to }, undefined);
+	expect(clock).toBe(30_000);
+	wellFormed(events);
+	expectCornersInOrder(events, corners);
+});
+
+it("#given any default path with waypoints #when it is dragged #then every corner is posted in order within the planned duration", async () => {
+	const run = await forAllAsync(
+		gen.record({ from: intPoint, to: intPoint, waypoints: gen.array(intPoint, { min: 1, max: 30 }) }),
+		async ({ from, to, waypoints }) => {
+			resetClock();
+			const { events, post } = recorder();
+			await postDragSequence(post, { from, to, waypoints }, undefined);
+			const corners = [...waypoints, to];
+			let distance = 0;
+			let previous = from;
+			for (const corner of corners) {
+				distance += Math.hypot(corner.x - previous.x, corner.y - previous.y);
+				previous = corner;
+			}
+			const planned = Math.max(pointerTravelDuration({ x: 0, y: 0 }, { x: distance, y: 0 }), 16 * corners.length);
+			expect(clock).toBeLessThanOrEqual(planned + 16);
+			wellFormed(events);
+			expectCornersInOrder(events, corners);
+		},
+		{ cases: 150 },
+	);
+	expect(run.cases).toBe(150);
+});
 
 it("#given drag options with waypoints and a fake gesture clock #when postDragSequence runs #then sleep stays within duration plus one tick and bad durations reject before pressing (fix 329256f)", async () => {
 	const run = await forAllAsync(
@@ -241,4 +317,16 @@ it("#given a drag that completes or is stopped by checkpoint or a failing drag p
 		{ cases: 200 },
 	);
 	expect(run.cases).toBe(200);
+});
+
+it("keeps the lines between waypoints straight", async () => {
+	resetClock();
+	const { events, post } = recorder();
+	await postDragSequence(
+		post,
+		dragOptions({ x: 0, y: 0 }, { x: 300, y: 300 }, [{ x: 300, y: 0 }], undefined),
+		undefined,
+	);
+	const offLine = events.map(({ position }) => Math.min(Math.abs(position.y), Math.abs(position.x - 300)));
+	expect(Math.max(...offLine)).toBe(0);
 });

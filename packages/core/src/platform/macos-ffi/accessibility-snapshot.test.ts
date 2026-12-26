@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { vi } from "@opencua/test-support";
+import { vi, withOffThreadForm } from "@opencua/test-support";
 
 const koffiMock = vi.hoisted(() => {
 	type Reference = {
@@ -186,12 +186,14 @@ const koffiMock = vi.hoisted(() => {
 			location: Number(buffer.readBigInt64LE(0)),
 			length: Number(buffer.readBigInt64LE(8)),
 		})),
-		AXUIElementPerformAction: vi.fn((element: Reference, action: Reference) => {
-			if (action.value === undefined || !element.actions?.includes(action.value)) return -25206;
-			if (element === targetButton && action.value === "AXPress") observableState.pressCount += 1;
-			if (action.value === "AXPress") observableState.pressedTitles.push(element.attributes?.["AXTitle"] ?? "");
-			return 0;
-		}),
+		AXUIElementPerformAction: withOffThreadForm(
+			vi.fn((element: Reference, action: Reference): number => {
+				if (action.value === undefined || !element.actions?.includes(action.value)) return -25206;
+				if (element === targetButton && action.value === "AXPress") observableState.pressCount += 1;
+				if (action.value === "AXPress") observableState.pressedTitles.push(element.attributes?.["AXTitle"] ?? "");
+				return 0;
+			}),
+		),
 		AXUIElementSetAttributeValue: vi.fn((element: Reference, attribute: Reference, value: Reference) => {
 			if (element === applicationElement && attribute.value === "AXManualAccessibility") return 0;
 			if (element !== textField) return -25205;
@@ -248,7 +250,8 @@ const koffiMock = vi.hoisted(() => {
 				}
 				const value = attribute.value === undefined ? undefined : element.attributes?.[attribute.value];
 				if (value === undefined) return -25205;
-				outValue[0] = { type: attribute.value === "AXFocused" ? "boolean" : "string", value };
+				const isBoolean = attribute.value === "AXFocused" || attribute.value === "AXMinimized";
+				outValue[0] = { type: isBoolean ? "boolean" : "string", value };
 				return 0;
 			},
 		),
@@ -485,6 +488,43 @@ describe("#given an app that stops answering after its root probe", () => {
 		expect(tree.truncated).toBe(false);
 		expect(tree.timedOut).toBeUndefined();
 	});
+});
+
+it("presses a minimized window's own button, and refuses it once moved, in the title bar or restored", async () => {
+	const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+	const button = koffiMock.targetButton;
+	const attributes = button.attributes;
+	const windowAttributes = koffiMock.windowElement.attributes;
+	if (!attributes || !windowAttributes) throw new Error("fixture attributes missing");
+	const nativePress = koffiMock.accessibilityFunctions.AXUIElementPerformAction;
+	const tree = extractAccessibilityTree(process.pid, { windowId: 42 });
+	const target = tree.elements.find((entry) => entry.label === "Target Button");
+	if (!target) throw new Error("missing target");
+	const press = () => performActionByIndex(process.pid, target.id, "AXPress", { minimizedWindowId: 42 });
+	try {
+		windowAttributes["AXMinimized"] = "true";
+		button.window = koffiMock.hiddenWindowElement;
+		expect(press).toThrow(/observed document/);
+		button.window = koffiMock.windowElement;
+		attributes["AXSubrole"] = "AXCloseButton";
+		expect(press).toThrow(/observed document/);
+		Reflect.deleteProperty(attributes, "AXSubrole");
+		expect(nativePress).not.toHaveBeenCalled();
+
+		await press();
+		expect(nativePress).toHaveBeenCalledTimes(1);
+		expect(koffiMock.observableState.pressCount).toBe(1);
+
+		windowAttributes["AXMinimized"] = "false";
+		expect(press).toThrow(/window changed/);
+		Reflect.deleteProperty(windowAttributes, "AXMinimized");
+		expect(press).toThrow(/window changed/);
+		expect(nativePress).toHaveBeenCalledTimes(1);
+	} finally {
+		Reflect.deleteProperty(windowAttributes, "AXMinimized");
+		Reflect.deleteProperty(attributes, "AXSubrole");
+		button.window = undefined;
+	}
 });
 
 describe("#given an app whose replies are slow under load", () => {
@@ -1542,6 +1582,30 @@ describe("#given an AX element index from an accessibility snapshot", () => {
 		);
 		performActionByIndex(process.pid, button?.id ?? -1, "AXPress");
 		expect(koffiMock.observableState.pressCount).toBe(1);
+	});
+
+	it("#when a button is pressed off this thread #then the call returns before the app is done and settles after", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		const button = extractAccessibilityTree(process.pid).elements.find(
+			(element) => element.label === "Target Button",
+		);
+
+		const pressed = performActionByIndex(process.pid, button?.id ?? -1, "AXPress", { offThread: true });
+		expect(koffiMock.observableState.pressCount).toBe(0);
+		await pressed;
+		expect(koffiMock.observableState.pressCount).toBe(1);
+	});
+
+	it("#when the app refuses a press sent off this thread #then the promise rejects with the native error", async () => {
+		const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
+		const button = extractAccessibilityTree(process.pid).elements.find(
+			(element) => element.label === "Target Button",
+		);
+		koffiMock.accessibilityFunctions.AXUIElementPerformAction.mockImplementationOnce(() => -25204);
+
+		await expect(performActionByIndex(process.pid, button?.id ?? -1, "AXPress", { offThread: true })).rejects.toThrow(
+			"AXUIElementPerformAction failed with AXError -25204",
+		);
 	});
 });
 

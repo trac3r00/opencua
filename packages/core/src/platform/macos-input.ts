@@ -27,6 +27,9 @@ import type {
 	ScrollOptions,
 } from "../types/index.js";
 import { type AppTurnOptions, AppTurns, type InputTurnKeeper } from "./app-turn.js";
+import { hasCursorLanes } from "./cursor-lanes.js";
+import { CursorKeyedObservations } from "./cursor-observations.js";
+import { DropGuard } from "./drop-guard.js";
 import { hostOfHelperWindow } from "./field-editor-host.js";
 import { humanCurvePoint, pinchEventPlan } from "./human-motion.js";
 import { isIphoneMirroringBundle, planHidKeystrokes } from "./iphone-mirroring.js";
@@ -42,6 +45,7 @@ import {
 	focusedWindowShowsFilePanel,
 	panelWindowsForPid,
 	raiseWindowInApp,
+	webContentAtScreenPoint,
 	windowIdsAtScreenPoint,
 	windowTitlesForPid,
 } from "./macos-ffi/accessibility.js";
@@ -59,6 +63,7 @@ import { NOOP_POINTER_OVERLAY, type PointerOverlay, type ScrollDirection } from 
 import { onlineDisplayBounds } from "./macos-ffi/display-list.js";
 import { filePanelServicePid, filePanelServiceWindowOrder, serviceClientPid } from "./macos-ffi/file-panel-service.js";
 import { isScreenLocked } from "./macos-ffi/lock-screen.js";
+import { dragPasteboardChangeCount } from "./macos-ffi/pasteboard.js";
 import { type DisplaySleepAssertion, NOOP_DISPLAY_SLEEP } from "./macos-ffi/power.js";
 import { processStartTime } from "./macos-ffi/process-info.js";
 import {
@@ -70,11 +75,17 @@ import {
 } from "./macos-ffi/skylight.js";
 import { listOnscreenWindows, listWindows } from "./macos-ffi/window-list.js";
 import { selectedListItemNames } from "./macos-ffi/window-text-field.js";
-import { activateApplication, applicationIsHidden, findRunningApplication } from "./macos-ffi/workspace.js";
+import {
+	activateApplication,
+	applicationIsHidden,
+	findRunningApplication,
+	runningBundleId,
+} from "./macos-ffi/workspace.js";
 import { startFocusStealWatch } from "./macos-focus-watch.js";
 import { dragSteps, pointerTravelDuration, scrollEventPlan } from "./macos-input-drag.js";
 import { pointerModifierFlags, withHeldModifiers } from "./macos-input-modifiers.js";
 import {
+	type DragCheckpoint,
 	type MousePost,
 	type ScreenLayout,
 	postActivationPrimer,
@@ -208,7 +219,7 @@ export function appIsHidden(pid: number): boolean {
 function refuseIfAppHidden(pid: number, action: string): void {
 	if (appHiddenSource(pid)) {
 		throw new Error(
-			`${action} input refused: app hidden (the person hid it, Cmd-H), so none of its windows is drawn and it takes no keys or window commands. Ask the person to show it (click its Dock icon), then observe it again.`,
+			`${action} input refused: app hidden (Cmd-H). Read the same window by id without showing it. Keys and window commands must wait until the app is visible again; do not click its Dock icon.`,
 		);
 	}
 }
@@ -751,7 +762,14 @@ export function setDropWindowAtForTesting(source: ((point: Point) => ScreenWindo
  * there. The panel service's own window, drawn exactly over the app's panel, is that panel. A window not on the current
  * Space cannot be dropped on at all: the drop lands at the screen point where the person is.
  */
-function assertDragEndReaches(pid: number, window: SkyLightTargetWindow, point: Point, end: "start" | "drop"): void {
+function assertDragEndReaches(
+	pid: number,
+	window: SkyLightTargetWindow,
+	point: Point,
+	end: "start" | "drop",
+	/** The drag draws a stroke, which a window over it takes no part in; true says one lies there (see DropGuard). */
+	stroke: boolean,
+): boolean {
 	const where = `(${Math.round(point.x)}, ${Math.round(point.y)})`;
 	const onscreen = currentOnscreenWindowIds();
 	if (onscreen !== undefined && !onscreen.includes(window.id)) {
@@ -767,11 +785,12 @@ function assertDragEndReaches(pid: number, window: SkyLightTargetWindow, point: 
 	}
 	const on = dropWindowAt(point);
 	if (on === undefined || on.id === window.id) {
-		return;
+		return false;
 	}
 	if (sameRect(on.bounds, window.bounds) && serviceClientPid(on.ownerPid) === pid) {
-		return;
+		return false;
 	}
+	if (stroke) return true;
 	const title = on.title === "" ? "" : ` ("${on.title}")`;
 	throw new ToolFailure(
 		`drag refused: its ${end} point ${where} lies under window ${on.id} of ${on.ownerName}${title}, in front of the observed window ${window.id} there. Drag and drop hands the ${end === "drop" ? "drop" : "drag"} to the window on top at that point, not to the window the drag is sent to, so nothing was sent`,
@@ -779,10 +798,27 @@ function assertDragEndReaches(pid: number, window: SkyLightTargetWindow, point: 
 			code: "TARGET_COVERED",
 			delivery: "not_sent",
 			retry: "safe",
-			hint: "Nothing was sent. Another window covers that point of the observed window (another session's, or the person's): drag only between points where the observed window is on top, or move the items with the app's own commands (Finder: Edit > Copy, then Edit > Move Item Here in the destination), then observe again.",
+			hint: "Nothing was sent. Another window covers that point of the observed window (another session's, or the person's): to draw a stroke there give the drag waypoints; to drag and drop use only points where the observed window is on top, or move the items with the app's own commands (Finder: Edit > Copy, then Edit > Move Item Here in the destination), then observe again.",
 			evidence: { point, end, covering: { window_id: on.id, app: on.ownerName, pid: on.ownerPid } },
 		},
 	);
+}
+
+const ESCAPE_KEY_CODE = 53;
+/** How long the app takes to end a drag and drop on Escape, before the button is let go. */
+const DRAG_CANCEL_MILLISECONDS = 60;
+let dragsBegunSource: () => number = dragPasteboardChangeCount;
+const appDrawsStrokesAt = (pid: number, point: Point): boolean =>
+	runningBundleId(pid) !== "com.apple.finder" && webContentAtScreenPoint(pid, point.x, point.y) === false;
+let drawsStrokesAt = appDrawsStrokesAt;
+
+/** Test seam: how many drags and drops have begun, and whether a point draws; undefined restores the system's own. */
+export function setStrokeSourcesForTesting(
+	dragsBegun: (() => number) | undefined,
+	draws: ((pid: number, point: Point) => boolean) | undefined,
+): void {
+	dragsBegunSource = dragsBegun ?? dragPasteboardChangeCount;
+	drawsStrokesAt = draws ?? appDrawsStrokesAt;
 }
 
 /**
@@ -1011,7 +1047,9 @@ export class MacOSInputController {
 	private globalGestureChain: Promise<void> = Promise.resolve();
 	private readonly appGestureChains = new Map<number | string, Promise<void>>();
 	/** Glides started ahead of their click, by pid: where each is heading and when it gets there. */
-	private readonly aims = new Map<number, { readonly point: Point; readonly arrival: Promise<void> }>();
+	private readonly aims = new CursorKeyedObservations<{ readonly point: Point; readonly arrival: Promise<void> }>(
+		hasCursorLanes,
+	);
 	private readonly delivery: InputDelivery;
 	/** Whether background delivery may tell an app behind the person's that it is active (see activateBehind). */
 	private readonly backgroundActivation: boolean;
@@ -2160,6 +2198,7 @@ export class MacOSInputController {
 			this.beforeInput();
 			const targetWindow = await this.pointerWindow(call, position);
 			this.requirePointerWindow(call, targetWindow);
+			this.frameWindow(call.pid, targetWindow);
 			this.checkpoint(call);
 			const post = this.clickPost(call);
 			if (call.pid !== undefined && targetWindow !== undefined) await this.bringForward(call.pid, targetWindow);
@@ -2593,40 +2632,73 @@ export class MacOSInputController {
 			) {
 				throw new Error("drag waypoint is outside the target window; observe the destination window first");
 			}
+			let guard: DropGuard | undefined;
+			let covered = false;
+			let at = options.from;
 			const dropWindow = await this.pointerWindow(call, options.to);
 			if (targetWindow !== undefined && !containsPoint(targetWindow, options.to)) {
 				throw new Error("drag destination is outside the target window; observe the destination window first");
 			}
 			if (this.isBackground && call.pid !== undefined && call.windowId !== undefined && targetWindow !== undefined) {
-				assertDragEndReaches(call.pid, targetWindow, options.from, "start");
-				assertDragEndReaches(call.pid, dropWindow ?? targetWindow, options.to, "drop");
+				const stroke = (options.waypoints?.length ?? 0) > 0 && drawsStrokesAt(call.pid, options.from);
+				covered = [
+					assertDragEndReaches(call.pid, targetWindow, options.from, "start", stroke),
+					assertDragEndReaches(call.pid, dropWindow ?? targetWindow, options.to, "drop", stroke),
+				].includes(true);
 			}
 			this.checkpoint(call);
 			this.showDragPointer(options.from, call.pid);
 			const mousePost = this.mousePost(call);
-			const post: MousePost = async (kind, at, button, clickState, window, flags) => {
-				await mousePost(kind, at, button, clickState, window, flags);
+			const post: MousePost = async (kind, position, button, clickState, window, flags) => {
+				await mousePost(kind, position, button, clickState, window, flags);
+				at = position;
 				if (kind === "drag" || kind === "up") {
-					this.trackPointer(at, call.pid);
+					this.trackPointer(position, call.pid);
 				}
 			};
-			// Read between drag steps; a stopped drag lets go of the button where it is and sends nothing more.
-			const checkpoint = (): void => this.checkpoint(call);
+			const checkpoint: DragCheckpoint = async (releasing) => {
+				this.checkpoint(call);
+				if (!covered) return;
+				await guard?.check(at, releasing);
+				this.checkpoint(call);
+			};
+			const cancelDrag = async (): Promise<void> => {
+				await guard?.cancel();
+			};
 			if (call.pid !== undefined && targetWindow !== undefined) await this.bringForward(call.pid, targetWindow);
 			await this.holdModifiers(call, options.modifiers, targetWindow, "pointer", async (flags) => {
 				if (call.pid === undefined) {
 					await this.postMove(call, options.from);
-					await postDragSequence(post, options, targetWindow, flags, checkpoint);
-				} else if (targetWindow !== undefined) {
-					if (this.isBackground || isOwnedSurfacePid(call.pid)) {
-						this.showPointer(options.from, false, call.pid);
-						await postDragSequence(post, options, targetWindow, flags, checkpoint);
-						return;
-					}
-					await this.postMove(call, options.from);
-					await postDragSequence(post, options, targetWindow, flags, checkpoint);
+				} else {
+					if (targetWindow === undefined) return;
+					if (this.isBackground || isOwnedSurfacePid(call.pid)) this.showPointer(options.from, false, call.pid);
+					else await this.postMove(call, options.from);
+					guard = this.dropGuard(call.pid, targetWindow, options.from);
 				}
+				await postDragSequence(post, options, targetWindow, flags, checkpoint, cancelDrag);
 			});
+		});
+	}
+
+	/** Escape goes to the target's own process, never to the HID tap, which hands it to whichever app is in front. */
+	private dropGuard(pid: number, targetWindow: SkyLightTargetWindow, start: Point): DropGuard {
+		const sendEscape = (keyDown: boolean): void =>
+			postKeyboardEvent({
+				keyCode: ESCAPE_KEY_CODE,
+				keyDown,
+				flags: 0,
+				text: undefined,
+				targetPid: pid,
+				targetWindow,
+			});
+		return new DropGuard(start, {
+			dragsBegun: dragsBegunSource,
+			sleep: delayMilliseconds,
+			cancelDrag: async () => {
+				sendEscape(true);
+				sendEscape(false);
+				await delayMilliseconds(DRAG_CANCEL_MILLISECONDS);
+			},
 		});
 	}
 
@@ -2663,7 +2735,13 @@ export class MacOSInputController {
 		if (!this.isBackground || this.backgroundCues) this.overlay.setMode("pointer", pid);
 	}
 
+	/** The cursor went somewhere else since it was aimed: a glide to that aim has to travel again. */
+	private dropAim(pid: number | undefined): void {
+		if (pid !== undefined) this.aims.delete(pid);
+	}
+
 	private markPointer(position: Point, pid = this.currentTargetPid): void {
+		this.dropAim(pid);
 		this.pointerFor(pid).moveTo(position);
 		if (!this.isBackground || this.backgroundCues) {
 			this.overlay.set(position, pid);
@@ -2675,6 +2753,7 @@ export class MacOSInputController {
 	}
 
 	private trackPointer(position: Point, pid = this.currentTargetPid): void {
+		this.dropAim(pid);
 		this.pointerFor(pid).moveTo(position);
 		if (this.isBackground && !this.backgroundCues) {
 			return;
@@ -2733,6 +2812,19 @@ export class MacOSInputController {
 			return;
 		}
 		await this.overlay.glide(position, from, pid);
+	}
+
+	/**
+	 * Take the session's own cursor to a control of the menu bar, the Dock or a system panel and wait until it is there.
+	 * That cursor is drawn over every window, since no app window holds the control: its caller hides it afterwards.
+	 */
+	async glideScreenPointer(position: Point): Promise<void> {
+		await this.glidePointer(position, undefined);
+		if (!this.isBackground || this.backgroundCues) this.overlay.setMode("click", undefined);
+	}
+
+	hideScreenPointer(): void {
+		this.overlay.hide();
 	}
 
 	/** Keep the keyboard cue up with the text caret while typing. */
@@ -2982,16 +3074,17 @@ export class MacOSInputController {
 		if (currentResolution.kind === "resolved") {
 			return currentResolution.window;
 		}
-		if (!allowOffscreen || onscreenIds?.includes(windowId)) {
+		if (!allowOffscreen || onscreenIds === undefined) {
 			return undefined;
 		}
 		const resolution = resolveTargetWindow(await everySpace(), pid, onscreenIds, undefined, windowId, {
 			allowOffscreen: true,
+			requireDrawnEvidence: true,
 		});
-		if (resolution.kind !== "resolved" || windowMinimizedState(pid, windowId) !== false) {
-			return undefined;
-		}
-		return resolution.window;
+		if (resolution.kind !== "resolved") return undefined;
+		return onscreenIds.includes(windowId) || windowMinimizedState(pid, windowId) === false
+			? resolution.window
+			: undefined;
 	}
 
 	private requirePointerWindow(call: InputCall, targetWindow: SkyLightTargetWindow | undefined): void {
