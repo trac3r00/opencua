@@ -3078,6 +3078,8 @@ export class GuardedSession {
 					allSteps.some(needsSameBounds),
 					false,
 					firstClickAim(request.chunks[0]?.pointer[0], driver),
+					false,
+					allSteps.length === 1 && allSteps[0]?.type === "click" && !allSteps[0].context,
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -4210,7 +4212,11 @@ export class GuardedSession {
 		return await this.inInputTurn(pid, signal === undefined ? {} : { signal }, () =>
 			runInInputScope(
 				{ target: { pid, windowId: observation.windowId }, interruption: () => this.inputHalt(signal)?.message },
-				send,
+				async () => {
+					const halt = this.inputHalt(signal);
+					if (halt) throw new InputInterrupted(halt.message);
+					return await send();
+				},
 			),
 		);
 	}

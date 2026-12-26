@@ -1234,7 +1234,8 @@ class ScriptRun {
 	 * With pace "fast" they dispatch back to back, guarded by cheap checks instead of a read before each step.
 	 */
 	batch(target: AppTarget, raws: unknown, options?: unknown, forcedPace?: RunPace): Promise<unknown> {
-		return this.queueTarget(target, "whole", async () => {
+		const waitsOnly = Array.isArray(raws) && raws.every((raw: unknown) => pick(raw, "type") === "wait_for");
+		return this.queueTarget(target, waitsOnly ? "read" : "whole", async () => {
 			const requested = pick(options, "pace");
 			if (requested !== undefined && requested !== "fast" && requested !== "verified") {
 				throw invalid('pace is "verified" or "fast"');

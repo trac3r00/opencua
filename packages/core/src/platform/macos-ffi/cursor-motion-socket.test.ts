@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
-import { type Server, type Socket, connect, createServer } from "node:net";
+import { type Server, Socket, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { vi } from "@opencua/test-support";
@@ -146,12 +146,18 @@ describe("#given an overlay that cannot say where its cursor is #when a click's 
 		const events = new EventEmitter();
 		const commands: string[] = [];
 		server = createServer((socket) => {
+			let buffer = "";
 			socket.on("error", () => undefined);
 			socket.on("data", (chunk: Buffer) => {
-				for (const line of chunk.toString("utf8").trim().split("\n")) {
+				buffer += chunk.toString("utf8");
+				let end = buffer.indexOf("\n");
+				while (end >= 0) {
+					const line = buffer.slice(0, end);
+					buffer = buffer.slice(end + 1);
 					commands.push(line);
 					if (line.endsWith("state")) socket.end();
 					if (line.endsWith("hide")) events.emit("hidden");
+					end = buffer.indexOf("\n");
 				}
 			});
 		});
@@ -166,6 +172,41 @@ describe("#given an overlay that cannot say where its cursor is #when a click's 
 		await hidden;
 
 		expect(commands).toEqual(["pid 4242 state", "pid 4242 set 640 360", "pid 4242 hide"]);
+	});
+
+	it("sends the move and the command after it once each when the connection fails before the answer", async () => {
+		const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		const sent: string[] = [];
+		const failingWhilePlanning = (): Socket => {
+			const socket = new Socket();
+			socket.write = (data: unknown) => {
+				sent.push(String(data));
+				if (data === "state\n") socket.destroy(new Error("ECONNRESET"));
+				return true;
+			};
+			socket.end = () => socket.destroy();
+			queueMicrotask(() => socket.emit("connect"));
+			return socket;
+		};
+		vi.useFakeTimers();
+		try {
+			const transport = defaultSocketTransport(
+				Date.now,
+				refuseSpawn,
+				{ style: "classic" },
+				"unused.sock",
+				failingWhilePlanning,
+			);
+			transport.send("set 640 360\n");
+			transport.send("hide\n");
+			await transport.flush(5_000);
+			await vi.runAllTimersAsync();
+		} finally {
+			vi.useRealTimers();
+		}
+
+		expect(sent).toEqual(["state\n", "set 640 360\n", "hide\n"]);
+		expect(stderr).toHaveBeenCalledTimes(1);
 	});
 });
 

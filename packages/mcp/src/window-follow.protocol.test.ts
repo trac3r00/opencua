@@ -298,15 +298,33 @@ describe("#given an agent bound to a sheet or dialog of a document", () => {
 		computer.openWindow(83, "notes.txt");
 		computer.focused = DOCUMENT;
 		const document = await observeWindow(harness, DOCUMENT);
-		computer.onKey = () => computer.openWindow(81, "Save", { role: "AXWindow", title: "Save", filePanel: "save" });
+		const saveButton = 30;
+		computer.onKey = () => {
+			computer.openWindow(81, "Save", { role: "AXWindow", title: "Save", filePanel: "save" });
+			computer.extraElements.push({
+				id: saveButton,
+				role: "AXButton",
+				label: "Save",
+				value: null,
+				frame: { x: 400, y: 350, width: 60, height: 24 },
+				actions: ["AXPress"],
+				children: [],
+			});
+		};
 		const panel = await pressKeys(harness, document["observation_token"], "cmd+s");
-		computer.onKey = () => computer.closeWindow(81, 83);
+		computer.onKey = () => {
+			computer.closeWindow(81, 83);
+			computer.extraElements.length = 0;
+		};
 		const closed = jsonPayload(
 			await harness.client.callTool({
 				name: "click",
-				arguments: { app: "Finder", observation_token: panel["observation_token"], element_index: 9 },
+				arguments: { app: "Finder", observation_token: panel["observation_token"], element_index: `${saveButton}` },
 			}),
 		);
+		expect(computer.effects.filter((effect) => effect.kind === "performAction")).toEqual([
+			{ kind: "performAction", pid: 1234, id: saveButton, action: "AXPress" },
+		]);
 		expect(closed).toMatchObject({ windowId: DOCUMENT, followed_window: { window_id: DOCUMENT } });
 		expect(computer.stateOptions.some((options) => options?.windowId === 83)).toBe(false);
 	});

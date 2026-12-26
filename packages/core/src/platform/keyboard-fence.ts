@@ -124,10 +124,14 @@ export async function awaitAccessibilityWriteSettled(
 
 /**
  * The text writes apps may still be taking in. The wait for one (see awaitAccessibilityWriteSettled) is due before the
- * next input to that app and no sooner, so a write that is followed by a read, or by nothing, costs no wait.
+ * next input to that app and no sooner, so a write that is followed by a read, or by nothing, costs no wait. A write
+ * no input follows lets go of its waiter at the deadline: a held one keeps the app's observer open.
  */
 export class PendingWrites {
-	private readonly pending = new Map<number, { readonly at: number; readonly waiter: AxEventWaiter | null }>();
+	private readonly pending = new Map<
+		number,
+		{ readonly at: number; readonly waiter: AxEventWaiter | null; readonly expiry: NodeJS.Timeout }
+	>();
 
 	constructor(
 		private readonly openWaiter: (pid: number) => AxEventWaiter | null,
@@ -136,7 +140,11 @@ export class PendingWrites {
 
 	note(pid: number): void {
 		this.forget(pid);
-		this.pending.set(pid, { at: this.clock.now(), waiter: this.openWaiter(pid) });
+		this.pending.set(pid, {
+			at: this.clock.now(),
+			waiter: this.openWaiter(pid),
+			expiry: setTimeout(() => this.forget(pid), WRITE_SETTLE_DEADLINE_MS).unref(),
+		});
 	}
 
 	async settle(pid: number | undefined): Promise<void> {
@@ -146,6 +154,7 @@ export class PendingWrites {
 			this.forget(pid);
 			return;
 		}
+		clearTimeout(write.expiry);
 		this.pending.delete(pid);
 		await awaitAccessibilityWriteSettled(() => write.waiter, this.clock, write.at);
 	}
@@ -155,7 +164,10 @@ export class PendingWrites {
 	}
 
 	private forget(pid: number): void {
-		this.pending.get(pid)?.waiter?.release();
+		const write = this.pending.get(pid);
+		if (write === undefined) return;
+		clearTimeout(write.expiry);
 		this.pending.delete(pid);
+		write.waiter?.release();
 	}
 }

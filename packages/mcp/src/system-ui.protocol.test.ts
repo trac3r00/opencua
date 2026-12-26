@@ -102,6 +102,8 @@ async function setup(
 		readonly source?: SystemUiSource;
 		readonly stopStatus?: () => StopStatus;
 		readonly readPresence?: () => UserPresence;
+		/** Runs once the drawn cursor has set off; the glide ends when it resolves. */
+		readonly whileGliding?: () => Promise<void>;
 	} = {},
 ): Promise<Setup> {
 	const state: Omit<Setup, "harness"> = { reads: [], acted: [], pointed: [], trail: [] };
@@ -135,6 +137,7 @@ async function setup(
 	Object.assign(computer, {
 		glideScreenPointer: async (point: { readonly x: number; readonly y: number }) => {
 			state.trail.push(`glide ${point.x},${point.y}`);
+			await options.whileGliding?.();
 		},
 		hideScreenPointer: () => {
 			state.trail.push("hide");
@@ -428,24 +431,34 @@ describe("click #given system UI, which no app window holds #when it is clicked 
 		expect(s.trail).toEqual(["AXPress"]);
 	});
 
-	it("sends nothing when the person comes back while the cursor is on its way", async () => {
-		let reads = 0;
+	it.each([
+		{ shows: "system-ui", index: "1", glide: "glide 112,15" },
+		{ shows: "pointer", index: "4", glide: "glide 412,15" },
+	])("sends no $shows action when the person comes back while the cursor is on its way", async (sent) => {
+		let presence = AWAY;
+		const setOff = Promise.withResolvers<void>();
+		const arrival = Promise.withResolvers<void>();
 		const s = await setup({
-			readPresence: () => {
-				reads += 1;
-				return reads === 1 ? AWAY : PRESENT;
+			readPresence: () => presence,
+			whileGliding: async () => {
+				setOff.resolve();
+				await arrival.promise;
 			},
 		});
+		const token = await observed(s, "menubar");
 
-		const result = await call(s, "click", {
-			app: "menubar",
-			observation_token: await observed(s, "menubar"),
-			element_index: "1",
-		});
+		const click = call(s, "click", { app: "menubar", observation_token: token, element_index: sent.index });
+		await setOff.promise;
+		presence = PRESENT;
+		arrival.resolve();
+		const result = await click;
 
 		expect(result.isError).toBe(true);
-		expect(s.acted).toEqual([]);
-		expect(s.trail).toEqual(["glide 112,15", "hide"]);
+		expect(jsonPayload(result)).toMatchObject({
+			code: "USER_PRESENT_WOULD_RAISE",
+			disposition: { delivery: "not_sent", evidence: { shows: sent.shows } },
+		});
+		expect(s.trail).toEqual([sent.glide, "hide"]);
 	});
 });
 

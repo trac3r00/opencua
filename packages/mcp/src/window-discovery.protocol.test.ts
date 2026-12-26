@@ -26,15 +26,16 @@ describe("window discovery #given a machine with on-screen windows #when the age
 			undefined,
 			probeWith([
 				{ ...app, id: 80, minimized: true },
-				{ ...app, id: 81 },
+				{ ...app, id: 81, stacking: { z: 1, occludedBy: [{ id: 2, app: "Slack" }], visibleFraction: 0 } },
 			]),
 		);
 		closeHarness = harness.close;
 		const result = jsonPayload(await harness.client.callTool({ name: "list_windows", arguments: { app: "Finder" } }));
 		expect(result["windows"]).toEqual([
 			expect.objectContaining({ window_id: 80, minimized: true }),
-			expect.not.objectContaining({ minimized: true }),
+			expect.objectContaining({ window_id: 81, visible_fraction: 0 }),
 		]);
+		expect(result["windows"]).toEqual([expect.anything(), expect.not.objectContaining({ minimized: true })]);
 	});
 
 	it("lists window id, pid, app, title and bounds", async () => {

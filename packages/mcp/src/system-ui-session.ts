@@ -307,10 +307,12 @@ export class SystemUiSession {
 		point: Point,
 		button: "left" | "right",
 	): Promise<ToolResult> {
-		const away = this.requireAwayToShow(true, `A pointer click on ${describe(element)}`, "pointer");
+		const checkPresence = () => this.requireAwayToShow(true, `A pointer click on ${describe(element)}`, "pointer");
+		checkPresence();
 		return await this.underCursor(point, async () => {
 			const refusal = this.policyRefusal(snapshot.target, true);
 			if (refusal !== undefined) return refusal;
+			const away = checkPresence();
 			await this.pointerClick(point, button);
 			return await this.outcome(snapshot, element, { route: "pointer", point }, away);
 		});

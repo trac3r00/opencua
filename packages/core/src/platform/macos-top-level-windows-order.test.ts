@@ -32,6 +32,7 @@ const native = vi.hoisted(() => ({
 	allWindows: [] as readonly ListedWindow[],
 	spacesAskedFor: [] as number[],
 	hiddenAskedFor: [] as number[],
+	bundleIdsAskedFor: [] as number[],
 }));
 native.onScreenFrontToBack = [menuBar, front, middle, back];
 native.allWindows = [back, parked, middle, front];
@@ -49,6 +50,10 @@ vi.mock("./macos-ffi/workspace.js", () => ({
 	applicationIsHidden: (pid: number) => {
 		native.hiddenAskedFor.push(pid);
 		return false;
+	},
+	runningBundleId: (pid: number) => {
+		native.bundleIdsAskedFor.push(pid);
+		return pid === 40 ? "com.apple.Passwords" : undefined;
 	},
 }));
 const actualSpaces = { ...(await import("./macos-ffi/sls-spaces.js")) };
@@ -136,6 +141,15 @@ describe("listTopLevelWindows #given an all-windows listing whose order differs 
 		expect(native.hiddenAskedFor).toEqual([40, 40]);
 		expect(listed.filter((window) => window.spaceNotAsked !== true).map((window) => window.id)).toEqual([3, 4]);
 		expect(listed).toHaveLength(4);
+	});
+
+	it("names the masked windows in a listing of the desktop, and looks up no app for one about an action", async () => {
+		native.bundleIdsAskedFor.length = 0;
+		await listTopLevelWindows({ includeOffscreen: true, withSpaces: true, about: { pid: 10, afterId: 3 } });
+		expect(native.bundleIdsAskedFor).toEqual([]);
+
+		const desktop = await listTopLevelWindows({ includeOffscreen: true, withSpaces: true });
+		expect(desktop.filter((window) => window.masked === true).map((window) => window.id)).toEqual([parked.id]);
 	});
 
 	it("#when every app is asked for #then only an app that draws no window is asked whether it is hidden, and none when nobody wants to know", async () => {

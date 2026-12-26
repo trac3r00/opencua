@@ -391,7 +391,7 @@ describe("click #given a screen observation #when a point is clicked #then it re
 		expect(windowsOf(payload).find((window) => window.window_id === 80)?.kind).toBe("window");
 		expect(result.isError).not.toBe(true);
 		const clicks = computer.targetedInputs.filter((input) => input.effect.kind === "click");
-		expect(clicks.map((input) => input.pid)).toEqual([5678]);
+		expect(clicks.map(({ pid, windowId }) => ({ pid, windowId }))).toEqual([{ pid: 5678, windowId: 80 }]);
 	});
 
 	it("clicks the window behind a raised overlay that lets the click through", async () => {

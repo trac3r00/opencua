@@ -67,6 +67,7 @@ const {
 	setKeyboardWindowFocuserForTesting,
 	setOnscreenWindowIdsSourceForTesting,
 	setScreenLayoutSourceForTesting,
+	setStrokeSourcesForTesting,
 } = await import("./macos-input.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 
@@ -80,6 +81,10 @@ beforeEach(() => {
 	}));
 	setKeyboardWindowFocuserForTesting(async () => undefined);
 	setFocusStealWatcherForTesting(() => undefined);
+	setStrokeSourcesForTesting(
+		() => 0,
+		() => false,
+	);
 	// The target window is on top wherever the drag goes: the WindowServer hands the drop to it.
 	setDropWindowAtForTesting(() => ({ id: 31, ownerPid: PID, ownerName: "Target", title: "", bounds: WINDOW.bounds }));
 });
@@ -88,6 +93,7 @@ afterEach(() => {
 	setOpenWindowsSourceForTesting(undefined);
 	setOnscreenWindowIdsSourceForTesting(() => []);
 	setDropWindowAtForTesting(undefined);
+	setStrokeSourcesForTesting(undefined, undefined);
 });
 
 describe("#given background delivery #when the agent clicks, drags and scrolls a target app #then the real cursor is never touched", () => {

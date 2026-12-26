@@ -17,6 +17,7 @@ let hidPosted = 0;
 
 const fakeEvent = { fake: "cg-gesture-event" };
 
+mock.module("./window-list.js", () => ({ listWindows: () => [] }));
 mock.module("./corefoundation.js", () => ({
 	cfRelease: () => {
 		released += 1;

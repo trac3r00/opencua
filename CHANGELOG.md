@@ -13,8 +13,8 @@ then have it entered with "enter_saved_password" once you approve that window wi
 Windows an app raises above its normal ones, such as a tool palette or a modal alert, are listed by `list_windows`, can
 be observed and clicked, and take a click on a `screen` target. Before, they were left out, so a click there was refused.
 
-macOS 27 draws every alert as two windows, a glass shell on screen and the real one inside it that it calls off screen.
-OpenCUA now treats the pair as one window.
+macOS 27 can draw an alert as a glass shell on screen with a separate content window reported off screen.
+When OpenCUA finds a matching pair, it treats them as one window.
 
 ### The agent's cursor goes where it clicks
 

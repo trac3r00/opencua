@@ -2490,9 +2490,13 @@ describe("#given a password window was observed #when text or a key is sent to i
 		});
 		const computer = new MacOSHostComputer({ delivery: "background" });
 		await computer.getAppState(TARGET_PID, { settleMs: 0, includeScreenshot: false });
+		accessibilityMock.setValueByIndex.mockClear();
+		accessibilityMock.typeIntoFocusedAXElement.mockClear();
 
 		await expect(computer.setValue(TARGET_PID, 0, "hunter2")).rejects.toMatchObject({ code: "PASSWORD_PROMPT" });
 		await expect(computer.typeIntoFocused(TARGET_PID, "hunter2")).rejects.toMatchObject({ code: "PASSWORD_PROMPT" });
+		expect(accessibilityMock.setValueByIndex).not.toHaveBeenCalled();
+		expect(accessibilityMock.typeIntoFocusedAXElement).not.toHaveBeenCalled();
 		await computer.close();
 	});
 });

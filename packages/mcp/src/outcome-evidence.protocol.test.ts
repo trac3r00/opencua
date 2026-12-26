@@ -84,6 +84,21 @@ describe("#given actions whose effect shows nowhere in the window's tree", () =>
 		expect(payload["effect"]).toBe("suspected_noop");
 	});
 
+	it.each([
+		{ drawn: "a stroke", path: { waypoints: [{ x: 60, y: 40 }] }, effect: "unverifiable" },
+		{ drawn: "a straight drag", path: {}, effect: "suspected_noop" },
+	])("#when run_hands completes $drawn #then the effect is $effect", async ({ path, effect }) => {
+		const harness = await start();
+
+		const payload = await call(harness, "run_hands", {
+			observation_token: await observe(harness),
+			pointer: [{ type: "drag", from_x: 10, from_y: 10, to_x: 100, to_y: 80, ...path }],
+			outcome: "live",
+		});
+
+		expect(payload).toMatchObject({ actionDispatched: true, observationStatus: "unchanged", effect });
+	});
+
 	it("#when Edit > Copy moves the pasteboard's change count #then the effect is confirmed by the clipboard, not no_change", async () => {
 		const harness = await start();
 		harness.computer.menuCopies = true;
@@ -180,18 +195,24 @@ describe("#given a Go to Folder sheet over a Save sheet, whose closing leaves th
 		expect(payload["closed_windows"]).toEqual([{ window_id: 90, title: "Go to Folder" }]);
 	});
 
-	it("#when another app's window was listed without asking for its Space #then only the closed window is named", async () => {
+	it("#when windows of this app and another are listed without asking for their Space #then only the closed window is named", async () => {
 		const shown = { spaceIds: [1], current: true };
 		const other: TopLevelWindow = { ...window(12, "Other", 500), ownerPid: 5678, spaceNotAsked: true };
 		let open: TopLevelWindow[] = [
 			other,
 			{ ...window(71, "Documents", 500), space: shown },
+			{ ...window(72, "Downloads", 500), space: shown },
 			{ ...window(90, "Go to Folder", 460), space: shown },
 		];
 		const harness = await start(async () => open);
 		const token = await observe(harness);
 		harness.computer.inputGate = async () => {
-			open = [other, { ...window(71, "Documents", 500), space: shown }, window(90, "Go to Folder", 460)];
+			open = [
+				other,
+				{ ...window(71, "Documents", 500), space: shown },
+				{ ...window(72, "Downloads", 500), spaceNotAsked: true },
+				window(90, "Go to Folder", 460),
+			];
 		};
 
 		const payload = await call(harness, "press_keys", { observation_token: token, keys: "return" });

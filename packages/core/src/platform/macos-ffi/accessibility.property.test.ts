@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { exhaustive, forAll, forAllAsync, gen, withOffThreadForm } from "@opencua/test-support";
 import type { Gen } from "@opencua/test-support";
 import type { AXElementFrame } from "./accessibility.js";
@@ -489,6 +489,14 @@ describe("AXValue writability evidence", () => {
 });
 
 describe("accessibility properties", () => {
+	const hostTimeout = process.env["OPENCUA_AX_TIMEOUT_SECONDS"];
+	beforeEach(() => {
+		Reflect.deleteProperty(process.env, "OPENCUA_AX_TIMEOUT_SECONDS");
+	});
+	afterEach(() => {
+		if (hostTimeout !== undefined) process.env["OPENCUA_AX_TIMEOUT_SECONDS"] = hostTimeout;
+	});
+
 	it.each([
 		{ walk: ax.readAccessibilityTree, delay: 10_000, attempts: 1 },
 		{ walk: ax.extractAccessibilityTree, delay: 10_000, attempts: 1 },

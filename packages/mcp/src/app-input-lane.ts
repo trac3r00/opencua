@@ -1,3 +1,4 @@
+import { InputInterrupted, currentInputScope } from "@opencua/core";
 import type { RunStepDriver } from "./guarded-session.js";
 
 const INPUTLESS_STEP_TYPES: ReadonlySet<string> = new Set(["wait_for"]);
@@ -24,13 +25,21 @@ export class AppInputLane<TApp extends string | number> {
 		return turn;
 	}
 
-	/** `driver` with each step that sends input waiting its turn on `app`. */
+	/**
+	 * `driver` with each step that sends input waiting its turn on `app`. The stop and cancel checks before the step ran
+	 * before that wait, so its input scope is asked again once the turn comes, before the step does anything.
+	 */
 	driver(driver: RunStepDriver, app: TApp): RunStepDriver {
 		return {
 			...driver,
 			dispatch: (step, targetPid, observation, actions, options) => {
 				const send = () => driver.dispatch(step, targetPid, observation, actions, options);
-				return INPUTLESS_STEP_TYPES.has(step.type) ? send() : this.exclusive(app, send);
+				if (INPUTLESS_STEP_TYPES.has(step.type)) return send();
+				return this.exclusive(app, async () => {
+					const stopped = currentInputScope()?.interruption?.();
+					if (stopped !== undefined) throw new InputInterrupted(stopped);
+					return await send();
+				});
 			},
 		};
 	}

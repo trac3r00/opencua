@@ -226,7 +226,6 @@ const COPY_SETTLE_POLLS = 10;
 const COPY_SETTLE_POLL_MILLISECONDS = 30;
 /** How long a window read as on a hidden Space is given before that is read again (see stillOnHiddenSpace). */
 const SPACE_RECHECK_MILLISECONDS = 250;
-const CAPTURE_ALLOWED_MILLISECONDS = 5_000;
 
 /**
  * Whether window `windowId` is still on a Space no display shows, read again a moment after the first read said so,
@@ -339,7 +338,6 @@ export class MacOSHostComputer implements ComputerInterface {
 	private readonly clipboard = new ClipboardOwnership(pasteboardChangeCount);
 	private readonly unansweredAccessibility = new UnansweredAccessibility();
 	private readonly lastViewportByPid = new Map<number, ScreenshotViewport>();
-	private captureAllowedUntil = 0;
 	private readonly pendingWrites = new PendingWrites(watchAxEvents, KEYBOARD_FENCE_CLOCK);
 	/** Each app's latest tree, per cursor where cursors have lanes, like the element ids it describes. */
 	private readonly lastAxTreeByPid = new CursorKeyedObservations<{
@@ -486,11 +484,7 @@ export class MacOSHostComputer implements ComputerInterface {
 	}
 
 	private async captureScreenshot(options?: ScreenshotOptions, windowId?: number): Promise<ScreenshotResult> {
-		if (!screenCaptureAllowed()) {
-			throw new Error(
-				"Screen Recording permission is not granted to the process running opencua, so no image was captured (capturing would raise macOS's permission prompt). Grant it in System Settings > Privacy & Security > Screen Recording to the app that launches this server, then restart the server.",
-			);
-		}
+		assertScreenCaptureAllowed();
 		return await this.captureAllowedScreenshot(options, windowId);
 	}
 
@@ -550,18 +544,6 @@ export class MacOSHostComputer implements ComputerInterface {
 
 	async doubleClick(position: Point, options?: PointerOptions): Promise<void> {
 		await this.pointerBurst(() => this.input.doubleClick(position, options?.modifiers), options?.modifiers);
-	}
-
-	/**
-	 * screenCaptureAllowed for a read, a yes kept for a moment: asking takes 16 to 50 ms on a busy Mac. A capture that
-	 * is then refused asks again before anything that could raise the permission prompt.
-	 */
-	private mayCapture(): boolean {
-		const now = performance.now();
-		if (now < this.captureAllowedUntil) return true;
-		const allowed = screenCaptureAllowed();
-		if (allowed) this.captureAllowedUntil = now + CAPTURE_ALLOWED_MILLISECONDS;
-		return allowed;
 	}
 
 	/** A password goes from the person to macOS: no agent text or key reaches a window that asks for one. */
@@ -1344,20 +1326,24 @@ export class MacOSHostComputer implements ComputerInterface {
 		const burst = () => this.input.drag(options);
 		await ((options.button ?? "left") === "left"
 			? this.pointerBurst(burst, options.modifiers)
-			: this.inputLock.run(burst));
+			: this.sendInput(burst));
 	}
 
 	/**
 	 * Pointer input to an owned surface goes to that one process (its socket, or events posted to its pid), never to the
 	 * shared event stream, so the cursors of different agents on one surface do not wait for each other's bursts.
 	 * Held modifiers are process-wide flagsChanged events, so a burst that holds any stays under the shared lock, and
-	 * right and middle clicks, which the surface socket does not carry, never leave it.
+	 * right and middle clicks, which the surface socket does not carry, never leave it. A text write the surface is still
+	 * taking in is waited for on either route.
 	 */
-	private pointerBurst<T>(burst: () => Promise<T>, modifiers?: readonly string[]): Promise<T> {
+	private async pointerBurst<T>(burst: () => Promise<T>, modifiers?: readonly string[]): Promise<T> {
 		const pid = this.input.currentTargetPid;
 		const ownLane = pid !== undefined && isOwnedSurfacePid(pid) && (modifiers?.length ?? 0) === 0;
-		return ownLane ? burst() : this.sendInput(burst);
+		if (!ownLane) return await this.sendInput(burst);
+		await this.pendingWrites.settle(pid);
+		return await burst();
 	}
+
 	private async sendInput<T>(send: () => Promise<T>): Promise<T> {
 		await this.pendingWrites.settle(this.input.currentTargetPid);
 		return await this.inputLock.run(send);
@@ -1658,8 +1644,6 @@ export class MacOSHostComputer implements ComputerInterface {
 		let size =
 			options?.screenshotSize ??
 			(targetWindow !== undefined ? resolveWindowScreenshotSize(targetWindow.bounds) : await this.getScreenSize());
-		// Without Screen Recording a capture would raise macOS's permission prompt mid-task, and a minimized window has
-		// no current pixels to capture; observe the elements anyway and say why the image is missing.
 		const screenshotUnavailable =
 			options?.includeScreenshot === false
 				? undefined
@@ -1667,7 +1651,7 @@ export class MacOSHostComputer implements ComputerInterface {
 					? ("window-minimized" as const)
 					: locked
 						? ("screen-locked" as const)
-						: this.mayCapture()
+						: screenCaptureAllowed()
 							? undefined
 							: ("screen-recording-permission" as const);
 		const isIphoneMirroring = isIphoneMirroringBundle(app.bundleId);
@@ -2001,9 +1985,11 @@ export class MacOSHostComputer implements ComputerInterface {
 					? { screenshotUnavailable: "capture-masked" as const, masked: true as const }
 					: captured.uncovered === true
 						? { screenshotUnavailable: "credentials-not-covered" as const }
-						: captured.captureFailed !== undefined
-							? { screenshotUnavailable: "window-capture-failed" as const }
-							: {}),
+						: captured.recordingRefused === true
+							? { screenshotUnavailable: "screen-recording-permission" as const }
+							: captured.captureFailed !== undefined
+								? { screenshotUnavailable: "window-capture-failed" as const }
+								: {}),
 			...(systemPrompts.length > 0 ? { systemPrompts } : {}),
 		};
 		if (targetWindow === undefined && !windowless) {
@@ -2275,6 +2261,9 @@ export class MacOSHostComputer implements ComputerInterface {
 		} catch (error) {
 			if (error instanceof CaptureMaskedError) {
 				return { screenshot: undefined, tree, masked: true };
+			}
+			if (error instanceof ScreenRecordingRefusedError) {
+				return { screenshot: undefined, tree, recordingRefused: true };
 			}
 			// ScreenCaptureKit refuses a window for a moment while it is resized or re-ordered; a capture that failed twice
 			// costs the observation its image, not its elements and token.
@@ -3145,6 +3134,19 @@ export async function captureMacOSScreenshot(
 	return await captureWindowScreenshot(targetSize, windowId, format, quality);
 }
 
+class ScreenRecordingRefusedError extends Error {
+	constructor() {
+		super(
+			"Screen Recording permission is not granted to the process running opencua, so no image was captured (capturing would raise macOS's permission prompt). Grant it in System Settings > Privacy & Security > Screen Recording to the app that launches this server, then restart the server.",
+		);
+		this.name = "ScreenRecordingRefusedError";
+	}
+}
+
+function assertScreenCaptureAllowed(): void {
+	if (!screenCaptureAllowed()) throw new ScreenRecordingRefusedError();
+}
+
 const CAPTURE_FAILURE_MARKERS = {
 	sckitLibraryMissing: "libsckit.dylib not found", // macos-ffi/sckit.ts:54
 	screenRecordingPermissionMissing: "Screen Recording permission is not granted", // macos.ts:155
@@ -3215,6 +3217,7 @@ async function captureWindowScreenshot(
 		if (error instanceof CaptureMaskedError) {
 			throw error;
 		}
+		assertScreenCaptureAllowed();
 		if (classifyCaptureFailure(error) !== "transient") {
 			return await captureWindowScreenshotViaCli(targetSize, windowId, format, quality);
 		}
@@ -3508,6 +3511,8 @@ interface CapturedObservation {
 	readonly windowTrees?: readonly ReturnType<typeof extractAccessibilityTree>[];
 	/** Set when the window image failed transiently (twice): the observation keeps its elements and token. */
 	readonly captureFailed?: string;
+	/** Set when Screen Recording was revoked while the image was captured: no image, and nothing that would ask for it. */
+	readonly recordingRefused?: true;
 	/** Set when the image shows, or may show, a secret that could not be covered: it is not given out. */
 	readonly uncovered?: true;
 	/** For an image of a window: see LateReads. Other observations made meanwhile have their own. */

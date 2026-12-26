@@ -230,19 +230,24 @@ export function createCursorOverlay(
 		}
 	}
 
-	const lastGlideAt = new WeakMap<OverlayTransport, number>();
+	const lastGlides = new WeakMap<OverlayTransport, { readonly at: number; readonly started: Promise<void> }>();
 
 	/**
 	 * Resolves once the overlay's process is up, so that a glide is timed from when it starts. The first glide waits, and
-	 * one after a pause as long as the overlay's idle exit; in between it takes a command within a few milliseconds.
+	 * one after a pause as long as the overlay's idle exit; in between it takes a command within a few milliseconds. A
+	 * glide that begins while the first still waits shares that wait, so its click does not go out ahead of the cursor.
 	 */
 	async function overlayStarted(): Promise<void> {
 		const transport = transportsByIdentity.get(currentCursorIdentity());
 		if (transport?.flush === undefined) return;
-		const last = lastGlideAt.get(transport);
-		lastGlideAt.set(transport, performance.now());
-		if (last !== undefined && performance.now() - last < taskHoldMilliseconds()) return;
-		await transport.flush(OVERLAY_START_WAIT_MILLISECONDS);
+		const at = performance.now();
+		const last = lastGlides.get(transport);
+		const started =
+			last !== undefined && at - last.at < taskHoldMilliseconds()
+				? last.started
+				: transport.flush(OVERLAY_START_WAIT_MILLISECONDS);
+		lastGlides.set(transport, { at, started });
+		await started;
 	}
 
 	return {
@@ -505,7 +510,6 @@ export function defaultSocketTransport(
 		}
 		let retrying = false;
 		const moveWithoutTrajectory = (): void => {
-			retrying = true;
 			deliver(command.replace(/set (-?\d+) (-?\d+) .*\n$/, "set $1 $2\n"), attempt, finished, true);
 		};
 		socket.on("close", () => {
@@ -515,9 +519,13 @@ export function defaultSocketTransport(
 		});
 		socket.on("connect", () => {
 			if (!direct && motion !== undefined && /^(?:pid \d+ )?set /.test(command)) {
+				retrying = true;
 				socket.setTimeout(2_000, () => socket.destroy(new Error("Cursor overlay state request timed out")));
 				void prepareCursorMotion(socket, command, motion).then(
-					(prepared) => socket.end(prepared),
+					(prepared) => {
+						retrying = false;
+						socket.end(prepared);
+					},
 					(error: unknown) => {
 						process.stderr.write(
 							`opencua: cursor motion unavailable: ${error instanceof Error ? error.message : String(error)}\n`,

@@ -189,6 +189,34 @@ it("keeps another window's input out of a batch until its last step", async () =
 	}
 });
 
+it("lets another window's input out while a batch that only waits is waiting for what it changes", async () => {
+	const computer = new (class extends WindowedComputer {
+		override async setValue(pid: number, id: number, value: string): Promise<void> {
+			await super.setValue(pid, id, value);
+			this.elementLabelOverrides.set(9, "Ready");
+		}
+	})();
+	computer.delivery = "background";
+	const harness = await createHarness(computer);
+	try {
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				code: `
+					const [first, second] = [71, 72].map(window => apple.app("Finder", { window }));
+					await Promise.all([first.observe(), second.observe()]);
+					const ready = { type: "wait_for", target: { label: "Ready" }, timeout_ms: 2000 };
+					await Promise.all([first.batch([ready, ready]), second.setValue(20, "go")]);
+				`,
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({ ok: true });
+		expect(computer.elementWrites).toEqual([{ value: "go", windowId: 72 }]);
+	} finally {
+		await harness.close();
+	}
+});
+
 function tokenOf(worker: { readonly observation_token?: string | undefined } | undefined): string {
 	if (worker?.observation_token === undefined) throw new Error("the worker needs an observation token");
 	return worker.observation_token;

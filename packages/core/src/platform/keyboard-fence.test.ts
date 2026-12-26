@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { vi } from "@opencua/test-support";
 
 import {
@@ -101,7 +101,7 @@ describe("#given text typed through accessibility after keyboard input", () => {
 
 		await awaitKeyboardFence(0, () => app.waiter, app.clock);
 
-		expect(app.clock.now()).toBeLessThanOrEqual(KEYBOARD_FENCE_DEADLINE_MS + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.clock.now()).toBe(KEYBOARD_FENCE_DEADLINE_MS);
 		expect(app.released()).toBe(1);
 	});
 
@@ -142,7 +142,7 @@ describe("#given a text write made through accessibility #when the next action i
 
 		await awaitAccessibilityWriteSettled(() => app.waiter, app.clock);
 
-		expect(app.clock.now()).toBeLessThanOrEqual(WRITE_SETTLE_DEADLINE_MS + KEYBOARD_FENCE_QUIET_MS);
+		expect(app.clock.now()).toBe(WRITE_SETTLE_DEADLINE_MS);
 	});
 });
 
@@ -183,5 +183,41 @@ describe("#given a text write that no wait followed #when the next input to that
 
 		expect(app.clock.now()).toBe(WRITE_SETTLE_REACTION_MS);
 		expect(app.released()).toBe(1);
+	});
+});
+
+describe("#given a text write #when no input to that app follows it", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("#then its waiter is released at the deadline without another call", () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+
+		vi.advanceTimersByTime(WRITE_SETTLE_DEADLINE_MS - 1);
+		expect(app.released()).toBe(0);
+		vi.advanceTimersByTime(1);
+
+		expect(app.released()).toBe(1);
+	});
+
+	it("#then a later write keeps its waiter for its own deadline, not the earlier write's", () => {
+		const app = simulatedApp([]);
+		const writes = new PendingWrites(() => app.waiter, app.clock);
+		writes.note(7);
+		vi.advanceTimersByTime(WRITE_SETTLE_DEADLINE_MS - 1);
+		writes.note(7);
+		expect(app.released()).toBe(1);
+
+		vi.advanceTimersByTime(WRITE_SETTLE_DEADLINE_MS - 1);
+		expect(app.released()).toBe(1);
+		vi.advanceTimersByTime(1);
+
+		expect(app.released()).toBe(2);
 	});
 });

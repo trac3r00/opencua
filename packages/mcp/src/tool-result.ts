@@ -1199,7 +1199,8 @@ export function observedHandsResult(
 					? "partial"
 					: windowChanged(windowEvents, state)
 						? "observed_change"
-						: observationStatus === "unchanged"
+						: observationStatus === "unchanged" &&
+								!report.lanes.some((lane) => lane.steps.some((step) => step.stroke === true))
 							? "suspected_noop"
 							: observationStatus === "changed"
 								? "observed_change"
@@ -1207,6 +1208,7 @@ export function observedHandsResult(
 	const envelope = actionEnvelope({
 		dispatch: dispatch ?? { route: "unknown", delivery: "unknown" },
 		batchEffect: effect,
+		minimized: state.windowOffscreen === "minimized",
 		observationStatus,
 		windowChanged: windowChanged(windowEvents, state),
 		readbackConfirmed: verification?.verified === true,

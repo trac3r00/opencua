@@ -41,6 +41,33 @@ describe("glide #given an overlay whose process is still starting #when a click 
 		expect(order).toEqual(["set 9 9 0 0", "overlay ready", "click"]);
 	});
 
+	it("#when a second glide begins meanwhile #then its click waits for the same start", async () => {
+		const order: string[] = [];
+		const taken = Promise.withResolvers<void>();
+		let flushes = 0;
+		const overlay = createCursorOverlay(
+			() => ({
+				send: () => undefined,
+				flush: async () => {
+					flushes += 1;
+					await taken.promise;
+				},
+				close: () => undefined,
+			}),
+			null,
+		);
+
+		const first = overlay.glide?.({ x: 9, y: 9 }, { x: 0, y: 0 }, 1)?.then(() => order.push("first click"));
+		const second = overlay.glide?.({ x: 5, y: 5 }, { x: 0, y: 0 }, 2)?.then(() => order.push("second click"));
+		await new Promise((resolve) => setImmediate(resolve));
+		order.push("overlay ready");
+		taken.resolve();
+		await Promise.all([first, second]);
+
+		expect(order).toEqual(["overlay ready", "first click", "second click"]);
+		expect(flushes).toBe(1);
+	});
+
 	it("#when it never answers #then only the first click waits for it", async () => {
 		const deadlines: number[] = [];
 		const overlay = createCursorOverlay(

@@ -250,7 +250,8 @@ const koffiMock = vi.hoisted(() => {
 				}
 				const value = attribute.value === undefined ? undefined : element.attributes?.[attribute.value];
 				if (value === undefined) return -25205;
-				outValue[0] = { type: attribute.value === "AXFocused" ? "boolean" : "string", value };
+				const isBoolean = attribute.value === "AXFocused" || attribute.value === "AXMinimized";
+				outValue[0] = { type: isBoolean ? "boolean" : "string", value };
 				return 0;
 			},
 		),
@@ -489,25 +490,38 @@ describe("#given an app that stops answering after its root probe", () => {
 	});
 });
 
-it("refuses a minimized press when the button has moved, belongs to the title bar or was restored", async () => {
+it("presses a minimized window's own button, and refuses it once moved, in the title bar or restored", async () => {
 	const { extractAccessibilityTree, performActionByIndex } = await import("./accessibility.js");
 	const button = koffiMock.targetButton;
 	const attributes = button.attributes;
-	if (!attributes) throw new Error("button attributes missing");
+	const windowAttributes = koffiMock.windowElement.attributes;
+	if (!attributes || !windowAttributes) throw new Error("fixture attributes missing");
+	const nativePress = koffiMock.accessibilityFunctions.AXUIElementPerformAction;
 	const tree = extractAccessibilityTree(process.pid, { windowId: 42 });
 	const target = tree.elements.find((entry) => entry.label === "Target Button");
 	if (!target) throw new Error("missing target");
 	const press = () => performActionByIndex(process.pid, target.id, "AXPress", { minimizedWindowId: 42 });
 	try {
+		windowAttributes["AXMinimized"] = "true";
 		button.window = koffiMock.hiddenWindowElement;
 		expect(press).toThrow(/observed document/);
 		button.window = koffiMock.windowElement;
 		attributes["AXSubrole"] = "AXCloseButton";
 		expect(press).toThrow(/observed document/);
 		Reflect.deleteProperty(attributes, "AXSubrole");
+		expect(nativePress).not.toHaveBeenCalled();
+
+		await press();
+		expect(nativePress).toHaveBeenCalledTimes(1);
+		expect(koffiMock.observableState.pressCount).toBe(1);
+
+		windowAttributes["AXMinimized"] = "false";
 		expect(press).toThrow(/window changed/);
-		expect(koffiMock.accessibilityFunctions.AXUIElementPerformAction).not.toHaveBeenCalled();
+		Reflect.deleteProperty(windowAttributes, "AXMinimized");
+		expect(press).toThrow(/window changed/);
+		expect(nativePress).toHaveBeenCalledTimes(1);
 	} finally {
+		Reflect.deleteProperty(windowAttributes, "AXMinimized");
 		Reflect.deleteProperty(attributes, "AXSubrole");
 		button.window = undefined;
 	}

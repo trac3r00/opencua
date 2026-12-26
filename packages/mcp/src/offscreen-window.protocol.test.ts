@@ -51,18 +51,31 @@ describe("get_app_state #given a window no display shows, read over accessibilit
 		await call("click", { x: 20, y: 30 });
 		const step = { type: "click", ...element };
 		await call("run_steps", { steps: [step, step] });
+		for (const lanes of [
+			{ pointer: [step, step] },
+			{ pointer: [step], keyboard: [{ type: "press_keys", keys: "return" }] },
+			{ chunks: [{ pointer: [step] }, { pointer: [step] }] },
+			{ pointer: [{ ...step, click_count: 2 }] },
+			{ pointer: [{ ...step, mouse_button: "right" }] },
+			{ pointer: [{ ...step, context: true }] },
+			{ pointer: [{ type: "click", x: 20, y: 30 }] },
+		]) {
+			await call("run_hands", lanes);
+		}
 		expect(computer.effects).toEqual([]);
 		const single = await call("click", element);
 		const batch = await call("run_steps", { steps: [{ type: "click", target: { label: "Open" } }] });
-		for (const reply of [single, batch]) {
+		const hands = await call("run_hands", { pointer: [step], outcome: "live" });
+		for (const reply of [single, batch, hands]) {
 			expect(jsonPayload(reply)).toMatchObject({ actionDispatched: true, effect: "unverifiable" });
 			expect(jsonPayload(reply)["escalation"]).toBeUndefined();
 		}
 		const press = { kind: "performAction", pid: 1234, id: 9, action: "AXPress" } as const;
-		expect(computer.effects).toEqual([press, press]);
+		expect(computer.effects).toEqual([press, press, press]);
 		computer.performActionError = new Error("AXUIElementPerformAction failed with AXError -25205");
 		await call("click", element);
-		expect(computer.effects).toEqual([press, press]);
+		await call("run_hands", { pointer: [step] });
+		expect(computer.effects).toEqual([press, press, press]);
 	});
 
 	it("marks a minimized window and explains the missing capture", async () => {

@@ -57,6 +57,7 @@ describe("#given background call helpers #when discovering apps #then only verif
 		],
 		["com.apple.CoreLocationAgent", "/System/Library/CoreServices/CoreLocationAgent.app"],
 		["com.apple.tcc.AuthorizationPromptService", "/System/Library/CoreServices/AuthorizationPromptService.app"],
+		["com.apple.coreservices.uiagent", "/System/Library/CoreServices/CoreServicesUIAgent.app"],
 	])(
 		"#given macOS's permission request host %s #when discovering #then only the system's own is a target",
 		(id, path) => {

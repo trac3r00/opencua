@@ -51,7 +51,7 @@ export interface TopLevelWindow {
 	readonly spaceNotAsked?: true;
 	/** A browser's private (incognito) window; set only for apps listed in privacyFor. */
 	readonly private?: true;
-	/** A password manager's or authentication prompt's window: there, but every capture masks it. */
+	/** A password manager's or authentication prompt's window: there, but every capture masks it. Not said with `about`. */
 	readonly masked?: true;
 	/** Its app is hidden (the person hid it): drawn on no display, though its Space may be the one shown. */
 	readonly hidden?: true;
@@ -150,6 +150,10 @@ export interface TopLevelWindowOptions {
 	 * Ask for the Spaces and hidden state only of app `pid`'s windows (a panel service's for it too) and of windows newer
 	 * than `afterId`: each costs a request, and an action on the app changes no other. The rest say `spaceNotAsked`. One
 	 * drawn window is asked about besides, so a listing that names no Space still means the WindowServer named none.
+	 * It goes with `withSpaces`: without that neither is asked for any window, so this narrows nothing, and no window
+	 * says `spaceNotAsked`.
+	 * With or without it, no window says `masked`: that costs a bundle id lookup per app, before and after every action, and the listings
+	 * around an action only compare windows. A capture decides on its own what it masks, never from a listing.
 	 */
 	readonly about?: { readonly pid: number; readonly afterId?: number };
 	/** Apps (by pid) whose private browser windows are marked; one accessibility request per app. */
