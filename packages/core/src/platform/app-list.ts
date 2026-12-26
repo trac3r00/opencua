@@ -75,7 +75,7 @@ let inventory:
 			readonly generation: number;
 			readonly owned: string;
 			readonly apps: readonly RunningAppInfo[];
-			readonly starts: ReadonlyMap<number, string | null | undefined>;
+			readonly starts: ReadonlyMap<number, string | undefined>;
 	  }
 	| undefined;
 
@@ -113,11 +113,15 @@ function currentInventory(generation: number): readonly RunningAppInfo[] {
 		.map(({ pid }) => pid)
 		.join(",");
 	const previous = inventory;
-	const { identity } = runningApplicationLookup;
+	const identity = (pid: number): string | null | undefined => {
+		const start = runningApplicationLookup.identity?.(pid);
+		if (start !== null || typeof previous?.starts.get(pid) === "string") return start;
+		return runningApplicationLookup.findRunningApplication(pid)?.pid === pid ? undefined : null;
+	};
 	if (
 		previous?.generation === generation &&
 		previous.owned === owned &&
-		previous.apps.every(({ pid }) => identity?.(pid) === previous.starts.get(pid))
+		previous.apps.every(({ pid }) => identity(pid) === previous.starts.get(pid))
 	) {
 		return previous.apps;
 	}
@@ -126,10 +130,13 @@ function currentInventory(generation: number): readonly RunningAppInfo[] {
 			? readCurrentApplications()
 			: runningApplicationLookup.getRunningApplications(),
 	);
-	const starts = new Map(apps.map(({ pid }) => [pid, identity?.(pid)]));
-	const stillListed = apps.filter(
-		({ pid }) => starts.get(pid) !== null || typeof previous?.starts.get(pid) !== "string",
-	);
+	const starts = new Map<number, string | undefined>();
+	const stillListed = apps.filter(({ pid }) => {
+		const start = identity(pid);
+		if (start === null) return false;
+		starts.set(pid, start);
+		return true;
+	});
 	if (stillListed.length !== apps.length) return stillListed;
 	inventory = { generation, owned, apps, starts };
 	return apps;

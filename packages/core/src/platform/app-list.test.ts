@@ -69,10 +69,19 @@ describe("#given mocked AppKit running applications #when enumerating #then JXA-
 	});
 
 	it("keeps a workspace app that never exposed a kernel start time", async () => {
-		const lookup = { ...mockLookup([FINDER]), generation: () => 1, identity: () => null };
+		const lookup = { ...mockLookup([FINDER]), generation: () => 1, identity: () => undefined };
 		setRunningApplicationLookupForTesting(lookup);
 		expect((await getRunningMacOSApps()).map((app) => app.pid)).toEqual([489]);
 		expect((await getRunningMacOSApps()).map((app) => app.pid)).toEqual([489]);
+	});
+
+	it("requires independent PID confirmation when a first listing has no live kernel process", async () => {
+		const lookup = { ...mockLookup([FINDER]), generation: () => 1, identity: () => null };
+		setRunningApplicationLookupForTesting(lookup);
+		expect((await getRunningMacOSApps()).map((app) => app.pid)).toEqual([489]);
+		lookup.findRunningApplication.mockReturnValue(undefined);
+		expect(await getRunningMacOSApps()).toEqual([]);
+		expect(await getRunningMacOSApps()).toEqual([]);
 	});
 
 	it("maps the FFI fields to the existing RunningAppInfo shape", async () => {

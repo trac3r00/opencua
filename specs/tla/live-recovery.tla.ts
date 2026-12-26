@@ -73,6 +73,36 @@ function check<S extends { readonly pc: string }>(name: string, model: Model<S>)
 	}
 }
 
+type Inventory = {
+	readonly pc: "observed" | "done";
+	readonly alive: boolean;
+	readonly listed: boolean;
+	readonly focusChanged: boolean;
+	readonly returned: boolean;
+};
+check<Inventory>("workspace inventory", {
+	Init: [{ pc: "observed", alive: true, listed: true, focusChanged: false, returned: false }],
+	Next(s, mutation, emit) {
+		if (s.pc === "done") return;
+		if (!s.focusChanged) emit("change focus", { ...s, focusChanged: true });
+		if (s.alive) emit("exit process", { ...s, alive: false });
+		if (!s.alive && s.listed) emit("remove from AppKit", { ...s, listed: false });
+		const sameGeneration = !s.focusChanged && s.listed;
+		const reuse = sameGeneration && (mutation === "skipIdentity" || s.alive);
+		const previouslyVerified = !(mutation === "resetOnFocus" && s.focusChanged);
+		const refreshed = s.listed && (s.alive || !previouslyVerified);
+		emit("read inventory", { ...s, pc: "done", returned: reuse || refreshed });
+	},
+	invariant: (_, next) => {
+		if (next.pc !== "done") return undefined;
+		if (next.returned && !next.alive) return "NoExitedProcess";
+		if (next.alive && !next.returned) return "KeepRunningProcess";
+		return undefined;
+	},
+	cover: ["change focus", "exit process", "remove from AppKit", "read inventory"],
+	mutations: { skipIdentity: "NoExitedProcess", resetOnFocus: "NoExitedProcess" },
+});
+
 type Live = {
 	readonly pc: "initial" | "pull" | "read" | "yield" | "consent" | "sending" | "done";
 	readonly end: string;
