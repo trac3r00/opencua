@@ -107,6 +107,36 @@ check<Inventory>("workspace inventory", {
 	mutations: { skipIdentity: "NoExitedProcess", resetOnFocus: "NoExitedProcess", pidOnly: "NoReusedIdentity" },
 });
 
+// Input preflight. macOS processChanged and Windows processStart both refuse a live
+// process whose start time is not the one stored on the observation.
+// skipStart is the historical check: PID still alive is enough.
+type InputIdentity = {
+	readonly pc: "observed" | "done";
+	readonly observed: 1 | 2;
+	readonly live: 1 | 2;
+	readonly alive: boolean;
+	readonly authorized: boolean;
+};
+check<InputIdentity>("input identity", {
+	Init: [{ pc: "observed", observed: 1, live: 1, alive: true, authorized: false }],
+	Next(s, mutation, emit) {
+		if (s.pc === "done") return;
+		if (s.alive && s.live === 1) emit("reuse PID", { ...s, live: 2 });
+		if (s.alive) emit("exit process", { ...s, alive: false });
+		const sameStart = s.alive && s.live === s.observed;
+		const authorized = mutation === "skipStart" ? s.alive : sameStart;
+		emit("preflight", { ...s, pc: "done", authorized });
+	},
+	invariant: (_, next) => {
+		if (next.pc !== "done") return undefined;
+		if (next.authorized && (!next.alive || next.live !== next.observed)) return "NoReusedInput";
+		if (!next.authorized && next.alive && next.live === next.observed) return "KeepSameProcess";
+		return undefined;
+	},
+	cover: ["reuse PID", "exit process", "preflight"],
+	mutations: { skipStart: "NoReusedInput" },
+});
+
 type Live = {
 	readonly pc: "initial" | "pull" | "read" | "yield" | "consent" | "sending" | "done";
 	readonly end: string;
