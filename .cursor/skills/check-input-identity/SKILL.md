@@ -56,4 +56,4 @@ Windows: `processStart` in `packages/core/src/platform/windows/windows-host.ts` 
 
 ## Sync
 
-Last confirmed against commit `SYNC_COMMIT`. After a change to the files above, rerun both commands. Move the sync commit forward only after both pass and the model still names those functions.
+Last confirmed against commit `ce8ec0d0324805697d4cfd36a99117ec7cbf0fbc`. After a change to the files above, rerun both commands. Move the sync commit forward only after both pass and the model still names those functions.
