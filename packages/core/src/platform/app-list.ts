@@ -3,13 +3,18 @@ import { promisify } from "node:util";
 import type { AppInfo } from "../accessibility/types.js";
 import { type AppUsage, parseAppUsageBlocks } from "./app-usage.js";
 import { execFileStdout } from "./exec-util.js";
+import { processStartTime } from "./macos-ffi/process-info.js";
+import { workspaceGeneration } from "./macos-ffi/workspace-generation.js";
 import { readAppUsage } from "./macos-ffi/workspace-usage.js";
 import {
 	type RunningApplicationIdentifier,
 	type WorkspaceRunningApplication,
 	findRunningApplication,
 	getRunningApplications,
+	readCurrentApplications,
 } from "./macos-ffi/workspace.js";
+import { isOwnedSurfacePid, readOwnedSurfaces } from "./owned-surfaces.js";
+import { isProcessAlive } from "./virtual-space.js";
 
 const execFileAsync = promisify(execFile);
 const LIST_APPS_TIMEOUT_MILLISECONDS = 20_000;
@@ -51,21 +56,35 @@ async function collectAppUsageWithMdls(paths: readonly string[]): Promise<Map<st
 }
 
 export interface RunningApplicationLookup {
+	generation?(): number | undefined;
+	/** A changed start time means PID reuse, null means exited, undefined means the kernel withheld the time. */
+	identity?(pid: number): string | null | undefined;
 	getRunningApplications(): readonly WorkspaceRunningApplication[];
 	findRunningApplication(identifier: RunningApplicationIdentifier): WorkspaceRunningApplication | undefined;
 }
 
 const nativeRunningApplicationLookup: RunningApplicationLookup = {
+	generation: workspaceGeneration,
+	identity: (pid) => processStartTime(pid) ?? (isProcessAlive(pid) ? undefined : null),
 	getRunningApplications,
 	findRunningApplication,
 };
 let runningApplicationLookup = nativeRunningApplicationLookup;
+let inventory:
+	| {
+			readonly generation: number;
+			readonly owned: string;
+			readonly apps: readonly RunningAppInfo[];
+			readonly starts: ReadonlyMap<number, string | undefined>;
+	  }
+	| undefined;
 
 /**
  * Replace the native application lookup. Tests inject a deterministic list here instead of
  * depending on whichever apps happen to be running on the machine; production never calls it.
  */
 export function setRunningApplicationLookupForTesting(lookup: RunningApplicationLookup | undefined): void {
+	inventory = undefined;
 	runningApplicationLookup = lookup ?? nativeRunningApplicationLookup;
 }
 
@@ -76,10 +95,51 @@ export function setRunningApplicationLookupForTesting(lookup: RunningApplication
  */
 export async function getRunningMacOSApps(): Promise<RunningAppInfo[]> {
 	try {
-		return mapRunningApps(runningApplicationLookup.getRunningApplications());
+		const generation = runningApplicationLookup.generation?.();
+		if (generation === undefined) {
+			inventory = undefined;
+			return mapRunningApps(runningApplicationLookup.getRunningApplications());
+		}
+		return currentInventory(generation).map((app) => ({ ...app }));
 	} catch {
+		inventory = undefined;
 		return await getRunningMacOSAppsWithJxa();
 	}
+}
+
+function currentInventory(generation: number): readonly RunningAppInfo[] {
+	const owned = readOwnedSurfaces()
+		.filter(({ pid }) => isOwnedSurfacePid(pid))
+		.map(({ pid }) => pid)
+		.join(",");
+	const previous = inventory;
+	const identity = (pid: number): string | null | undefined => {
+		const start = runningApplicationLookup.identity?.(pid);
+		if (start !== null || typeof previous?.starts.get(pid) === "string") return start;
+		return runningApplicationLookup.findRunningApplication(pid)?.pid === pid ? undefined : null;
+	};
+	if (
+		previous?.generation === generation &&
+		previous.owned === owned &&
+		previous.apps.every(({ pid }) => identity(pid) === previous.starts.get(pid))
+	) {
+		return previous.apps;
+	}
+	const apps = mapRunningApps(
+		runningApplicationLookup === nativeRunningApplicationLookup
+			? readCurrentApplications()
+			: runningApplicationLookup.getRunningApplications(),
+	);
+	const starts = new Map<number, string | undefined>();
+	const stillListed = apps.filter(({ pid }) => {
+		const start = identity(pid);
+		if (start === null) return false;
+		starts.set(pid, start);
+		return true;
+	});
+	if (stillListed.length !== apps.length) return stillListed;
+	inventory = { generation, owned, apps, starts };
+	return apps;
 }
 
 export async function findRunningApp(identifier: RunningApplicationIdentifier): Promise<RunningAppInfo | undefined> {

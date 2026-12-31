@@ -20,6 +20,7 @@ import type {
 	DockSource,
 	HostCapabilities,
 	HotFrameSource,
+	PasswordFiller,
 	PhoneClient,
 } from "@opencua/core";
 import type { OsascriptRunner } from "./applescript-session.js";
@@ -63,6 +64,8 @@ export interface McpServerOptions {
 	 */
 	readonly windowLeases?: WindowLeaseOptions;
 	readonly phoneClient?: PhoneClient;
+	/** Enters the saved password in a password window; a test supplies its own. */
+	readonly passwordFiller?: PasswordFiller;
 	/** The system UI targets' source, presence and pointer; tests inject fakes so nothing on the real screen is touched. */
 	readonly systemUi?: SystemUiSeams;
 	/** Whole displays as targets (app "screen"); defaults to this Mac's for the native host and to none otherwise. */

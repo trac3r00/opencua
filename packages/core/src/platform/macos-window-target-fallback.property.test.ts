@@ -47,6 +47,16 @@ const boundsGen: Gen<Bounds> = gen.record<{ x: number; y: number; width: number;
 });
 
 describe("selectAccessibilityTargetWindow", () => {
+	it("never binds the covering app by frame, even if the target window is missing", async () => {
+		const bounds = { x: 5, y: 7, width: 800, height: 600 };
+		const cover = { id: 7, owner: { processId: 77 }, bounds };
+		const own = { id: 9, owner: { processId: 42 }, bounds };
+		reset([bounds], false);
+		expect(await selectAccessibilityTargetWindow([cover], 42, undefined, framesOf)).toBeUndefined();
+		expect(state.calls).toBe(0);
+		expect(await selectAccessibilityTargetWindow([cover, own], 42, undefined, framesOf)).toEqual({ id: 9, bounds });
+	});
+
 	it("#given no candidate windows #when selecting for any pid and position #then it resolves undefined without an accessibility lookup (fix 46b16f1)", async () => {
 		const pidGen = gen.oneOf(gen.int(1, 99999), gen.pick([0, 1, -1, 2147483647, Number.MAX_SAFE_INTEGER]));
 		const positionGen = gen.oneOf<{ x: number; y: number } | undefined>(

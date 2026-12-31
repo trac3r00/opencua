@@ -27,7 +27,9 @@ Check the live `tools/list` schema first. Use only tools and fields it advertise
    - a short known path: `run_steps` with `expect` (up to 20 steps)
    - loops, branches or reads: `run_script`; use `app.watch` for timed changes, `waitFor` for a known target
    - independent apps: use `observe_apps` + `run_parallel` when advertised, otherwise one `run_script` with `Promise.all`.
-     Serialize work sharing a process or resource, even across windows.
+   - several windows of one app: one `apple.app(name, { window })` handle per window in `run_script`, with `Promise.all`.
+     Serialize operations that share a window or depend on a shared resource such as the clipboard.
+   - drawing: `drag` with `waypoints`; it works in a covered window. Check the result with a screenshot.
    - `run_goals` only for explicit routes and checks where you need alternatives, skipping satisfied goals or verified dependencies
 3. **Verify** with `expect` or `verify_state`. Done means verified, not "input was sent".
 4. If the result has no new token, or says `stale_observation`, observe again. Never replay the old call.
@@ -45,7 +47,8 @@ app names together. Use distinct app tokens for `run_parallel`, not screen token
 | `reason: "control-handoff"`, `control_handoff: true` | User paused or took over and handed control back. Old tokens are invalid: call `get_app_state` explicitly. If `changed_since_handoff` reports a different window, document, or sheet, stop and confirm with `ask_user` before acting. |
 | `suspected_noop`, `no_change` or `unverifiable` | Action is awaiting verification (never report done). Read state with `get_app_state` or `verify_state`. Do not repeat a non-idempotent action. |
 | `reason: "user-stopped"` | Stop at once and tell the user. Only they resume or hand control back (`opencua resume` or Menu Bar / Buddy). |
-| A system dialog in `systemPrompts`, a login, a 2FA prompt, an ambiguous target | Call `ask_user`. Never click into it. |
+| A system dialog in `systemPrompts` of kind `permission` or `system-alert` (Local Network, Accessibility, Microphone) | It is an app target: `get_app_state` with `app` = its `owner` and `window_id`, read it, press its button. Allow only a grant the user asked for; otherwise `ask_user`. |
+| A dialog of kind `authentication` (password, Touch ID), a login, a 2FA prompt, an ambiguous target | Call `ask_user`. A password window can be read (say which app asks and why) and cancelled; typing into it is refused. When the user's task needs that prompt, `enter_saved_password` with its `window_id` has them approve it with Touch ID and enters the password they saved with `opencua password set`. |
 | Several windows of one app (a private and a regular browser window, two "Bookmarks") | Bind by the `window_ref` (`w-...`) from `apple.windows()` or an observation's `windowRef`: `apple.app("Brave Browser", {window: ref})`. It stays the same across calls; `private: true` / `privateWindow: true` marks private windows. |
 | An unexplained failure or slow app | Call `get_capabilities` once and read `advice`; use `get_tool_usage({ include_traces: true })` to inspect `trace_id`, separated `handler`/`format`/`total` timings, and per-app latencies (metadata only, no screen/audio stored). |
 | Continuous observation (`@opencua/sdk`) | Use `session.live({ onlyOnChange: true })` to check changes locally first; pass explicit user consent to `forwardLiveVideo` and hand off on nested sheets or system prompts (`needsHandoff`). |

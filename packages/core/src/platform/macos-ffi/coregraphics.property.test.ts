@@ -68,6 +68,7 @@ mock.module("./coregraphics-bindings.js", () => ({
 	stampEvent: () => step("stampEvent"),
 	warpCursorPosition: () => undefined,
 }));
+mock.module("./window-list.js", () => ({ listWindows: () => [] }));
 mock.module("./corefoundation.js", () => ({
 	cfRelease: (event: object) => {
 		state.released.push(event);

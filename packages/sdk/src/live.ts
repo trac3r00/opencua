@@ -23,6 +23,8 @@ export interface LiveStreamOptions {
 	readonly delivery?: "pull" | "latest";
 	/** Time between capture ticks; default 1000 (1 FPS). 0 reads on demand or once per event-loop turn in latest mode. */
 	readonly intervalMs?: number;
+	/** Quiet reads double the interval up to this cap. Omit for a fixed cadence. */
+	readonly maxIntervalMs?: number;
 	/** The stream ends this long after its first frame was asked for; default 60000, at most one hour. */
 	readonly maxDurationMs?: number;
 	readonly maxFrames?: number;
@@ -158,7 +160,11 @@ function liveHandoffReason(state: AppState): LiveHandoffReason | undefined {
 	return undefined;
 }
 
-/** Compare against the last delivered frame, not a read that was dropped. */
+function treeChanges(previous: Observation | undefined, observation: Observation): ObservationDiff | undefined {
+	if (previous === undefined || !hasTree(previous) || !hasTree(observation)) return undefined;
+	return observation.diff(previous);
+}
+
 function frameChanged(previous: Observation, observation: Observation, changes: ObservationDiff | undefined): boolean {
 	if (previous.windowTitle !== observation.windowTitle) return true;
 	if (changes !== undefined) {
@@ -183,6 +189,9 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 	private readonly clock: LiveClock;
 	private readonly latest: boolean;
 	private readonly intervalMs: number;
+	private readonly maxStride: number;
+	private stride = 1;
+	private lastRead: Observation | undefined;
 	private readonly maxDurationMs: number;
 	private readonly maxFrames: number | undefined;
 	private readonly images: boolean;
@@ -218,6 +227,15 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 		if (!Number.isFinite(intervalMs) || intervalMs < 0) {
 			throw invalid("Live intervalMs must be a finite number of milliseconds, 0 or more");
 		}
+		const { maxIntervalMs } = options;
+		if (maxIntervalMs !== undefined && !Number.isFinite(maxIntervalMs)) {
+			throw invalid("Live maxIntervalMs must be a finite number of milliseconds");
+		}
+		const cadenceRatio = maxIntervalMs === undefined ? 1 : maxIntervalMs / intervalMs;
+		if (!Number.isFinite(cadenceRatio) || cadenceRatio < 1) {
+			throw invalid("Live maxIntervalMs must be at least intervalMs, which must be positive, by a finite ratio");
+		}
+		this.maxStride = Math.floor(cadenceRatio);
 		const maxDurationMs = options.maxDurationMs ?? 60_000;
 		if (!Number.isFinite(maxDurationMs) || maxDurationMs <= 0 || maxDurationMs > LIVE_MAX_DURATION_MS) {
 			throw invalid(`Live maxDurationMs must be more than 0 and at most ${LIVE_MAX_DURATION_MS}`);
@@ -384,11 +402,21 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 				const windowId = this.bind(observation);
 
 				const previous = this.previous;
-				const changes =
-					previous !== undefined && hasTree(previous) && hasTree(observation)
-						? observation.diff(previous)
-						: undefined;
+				const changes = treeChanges(previous, observation);
 				const handoffReason = liveHandoffReason(observation.state);
+				if (this.maxStride > 1) {
+					const last = this.lastRead;
+					const delta = last === previous ? changes : treeChanges(last, observation);
+					const quiet =
+						last !== undefined &&
+						handoffReason === undefined &&
+						liveHandoffReason(last.state) === undefined &&
+						!frameChanged(last, observation, delta);
+					this.lastRead = observation;
+					this.stride = quiet ? Math.min(this.maxStride, this.stride * 2) : 1;
+					const lastTick = Math.ceil(this.maxDurationMs / this.intervalMs) - 1;
+					this.nextTick = Math.max(this.nextTick, Math.min(this.nextTick + this.stride - 1, lastTick));
+				}
 				if (
 					this.onlyOnChange &&
 					previous !== undefined &&
@@ -459,6 +487,7 @@ export class LiveStream implements AsyncIterable<LiveFrame> {
 			this.ended = reason;
 			this.pending = undefined;
 			this.previous = undefined;
+			this.lastRead = undefined;
 			this.wake.abort();
 			this.signal?.removeEventListener("abort", this.onAbort);
 		}

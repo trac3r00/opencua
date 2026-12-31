@@ -149,6 +149,7 @@ export {
 	type PhoneSelector,
 	PhoneSelectorError,
 	type PhoneStatus,
+	type PhoneTextVisibility,
 	type PhoneTransportKind,
 	type PhoneUiElement,
 	type PublicPhoneLease,

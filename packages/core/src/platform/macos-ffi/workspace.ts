@@ -243,6 +243,11 @@ function deliverWorkspaceUpdates(): void {
 
 export function getRunningApplications(): WorkspaceRunningApplication[] {
 	deliverWorkspaceUpdates();
+	return readCurrentApplications();
+}
+
+/** Read within the run-loop turn started by getRunningApplications or workspaceGeneration. */
+export function readCurrentApplications(): WorkspaceRunningApplication[] {
 	return withAutoreleasePool(() => {
 		const applications = msgPointer(sharedWorkspace(), runningApplicationsSelector);
 		if (applications === null) {
@@ -370,6 +375,13 @@ function readProcessIdentity(reference: object, pid: number): { readonly bundleI
 		processIdentities.delete(pid);
 	}
 	return { bundleId, path };
+}
+
+/** The bundle id of process `pid`, from memory for as long as that same process runs. */
+export function runningBundleId(pid: number): string | undefined {
+	const known = processIdentities.get(pid);
+	if (known !== undefined && known.startTime === processStartTime(pid)) return known.bundleId;
+	return findRunningApplication(pid)?.bundleId;
 }
 
 function resolveBundleIdentifier(bundleIdOrName: string): string | undefined {

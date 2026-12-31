@@ -23,8 +23,8 @@ deployment_target=(-mmacosx-version-min=15.0)
 availability_errors=(-Werror=unguarded-availability -Werror=unguarded-availability-new)
 
 # cursor-overlay.m and buddy-hud.m share opencua-control.h; buddy-hud.m also includes buddy-lasso.h, buddy-pill-view.h, buddy-draw.h, buddy-settings-window.h, buddy-callout-view.h, buddy-cursor-view.h.
-sources=(sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m voice-input.m permission-drag.m virtual-space.m opencua-control.h buddy-lasso.h buddy-pill-view.h buddy-draw.h buddy-settings-window.h buddy-callout-view.h buddy-cursor-view.h buddy-bubble-view.h buddy-history.h buddy-strings.h buddy-stream.h buddy-secrets.h buddy-memory.h buddy-watch.h buddy-info.plist voice-input-info.plist
-	buddy-build.sh buddy-writing.h buddy-writing-store.h buddy-writing-field.h buddy-writing-controller.h buddy-writing-model.swift)
+sources=(sckit.m cursor-overlay.m opencua-surface.m buddy-hud.m voice-input.m permission-drag.m virtual-space.m password-fill.m opencua-control.h buddy-lasso.h buddy-pill-view.h buddy-draw.h buddy-settings-window.h buddy-callout-view.h buddy-cursor-view.h buddy-bubble-view.h buddy-history.h buddy-strings.h buddy-stream.h buddy-secrets.h buddy-memory.h buddy-watch.h buddy-info.plist voice-input-info.plist
+	buddy-build.sh buddy-writing.h buddy-writing-store.h buddy-writing-field.h buddy-writing-controller.h buddy-writing-model.swift workspace-generation.m)
 for source in "${sources[@]}"; do
 	if [[ ! -f "${native_dir}/${source}" ]]; then
 		echo "error: missing ${native_dir}/${source}" >&2
@@ -48,6 +48,8 @@ clang \
 	-framework Foundation \
 	-framework ImageIO \
 	-framework CoreServices \
+	-framework AppKit \
+	"${native_dir}/workspace-generation.m" \
 	"${native_dir}/sckit.m" \
 	-o "${native_dir}/libsckit.dylib"
 echo "built ${native_dir}/libsckit.dylib ($(lipo -archs "${native_dir}/libsckit.dylib"))"
@@ -109,6 +111,21 @@ clang \
 	-o "${native_dir}/permission-drag"
 echo "built ${native_dir}/permission-drag ($(lipo -archs "${native_dir}/permission-drag"))"
 
+clang \
+	"${architectures[@]}" \
+	-O2 \
+	-fobjc-arc \
+	"${deployment_target[@]}" \
+	"${availability_errors[@]}" \
+	-framework AppKit \
+	-framework ApplicationServices \
+	-framework CoreGraphics \
+	-framework LocalAuthentication \
+	-framework Security \
+	"${native_dir}/password-fill.m" \
+	-o "${native_dir}/password-fill"
+echo "built ${native_dir}/password-fill ($(lipo -archs "${native_dir}/password-fill"))"
+
 # The agents' own display (a private CGVirtualDisplay) and the picture-in-picture that shows it to the person.
 clang \
 	"${architectures[@]}" \
@@ -138,4 +155,5 @@ bash "$native_dir/../../../scripts/sign-native.sh" \
 	"$native_dir/buddy-hud" \
 	"$native_dir/voice-input" \
 	"$native_dir/permission-drag" \
-	"$native_dir/virtual-space"
+	"$native_dir/virtual-space" \
+	"$native_dir/password-fill"

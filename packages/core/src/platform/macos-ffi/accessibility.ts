@@ -63,6 +63,7 @@ import {
 } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
 import { processExecutablePath } from "./process-info.js";
+import { drawnWindowId } from "./window-shell.js";
 
 export type { AxRestoreResult } from "./ax-activation.js";
 export {
@@ -1300,6 +1301,31 @@ export function performAction(element: AXUIElementRef, action: string): void {
 	});
 }
 
+/** Controls that show their press. A row or cell is not here: a press it refuses is sent to another element. */
+const BUTTON_ROLES: ReadonlySet<string> = new Set([
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+	"AXMenuButton",
+]);
+
+/** performAction off this thread: it settles once the app has carried the action out. */
+function performActionOffThread(element: AXUIElementRef, action: string): Promise<void> {
+	const name = toCFString(action);
+	return new Promise<void>((resolve, reject) => {
+		AXUIElementPerformAction.async(element, name, (failure: unknown, error: number) => {
+			try {
+				if (failure !== null && failure !== undefined) throw failure;
+				assertAXSuccess("AXUIElementPerformAction", error);
+				resolve();
+			} catch (reason) {
+				reject(reason);
+			}
+		});
+	}).finally(() => cfRelease(name));
+}
+
 export function setAttributeValue(element: AXUIElementRef, attribute: string, value: CFTypeRef): void {
 	withCFString(attribute, (attributeReference) => {
 		assertAXSuccess("AXUIElementSetAttributeValue", AXUIElementSetAttributeValue(element, attributeReference, value));
@@ -2173,7 +2199,9 @@ export function windowIdOf(element: AXUIElementRef): number | undefined {
 		return undefined;
 	}
 	const out = new Uint32Array(1);
-	return AXUIElementGetWindowSpi(element, out) === AX_SUCCESS ? out[0] : undefined;
+	return AXUIElementGetWindowSpi(element, out) === AX_SUCCESS && out[0] !== undefined
+		? drawnWindowId(out[0])
+		: undefined;
 }
 
 function copyFocusedWindowForId(root: AXUIElementRef, windowId: number): AXUIElementRef | null {
@@ -2665,11 +2693,52 @@ function actOnGoToFolder(element: AXUIElementRef, sheet: AXUIElementRef, action:
 	return true;
 }
 
-export function performActionByIndex(pid: number, elementIndex: number, requested: string): void {
+function assertMinimizedButton(element: AXUIElementRef, windowId: number): void {
+	const owner = copyOptionalAttributeValue(element, "AXWindow") as AXUIElementRef | null;
+	let minimized: CFTypeRef | null = null;
+	try {
+		if (
+			owner === null ||
+			windowIdOf(owner) !== windowId ||
+			copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) !== "AXButton" ||
+			TITLE_BAR_BUTTON_SUBROLES.has(copyStringAttribute(element, K_AX_SUBROLE_ATTRIBUTE) ?? "")
+		) {
+			throw new Error("The minimized button no longer belongs to the observed document");
+		}
+		minimized = copyOptionalAttributeValue(owner, "AXMinimized");
+		if (minimized === null || !isCFBoolean(minimized) || !fromCFBoolean(minimized)) {
+			throw new Error("Minimized window changed; observe again");
+		}
+	} finally {
+		cfRelease(minimized);
+		cfRelease(owner);
+	}
+}
+
+/**
+ * With `offThread` the press of a control goes out off this thread and a promise says when the app is done with it: a
+ * native button holds its press for about 100 ms while it shows it, and every other app this process drives would
+ * wait. Everything else is carried out before this returns.
+ */
+export function performActionByIndex(
+	pid: number,
+	elementIndex: number,
+	requested: string,
+	options: { readonly offThread?: boolean; readonly minimizedWindowId?: number } = {},
+): void | Promise<void> {
 	const element = refetchElement(pid, elementIndex);
+	let handedOver = false;
 	try {
 		if (!requested.startsWith("AXScroll")) {
 			assertNotUnderOpenSheet(element);
+		}
+		if (options.minimizedWindowId !== undefined) {
+			if (requested !== K_AX_PRESS_ACTION || !copyActionNames(element).includes(K_AX_PRESS_ACTION)) {
+				throw new Error("Minimized window requires AXPress");
+			}
+			assertMinimizedButton(element, options.minimizedWindowId);
+			handedOver = true;
+			return performActionOffThread(element, K_AX_PRESS_ACTION).finally(() => releaseAXElement(element));
 		}
 		const add = ROW_SELECTION_ACTIONS[requested];
 		if (add !== undefined) {
@@ -2696,6 +2765,15 @@ export function performActionByIndex(pid: number, elementIndex: number, requeste
 		if (action in SCROLL_PAGE_DIRECTIONS && scrollOnePageWithScrollBar(element, action)) {
 			return;
 		}
+		if (
+			options.offThread === true &&
+			action === K_AX_PRESS_ACTION &&
+			BUTTON_ROLES.has(copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "")
+		) {
+			webFieldFocusedByPress.delete(pid);
+			handedOver = true;
+			return performActionOffThread(element, action).finally(() => releaseAXElement(element));
+		}
 		performElementAction(element, action);
 		// Pressing a text field in web content does not move keyboard focus to it, so typing that
 		// follows would land wherever focus was (Safari's address bar). A click focuses the field, so
@@ -2715,7 +2793,7 @@ export function performActionByIndex(pid: number, elementIndex: number, requeste
 			}
 		}
 	} finally {
-		releaseAXElement(element);
+		if (!handedOver) releaseAXElement(element);
 	}
 }
 
@@ -3092,7 +3170,22 @@ function containingWindowIds(element: AXUIElementRef): number[] {
  * undefined when accessibility cannot tell.
  */
 export function windowIdsAtScreenPoint(pid: number, x: number, y: number): readonly number[] | undefined {
-	if (!AXIsProcessTrusted() || !isRunning(pid) || AXUIElementGetWindowSpi === null) {
+	return AXUIElementGetWindowSpi === null ? undefined : readElementAtScreenPoint(pid, x, y, containingWindowIds);
+}
+
+/** Whether what `pid` shows at a screen point is part of a web page; undefined when accessibility cannot tell. */
+export function webContentAtScreenPoint(pid: number, x: number, y: number): boolean | undefined {
+	return readElementAtScreenPoint(pid, x, y, isInsideWebArea);
+}
+
+/** `read` applied to the element `pid` itself reports at a screen point, whatever covers it there. */
+function readElementAtScreenPoint<T>(
+	pid: number,
+	x: number,
+	y: number,
+	read: (element: AXUIElementRef) => T,
+): T | undefined {
+	if (!AXIsProcessTrusted() || !isRunning(pid)) {
 		return undefined;
 	}
 	let app: AXUIElementRef | null = null;
@@ -3107,7 +3200,7 @@ export function windowIdsAtScreenPoint(pid: number, x: number, y: number): reado
 			return undefined;
 		}
 		try {
-			return containingWindowIds(element);
+			return read(element);
 		} finally {
 			releaseAXElement(element);
 		}
@@ -3922,6 +4015,11 @@ function readWalkedElementPatiently(
 	firstAttempt = 1,
 ): WalkedElement | undefined {
 	for (let attempt = firstAttempt; ; attempt += 1) {
+		if (attempt > 1 && Date.now() >= state.deadline + state.extensionMs) {
+			state.timedOut = true;
+			state.skippedSlowElements += 1;
+			return undefined;
+		}
 		const startedAt = Date.now();
 		try {
 			const read = readWalkedElement(element, depth, state);
@@ -3933,6 +4031,7 @@ function readWalkedElementPatiently(
 			}
 			state.slowReply = true;
 			if (attempt === 2) {
+				if (Date.now() >= state.deadline) state.timedOut = true;
 				state.skippedSlowElements += 1;
 				return undefined;
 			}
@@ -4117,7 +4216,9 @@ class ElementReadAhead {
 		]);
 		releaseAXElement(held);
 		this.inFlight -= 1;
-		this.fill();
+		if (facts.factsError !== AX_ERROR_CANNOT_COMPLETE && actions.actionsError !== AX_ERROR_CANNOT_COMPLETE) {
+			this.fill();
+		}
 		return { ...facts, ...actions, elapsedMs: Date.now() - startedAt };
 	}
 }

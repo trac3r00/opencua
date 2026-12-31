@@ -5,6 +5,7 @@ import * as ts from "typescript";
 import { UnansweredAccessibility } from "../platform/ax-unanswered.js";
 import { ClipboardOwnership } from "../platform/clipboard-ownership.js";
 import { CursorKeyedObservations } from "../platform/cursor-observations.js";
+import { isPasswordPromptHost } from "../platform/macos-call-helpers.js";
 import { isPathLike, savePanelPathRefused } from "../platform/save-panel-name.js";
 
 // Evaluate the actual class, but not its imports or module initializers. Every dependency
@@ -43,6 +44,14 @@ function fixture() {
 			UnansweredAccessibility,
 			pasteboardChangeCount: () => 0,
 			CursorKeyedObservations,
+			PendingWrites: class {
+				note(): void {}
+				async settle(): Promise<void> {}
+				clear(): void {}
+			},
+			watchAxEvents: () => null,
+			KEYBOARD_FENCE_CLOCK: { now: () => 0, sleep: async () => undefined },
+			isPasswordPromptHost,
 			TextReader: class {},
 			InputLock: class {
 				run = <T>(burst: () => Promise<T>): Promise<T> => {

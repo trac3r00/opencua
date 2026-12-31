@@ -8,6 +8,7 @@ import type { LeaseRefusalCode } from "./window-lease.js";
 
 export interface InputObservation {
 	readonly generation: number;
+	readonly processStart?: string;
 	readonly pid: number;
 	readonly bundleId: string;
 	readonly windowId: number;
@@ -63,6 +64,7 @@ export interface PreflightOptions {
 	/** The input acts on the app, not a window (a menu command), so a windowless observation may authorize it. */
 	readonly appLevel?: boolean;
 	readonly restoreMinimized?: boolean;
+	readonly minimizedPress?: number;
 }
 
 export interface GuardedComputerInterface extends ComputerInterface {

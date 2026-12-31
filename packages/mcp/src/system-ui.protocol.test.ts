@@ -90,6 +90,8 @@ interface Setup {
 	readonly reads: SystemUiTarget[];
 	readonly acted: Array<readonly [SystemUiTarget, number, string]>;
 	readonly pointed: Array<readonly [number, number, string]>;
+	/** The drawn cursor and the actions, in the order they happened. */
+	readonly trail: string[];
 }
 
 async function setup(
@@ -100,9 +102,11 @@ async function setup(
 		readonly source?: SystemUiSource;
 		readonly stopStatus?: () => StopStatus;
 		readonly readPresence?: () => UserPresence;
+		/** Runs once the drawn cursor has set off; the glide ends when it resolves. */
+		readonly whileGliding?: () => Promise<void>;
 	} = {},
 ): Promise<Setup> {
-	const state: Omit<Setup, "harness"> = { reads: [], acted: [], pointed: [] };
+	const state: Omit<Setup, "harness"> = { reads: [], acted: [], pointed: [], trail: [] };
 	const presence = options.presence ?? AWAY;
 	// The fake's Control Center panel opens with the first action, as a press of a system extra opens it.
 	let controlCenterOpen = false;
@@ -120,14 +124,25 @@ async function setup(
 					: { open: target === "controlcenter" && controlCenterOpen }),
 			};
 		},
-		act: async (snapshot, elementId, action) => {
+		act: async (snapshot, elementId, action, beforeDispatch) => {
+			if (beforeDispatch?.() === false) return;
 			state.acted.push([snapshot.target, elementId, action]);
+			state.trail.push(action);
 			controlCenterOpen = true;
 		},
 		close: () => undefined,
 	};
 	const computer = new FakeGuardedComputer();
 	computer.delivery = options.delivery ?? "background";
+	Object.assign(computer, {
+		glideScreenPointer: async (point: { readonly x: number; readonly y: number }) => {
+			state.trail.push(`glide ${point.x},${point.y}`);
+			await options.whileGliding?.();
+		},
+		hideScreenPointer: () => {
+			state.trail.push("hide");
+		},
+	});
 	const harness = await createHarness(computer, undefined, undefined, {
 		...(options.stopped === true ? { stopSwitch: { status: () => STOPPED } } : {}),
 		...(options.stopStatus === undefined ? {} : { stopSwitch: { status: options.stopStatus } }),
@@ -139,6 +154,7 @@ async function setup(
 				presence: options.readPresence ?? (() => presence),
 				pointerClick: async (point, button) => {
 					state.pointed.push([point.x, point.y, button]);
+					state.trail.push("pointer click");
 				},
 				settle: async () => undefined,
 			},
@@ -394,6 +410,55 @@ describe("click #given an observed menu extra #when the person is away #then it 
 		await call(s, "click", { app: "dock", observation_token: token, element_index: "0", mouse_button: "right" });
 
 		expect(s.acted).toEqual([["dock", 0, "AXShowMenu"]]);
+	});
+});
+
+describe("click #given system UI, which no app window holds #when it is clicked #then the drawn cursor is there first and leaves afterwards", () => {
+	it("goes to a pressed menu extra and to a pointer click", async () => {
+		const s = await setup();
+
+		await call(s, "click", { app: "menubar", observation_token: await observed(s, "menubar"), element_index: "1" });
+		await call(s, "click", { app: "menubar", observation_token: await observed(s, "menubar"), element_index: "4" });
+
+		expect(s.trail).toEqual(["glide 112,15", "AXPress", "hide", "glide 412,15", "pointer click", "hide"]);
+	});
+
+	it("stays away for a command that shows nothing on screen", async () => {
+		const s = await setup({ presence: PRESENT });
+
+		await call(s, "click", { app: "menubar", observation_token: await observed(s, "menubar"), element_index: "3" });
+
+		expect(s.trail).toEqual(["AXPress"]);
+	});
+
+	it.each([
+		{ shows: "system-ui", index: "1", glide: "glide 112,15" },
+		{ shows: "pointer", index: "4", glide: "glide 412,15" },
+	])("sends no $shows action when the person comes back while the cursor is on its way", async (sent) => {
+		let presence = AWAY;
+		const setOff = Promise.withResolvers<void>();
+		const arrival = Promise.withResolvers<void>();
+		const s = await setup({
+			readPresence: () => presence,
+			whileGliding: async () => {
+				setOff.resolve();
+				await arrival.promise;
+			},
+		});
+		const token = await observed(s, "menubar");
+
+		const click = call(s, "click", { app: "menubar", observation_token: token, element_index: sent.index });
+		await setOff.promise;
+		presence = PRESENT;
+		arrival.resolve();
+		const result = await click;
+
+		expect(result.isError).toBe(true);
+		expect(jsonPayload(result)).toMatchObject({
+			code: "USER_PRESENT_WOULD_RAISE",
+			disposition: { delivery: "not_sent", evidence: { shows: sent.shows } },
+		});
+		expect(s.trail).toEqual([sent.glide, "hide"]);
 	});
 });
 

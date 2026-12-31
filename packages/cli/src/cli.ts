@@ -7,6 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { ComputerInterface, KeyOptions, PointerMode, ScrollOptions } from "@opencua/core";
 import { Command } from "commander";
+import { registerBrowserCommands } from "./browser-commands.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
 import { resolveLayout } from "./layout.js";
 import { registerPhoneCommands } from "./phone-commands.js";
@@ -505,6 +506,31 @@ program
 	});
 
 program
+	.command("password <action>")
+	.description(
+		"Your Mac password for password windows an agent meets: set, remove or status. Kept in your login keychain and entered only after you approve that window with Touch ID",
+	)
+	.action(async (action: string) => {
+		if (!["set", "remove", "status"].includes(action)) throw new Error("password takes set, remove or status");
+		const { runPasswordHelper } = await import("@opencua/core");
+		if (action === "set") process.stderr.write("Enter the password in the OpenCUA window on this Mac's screen.\n");
+		const answer = await runPasswordHelper([action], resolveLayout().helperApp);
+		if (answer === "") throw new Error("the OpenCUA helper app did not answer; run opencua doctor");
+		process.stdout.write(answer);
+		const result: unknown = JSON.parse(answer);
+		if (
+			typeof result !== "object" ||
+			result === null ||
+			!("saved" in result) ||
+			typeof result.saved !== "boolean" ||
+			"reason" in result ||
+			(action !== "status" && result.saved !== (action === "set"))
+		) {
+			process.exitCode = 1;
+		}
+	});
+
+program
 	.command("stop-status")
 	.description("Show whether computer use is stopped")
 	.action(() => {
@@ -533,6 +559,7 @@ registerSpaceCommands(program, {
 	entryScript: fileURLToPath(import.meta.url),
 });
 registerPhoneCommands(program);
+registerBrowserCommands(program);
 
 // Refuse input commands while the stop switch is on, before any command code can send input.
 program.hook("preAction", (_program, actionCommand) => {

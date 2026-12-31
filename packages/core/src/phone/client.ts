@@ -2,6 +2,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { ToolFailure } from "../computer/tool-failure.js";
 import {
 	AgentIphoneCliBackend,
 	DeviceCtlSimctlBackend,
@@ -21,6 +22,7 @@ import {
 	toHidPoint,
 	toPixelPoint,
 } from "./coordinates.js";
+import { validateExpectation, verifyText } from "./expectation.js";
 import { PhoneGuardError, assertFreshObservation, evaluatePhoneGuards } from "./guards.js";
 import { PhoneControlPolicy, type PhoneControlPolicyOptions, normalizePhoneActionName } from "./policy.js";
 import { findPhoneElements, resolveOnePhoneElement } from "./selector.js";
@@ -47,6 +49,7 @@ export interface PhoneClientOptions extends PhoneControlPolicyOptions {
 	readonly deviceClass?: "iphone" | "ipad";
 	readonly udid?: string;
 	readonly agentIphoneBin?: string;
+	readonly transport?: "usb" | "wifi" | "tunneld";
 	readonly leasePath?: string;
 	readonly exec?: ExecCommandFn;
 }
@@ -54,6 +57,19 @@ export interface PhoneClientOptions extends PhoneControlPolicyOptions {
 export interface PhoneObserveOptions {
 	readonly udid?: string;
 	readonly includeScreenshot?: boolean;
+}
+
+/** The backend was asked to act and something failed after that, so the input may have reached the device. */
+function unconfirmedDelivery(error: unknown): ToolFailure {
+	const message = error instanceof Error ? error.message : String(error);
+	const failure = new ToolFailure(message, {
+		code: "PHONE_ERROR",
+		delivery: "unknown",
+		retry: "never",
+		hint: message,
+	});
+	failure.cause = error;
+	return failure;
 }
 
 export class PhoneClient {
@@ -72,6 +88,7 @@ export class PhoneClient {
 		});
 		this.defaultUdid = options.udid;
 		this.agentIphoneProbe = new AgentIphoneCliBackend({
+			...(options.transport === undefined ? {} : { transport: options.transport }),
 			...(options.agentIphoneBin === undefined ? {} : { binary: options.agentIphoneBin }),
 			...(options.udid === undefined ? {} : { udid: options.udid }),
 			allowControl: this.policy.allowControl,
@@ -89,7 +106,7 @@ export class PhoneClient {
 				...(options.udid === undefined ? {} : { udid: options.udid }),
 			});
 		} else {
-			this.backend = this.simctlProbe;
+			this.backend = options.transport === undefined ? this.simctlProbe : this.agentIphoneProbe;
 		}
 	}
 
@@ -346,14 +363,119 @@ export class PhoneClient {
 		throw new Error(`Action "${request.action}" requires either target (@eN or selector) or x, y coordinates.`);
 	}
 
+	/** Check and convert every argument now, so the returned call can only fail in the backend. */
+	private prepareDispatch(
+		request: PhoneActionRequest,
+		action: string,
+		geometry: PhoneScreenGeometry,
+		point: { readonly x: number; readonly y: number } | undefined,
+		udid: string | undefined,
+	): () => Promise<unknown> {
+		switch (action) {
+			case "tap":
+				if (point === undefined) break;
+				return () => this.backend.tap(point.x, point.y, udid);
+			case "double_tap":
+				if (point === undefined) break;
+				return () => this.backend.doubleTap(point.x, point.y, udid);
+			case "long_press":
+				if (point === undefined) break;
+				return () => this.backend.longPress(point.x, point.y, request.durationMs ?? 800, udid);
+			case "swipe":
+			case "scroll": {
+				const dir = request.direction ?? "up";
+				const delta = Math.max(0.1, Math.min(0.8, request.distance ?? 0.45));
+				const half = delta / 2;
+				const [nx1, ny1, nx2, ny2] =
+					dir === "up"
+						? [0.5, 0.5 + half, 0.5, 0.5 - half]
+						: dir === "down"
+							? [0.5, 0.5 - half, 0.5, 0.5 + half]
+							: dir === "left"
+								? [0.5 + half, 0.5, 0.5 - half, 0.5]
+								: [0.5 - half, 0.5, 0.5 + half, 0.5];
+				const p1 = toHidPoint(nx1, ny1, "normalized", geometry);
+				const p2 = toHidPoint(nx2, ny2, "normalized", geometry);
+				return () => this.backend.drag(p1.x, p1.y, p2.x, p2.y, request.durationMs ?? 300, udid);
+			}
+			case "drag": {
+				if (
+					request.fromX === undefined ||
+					request.fromY === undefined ||
+					request.toX === undefined ||
+					request.toY === undefined
+				) {
+					throw new Error("drag requires fromX, fromY, toX, toY");
+				}
+				const space = parseCoordinateSpace(request.coordSpace);
+				const p1 = toHidPoint(request.fromX, request.fromY, space, geometry);
+				const p2 = toHidPoint(request.toX, request.toY, space, geometry);
+				return () => this.backend.drag(p1.x, p1.y, p2.x, p2.y, request.durationMs ?? 350, udid);
+			}
+			case "pinch":
+				if (point === undefined) break;
+				return () => this.backend.pinch(point.x, point.y, request.scale ?? 1.5, request.durationMs ?? 350, udid);
+			case "type_text": {
+				const { text } = request;
+				if (text === undefined) throw new Error("type_text requires text");
+				return () =>
+					this.backend.typeText(text, {
+						...(request.clear === undefined ? {} : { clear: request.clear }),
+						...(request.submit === undefined ? {} : { submit: request.submit }),
+						...(udid === undefined ? {} : { udid }),
+					});
+			}
+			case "press_key": {
+				const { key } = request;
+				if (key === undefined) throw new Error("press_key requires key");
+				return () => this.backend.pressKey(key, udid);
+			}
+			case "press_button":
+				return () => this.backend.pressButton(request.button ?? "home", udid);
+			case "home":
+				return () => this.backend.pressButton("home", udid);
+			case "rotate": {
+				const next = parsePhoneOrientation(request.direction);
+				return () => this.backend.rotate(next, udid);
+			}
+			case "launch_app": {
+				const { bundleId } = request;
+				if (bundleId === undefined) throw new Error("launch_app requires bundleId");
+				return () => this.backend.launchApp(bundleId, udid);
+			}
+			case "terminate_app": {
+				const { bundleId } = request;
+				if (bundleId === undefined) throw new Error("terminate_app requires bundleId");
+				return () => this.backend.terminateApp(bundleId, udid);
+			}
+			case "open_url": {
+				const { url } = request;
+				if (url === undefined) throw new Error("open_url requires url");
+				return () => this.backend.openUrl(url, udid);
+			}
+		}
+		throw new Error(`Unsupported phone action "${request.action}"`);
+	}
+
 	async act(request: PhoneActionRequest, udid?: string): Promise<PhoneActionResult> {
+		validateExpectation(request);
 		const action = normalizePhoneActionName(request.action);
 		const targetUdid = udid ?? this.defaultUdid;
-		assertFreshObservation(request.expectedObservationId, this.lastObservation?.observationId);
-
 		const snap = await this.backend.getSnapshot(targetUdid);
-		const axScreen =
-			this.lastObservation?.axScreen ?? (await this.backend.readAxScreen(targetUdid).catch(() => undefined));
+		const cached = this.lastObservation?.udid === snap.udid ? this.lastObservation : undefined;
+		assertFreshObservation(request.expectedObservationId, cached?.observationId);
+		const needsPoint = action === "tap" || action === "double_tap" || action === "long_press" || action === "pinch";
+		const needsSelector =
+			needsPoint &&
+			request.target !== undefined &&
+			(typeof request.target !== "string" || parseSomRef(request.target) === undefined);
+		const baseline =
+			(request.expectText === undefined ? cached?.axScreen : undefined) ??
+			(await this.readAx(targetUdid).catch((error: unknown) => {
+				if (needsSelector || (!snap.foregroundApp?.bundleId && !snap.foregroundApp?.name)) throw error;
+				return undefined;
+			}));
+		const axScreen = baseline ?? cached?.axScreen;
 		const guards = evaluatePhoneGuards(axScreen);
 		if (guards.incomingCall && action !== "home" && action !== "press_button") {
 			throw new PhoneGuardError("INCOMING_CALL_ACTIVE", "Incoming call detected; refusing automated touch/input.", {
@@ -361,9 +483,9 @@ export class PhoneClient {
 			});
 		}
 
-		const liveWidthPx = this.lastObservation?.widthPx ?? snap.widthPx;
-		const liveHeightPx = this.lastObservation?.heightPx ?? snap.heightPx;
-		const liveScale = this.lastObservation?.scaleFactor ?? snap.scaleFactor;
+		const liveWidthPx = cached?.widthPx ?? snap.widthPx;
+		const liveHeightPx = cached?.heightPx ?? snap.heightPx;
+		const liveScale = cached?.scaleFactor ?? snap.scaleFactor;
 		const geometry: PhoneScreenGeometry = {
 			widthPx: liveWidthPx,
 			heightPx: liveHeightPx,
@@ -371,10 +493,8 @@ export class PhoneClient {
 			orientation: snap.orientation,
 		};
 
-		const needsPoint = action === "tap" || action === "double_tap" || action === "long_press" || action === "pinch";
-		const resolved = needsPoint
-			? this.resolveTargetPoint(request, geometry, this.lastObservation, axScreen)
-			: undefined;
+		const resolved = needsPoint ? this.resolveTargetPoint(request, geometry, cached, axScreen) : undefined;
+		const dispatch = this.prepareDispatch(request, action, geometry, resolved?.hid, targetUdid);
 
 		const foregroundBundleId = snap.foregroundApp?.bundleId ?? axScreen?.bundleId;
 		const foregroundAppName = snap.foregroundApp?.name ?? axScreen?.appName;
@@ -398,139 +518,66 @@ export class PhoneClient {
 			}
 		}
 
-		let detail: string | undefined;
-		if (!this.policy.dryRun) {
-			switch (action) {
-				case "tap":
-					if (resolved !== undefined) await this.backend.tap(resolved.hid.x, resolved.hid.y, targetUdid);
-					break;
-				case "double_tap":
-					if (resolved !== undefined) await this.backend.doubleTap(resolved.hid.x, resolved.hid.y, targetUdid);
-					break;
-				case "long_press":
-					if (resolved !== undefined) {
-						await this.backend.longPress(resolved.hid.x, resolved.hid.y, request.durationMs ?? 800, targetUdid);
-					}
-					break;
-				case "swipe":
-				case "scroll": {
-					const dir = request.direction ?? "up";
-					const delta = Math.max(0.1, Math.min(0.8, request.distance ?? 0.45));
-					const half = delta / 2;
-					const [nx1, ny1, nx2, ny2] =
-						dir === "up"
-							? [0.5, 0.5 + half, 0.5, 0.5 - half]
-							: dir === "down"
-								? [0.5, 0.5 - half, 0.5, 0.5 + half]
-								: dir === "left"
-									? [0.5 + half, 0.5, 0.5 - half, 0.5]
-									: [0.5 - half, 0.5, 0.5 + half, 0.5];
-					const p1 = toHidPoint(nx1, ny1, "normalized", geometry);
-					const p2 = toHidPoint(nx2, ny2, "normalized", geometry);
-					await this.backend.drag(p1.x, p1.y, p2.x, p2.y, request.durationMs ?? 300, targetUdid);
-					break;
-				}
-				case "drag": {
-					if (
-						request.fromX === undefined ||
-						request.fromY === undefined ||
-						request.toX === undefined ||
-						request.toY === undefined
-					) {
-						throw new Error("drag requires fromX, fromY, toX, toY");
-					}
-					const space = parseCoordinateSpace(request.coordSpace);
-					const p1 = toHidPoint(request.fromX, request.fromY, space, geometry);
-					const p2 = toHidPoint(request.toX, request.toY, space, geometry);
-					await this.backend.drag(p1.x, p1.y, p2.x, p2.y, request.durationMs ?? 350, targetUdid);
-					break;
-				}
-				case "pinch":
-					if (resolved !== undefined) {
-						await this.backend.pinch(
-							resolved.hid.x,
-							resolved.hid.y,
-							request.scale ?? 1.5,
-							request.durationMs ?? 350,
-							targetUdid,
-						);
-					}
-					break;
-				case "type_text":
-					if (request.text === undefined) throw new Error("type_text requires text");
-					await this.backend.typeText(request.text, {
-						...(request.clear === undefined ? {} : { clear: request.clear }),
-						...(request.submit === undefined ? {} : { submit: request.submit }),
-						...(targetUdid === undefined ? {} : { udid: targetUdid }),
-					});
-					break;
-				case "press_key":
-					if (request.key === undefined) throw new Error("press_key requires key");
-					await this.backend.pressKey(request.key, targetUdid);
-					break;
-				case "press_button":
-					await this.backend.pressButton(request.button ?? "home", targetUdid);
-					break;
-				case "home":
-					await this.backend.pressButton("home", targetUdid);
-					break;
-				case "rotate": {
-					const next = parsePhoneOrientation(request.direction);
-					const applied = await this.backend.rotate(next, targetUdid);
-					detail = `rotated to ${applied}`;
-					break;
-				}
-				case "launch_app":
-					if (request.bundleId === undefined) throw new Error("launch_app requires bundleId");
-					await this.backend.launchApp(request.bundleId, targetUdid);
-					break;
-				case "terminate_app":
-					if (request.bundleId === undefined) throw new Error("terminate_app requires bundleId");
-					await this.backend.terminateApp(request.bundleId, targetUdid);
-					break;
-				case "open_url":
-					if (request.url === undefined) throw new Error("open_url requires url");
-					await this.backend.openUrl(request.url, targetUdid);
-					break;
-				default:
-					throw new Error(`Unsupported phone action "${request.action}"`);
+		const { dryRun } = this.policy;
+		let accepted = false;
+		try {
+			const details: string[] = [];
+			if (!dryRun) {
+				this.lastObservation = undefined;
+				const applied = await dispatch();
+				accepted = true;
+				if (action === "rotate") details.push(`rotated to ${String(applied)}`);
 			}
-		}
-
-		const observation = request.observeAfter
-			? await this.observe({
+			const { result, readPending } = dryRun
+				? { result: { ok: true, outcome: "dry_run" as const }, readPending: false }
+				: await verifyText(request, baseline, () => this.readAx(targetUdid));
+			let observation: PhoneObservation | undefined;
+			if (request.observeAfter && readPending) {
+				details.push("observation skipped: a screen read was still pending at the expectation deadline");
+			} else if (request.observeAfter) {
+				observation = await this.observe({
 					...(targetUdid === undefined ? {} : { udid: targetUdid }),
 					includeScreenshot: false,
-				})
-			: undefined;
-		return {
-			ok: true,
-			action,
-			dryRun: this.policy.dryRun,
-			...(resolved === undefined
-				? {}
-				: {
-						resolvedPointPx: resolved.px,
-						resolvedHid: resolved.hid,
-						...(resolved.matchedRef === undefined ? {} : { matchedRef: resolved.matchedRef }),
-						...(resolved.matchedLabel === undefined ? {} : { matchedLabel: resolved.matchedLabel }),
-					}),
-			...(detail === undefined ? {} : { detail }),
-			...(observation === undefined ? {} : { observation }),
-		};
+				});
+			}
+			return {
+				...result,
+				action,
+				dryRun,
+				...(resolved === undefined
+					? {}
+					: {
+							resolvedPointPx: resolved.px,
+							resolvedHid: resolved.hid,
+							...(resolved.matchedRef === undefined ? {} : { matchedRef: resolved.matchedRef }),
+							...(resolved.matchedLabel === undefined ? {} : { matchedLabel: resolved.matchedLabel }),
+						}),
+				...(details.length === 0 ? {} : { detail: details.join("; ") }),
+				...(observation === undefined ? {} : { observation }),
+			};
+		} catch (error) {
+			if (dryRun || (!accepted && error instanceof ToolFailure)) throw error;
+			throw unconfirmedDelivery(error);
+		}
 	}
 
 	async batch(
 		steps: readonly PhoneActionRequest[],
 		options: { readonly udid?: string; readonly observeAfter?: boolean } = {},
+		onResult?: (result: PhoneActionResult) => void,
 	): Promise<{
 		readonly ok: boolean;
+		readonly stoppedAtStep?: number;
 		readonly results: readonly PhoneActionResult[];
 		readonly observation?: PhoneObservation;
 	}> {
+		for (const step of steps) validateExpectation(step);
 		const results: PhoneActionResult[] = [];
 		for (const step of steps) {
-			results.push(await this.act(step, options.udid));
+			const result = await this.act(step, options.udid);
+			results.push(result);
+			onResult?.(result);
+			if (!result.ok) return { ok: false, results, stoppedAtStep: results.length - 1 };
 		}
 		const observation = options.observeAfter
 			? await this.observe({
@@ -552,7 +599,7 @@ export class PhoneClient {
 			name: "agent-iphone CLI (USB/Wi-Fi CoreDevice iOS 27+)",
 			ok: agentIphoneOk,
 			detail: agentIphoneOk
-				? "agent-iphone binary found on PATH (physical iPhone/iPad CoreDevice HID + RemoteAX ready)"
+				? "agent-iphone installed; device connectivity and input require separate verification"
 				: "not installed; install with `cargo install agent-iphone` for physical USB/Wi-Fi CoreDevice iPhone & iPad control",
 		});
 

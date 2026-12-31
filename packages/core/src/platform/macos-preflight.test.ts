@@ -226,6 +226,7 @@ beforeEach(() => {
 	screenshotMock.captureDisplayImage.mockReturnValue({ data: fakePng(), width: 800, height: 600 });
 	screenshotMock.captureWindowImage.mockReset();
 	screenshotMock.captureWindowImage.mockReturnValue({ data: fakePng() });
+	screenshotMock.screenCaptureAllowed.mockReset().mockReturnValue(true);
 	screenshotMock.getMainDisplayLogicalSize.mockReset();
 	screenshotMock.getMainDisplayLogicalSize.mockReturnValue({ width: 1440, height: 900 });
 	screenshotMock.getMainDisplayNativePixelSize.mockReset();
@@ -293,6 +294,35 @@ describe("MacOSHostComputer input observations", () => {
 			observedElementIds: new Set([5, 9]),
 			mayShowSecrets: true,
 		});
+	});
+
+	it("#given Screen Recording revoked right after a read with an image #when the app is read again #then no capture starts", async () => {
+		const computer = approvedComputer();
+		await observe(computer);
+		expect(screenshotMock.captureWindowImage).toHaveBeenCalledTimes(1);
+		screenshotMock.screenCaptureAllowed.mockReturnValue(false);
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+
+		expect(state.screenshotUnavailable).toBe("screen-recording-permission");
+		expect(state.elements.map((element) => element.id)).toEqual([5, 9]);
+		expect(screenshotMock.captureWindowImage).toHaveBeenCalledTimes(1);
+		expect(childProcessMock.execFile.mock.calls.filter(([file]) => file === "sh")).toEqual([]);
+	});
+
+	it("#given Screen Recording revoked during a capture #when the capture fails #then the read keeps its elements and says why it has no image", async () => {
+		const computer = approvedComputer();
+		screenshotMock.captureWindowImage.mockImplementation(() => {
+			screenshotMock.screenCaptureAllowed.mockReturnValue(false);
+			throw new Error("Native ScreenCaptureKit window capture failed for window 99");
+		});
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+
+		expect(state.screenshotUnavailable).toBe("screen-recording-permission");
+		expect(state.elements.map((element) => element.id)).toEqual([5, 9]);
+		expect(screenshotMock.captureWindowImage).toHaveBeenCalledTimes(1);
+		expect(childProcessMock.execFile.mock.calls.filter(([file]) => file === "sh")).toEqual([]);
 	});
 
 	it("keeps getInputObservation as a pure getter with no native reads", async () => {
@@ -484,8 +514,34 @@ describe("MacOSHostComputer preflightInput", () => {
 	it("approves an unchanged, approved current context using read-only queries", async () => {
 		const computer = approvedComputer();
 		const expected = await observe(computer);
+		const app = { name: "Finder", bundleId: BUNDLE_ID, pid: TARGET_PID, isActive: false, path: "/Finder.app" };
+		const getRunningApplications = vi.fn(() => [app]);
+		let current = app;
+		setRunningApplicationLookupForTesting({
+			getRunningApplications,
+			findRunningApplication: (pid) => (pid === TARGET_PID ? current : undefined),
+		});
 
 		expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+		current = { ...app, bundleId: "other.bundle" };
+		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		current = { ...app, pid: TARGET_PID + 1 };
+		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		expect(getRunningApplications).not.toHaveBeenCalled();
+	});
+
+	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
+		const processInfo = await import("./macos-ffi/process-info.js");
+		const started = vi.spyOn(processInfo, "processStartTime").mockReturnValue("100.1");
+		try {
+			const computer = approvedComputer({ delivery: "background" });
+			const expected = await observe(computer);
+			expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+			started.mockReturnValue("100.2");
+			expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+		} finally {
+			started.mockRestore();
+		}
 	});
 
 	it("rejects approval revoked after the observation", async () => {

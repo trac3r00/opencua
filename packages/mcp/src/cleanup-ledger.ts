@@ -102,6 +102,10 @@ export class CleanupLedger {
 		this.panels.set(`${panel.pid}:${panel.windowId}`, panel);
 	}
 
+	forgetPanel(pid: number, windowId: number): void {
+		this.panels.delete(`${pid}:${windowId}`);
+	}
+
 	get empty(): boolean {
 		return this.launched.size === 0 && this.moved.size === 0 && this.panels.size === 0;
 	}

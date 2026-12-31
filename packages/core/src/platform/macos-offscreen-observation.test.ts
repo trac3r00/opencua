@@ -31,6 +31,7 @@ const fixture = vi.hoisted(() => ({
 	),
 	minimizedById: new Map<number, boolean | undefined>(),
 	focusedWindowId: undefined as number | undefined,
+	axWindowWithoutMinimized: undefined as number | undefined,
 	/** What the next walk answers instead of the fixture tree: an AX timeout, or a window the app does not expose. */
 	walkAnswer: undefined as "timeout" | "unresolved" | undefined,
 	extractAccessibilityTree: vi.fn((_pid: number, _options?: { readonly windowId?: number }) => {
@@ -62,7 +63,7 @@ const fixture = vi.hoisted(() => ({
 				label: "Note window",
 				value: null,
 				frame: { x: 100, y: 80, width: 640, height: 480 },
-				actions: [],
+				actions: [] as string[],
 				children: [1],
 			},
 			{
@@ -71,7 +72,7 @@ const fixture = vi.hoisted(() => ({
 				label: fixture.bodyLabel,
 				value: "groceries",
 				frame: { x: 110, y: 120, width: 600, height: 400 },
-				actions: [],
+				actions: [] as string[],
 				children: [],
 			},
 		],
@@ -81,6 +82,7 @@ const fixture = vi.hoisted(() => ({
 		{ text: "pixels", confidence: 0.9, box: { x: 0, y: 0, width: 10, height: 10 } },
 	]),
 	raiseWindowInApp: vi.fn(() => true),
+	performActionByIndex: vi.fn((_pid: number, _id: number, _action: string) => {}),
 }));
 
 vi.mock("./macos-open-windows.js", () => ({
@@ -111,7 +113,8 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 	focusedWindowIsModal: vi.fn(() => false),
 	focusedWindowShowsFilePanel: vi.fn(() => false),
 	isWebElementByIndex: vi.fn(() => false),
-	performActionByIndex: vi.fn(),
+	isAccessibilityWindow: (pid: number, id: number) => pid === PID && fixture.axWindowWithoutMinimized === id,
+	performActionByIndex: fixture.performActionByIndex,
 	pressElementAtScreenPoint: vi.fn(),
 	raiseWindowInApp: fixture.raiseWindowInApp,
 	rebaselineObservedElement: vi.fn(),
@@ -170,7 +173,8 @@ vi.mock("./macos-ffi/cursor-overlay.js", () => ({
 const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
-const { setAppHiddenSourceForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
+const { setAppHiddenSourceForTesting, setFocusStealWatcherForTesting, setOnscreenWindowIdsSourceForTesting } =
+	await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 const { setUserPresenceSourceForTesting } = await import("./user-presence.js");
@@ -217,6 +221,7 @@ beforeEach(() => {
 	fixture.raiseWindowInApp.mockClear();
 	fixture.currentWindows = [];
 	fixture.focusedWindowId = undefined;
+	fixture.axWindowWithoutMinimized = undefined;
 	fixture.walkAnswer = undefined;
 	fixture.minimizedById = new Map([
 		[MINIMIZED_ID, true],
@@ -335,6 +340,104 @@ describe("#given a window accessibility reads only in part #when its text is als
 	});
 });
 
+describe("background discovery across WindowServer listings", () => {
+	function coveredDocument() {
+		setOnscreenWindowIdsSourceForTesting(() => [91, OFFSPACE_ID]);
+		fixture.openWindowsForTargeting.mockImplementation((_sources, options) =>
+			Promise.resolve(
+				options?.includeOffscreen
+					? fixture.allSpaceWindows.map((window) => ({ ...window, onScreen: window.id === OFFSPACE_ID }))
+					: [],
+			),
+		);
+	}
+
+	afterEach(() => {
+		fixture.openWindowsForTargeting.mockImplementation(async (_sources, options) =>
+			options?.includeOffscreen === true ? fixture.allSpaceWindows : fixture.currentWindows,
+		);
+	});
+
+	it("prefers the still-drawn document over a minimized sibling when the first listing misses both", async () => {
+		const computer = backgroundComputer();
+		coveredDocument();
+		try {
+			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true });
+			expect(state.windowId).toBe(OFFSPACE_ID);
+			expect(walkedWindowIds()).toEqual([OFFSPACE_ID]);
+			expect(state.windowOffscreen).toBeUndefined();
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("reads the exact hidden AX window without AXMinimized but does not authorize pointer input", async () => {
+		const computer = backgroundComputer();
+		fixture.minimizedById.clear();
+		fixture.axWindowWithoutMinimized = MINIMIZED_ID;
+		setAppHiddenSourceForTesting(() => true);
+		try {
+			const state = await computer.getAppState(PID, {
+				settleMs: 0,
+				windowId: MINIMIZED_ID,
+				includeScreenshot: false,
+			});
+			expect(state.windowId).toBe(MINIMIZED_ID);
+			expect(state.windowOffscreen).toBe("hidden");
+			expect(walkedWindowIds()).toEqual([MINIMIZED_ID]);
+			const observation = computer.getInputObservation(PID);
+			if (!observation) throw new Error("missing observation");
+			expect((await computer.preflightInput(observation)).ok).toBe(false);
+			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("binds a covered window missing from the first listing when its id is still drawn", async () => {
+		const computer = backgroundComputer();
+		coveredDocument();
+		try {
+			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true, windowId: OFFSPACE_ID });
+			expect(state.windowId).toBe(OFFSPACE_ID);
+			expect(state.windowOffscreen).toBeUndefined();
+			expect(walkedWindowIds()).toEqual([OFFSPACE_ID]);
+			const observation = computer.getInputObservation(PID);
+			if (!observation) throw new Error("missing observation");
+			expect(await computer.preflightInput(observation)).toEqual({ ok: true });
+			fixture.openWindowsForTargeting
+				.mockResolvedValueOnce([])
+				.mockResolvedValueOnce(fixture.allSpaceWindows.map((window) => ({ ...window, onScreen: false })));
+			expect((await computer.preflightInput(observation)).ok).toBe(false);
+			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+
+	it("reads a reachable hidden document instead of a stale focused helper, but never substitutes an explicit id", async () => {
+		const computer = backgroundComputer();
+		fixture.focusedWindowId = OFFSPACE_ID;
+		fixture.minimizedById.delete(OFFSPACE_ID);
+		setWindowPlacementSourcesForTesting({ placement: () => ({ spaceIds: [1], onShownSpace: true }) });
+		setAppHiddenSourceForTesting(() => true);
+		try {
+			const options = { settleMs: 0, requireWindow: true };
+			expect(await computer.getAppState(PID, options)).toMatchObject({
+				windowId: MINIMIZED_ID,
+				windowOffscreen: "minimized",
+			});
+			await expect(computer.getAppState(PID, { ...options, windowId: OFFSPACE_ID })).rejects.toMatchObject({
+				code: "WINDOW_NOT_ACCESSIBLE",
+			});
+			expect(walkedWindowIds()).toEqual([MINIMIZED_ID]);
+			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
+	});
+});
+
 describe("#given an app whose only window is minimized #when the background host observes it #then that window's tree is read in place at once", () => {
 	beforeEach(() => {
 		fixture.allSpaceWindows = fixture.allSpaceWindows.filter((window) => window.id === MINIMIZED_ID);
@@ -354,6 +457,21 @@ describe("#given an app whose only window is minimized #when the background host
 				bounds: { x: 100, y: 80, width: 640, height: 480 },
 			},
 		];
+	});
+
+	it("finds a minimized document appearing after the initial empty inventory", async () => {
+		const computer = backgroundComputer();
+		fixture.openWindowsForTargeting.mockResolvedValueOnce([]).mockResolvedValueOnce([]);
+		try {
+			const state = await computer.getAppState(PID, { settleMs: 0, requireWindow: true });
+			expect(state.windowId).toBe(MINIMIZED_ID);
+			expect(walkedWindowIds()).toEqual([MINIMIZED_ID]);
+			expect(computer.getInputObservation(PID)?.minimized).toBe(true);
+			expect(fixture.captureWindowImage).not.toHaveBeenCalled();
+			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			await computer.close();
+		}
 	});
 
 	it("resolves the minimized window without polling, walks it by id and skips the capture", async () => {
@@ -389,6 +507,37 @@ describe("#given an app whose only window is minimized #when the background host
 			expect(observation?.windowId).toBe(MINIMIZED_ID);
 			expect(observation === undefined ? undefined : (await computer.preflightInput(observation)).ok).toBe(false);
 		} finally {
+			await computer.close();
+		}
+	});
+
+	it("admits only the observed minimized button while the same window stays minimized", async () => {
+		const computer = backgroundComputer();
+		const tree = fixture.walkedTree();
+		fixture.extractAccessibilityTree.mockReturnValueOnce({
+			...tree,
+			elements: tree.elements.map((item) =>
+				item.id === 1 ? { ...item, role: "AXButton", actions: ["AXPress"] } : item,
+			),
+		});
+		try {
+			await computer.getAppState(PID, { settleMs: 0, windowId: MINIMIZED_ID });
+			const observation = computer.getInputObservation(PID);
+			if (!observation) throw new Error("missing minimized observation");
+			expect((await computer.preflightInput(observation, { minimizedPress: 0 })).ok).toBe(false);
+			expect((await computer.preflightInput(observation, { minimizedPress: 1 })).ok).toBe(true);
+			const order: string[] = [];
+			setFocusStealWatcherForTesting((window) => order.push(`guard:${window.id}`));
+			fixture.performActionByIndex.mockImplementationOnce((pid, id, action) => {
+				order.push(`${action}:${pid}:${id}`);
+			});
+			await computer.performAction(PID, 1, "AXPress");
+			expect(order).toEqual([`guard:${MINIMIZED_ID}`, `AXPress:${PID}:1`]);
+			fixture.minimizedById.set(MINIMIZED_ID, false);
+			expect((await computer.preflightInput(observation, { minimizedPress: 1 })).ok).toBe(false);
+			expect(fixture.raiseWindowInApp).not.toHaveBeenCalled();
+		} finally {
+			setFocusStealWatcherForTesting(() => {});
 			await computer.close();
 		}
 	});

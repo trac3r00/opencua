@@ -62,6 +62,161 @@ function windowed(): { readonly computer: WindowedComputer; readonly coordinator
 	return { computer, coordinator: new WorkerCoordinator(new GuardedSession(computer), computer) };
 }
 
+it("checks a cold window owner's exact identity before falling back to the app list", async () => {
+	const computer = new WindowedComputer();
+	computer.delivery = "background";
+	const apps = await computer.listApps();
+	let listings = 0;
+	computer.listApps = async () => {
+		listings++;
+		return apps;
+	};
+	const session = new GuardedSession(
+		Object.assign(computer, {
+			appWithPid: async (pid: number) => apps.find((app) => app.pid === pid),
+			screenStack: () => ({
+				frontPid: 5678,
+				windows: [
+					{
+						id: 71,
+						layer: 0,
+						ownerPid: 1234,
+						appPid: 1234,
+						ownerName: "Finder",
+						title: "",
+						bounds: computer.windowBounds,
+					},
+				],
+			}),
+		}),
+	);
+	try {
+		await session.observe({ app: "Finder", windowId: 71, diffOnly: false });
+		expect(listings).toBe(0);
+		await session.observe({ app: "Other", windowId: 71, diffOnly: false });
+		expect(listings).toBe(1);
+		expect(computer.getInputObservation(5678)?.pid).toBe(5678);
+	} finally {
+		await session.close();
+	}
+});
+
+it("keeps each window's observed ids through parallel script reads and writes", async () => {
+	const computer = new WindowedComputer();
+	computer.delivery = "background";
+	const harness = await createHarness(computer);
+	try {
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				code: `
+					const docs = [71, 72].map(window => apple.app("Finder", { window }));
+					await Promise.all(docs.map(doc => doc.observe()));
+					await Promise.all(docs.map((doc, i) => doc.setValue(20, "doc-" + i)));
+				`,
+			},
+		});
+		expect(result.isError).not.toBe(true);
+		expect(computer.elementWrites).toEqual([
+			{ value: "doc-0", windowId: 71 },
+			{ value: "doc-1", windowId: 72 },
+		]);
+		expect(hasCursorLanes(1234)).toBe(false);
+	} finally {
+		await harness.close();
+	}
+});
+
+it("sends input to a second window while the first one's outcome is still being read", async () => {
+	const secondWritten = new Deferred<void>();
+	const computer = new (class extends WindowedComputer {
+		override async getAppState(...args: Parameters<FakeGuardedComputer["getAppState"]>) {
+			if (this.elementWrites.length > 0 && args[1]?.windowId === 71) await secondWritten.promise;
+			return super.getAppState(...args);
+		}
+		override async setValue(pid: number, id: number, value: string): Promise<void> {
+			await super.setValue(pid, id, value);
+			if (value === "second") secondWritten.resolve();
+		}
+	})();
+	computer.delivery = "background";
+	const harness = await createHarness(computer);
+	try {
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				timeout_ms: 3_000,
+				code: `
+					const [first, second] = [71, 72].map(window => apple.app("Finder", { window }));
+					await Promise.all([first.observe(), second.observe()]);
+					await Promise.all([first.setValue(20, "first"), second.setValue(20, "second")]);
+				`,
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({ ok: true });
+	} finally {
+		await harness.close();
+	}
+});
+
+it("keeps another window's input out of a batch until its last step", async () => {
+	const computer = new (class extends WindowedComputer {
+		override async setValue(pid: number, id: number, value: string): Promise<void> {
+			await super.setValue(pid, id, value);
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+	})();
+	computer.delivery = "background";
+	const harness = await createHarness(computer);
+	try {
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				code: `
+					const [first, second] = [71, 72].map(window => apple.app("Finder", { window }));
+					await Promise.all([first.observe(), second.observe()]);
+					const write = value => ({ type: "set_value", element_index: "20", value });
+					await Promise.all([first.batch([write("one"), write("two"), write("three")]), second.setValue(20, "other")]);
+				`,
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({ ok: true });
+		const batch = computer.elementWrites.map(({ value }) => value).filter((value) => value !== "other");
+		expect(batch).toEqual(["one", "two", "three"]);
+		expect([0, 3]).toContain(computer.elementWrites.findIndex(({ value }) => value === "other"));
+	} finally {
+		await harness.close();
+	}
+});
+
+it("lets another window's input out while a batch that only waits is waiting for what it changes", async () => {
+	const computer = new (class extends WindowedComputer {
+		override async setValue(pid: number, id: number, value: string): Promise<void> {
+			await super.setValue(pid, id, value);
+			this.elementLabelOverrides.set(9, "Ready");
+		}
+	})();
+	computer.delivery = "background";
+	const harness = await createHarness(computer);
+	try {
+		const result = await harness.client.callTool({
+			name: "run_script",
+			arguments: {
+				code: `
+					const [first, second] = [71, 72].map(window => apple.app("Finder", { window }));
+					await Promise.all([first.observe(), second.observe()]);
+					const ready = { type: "wait_for", target: { label: "Ready" }, timeout_ms: 2000 };
+					await Promise.all([first.batch([ready, ready]), second.setValue(20, "go")]);
+				`,
+			},
+		});
+		expect(jsonPayload(result)).toMatchObject({ ok: true });
+		expect(computer.elementWrites).toEqual([{ value: "go", windowId: 72 }]);
+	} finally {
+		await harness.close();
+	}
+});
+
 function tokenOf(worker: { readonly observation_token?: string | undefined } | undefined): string {
 	if (worker?.observation_token === undefined) throw new Error("the worker needs an observation token");
 	return worker.observation_token;
