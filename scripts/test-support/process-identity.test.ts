@@ -52,7 +52,12 @@ describe("#given a host input observation #when preflight authorizes input #then
 		if (!macos.includes("processStartTime(observation.pid) !== observation.processStart")) {
 			problems.push("macOS processChanged does not compare the stored start time");
 		}
-		if (!macPreflightTest.includes('vi.mock("./macos-ffi/process-info.js"')) {
+		if (
+			!macPreflightTest.includes('vi.mock("./macos-ffi/process-info.js"') ||
+			!macPreflightTest.includes("listProcessIds:") ||
+			!macPreflightTest.includes("processExecutablePath:") ||
+			!macPreflightTest.includes("responsibleProcess:")
+		) {
 			problems.push("macOS preflight tests read the live process start time");
 		}
 		if (

@@ -79,7 +79,13 @@ vi.mock("./macos-ffi/window-list.js", () => ({
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 vi.mock("./macos-ffi/screenshot.js", () => screenshotMock);
-vi.mock("./macos-ffi/process-info.js", () => processInfoMock);
+vi.mock("./macos-ffi/process-info.js", () => ({
+	...processInfoMock,
+	listProcessIds: (): readonly number[] => [],
+	parentProcessId: (): number | undefined => undefined,
+	processExecutablePath: (): string | undefined => undefined,
+	responsibleProcess: (): number | undefined => undefined,
+}));
 
 const { InputInterrupted, runInInputScope } = await import("../computer/input-scope.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
