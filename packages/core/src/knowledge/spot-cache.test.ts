@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AppState } from "../accessibility/types.js";
@@ -160,6 +160,87 @@ describe("SpotCache", () => {
 				frame: { x: 1, y: 2, width: 30, height: 20 },
 			}),
 		).toBeDefined();
+	});
+
+	it("persists refreshes and excludes expired spots even when only a different app was observed", () => {
+		const dir = tempDir();
+		let time = 100;
+		const options = { stateDir: dir, now: () => time, ttlMs: 20 };
+		const setup = new SpotCache(options);
+		const field = { role: "AXButton", label: "Back", frame: { x: 0, y: 2, width: 10, height: 8 } };
+		setup.remember({ ...field, bundleId: "first" });
+		time = 110;
+		setup.remember({ ...field, bundleId: 'other"app' });
+		setup.flush();
+		const cache = new SpotCache(options);
+		cache.stats();
+		cache.flush();
+		time = 120;
+		cache.remember({ ...field, bundleId: "third" });
+		cache.flush();
+		const raw = () => JSON.parse(readFileSync(join(dir, "spot-cache.json"), "utf8"));
+		expect(Object.keys(raw().apps)).toEqual(['other"app', "third"]);
+		const reader = new SpotCache(options);
+		expect(reader.lookup('other"app', { label: "Back" })?.remainingTtlMs).toBe(10);
+		time = 119;
+		cache.flush();
+		expect(new SpotCache(options).lookup("first", { label: "Back" })?.remainingTtlMs).toBe(1);
+	});
+
+	it("preserves externally held spot changes, misses, deletion and version replacement across flushes", () => {
+		const options = { stateDir: tempDir(), now: () => 100 };
+		const input = {
+			bundleId: "app",
+			role: "AXButton",
+			label: "Back",
+			version: "1",
+			frame: { x: 1, y: 2, width: 12, height: 8 },
+		};
+		const setup = new SpotCache(options);
+		setup.remember(input);
+		setup.flush();
+		const cache = new SpotCache(options);
+		cache.stats();
+		cache.flush();
+		const hit = cache.lookup("app", { label: "Back" });
+		if (!hit) throw new Error("expected a loaded spot");
+		cache.flush();
+		hit.spot.frame.x = 42;
+		cache.recordMiss("app", hit.spot.key);
+		cache.flush();
+		const reloaded = new SpotCache(options).lookup("app", { label: "Back" });
+		expect(reloaded?.spot).toMatchObject({ hits: 2, misses: 1, frame: { x: 42 } });
+		hit.spot.hits = 10;
+		cache.flush();
+		expect(new SpotCache(options).lookup("app", { label: "Back" })?.spot.hits).toBe(11);
+		cache.remember({ ...input, version: "2", label: "Next" });
+		cache.flush();
+		const current = new SpotCache(options);
+		expect(current.lookup("app", { label: "Back" })).toBeUndefined();
+		expect(current.lookup("app", { label: "Next" }, { version: "2" })?.spot.hits).toBe(1);
+		expect(cache.invalidate("app", spotKey("AXButton", "Next"))).toBe(1);
+		expect(new SpotCache(options).stats().spots).toBe(0);
+	});
+
+	it("evicts the earliest tied low-use spot and removes expired spots before a fresh victim", () => {
+		let clock = 100;
+		const cache = new SpotCache({ persist: false, now: () => clock, ttlMs: 20 });
+		const add = (id: number) =>
+			cache.remember({
+				bundleId: "app",
+				role: "AXButton",
+				label: `Item ${id}`,
+				frame: { x: id, y: 2, width: 12, height: 8 },
+			});
+		for (let i = 0; i < MAX_SPOTS_PER_APP; i++) add(i);
+		expect(cache.lookup("app", { label: "Item 0" })?.spot.hits).toBe(1);
+		clock = 110;
+		add(MAX_SPOTS_PER_APP);
+		expect(cache.lookup("app", { label: "Item 1" })).toBeUndefined();
+		expect(cache.lookup("app", { label: "Item 2" })?.spot.hits).toBe(1);
+		clock = 120;
+		add(MAX_SPOTS_PER_APP + 1);
+		expect(cache.stats()).toMatchObject({ spots: 2, evicted: 1, expired: MAX_SPOTS_PER_APP - 1 });
 	});
 
 	it("#given an AppState #when rememberFromState runs #then secure fields are skipped and controls are cached", () => {

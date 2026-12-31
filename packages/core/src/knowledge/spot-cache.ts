@@ -77,12 +77,6 @@ export interface SpotCacheOptions {
 	readonly persist?: boolean | undefined;
 }
 
-interface PersistedSpotCache {
-	schema: typeof SPOT_CACHE_SCHEMA;
-	updatedAt: number;
-	apps: Record<string, { version?: string | undefined; spots: Record<string, CachedSpot> }>;
-}
-
 export function resolveSpotCacheTtlMs(env: NodeJS.ProcessEnv = process.env): number {
 	const raw = env[SPOT_CACHE_TTL_ENV]?.trim();
 	if (raw === undefined || raw.length === 0) {
@@ -246,6 +240,7 @@ interface AppSpotBucket {
 	readonly byLabel: Map<string, Set<string>>;
 	readonly byRawLookup: Map<string, CachedSpot>;
 	updatedAt: number;
+	snapshot?: { bytes: Buffer; since: number; until: number } | undefined;
 }
 
 export class SpotCache {
@@ -254,6 +249,7 @@ export class SpotCache {
 	private readonly now: () => number;
 	private readonly persist: boolean;
 	private readonly apps = new Map<string, AppSpotBucket>();
+	private readonly unexposed = new WeakSet<CachedSpot>();
 	private loaded = false;
 	private hitCount = 0;
 	private missCount = 0;
@@ -295,6 +291,7 @@ export class SpotCache {
 					const spot = sanitizeCachedSpot(spotRaw, bundleId, now);
 					if (spot !== undefined) {
 						this.insertSpot(bucket, spot);
+						this.unexposed.add(spot);
 					}
 				}
 			}
@@ -314,6 +311,7 @@ export class SpotCache {
 			bucket.byKey.clear();
 			bucket.byLabel.clear();
 			bucket.byRawLookup.clear();
+			bucket.snapshot = undefined;
 			bucket.version = version;
 		} else if (version !== undefined && bucket.version === undefined) {
 			bucket.version = version;
@@ -322,6 +320,7 @@ export class SpotCache {
 	}
 
 	private insertSpot(bucket: AppSpotBucket, spot: CachedSpot): void {
+		bucket.snapshot = undefined;
 		const existing = bucket.byKey.get(spot.key);
 		if (existing !== undefined && existing.normalizedLabel !== spot.normalizedLabel) {
 			bucket.byLabel.get(existing.normalizedLabel)?.delete(existing.key);
@@ -343,6 +342,7 @@ export class SpotCache {
 	private deleteSpot(bucket: AppSpotBucket, key: string): boolean {
 		const existing = bucket.byKey.get(key);
 		if (existing === undefined) return false;
+		bucket.snapshot = undefined;
 		bucket.byKey.delete(key);
 		bucket.byRawLookup.clear();
 		const labelKeys = bucket.byLabel.get(existing.normalizedLabel);
@@ -355,23 +355,24 @@ export class SpotCache {
 
 	private evictSpotsInBucket(bucket: AppSpotBucket): void {
 		const now = this.now();
+		let victim: CachedSpot | undefined;
 		for (const [key, spot] of bucket.byKey) {
 			if (now >= spot.expiresAt) {
 				this.deleteSpot(bucket, key);
 				this.expiredCount += 1;
+				continue;
+			}
+			if (
+				victim === undefined ||
+				spot.hits < victim.hits ||
+				(spot.hits === victim.hits && spot.lastHitAt < victim.lastHitAt) ||
+				(spot.hits === victim.hits && spot.lastHitAt === victim.lastHitAt && spot.cachedAt < victim.cachedAt)
+			) {
+				victim = spot;
 			}
 		}
-		if (bucket.byKey.size <= MAX_SPOTS_PER_APP) return;
-		const ranked = [...bucket.byKey.values()].sort(
-			(a, b) => a.hits - b.hits || a.lastHitAt - b.lastHitAt || a.cachedAt - b.cachedAt,
-		);
-		const toDrop = bucket.byKey.size - MAX_SPOTS_PER_APP;
-		for (let i = 0; i < toDrop; i += 1) {
-			const victim = ranked[i];
-			if (victim !== undefined) {
-				this.deleteSpot(bucket, victim.key);
-				this.evictedCount += 1;
-			}
+		if (bucket.byKey.size > MAX_SPOTS_PER_APP && victim !== undefined && this.deleteSpot(bucket, victim.key)) {
+			this.evictedCount += 1;
 		}
 	}
 
@@ -440,7 +441,9 @@ export class SpotCache {
 		const windowId = state.windowId;
 		let count = 0;
 		for (const element of state.elements) {
-			if (this.rememberElement(state.bundleId, element, windowId, windowFrame, version) !== undefined) {
+			const spot = this.rememberElement(state.bundleId, element, windowId, windowFrame, version);
+			if (spot !== undefined) {
+				if (this.persist) this.unexposed.add(spot);
 				count += 1;
 			}
 		}
@@ -546,6 +549,8 @@ export class SpotCache {
 
 		best.hits += 1;
 		best.lastHitAt = now;
+		bucket.snapshot = undefined;
+		this.unexposed.delete(best);
 		this.hitCount += 1;
 		if (options?.windowFrame === undefined) {
 			return {
@@ -578,11 +583,31 @@ export class SpotCache {
 		return spot;
 	}
 
+	private encodeBucket(bucket: AppSpotBucket, now: number): Buffer | undefined {
+		if (bucket.snapshot !== undefined && bucket.snapshot.since <= now && now < bucket.snapshot.until) {
+			return bucket.snapshot.bytes;
+		}
+		const spots: Record<string, CachedSpot> = {};
+		let until = Number.POSITIVE_INFINITY;
+		let allOwned = true;
+		for (const [key, spot] of bucket.byKey) {
+			if (!(now < spot.expiresAt)) continue;
+			spots[key] = spot;
+			until = Math.min(until, spot.expiresAt);
+			if (!this.unexposed.has(spot)) allOwned = false;
+		}
+		if (Object.keys(spots).length === 0) return undefined;
+		const bytes = Buffer.from(JSON.stringify({ version: bucket.version, spots }));
+		if (allOwned) bucket.snapshot = { bytes, since: now, until };
+		return bytes;
+	}
+
 	recordMiss(bundleId: string, key: string): boolean {
 		this.ensureLoaded();
 		const bucket = this.apps.get(bundleId);
 		const spot = bucket?.byKey.get(key);
 		if (bucket === undefined || spot === undefined) return false;
+		bucket.snapshot = undefined;
 		spot.misses += 1;
 		if (spot.misses >= SPOT_MISS_EVICT_THRESHOLD) {
 			this.deleteSpot(bucket, key);
@@ -643,28 +668,19 @@ export class SpotCache {
 		try {
 			mkdirSync(dir, { recursive: true, mode: 0o700 });
 			withFileLock(path, () => {
-				const apps: PersistedSpotCache["apps"] = {};
+				const apps: Record<string, Buffer> = {};
 				for (const [bundleId, bucket] of this.apps) {
-					const spots: Record<string, CachedSpot> = {};
-					for (const [key, spot] of bucket.byKey) {
-						if (now < spot.expiresAt) {
-							spots[key] = spot;
-						}
-					}
-					if (Object.keys(spots).length > 0) {
-						apps[bundleId] = {
-							...(bucket.version === undefined ? {} : { version: bucket.version }),
-							spots,
-						};
-					}
+					const encoded = this.encodeBucket(bucket, now);
+					if (encoded !== undefined) apps[bundleId] = encoded;
 				}
-				const payload: PersistedSpotCache = {
-					schema: SPOT_CACHE_SCHEMA,
-					updatedAt: now,
-					apps,
-				};
+				const header = `{"schema":${SPOT_CACHE_SCHEMA},"updatedAt":${JSON.stringify(now)},"apps":{`;
+				const pieces: Buffer[] = [Buffer.from(header)];
+				for (const [bundleId, encoded] of Object.entries(apps)) {
+					pieces.push(Buffer.from(`${pieces.length === 1 ? "" : ","}${JSON.stringify(bundleId)}:`), encoded);
+				}
+				pieces.push(Buffer.from("}}\n"));
 				const temporary = `${path}.${process.pid}.tmp`;
-				writeFileSync(temporary, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+				writeFileSync(temporary, Buffer.concat(pieces), { mode: 0o600 });
 				renameSync(temporary, path);
 			});
 		} catch {
