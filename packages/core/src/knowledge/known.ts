@@ -100,13 +100,23 @@ function offerable(control: KnownControl, live: LiveView): boolean {
 	return live.present.has(controlKey(control)) || !(live.kinds.has(control.in) && live.complete);
 }
 
-function usable(route: KnownRoute, record: AppKnowledgeRecord, live: LiveView): boolean {
+function usable(
+	route: KnownRoute,
+	controlsByLabel: ReadonlyMap<string, readonly KnownControl[]>,
+	live: LiveView,
+): boolean {
 	return (
 		!routeSpent(route) &&
-		route.steps.every(
-			(step) =>
-				!("control" in step) || controlsNamed(record, step.control).some((control) => offerable(control, live)),
-		)
+		route.steps.every((step) => {
+			if (!("control" in step)) return true;
+			const { label, role } = parseControlName(step.control);
+			const key = normalizeText(label);
+			if (key.length === 0) return false;
+			const candidates = controlsByLabel.get(key);
+			return (
+				candidates?.some((c) => (role === undefined || roleMatches(c.role, role)) && offerable(c, live)) ?? false
+			);
+		})
 	);
 }
 
@@ -141,8 +151,19 @@ export function buildKnown(
 	live: LiveView,
 	maxBytes: number = KNOWN_MAX_BYTES,
 ): KnownSection | undefined {
+	const active = activeControls(record);
+	const controlsByLabel = new Map<string, KnownControl[]>();
+	for (const control of active) {
+		const label = normalizeText(control.label);
+		const bucket = controlsByLabel.get(label);
+		if (bucket === undefined) {
+			controlsByLabel.set(label, [control]);
+		} else {
+			bucket.push(control);
+		}
+	}
 	const routes: Entry[] = record.routes
-		.filter((route) => usable(route, record, live))
+		.filter((route) => usable(route, controlsByLabel, live))
 		.sort((left, right) => routeScore(right) - routeScore(left) || right.lastUsed - left.lastUsed)
 		.slice(0, MAX_KNOWN_ROUTES)
 		.map((route) => ({
@@ -153,7 +174,7 @@ export function buildKnown(
 				ok: route.ok,
 			},
 		}));
-	const controls: Entry[] = activeControls(record)
+	const controls: Entry[] = active
 		.filter((control) => {
 			if (live.present.has(controlKey(control))) {
 				return Object.keys(control.effects).some(telling);
@@ -170,10 +191,11 @@ export function buildKnown(
 		.slice(0, MAX_KNOWN_CONTROLS)
 		.map(({ control }) => {
 			const does = told(control.effects, record);
+			const siblings = controlsByLabel.get(normalizeText(control.label));
 			return {
 				list: "controls",
 				value: {
-					control: nameOfControl(record, control),
+					control: controlName(control, siblings?.some((other) => other.role !== control.role) ?? false),
 					...(control.in === "document" ? {} : { in: control.in.replace(":", " ") }),
 					...(does === undefined ? {} : { does }),
 				},
