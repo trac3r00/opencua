@@ -58,15 +58,21 @@ describe.if(realMac)(
 			expect(center(third.box).y).toBeGreaterThan(center(second.box).y);
 		});
 
-		it("reports pixel coordinates, so the same layout at backing scale 2 doubles every box", () => {
-			const first = find(recognizeTextInFile(oneByOne), "ZQX-4471");
-			const firstAt2x = find(recognizeTextInFile(twoByOne), "ZQX-4471");
-
-			expect(firstAt2x.box.width / first.box.width).toBeGreaterThan(1.9);
-			expect(firstAt2x.box.width / first.box.width).toBeLessThan(2.1);
-			const ratio = center(firstAt2x.box).y / center(first.box).y;
-			expect(ratio).toBeGreaterThan(1.9);
-			expect(ratio).toBeLessThan(2.1);
+		it("keeps each text target under the same tap when the image scale doubles", () => {
+			const normal = recognizeTextInFile(oneByOne);
+			const retina = recognizeTextInFile(twoByOne);
+			for (const text of ["ZQX-4471", "Settings", "Wi-Fi"]) {
+				const box = find(normal, text).box;
+				const scaled = find(retina, text).box;
+				const tap = center(box);
+				const scaledTap = center(scaled);
+				for (const ratio of [scaledTap.x / tap.x, scaledTap.y / tap.y]) {
+					expect(ratio).toBeGreaterThan(1.9);
+					expect(ratio).toBeLessThan(2.1);
+				}
+				const expected = { x: box.x * 2, y: box.y * 2, width: box.width * 2, height: box.height * 2 };
+				expect(intersectionOverUnion(scaled, expected)).toBeGreaterThan(0.6);
+			}
 		});
 
 		it("reports the decoded pixel size, which is the scale a box has to be divided by", () => {

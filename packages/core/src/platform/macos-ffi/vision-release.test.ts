@@ -46,6 +46,24 @@ function fakeVision(performSucceeds: boolean): FakeVision {
 	return { bindings, handler, request, requests, released };
 }
 
+it("converts one bottom-left Vision box to exact top-left image pixels at both backing scales", () => {
+	const bindings: RecognizeBindings = {
+		...fakeVision(true).bindings,
+		results: () => ({}),
+		count: () => 1,
+		objectAtIndex: () => ({}),
+		topCandidates: () => ({}),
+		string: () => ({}),
+		utf8String: () => "Settings",
+		boundingBox: () => ({ x: 0.0625, y: 0.625, width: 0.25, height: 0.125 }),
+	};
+	const boxes = (width: number, height: number) =>
+		recognizeWithBindings(bindings, {}, {}, width, height).map((hit) => hit.box);
+
+	expect(boxes(800, 400)).toEqual([{ x: 50, y: 100, width: 200, height: 50 }]);
+	expect(boxes(1600, 800)).toEqual([{ x: 100, y: 200, width: 400, height: 100 }]);
+});
+
 describe("#given a Vision request #when recognition runs #then every native object it created is released exactly once", () => {
 	it("releases the request array, the request and the handler when recognition succeeds", () => {
 		const fake = fakeVision(true);
