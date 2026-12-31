@@ -17,6 +17,15 @@ const WINDOW_WAIT_MS = 8_000;
  * keyboard focus and Spaces stay untouched. Open one, then observe and act on it by its pid like any app.
  */
 export function registerSurfaceTools(server: McpServer, computer: GuardedComputerInterface): void {
+	let scheduledInventory: ReturnType<typeof computer.listApps> | undefined;
+	function inventoryForTurn() {
+		scheduledInventory ??= Promise.resolve().then(() => {
+			scheduledInventory = undefined;
+			return computer.listApps();
+		});
+		return scheduledInventory;
+	}
+
 	server.registerTool(
 		"surface",
 		{
@@ -71,7 +80,7 @@ export function registerSurfaceTools(server: McpServer, computer: GuardedCompute
 			try {
 				const deadline = Date.now() + WINDOW_WAIT_MS;
 				while (Date.now() < deadline) {
-					if ((await computer.listApps()).some((app) => app.pid === surface.pid)) {
+					if ((await inventoryForTurn()).some((app) => app.pid === surface.pid)) {
 						return textResult(
 							JSON.stringify({ pid: surface.pid, app: String(surface.pid), title: surface.title }),
 						);

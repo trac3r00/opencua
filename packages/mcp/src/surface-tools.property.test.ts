@@ -96,6 +96,34 @@ async function rejects(promise: Promise<unknown>): Promise<boolean> {
 }
 
 describe("surface tool properties", () => {
+	it("shares a simultaneous inventory read but never reuses it for a later open", async () => {
+		reset();
+		const inventory = mock(defaultListApps);
+		const { handler } = setup(inventory);
+		const open = () => handler({ op: "open", url: "https://a.example", frame: [0, 0, 400, 300] });
+		const results = await Promise.all([open(), open(), open()]);
+		for (const [i, result] of results.entries()) {
+			const { content } = result as { content: [{ text: string }] };
+			expect(JSON.parse(content[0].text)).toMatchObject({ pid: 5000 + i, app: String(5000 + i) });
+		}
+		expect(inventory).toHaveBeenCalledTimes(1);
+		await open();
+		expect(inventory).toHaveBeenCalledTimes(2);
+	});
+
+	it("closes both surfaces on a shared failure and retries with a fresh inventory", async () => {
+		reset();
+		const inventory = mock(defaultListApps).mockRejectedValueOnce(new Error("inventory unavailable"));
+		const { handler } = setup(inventory);
+		const open = () => handler({ op: "open", url: "opencua:board", frame: [0, 0, 400, 300] });
+		const results = await Promise.allSettled([open(), open()]);
+		expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+		expect(state.closed).toEqual([5000, 5001]);
+		await open();
+		expect(state.owned).toEqual([5002]);
+		expect(inventory).toHaveBeenCalledTimes(2);
+	});
+
 	it("#given a valid open whose listApps poll rejects #when the handler rejects #then the opened surface pid was closed (invariant inv-1573)", async () => {
 		const run = await forAllAsync(
 			gen.record({
