@@ -313,9 +313,10 @@ ensure_managed_node() {
 		fail "a Node.js download was declined" \
 			"install Node.js $MIN_NODE_MAJOR+ from https://nodejs.org (the macOS installer), or re-run with --yes"
 	local index version tarball base tmp expected actual
-	index="$(curl -fsSL --retry 2 https://nodejs.org/dist/index.tab)" ||
+	if ! index="$(curl -fsSL --retry 2 https://nodejs.org/dist/index.tab)" || [[ -z "$index" ]]; then
 		fail "cannot reach nodejs.org to look up the current Node.js LTS" \
 			"check the network, or install Node.js $MIN_NODE_MAJOR+ yourself and re-run"
+	fi
 	version="$(awk -F'\t' -v want="osx-$node_platform_arch" \
 		'NR > 1 && $10 != "-" && index($3, want) > 0 { print $1; exit }' <<<"$index")"
 	[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||

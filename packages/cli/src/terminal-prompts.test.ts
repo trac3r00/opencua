@@ -52,6 +52,22 @@ describe("#given setup under curl | bash, where stdin is the download #when it m
 });
 
 describe("#given no terminal at all, as on CI #when setup must ask #then it takes the default without asking", () => {
+	it("distinguishes an empty download from an index with no matching release", () => {
+		const curl = join(home, "curl");
+		writeFileSync(curl, '#!/bin/sh\nprintf "%s" "$INDEX"\n', { mode: 0o755 });
+		for (const [index, reason] of [
+			["", "cannot reach nodejs.org"],
+			["version\tdate\tfiles", "lists no LTS release"],
+		] as const) {
+			const result = spawnSync("/bin/bash", [setup, "--yes"], {
+				env: { HOME: home, PATH: `${home}:${SYSTEM_PATH}`, INDEX: index },
+				encoding: "utf8",
+			});
+			expect(result.status).toBe(1);
+			expect(result.stderr).toContain(reason);
+		}
+	});
+
 	it("goes ahead with the download without a question", async () => {
 		const child = spawn("/bin/bash", [setup], {
 			detached: true,
