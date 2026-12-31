@@ -1,7 +1,7 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
 import type { AXTreeElement, AppState } from "../accessibility/types.js";
 import { type ActionOutcome, dialogKind, effectsOf, openedKind } from "./effects.js";
-import { type KnownSection, activeControls, buildKnown, controlsNamed, nameOfControl } from "./known.js";
+import { type KnownSection, activeControls, buildKnown, controlsNamed, indexControls, nameOfControl } from "./known.js";
 import {
 	type PrivacyScope,
 	Taint,
@@ -944,12 +944,13 @@ export class AppKnowledge {
  */
 function historyOf(record: AppKnowledgeRecord, scope: PrivacyScope): RecalledHistory {
 	const byKey = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
-	const controls = activeControls(record)
+	const index = indexControls(record);
+	const controls = index.active
 		.filter((control) => !isSecureElement(control) && scopedLabel(control.label, scope) !== undefined)
 		.sort((left, right) => byKey(controlKey(left), controlKey(right)));
 	const kept = new Set(controls.map(controlKey));
 	const named = (step: RouteStep): boolean =>
-		!("control" in step) || controlsNamed(record, step.control).some((control) => kept.has(controlKey(control)));
+		!("control" in step) || index.someNamed(step.control, (control) => kept.has(controlKey(control)));
 	const safePath = (path: readonly string[]): boolean =>
 		path.every((title) => scopedLabel(title, scope) !== undefined);
 	const safeTitle = (code: string): boolean => {
@@ -962,7 +963,7 @@ function historyOf(record: AppKnowledgeRecord, scope: PrivacyScope): RecalledHis
 		...(record.version === undefined ? {} : { version: record.version }),
 		controls: controls.map((control) => ({
 			key: controlKey(control),
-			name: nameOfControl(record, control),
+			name: index.name(control),
 			role: control.role,
 			label: control.label,
 			in: control.in,
