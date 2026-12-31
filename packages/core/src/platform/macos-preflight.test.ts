@@ -56,6 +56,9 @@ const accessibilityMock = vi.hoisted(() => ({
 	setValueByIndex: vi.fn(),
 	typeIntoFocusedAXElement: vi.fn(),
 }));
+const processInfoMock = vi.hoisted(() => ({
+	processStartTime: vi.fn((): string | undefined => undefined),
+}));
 const screenshotMock = vi.hoisted(() => ({
 	assertWindowCaptureNotMasked: vi.fn(),
 	captureDisplayImage: vi.fn(),
@@ -76,6 +79,7 @@ vi.mock("./macos-ffi/window-list.js", () => ({
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 vi.mock("./macos-ffi/screenshot.js", () => screenshotMock);
+vi.mock("./macos-ffi/process-info.js", () => processInfoMock);
 
 const { InputInterrupted, runInInputScope } = await import("../computer/input-scope.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
@@ -156,6 +160,8 @@ beforeEach(() => {
 	// NSWorkspace lookup is declared unavailable and the documented fallback runs.
 	setRunningApplicationLookupForTesting(unavailableNativeLookup);
 
+	processInfoMock.processStartTime.mockReset();
+	processInfoMock.processStartTime.mockReturnValue(undefined);
 	childProcessMock.execFile.mockReset();
 	childProcessMock.execFile.mockImplementation((file, args, _options, callback) => {
 		if (file === "osascript" && args.includes("JavaScript")) {
@@ -531,17 +537,12 @@ describe("MacOSHostComputer preflightInput", () => {
 	});
 
 	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
-		const processInfo = await import("./macos-ffi/process-info.js");
-		const started = vi.spyOn(processInfo, "processStartTime").mockReturnValue("100.1");
-		try {
-			const computer = approvedComputer({ delivery: "background" });
-			const expected = await observe(computer);
-			expect(await computer.preflightInput(expected)).toEqual({ ok: true });
-			started.mockReturnValue("100.2");
-			expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
-		} finally {
-			started.mockRestore();
-		}
+		processInfoMock.processStartTime.mockReturnValue("100.1");
+		const computer = approvedComputer({ delivery: "background" });
+		const expected = await observe(computer);
+		expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+		processInfoMock.processStartTime.mockReturnValue("100.2");
+		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
 	});
 
 	it("rejects approval revoked after the observation", async () => {
