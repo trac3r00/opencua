@@ -36,6 +36,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 	if (message.method !== "tools/call") return send({ id: message.id, result: { echoed: message } });
 	const { name, arguments: args } = message.params;
 	if (name === "whoami") return text(message.id, client);
+	if (name === "fragmented") {
+		process.stdout.write("bad json\\n\\r\\n" + JSON.stringify({id: message.id, result: {content: [
+			{type: "text", text: "가🌲".repeat(100000)}
+		]}}) + "\\r\\n");
+		return;
+	}
 	if (name === "echo") return text(message.id, JSON.stringify(args));
 	if (name === "shot") return send({ id: message.id, result: { content: [{ type: "text", text: "pixels" }, { type: "image", data: "aW1n", mimeType: "image/jpeg" }] } });
 	if (name === "refuse") return text(message.id, "not allowed", true);
@@ -73,6 +79,17 @@ async function until(check: () => boolean, ms: number): Promise<void> {
 }
 
 describe("OpenCUAMcpClient #given an MCP server on stdio #when an agent connects #then it can list and call tools", () => {
+	it("keeps a large Unicode reply intact after malformed and blank lines, then accepts the next reply", async () => {
+		const client = await connect();
+		try {
+			const reply = await client.callTool("fragmented");
+			expect(reply.content).toEqual([{ type: "text", text: "가🌲".repeat(100000) }]);
+			expect((await client.callTool("echo", { n: 2 })).content).toEqual([{ type: "text", text: '{"n":2}' }]);
+		} finally {
+			await client.close();
+		}
+	});
+
 	it("initializes, lists the tools, and names the harness so OpenCUA labels the agent's cursor with it", async () => {
 		const client = await connect({ harness: "Bop" });
 		try {
