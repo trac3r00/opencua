@@ -20,8 +20,14 @@ describe("#given a host input observation #when preflight authorizes input #then
 		const windows = readFileSync(join(root, "packages/core/src/platform/windows/windows-host.ts"), "utf8");
 		const driver = readFileSync(join(root, "packages/core/src/platform/windows/windows-driver.ts"), "utf8");
 		const launch = readFileSync(join(root, "packages/core/src/platform/windows/windows-launch.ts"), "utf8");
-		const worker = `${driver}\n${launch}`;
+		const workerScript = methodBody(
+			driver,
+			"export const WINDOWS_WORKER_SCRIPT",
+			"export class PowerShellWindowsDriver",
+		);
+		const worker = `${workerScript}\n${launch}`;
 		const macPreflight = methodBody(macos, "async preflightInput(", "async close(");
+		const winObservation = methodBody(windows, "async getAppState(", "getInputObservation(");
 		const winPreflight = methodBody(windows, "async preflightInput(", "assertObservationCurrent(");
 		const problems: string[] = [];
 		if (!macPreflight.includes("processChanged")) {
@@ -30,10 +36,16 @@ describe("#given a host input observation #when preflight authorizes input #then
 		if (!macos.includes("processStartTime(app.pid)")) {
 			problems.push("macOS observation does not record processStartTime");
 		}
-		if (!windows.includes("this.readProcessStart(pid)")) {
-			problems.push("Windows observation does not record processStart");
+		const firstStart = winObservation.indexOf("this.readProcessStart(pid)");
+		const treeRead = winObservation.indexOf("this.driver.getAppState(");
+		const secondStart = winObservation.indexOf("this.readProcessStart(pid)", firstStart + 1);
+		if (firstStart < 0 || treeRead < 0 || firstStart > treeRead || secondStart < treeRead) {
+			problems.push("Windows observation does not bind the process before the tree read");
 		}
-		if (winPreflight.split("sameProcess(expected)").length < 3) {
+		const firstSame = winPreflight.indexOf("sameProcess(expected)");
+		const liveWindows = winPreflight.indexOf("this.driver.listWindows()");
+		const secondSame = winPreflight.indexOf("sameProcess(expected)", firstSame + 1);
+		if (firstSame < 0 || liveWindows < 0 || firstSame > liveWindows || secondSame < liveWindows) {
 			problems.push("Windows preflightInput does not compare processStart after the live window check");
 		}
 		if (!macos.includes("processStartTime(observation.pid) !== observation.processStart")) {
@@ -45,6 +57,9 @@ describe("#given a host input observation #when preflight authorizes input #then
 			!launch.includes("GetProcessTimes")
 		) {
 			problems.push("Windows driver does not read the process creation time");
+		}
+		if (!workerScript.includes("WINDOWS_LAUNCH")) {
+			problems.push("Windows worker script does not include the launch fragment");
 		}
 		if (worker.split("static extern IntPtr OpenProcess").length !== 2) {
 			problems.push("Windows worker declares OpenProcess more than once");
