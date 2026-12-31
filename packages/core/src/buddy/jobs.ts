@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, rmdirSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { writeFileAtomic } from "../platform/hud-settings.js";
 import { buddyDir } from "./assistant.js";
@@ -252,20 +252,60 @@ export function appendBuddyHistory(
 }
 
 export function readBuddyHistory(stateDir: string, limit = 20): readonly BuddyHistoryEntry[] {
-	let raw: string;
+	let fd: number;
 	try {
-		raw = readFileSync(buddyHistoryPath(stateDir), "utf8");
+		fd = openSync(buddyHistoryPath(stateDir), "r");
 	} catch (error: unknown) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
 		throw error;
 	}
-	const entries: BuddyHistoryEntry[] = [];
-	for (const line of raw.split("\n")) {
-		const trimmed = line.trim();
-		if (trimmed.length === 0) continue;
-		try {
-			entries.push(JSON.parse(trimmed) as BuddyHistoryEntry);
-		} catch {}
+	try {
+		const size = fstatSync(fd).size;
+		const stopAfter = Math.trunc(Math.max(1, limit)) || Number.POSITIVE_INFINITY;
+		const entries: BuddyHistoryEntry[] = [];
+		for (const line of buddyHistoryLines(fd, size)) {
+			const trimmed = line.trim();
+			if (trimmed.length === 0) continue;
+			try {
+				entries.push(JSON.parse(trimmed) as BuddyHistoryEntry);
+			} catch (error: unknown) {
+				if (!(error instanceof SyntaxError)) throw error;
+			}
+			if (entries.length >= stopAfter) break;
+		}
+		return entries;
+	} finally {
+		closeSync(fd);
 	}
-	return entries.slice(-Math.max(1, limit)).reverse();
+}
+
+function* buddyHistoryLines(fd: number, size: number): Generator<string> {
+	let position = size;
+	let pending: Buffer[] = [];
+	while (position > 0) {
+		const start = Math.max(0, position - 64 * 1024);
+		const buffer = Buffer.alloc(position - start);
+		let bytesRead = 0;
+		while (bytesRead < buffer.length) {
+			const count = readSync(fd, buffer, bytesRead, buffer.length - bytesRead, start + bytesRead);
+			if (count === 0) throw new Error("Unexpected end of Buddy history file");
+			bytesRead += count;
+		}
+		let end = buffer.length;
+		while (end > 0) {
+			const newline = buffer.lastIndexOf(10, end - 1);
+			if (newline < 0) break;
+			if (pending.length === 0) {
+				yield buffer.toString("utf8", newline + 1, end);
+			} else {
+				pending.push(buffer.subarray(newline + 1, end));
+				yield Buffer.concat(pending.reverse()).toString("utf8");
+			}
+			pending = [];
+			end = newline;
+		}
+		if (end > 0) pending.push(buffer.subarray(0, end));
+		position = start;
+	}
+	if (pending.length > 0) yield Buffer.concat(pending.reverse()).toString("utf8");
 }

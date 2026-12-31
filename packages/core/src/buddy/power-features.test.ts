@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	appendBuddyHistory,
+	buddyHistoryPath,
 	createBuddyJob,
 	getBuddyJob,
 	listBuddyJobs,
@@ -67,6 +68,18 @@ describe("Buddy jobs & history #given a state folder", () => {
 		appendBuddyHistory(dir, { agent: "openclaw", prompt: "second", reply: "two" });
 		const items = readBuddyHistory(dir, 10);
 		expect(items.map((e) => e.prompt)).toEqual(["second", "first"]);
+	});
+
+	it("counts only valid entries across long UTF-8 lines and a final line without LF", () => {
+		const dir = freshDir();
+		expect(readBuddyHistory(dir)).toEqual([]);
+		const first = appendBuddyHistory(dir, { agent: "test", prompt: "first" });
+		const long = appendBuddyHistory(dir, { agent: "test", prompt: "가🌲".repeat(40000) });
+		const last = { ...first, id: "last", prompt: "last" };
+		appendFileSync(buddyHistoryPath(dir), `malformed\r\n \n${JSON.stringify(last)}`);
+		expect(readBuddyHistory(dir, 2)).toEqual([last, long]);
+		expect(readBuddyHistory(dir, 0)).toEqual([last]);
+		expect(readBuddyHistory(dir, Number.POSITIVE_INFINITY)).toEqual([last, long, first]);
 	});
 });
 
