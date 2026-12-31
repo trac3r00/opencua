@@ -31,8 +31,11 @@ describe("#given a host input observation #when preflight authorizes input #then
 		if (!windows.includes("this.driver.processStart")) {
 			problems.push("Windows observation does not record processStart");
 		}
-		if (!winPreflight.includes("expected.processStart")) {
+		if (!winPreflight.includes("live !== expected.processStart")) {
 			problems.push("Windows preflightInput does not compare processStart");
+		}
+		if (!macos.includes("processStartTime(observation.pid) !== observation.processStart")) {
+			problems.push("macOS processChanged does not compare the stored start time");
 		}
 		if (!driver.includes("async processStart(") || !driver.includes("GetProcessTimes")) {
 			problems.push("Windows driver does not read the process creation time");
