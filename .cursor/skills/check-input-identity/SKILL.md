@@ -14,6 +14,7 @@ Read this before changing any of:
 - `packages/core/src/platform/macos.ts` `preflightInput`, `processChanged`, or the `processStart` stored by `captureAppState`
 - `packages/core/src/platform/windows/windows-host.ts` `preflightInput` or the `processStart` stored by `getAppState`
 - `packages/core/src/platform/windows/windows-driver.ts` `processStart`
+- `packages/core/src/platform/windows/windows-launch.ts` `GetProcessTimes`
 - `specs/tla/live-recovery.tla.ts` model `input identity`
 
 ## Property
@@ -52,8 +53,8 @@ Read every model result with the pstack `/statechart` skill. This TypeScript mod
 The model has one PID, two start times, and one preflight. It does not model window bounds, bundle changes, or approval. Those stay in the host tests.
 
 macOS: `processChanged` in `packages/core/src/platform/macos.ts`.
-Windows: `processStart` in `packages/core/src/platform/windows/windows-host.ts` and `GetProcessTimes` in `windows-driver.ts`.
+Windows: `processStart` in `packages/core/src/platform/windows/windows-host.ts` and `GetProcessTimes` in `windows-launch.ts`.
 
 ## Sync
 
-Last confirmed against commit `553b7aa9fa8cb2c9866bf60d1ceb1f246893715f`. After a change to the files above, rerun both commands. Move the sync commit forward only after both pass and the model still names those functions.
+Last confirmed against commit `f22c62cc0d61349fde74fc06bc516220568079a9`. After a change to the files above, rerun both commands. Move the sync commit forward only after both pass and the model still names those functions.
