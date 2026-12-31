@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { repositoryRoot } from "./ts-sources.js";
+import { readTypeScriptSources, repositoryRoot } from "./ts-sources.js";
 
 const FIX =
 	"Input preflight must refuse a replacement process that reused the PID. macOS checked only the bundle at 0cb393f^ packages/core/src/platform/macos.ts:2824, then the PID and bundle without the start time at 134c787^ packages/core/src/platform/macos.ts:2824. Windows still compared only the PID and bundle at packages/core/src/platform/windows/windows-host.ts:539. Store the process start time on the observation and refuse when it changes.";
@@ -39,6 +39,15 @@ describe("#given a host input observation #when preflight authorizes input #then
 		}
 		if (!driver.includes("async processStart(") || !driver.includes("GetProcessTimes")) {
 			problems.push("Windows driver does not read the process creation time");
+		}
+		for (const source of readTypeScriptSources(["packages"])) {
+			if (!source.path.endsWith(".test.ts")) continue;
+			if (
+				source.text.includes("extends PowerShellWindowsDriver") &&
+				!source.text.includes("override async processStart(")
+			) {
+				problems.push(`${source.path} subclasses PowerShellWindowsDriver without processStart`);
+			}
 		}
 		expect(problems, FIX).toEqual([]);
 	});
