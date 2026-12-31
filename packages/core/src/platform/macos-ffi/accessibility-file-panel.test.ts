@@ -88,6 +88,7 @@ const fake = vi.hoisted(() => {
 		applicationElement,
 		text,
 		array,
+		arrayValueAt: coreFoundationFunctions.CFArrayGetValueAtIndex,
 		module: {
 			load: vi.fn((path: string) => ({
 				func: vi.fn((name: string | number) => {
@@ -357,6 +358,14 @@ describe("#given TextEdit's standalone Open panel as the app's focused window", 
 		appShows(panel, [panel]);
 
 		expect(focusedWindowShowsFilePanel(process.pid)).toBe(true);
+	});
+
+	it("does not index an empty AXWindows array when there is no focused window", () => {
+		appShows(undefined, []);
+		fake.arrayValueAt.mockClear();
+
+		expect(focusedWindowShowsFilePanel(process.pid)).toBe(false);
+		expect(fake.arrayValueAt).not.toHaveBeenCalled();
 	});
 
 	it("#when the app reports no focused window #then its front window is checked instead", () => {

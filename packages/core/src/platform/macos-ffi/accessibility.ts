@@ -915,7 +915,8 @@ function copyFocusedOrFrontWindow(root: AXUIElementRef): CFTypeRef | null {
 	}
 	const windows = copyOptionalAttributeValue(root, "AXWindows");
 	try {
-		const front = windows !== null && isCFArray(windows) ? cfArrayValueAt(windows, 0) : null;
+		if (windows === null || !isCFArray(windows) || cfArrayLength(windows) === 0) return null;
+		const front = cfArrayValueAt(windows, 0);
 		return front === null ? null : cfRetain(front);
 	} finally {
 		cfRelease(windows);
