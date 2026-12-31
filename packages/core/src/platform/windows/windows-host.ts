@@ -459,8 +459,10 @@ export class WindowsHostComputer implements GuardedComputerInterface {
 			const bounds = raw.windowBounds ?? { x: 0, y: 0, width: 0, height: 0 };
 			const screenshotWidth = raw.screenshot?.width ?? bounds.width;
 			const screenshotHeight = raw.screenshot?.height ?? bounds.height;
+			const processStart = await this.driver.processStart?.(pid);
 			const input: InputObservation = {
 				generation: ++this.generation,
+				...(processStart === undefined ? {} : { processStart }),
 				pid,
 				bundleId: raw.bundleId,
 				windowId: raw.windowId ?? 0,
@@ -524,6 +526,15 @@ export class WindowsHostComputer implements GuardedComputerInterface {
 		}
 		if (this.conflictsWithScope(expected.pid, expected.windowId)) {
 			return { ok: false, reason: "window-changed" };
+		}
+		if (expected.processStart !== undefined) {
+			const live = await this.driver.processStart?.(expected.pid);
+			if (this.observations.get(key)?.input !== current) {
+				return { ok: false, reason: "observation-replaced" };
+			}
+			if (live !== expected.processStart) {
+				return { ok: false, reason: "observation-replaced" };
+			}
 		}
 		if (expected.windowless) {
 			return options?.appLevel ? { ok: true } : { ok: false, reason: "window-missing" };

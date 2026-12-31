@@ -104,6 +104,8 @@ export interface WindowsDriver {
 	readonly surfaces?: WindowsSurfaces;
 	listApps(): Promise<AppInfo[]>;
 	listWindows(options?: WindowsListOptions): Promise<WindowsWindowInfo[]>;
+	/** Kernel creation time of the process at `pid`, or undefined when that process cannot be opened. */
+	processStart?(pid: number): Promise<string | undefined>;
 	listDisplays?(): Promise<WindowsDisplayInfo[]>;
 	desktopSession?(): Promise<{ sessionId: number; interactive: boolean }>;
 	activeWindow(): Promise<WindowInfo | null>;
@@ -216,6 +218,7 @@ function holdDuration(method: string, params: Record<string, unknown>): number {
 const READ_ONLY_REQUESTS = new Set([
 	"listApps",
 	"listWindows",
+	"processStart",
 	"listDisplays",
 	"desktopSession",
 	"activeWindow",
@@ -450,6 +453,18 @@ export const WINDOWS_WORKER_SCRIPT = [
 	'  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int maxCount);',
 	'  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr hWnd);',
 	'  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+	'  [DllImport("kernel32")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);',
+	'  [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);',
+	'  [DllImport("kernel32")] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);',
+	"  public static string ProcessStart(uint pid) {",
+	"    IntPtr process = OpenProcess(0x1000, false, pid);",
+	'    if (process == IntPtr.Zero) return "";',
+	"    try {",
+	"      long created, exited, kernel, user;",
+	'      if (!GetProcessTimes(process, out created, out exited, out kernel, out user) || created == 0) return "";',
+	"      return created.ToString(System.Globalization.CultureInfo.InvariantCulture);",
+	"    } finally { CloseHandle(process); }",
+	"  }",
 	'  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);',
 	'  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
 	'  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
@@ -743,10 +758,10 @@ function Get-Slider($el) {
 	"  try {",
 	"    $m = $req.method; $p = $req.params; $out = $null",
 	`    $target = $null; $ticket = $null
-    if (![OpenCuaWin32]::UsePhysicalPixels() -and $m -notin 'getScreenSize','listDisplays','desktopSession') {
+    if (![OpenCuaWin32]::UsePhysicalPixels() -and $m -notin 'getScreenSize','listDisplays','desktopSession','processStart') {
       throw 'Cannot enable per-monitor DPI awareness'
     }
-    if ($null -ne $p.pid -or $null -ne $p.windowId) {
+    if ($m -ne 'processStart' -and ($null -ne $p.pid -or $null -ne $p.windowId)) {
       if ($null -ne $p.windowId -and $p.windowId -le 0) { throw 'Invalid windowId' }
       if ($null -eq $p.pid -and $m -ne 'screenshot') { throw 'Missing target pid' }
       $target = [OpenCuaWin32]::new([uint32]$p.pid, [long]$p.windowId)
@@ -776,6 +791,9 @@ function Get-Slider($el) {
 	"          $apps += @{ name = $proc.ProcessName; bundleId = $proc.ProcessName; pid = $proc.Id; isRunning = $true; isFrontmost = ($proc.Id -eq [int]$fgPid); path = $path }",
 	"        }",
 	"        $out = $apps",
+	"      }",
+	"      'processStart' {",
+	"        $out = [OpenCuaWin32]::ProcessStart([uint32]$p.pid)",
 	"      }",
 	"      'listWindows' {",
 	"        $wins = @()",
@@ -1349,6 +1367,11 @@ export class PowerShellWindowsDriver implements WindowsDriver {
 	async listWindows(options?: WindowsListOptions): Promise<WindowsWindowInfo[]> {
 		const rows = (await this.call("listWindows", options ?? {})) as WindowsWindowInfo | WindowsWindowInfo[] | null;
 		return toArray(rows);
+	}
+
+	async processStart(pid: number): Promise<string | undefined> {
+		const started = await this.call("processStart", { pid });
+		return typeof started === "string" && started.length > 0 ? started : undefined;
 	}
 
 	async listDisplays(): Promise<WindowsDisplayInfo[]> {
