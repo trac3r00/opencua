@@ -29,6 +29,9 @@ function frame(): ScreenshotResult {
 }
 
 class FakeDriver extends PowerShellWindowsDriver {
+	override async processStart() {
+		return "100.1";
+	}
 	readonly captures: unknown[] = [];
 	status = (): StopStatus => ({ stopped: false });
 	capture = async (): Promise<ScreenshotResult> => frame();
