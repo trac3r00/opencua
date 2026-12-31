@@ -18,7 +18,7 @@ pnpm --filter @opencua/cli build
 
 Ready means `node packages/cli/dist/cli.js --version` prints `0.7.1` and exits 0. If `packages/cli/dist/cli.js` is missing, the build did not finish.
 
-Each drive is a new process. Set `OPENCUA_STATE_DIR` to a directory this run created before any `stop`, `resume`, or `stop-status` command. The default state directory is `~/.opencua`, and a stop there halts every agent that shares it.
+Each drive is a new process. Set `OPENCUA_STATE_DIR` to a directory this run created before any `stop`, `resume`, or `stop-status` command. Without that variable the CLI uses `APPLE_CUA_STATE_DIR` when it is set, otherwise `~/.opencua`, or `~/.apple-cua` when that legacy directory exists and `~/.opencua` does not. A stop in the resolved directory halts every agent that shares it.
 
 ## Doctor
 
@@ -39,14 +39,15 @@ node packages/cli/dist/cli.js stop-status
 
 ## Drive
 
-Use the helper. It creates its own state directory, runs one mapped feature, and writes evidence.
+Use the helper. It runs one mapped feature and writes evidence. `stop-switch` creates its own state directory.
 
 ```bash
 .cursor/skills/verify-opencua/drive.sh version
+.cursor/skills/verify-opencua/drive.sh doctor
 .cursor/skills/verify-opencua/drive.sh stop-switch
 ```
 
-`version` runs `--version` and `--help`. `stop-switch` runs `stop-status`, `stop --reason verify`, `stop-status`, `resume`, and `stop-status` against an isolated `OPENCUA_STATE_DIR`.
+`version` runs `--version` and `--help`. `doctor` runs `doctor` and, on this Linux host, requires exit 1 and `opencua needs macOS 15.0`. `stop-switch` runs `stop-status`, `stop --reason verify`, `stop-status`, `resume`, and `stop-status` against an isolated `OPENCUA_STATE_DIR`.
 
 Do not run `click`, `type`, `key`, `screenshot`, or any other command that posts input or captures the screen. Do not run `opencua stop` without `OPENCUA_STATE_DIR`.
 

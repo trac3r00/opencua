@@ -1,6 +1,6 @@
 # CLI identity
 
-A user checks that the installed `opencua` command is the expected build and lists its commands.
+A user checks that the repository-built `opencua` command is the expected build and lists its commands.
 
 ## Sub-features
 

@@ -7,7 +7,7 @@ This directory is the maintained source for verifying user-facing OpenCUA behavi
 - Build with `pnpm --filter @opencua/core build:ts` and `pnpm --filter @opencua/cli build`.
 - Drive `node packages/cli/dist/cli.js`.
 - Set `OPENCUA_STATE_DIR` to a directory this run created before `stop`, `resume`, or `stop-status`.
-- Run the doctor command in the skill. On Linux, exit 1 with `opencua needs macOS 15.0` is the expected result.
+- Run `.cursor/skills/verify-opencua/drive.sh doctor`. On Linux, exit 1 with `opencua needs macOS 15.0` is the expected result.
 - Never drive a desktop input command from this skill.
 
 ## Driving conventions

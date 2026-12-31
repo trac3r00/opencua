@@ -30,5 +30,5 @@ Preconditions:
 
 ## Gotchas
 
-- Without `OPENCUA_STATE_DIR`, `opencua stop` writes `~/.opencua/stop.json` and stops every agent that shares that directory.
+- Without `OPENCUA_STATE_DIR`, `opencua stop` writes `stop.json` in the resolved state directory: `APPLE_CUA_STATE_DIR` when that variable is set, otherwise `~/.opencua`, or `~/.apple-cua` when that legacy directory exists and `~/.opencua` does not. A stop there halts every agent that shares the directory.
 - A malformed stop file counts as stopped. Do not reuse a dirty state directory.

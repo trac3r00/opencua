@@ -17,8 +17,8 @@ Preconditions:
 
 - `packages/cli/dist/cli.js` exists.
 
-- **Run doctor.** Run `node packages/cli/dist/cli.js doctor`. On Linux the first failure line contains `opencua needs macOS 15.0` and the exit code is 1.
-- **Proof.** Save the command, stdout, stderr, and exit code. A Linux run is not proof that a Mac is ready.
+- **Run doctor.** Run `.cursor/skills/verify-opencua/drive.sh doctor`. On Linux the first failure line contains `opencua needs macOS 15.0` and the exit code is 1.
+- **Proof.** `/tmp/opencua-verify/evidence/doctor/` holds the command, stdout, stderr, and exit code. A Linux run is not proof that a Mac is ready.
 
 ## Gotchas
 

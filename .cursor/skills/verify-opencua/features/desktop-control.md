@@ -10,13 +10,13 @@ A user clicks, types, and captures an app on a Mac or Windows desktop. Those com
 
 ## How to get to it (user POV)
 
-- Run `opencua click`, `opencua type`, or `opencua screenshot` with an app target.
+- Run `opencua click <x> <y> --target-pid <pid>` or `--target-bundle-id <id>`, `opencua type <text> --target-pid <pid>`, or `opencua screenshot -o <path>`. Scope a capture with `--region` or `--display`.
 
 ## Driving it with the OpenCUA CLI
 
 Preconditions:
 
-- The host is macOS 15 or later, or Windows, with the helper and permissions doctor reports as ready.
+- On macOS, the host is macOS 15 or later and `opencua doctor` reports ready. On Windows, the native desktop host is available and the command names `--target-pid` or `--target-bundle-id`.
 - The user asked for the desktop action.
 
 - **Unverified here.** This Linux host cannot load the native input path. Do not run these commands. Record the path as unverified.
