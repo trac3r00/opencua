@@ -45,7 +45,7 @@ Read every model result with the pstack `/statechart` skill. This TypeScript mod
 
 - `NoReusedInput` on the real model: preflight authorized a dead or replaced process. Fix the host, do not weaken the invariant.
 - `skipStart` survived: the mutation no longer drops the start-time comparison. Restore the mutation.
-- Source check failure: a host stopped recording or comparing the start time. Windows observation must call `readProcessStart` before the tree read. Windows preflight must call `sameProcess` before and after the live window check. macOS `processChanged` must contain `processStartTime(observation.pid) !== observation.processStart`. The error names the missing comparison.
+- Source check failure: a host stopped recording or comparing the start time. Windows `getAppState` must call `readProcessStart` before `this.driver.getAppState` and again after that read. Windows `preflightInput` must call `sameProcess` before `listWindows` and again after it. The worker script must include `WINDOWS_LAUNCH`. macOS `processChanged` must contain `processStartTime(observation.pid) !== observation.processStart`. The error names the missing comparison.
 - A modeling error is a transition the code cannot take. Say which function cannot take it before changing the model.
 
 ## Bounds
