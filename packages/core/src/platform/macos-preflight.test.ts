@@ -269,31 +269,38 @@ describe("MacOSHostComputer input observations", () => {
 	});
 
 	it("authorizes the full normalized id set while excluding raw nodes pruned from model output", async () => {
-		const computer = approvedComputer();
-		const firstState = await computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
-		const first = computer.getInputObservation(TARGET_PID);
-		if (first === undefined) {
-			throw new Error("expected first input observation");
-		}
-		const secondState = await computer.getAppState(TARGET_PID, {
-			settleMs: 0,
-			diffOnly: true,
-			requireWindow: true,
-		});
-		const second = computer.getInputObservation(TARGET_PID);
+		const processInfo = await import("./macos-ffi/process-info.js");
+		const started = vi.spyOn(processInfo, "processStartTime").mockReturnValue("100.1");
+		try {
+			const computer = approvedComputer();
+			const firstState = await computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+			const first = computer.getInputObservation(TARGET_PID);
+			if (first === undefined) {
+				throw new Error("expected first input observation");
+			}
+			const secondState = await computer.getAppState(TARGET_PID, {
+				settleMs: 0,
+				diffOnly: true,
+				requireWindow: true,
+			});
+			const second = computer.getInputObservation(TARGET_PID);
 
-		expect(firstState.elements.map((element) => element.id)).toEqual([5, 9]);
-		expect(secondState.elements).toEqual([]);
-		expect(second).toEqual({
-			generation: first.generation + 1,
-			pid: TARGET_PID,
-			bundleId: BUNDLE_ID,
-			windowId: 99,
-			windowBounds: WINDOW_BOUNDS,
-			screenshotViewport: { width: 800, height: 600, bounds: WINDOW_BOUNDS },
-			observedElementIds: new Set([5, 9]),
-			mayShowSecrets: true,
-		});
+			expect(firstState.elements.map((element) => element.id)).toEqual([5, 9]);
+			expect(secondState.elements).toEqual([]);
+			expect(second).toEqual({
+				generation: first.generation + 1,
+				pid: TARGET_PID,
+				processStart: "100.1",
+				bundleId: BUNDLE_ID,
+				windowId: 99,
+				windowBounds: WINDOW_BOUNDS,
+				screenshotViewport: { width: 800, height: 600, bounds: WINDOW_BOUNDS },
+				observedElementIds: new Set([5, 9]),
+				mayShowSecrets: true,
+			});
+		} finally {
+			started.mockRestore();
+		}
 	});
 
 	it("#given Screen Recording revoked right after a read with an image #when the app is read again #then no capture starts", async () => {
