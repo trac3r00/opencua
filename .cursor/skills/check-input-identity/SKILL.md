@@ -18,7 +18,7 @@ Read this before changing any of:
 
 ## Property
 
-`NoReusedInput`: preflight authorizes only when the process is still alive and its start time equals the observed start time.
+`NoReusedInput`: preflight authorizes only when the process is still alive and its start time equals the observed start time. On Windows, a driver that can read the creation time must return one, and the observation is refused when that time changes during the tree read.
 
 `KeepSameProcess`: preflight does not refuse the same live process.
 
@@ -38,13 +38,13 @@ Also run the source check that ties the model to both hosts:
 bun test scripts/test-support/process-identity.test.ts
 ```
 
-Read every model result with the pstack `/statechart` skill. A violation is the shortest path in that chart. A pass is the chart of the states the model reaches.
+Read every model result with the pstack `/statechart` skill. This TypeScript model prints the violating action path on failure. On success it prints the state count, edge count, maximum steps, and `coverage OK`.
 
 ## If the check fails
 
 - `NoReusedInput` on the real model: preflight authorized a dead or replaced process. Fix the host, do not weaken the invariant.
 - `skipStart` survived: the mutation no longer drops the start-time comparison. Restore the mutation.
-- Source check failure: a host stopped recording or comparing the start time. Windows preflight must contain `live !== expected.processStart`. macOS `processChanged` must contain `processStartTime(observation.pid) !== observation.processStart`. The error names the missing comparison.
+- Source check failure: a host stopped recording or comparing the start time. Windows observation must call `readProcessStart` before the tree read. Windows preflight must call `sameProcess` before and after the live window check. macOS `processChanged` must contain `processStartTime(observation.pid) !== observation.processStart`. The error names the missing comparison.
 - A modeling error is a transition the code cannot take. Say which function cannot take it before changing the model.
 
 ## Bounds
@@ -56,4 +56,4 @@ Windows: `processStart` in `packages/core/src/platform/windows/windows-host.ts` 
 
 ## Sync
 
-Last confirmed against commit `ce8ec0d0324805697d4cfd36a99117ec7cbf0fbc`. After a change to the files above, rerun both commands. Move the sync commit forward only after both pass and the model still names those functions.
+Last confirmed against commit `553b7aa9fa8cb2c9866bf60d1ceb1f246893715f`. After a change to the files above, rerun both commands. Move the sync commit forward only after both pass and the model still names those functions.
