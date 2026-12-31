@@ -416,6 +416,7 @@ export class WindowsHostComputer implements GuardedComputerInterface {
 		if (pid === undefined) {
 			throw new Error("targetPid is required for Windows getAppState");
 		}
+		const processStart = await this.readProcessStart(pid);
 		let windowId = this.scopedWindow(pid, options?.windowId);
 		if (options?.appOnly) {
 			if (options.subtreeOf !== undefined || options.includeScreenshot || options.includeAccessibilityTree === false)
@@ -453,13 +454,15 @@ export class WindowsHostComputer implements GuardedComputerInterface {
 			(!raw.windowId || this.driver.surfaces?.windowId(pid) !== raw.windowId)
 		)
 			throw new Error("Owned surface closed or replaced during observation");
+		if ((await this.readProcessStart(pid)) !== processStart) {
+			throw new Error(`Windows process ${pid} was replaced during observation`);
+		}
 		const observationKey = randomUUID();
 		if (!options?.probe) {
 			const frames = new Map(raw.elements.map((element) => [element.id, element.frame]));
 			const bounds = raw.windowBounds ?? { x: 0, y: 0, width: 0, height: 0 };
 			const screenshotWidth = raw.screenshot?.width ?? bounds.width;
 			const screenshotHeight = raw.screenshot?.height ?? bounds.height;
-			const processStart = await this.driver.processStart?.(pid);
 			const input: InputObservation = {
 				generation: ++this.generation,
 				...(processStart === undefined ? {} : { processStart }),
@@ -527,14 +530,11 @@ export class WindowsHostComputer implements GuardedComputerInterface {
 		if (this.conflictsWithScope(expected.pid, expected.windowId)) {
 			return { ok: false, reason: "window-changed" };
 		}
-		if (expected.processStart !== undefined) {
-			const live = await this.driver.processStart?.(expected.pid);
-			if (this.observations.get(key)?.input !== current) {
-				return { ok: false, reason: "observation-replaced" };
-			}
-			if (live !== expected.processStart) {
-				return { ok: false, reason: "observation-replaced" };
-			}
+		if (!(await this.sameProcess(expected))) {
+			return { ok: false, reason: "observation-replaced" };
+		}
+		if (this.observations.get(key)?.input !== current) {
+			return { ok: false, reason: "observation-replaced" };
 		}
 		if (expected.windowless) {
 			return options?.appLevel ? { ok: true } : { ok: false, reason: "window-missing" };
@@ -558,7 +558,28 @@ export class WindowsHostComputer implements GuardedComputerInterface {
 			if (this.observations.get(key) !== observed) return { ok: false, reason: "observation-replaced" };
 			if (!isDeepStrictEqual(observed?.displays, displays)) return { ok: false, reason: "window-bounds-changed" };
 		}
+		if (!(await this.sameProcess(expected))) {
+			return { ok: false, reason: "observation-replaced" };
+		}
+		if (this.observations.get(key)?.input !== current) {
+			return { ok: false, reason: "observation-replaced" };
+		}
 		return { ok: true };
+	}
+
+	private async readProcessStart(pid: number): Promise<string | undefined> {
+		if (this.driver.processStart === undefined) return undefined;
+		const started = await this.driver.processStart(pid);
+		if (started === undefined) {
+			throw new Error(`Windows process ${pid} has no creation time`);
+		}
+		return started;
+	}
+
+	private async sameProcess(expected: InputObservation): Promise<boolean> {
+		if (this.driver.processStart === undefined) return expected.processStart === undefined;
+		if (expected.processStart === undefined) return false;
+		return (await this.driver.processStart(expected.pid)) === expected.processStart;
 	}
 
 	assertObservationCurrent(targetPid: number, observationKey: string, windowId?: number): void {

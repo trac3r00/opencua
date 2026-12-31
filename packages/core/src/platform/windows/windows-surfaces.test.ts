@@ -121,7 +121,7 @@ test("an owned web observation takes pixels from its private pipe and paints the
 		const point = { x: 150, y: 160 };
 		await runInInputScope({ target }, () => computer.click(point));
 		expect(paints).toEqual([[point, true, "OpenCUA", target]]);
-		expect(methods).toEqual(["getAppState", "listDisplays", "processStart"]);
+		expect(methods).toEqual(["processStart", "getAppState", "listDisplays", "processStart"]);
 	} finally {
 		await computer.close();
 		await driver.close();
