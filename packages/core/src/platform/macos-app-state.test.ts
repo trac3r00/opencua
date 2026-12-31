@@ -2532,7 +2532,43 @@ describe("#given no target window #when get_app_state captures the full display 
 	});
 });
 
-describe("#given an accessibility tree that stabilizes #when get_app_state settles #then it stops at stability, not the cap", () => {
+describe("get_app_state with an AX observer", () => {
+	it("keeps the first capture when the app stays quiet and releases the watch", async () => {
+		const release = vi.fn();
+		axEventsMock.watch.mockReturnValueOnce({ drain: () => 0, lastEventAt: () => 0, release });
+		const computer = new MacOSHostComputer({ delivery: "background" });
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 500 });
+
+		expect(state.elements.map((element) => element.id)).toEqual([5]);
+		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledOnce();
+		expect(release).toHaveBeenCalledOnce();
+	});
+
+	it("replaces a stale capture when the app changes during the read", async () => {
+		const release = vi.fn();
+		const drain = vi
+			.fn(() => 0)
+			.mockReturnValueOnce(0)
+			.mockReturnValueOnce(1);
+		axEventsMock.watch.mockReturnValueOnce({ drain, lastEventAt: () => Date.now(), release });
+		accessibilityMock.extractAccessibilityTree.mockReturnValueOnce({ axAvailable: true, elements: [] });
+		const refreshed = fakePng(1280, 800);
+		childProcessMock.execFile.mockImplementationOnce((_file, _args, _options, callback) => {
+			callback(null, refreshed, "");
+		});
+		const computer = new MacOSHostComputer({ delivery: "background" });
+
+		const state = await computer.getAppState(TARGET_PID, { settleMs: 500 });
+
+		expect(state.elements.map((element) => element.id)).toEqual([5]);
+		expect(state.screenshotBase64).toBe(refreshed.toString("base64"));
+		expect(accessibilityMock.extractAccessibilityTree).toHaveBeenCalledTimes(2);
+		expect(release).toHaveBeenCalledOnce();
+	});
+});
+
+describe("get_app_state without an AX observer", () => {
 	it("polls the tree until it is stable and returns before the settle cap elapses", async () => {
 		vi.useFakeTimers();
 		try {
@@ -2555,13 +2591,11 @@ describe("#given an accessibility tree that stabilizes #when get_app_state settl
 			const computer = new MacOSHostComputer({ delivery: "background" });
 
 			const statePromise = computer.getAppState(TARGET_PID, { settleMs: 500 });
-			// Let the event-driven settle loop run its (short) poll intervals.
 			await vi.advanceTimersByTimeAsync(200);
 
 			// Must have finished WITHOUT advancing the full 500ms cap.
 			const state = await statePromise;
 			expect(state.elements.map((element) => element.id)).toEqual([5]);
-			// Event-driven settle polls the tree more than once to confirm stability.
 			expect(accessibilityMock.extractAccessibilityTree.mock.calls.length).toBeGreaterThan(1);
 		} finally {
 			vi.useRealTimers();
