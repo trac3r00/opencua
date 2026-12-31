@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readTypeScriptSources, repositoryRoot } from "./ts-sources.js";
 
 const FIX =
-	"Input preflight must refuse a replacement process that reused the PID. macOS checked only the bundle at 0cb393f^ packages/core/src/platform/macos.ts:2824, then the PID and bundle without the start time at 134c787^ packages/core/src/platform/macos.ts:2824. Windows still compared only the PID and bundle at packages/core/src/platform/windows/windows-host.ts:539. Store the process start time on the observation and refuse when it changes.";
+	"Input preflight must refuse a replacement process that reused the PID. macOS checked only the bundle at 0cb393f^ packages/core/src/platform/macos.ts:2824, then the PID and bundle without the start time at 134c787^ packages/core/src/platform/macos.ts:2824. Windows still compared only the PID and bundle at packages/core/src/platform/windows/windows-host.ts:539. An owned-surface observation stub rejected the new identity read at 564b5db packages/core/src/platform/windows/windows-surfaces.test.ts:102. Store the process start time on the observation and refuse when it changes.";
 
 function methodBody(source: string, signature: string, nextSignature: string): string {
 	const start = source.indexOf(signature);
@@ -47,6 +47,9 @@ describe("#given a host input observation #when preflight authorizes input #then
 				!source.text.includes("override async processStart(")
 			) {
 				problems.push(`${source.path} subclasses PowerShellWindowsDriver without processStart`);
+			}
+			if (source.text.includes("unexpected Win32 call") && !source.text.includes('method === "processStart"')) {
+				problems.push(`${source.path} rejects the processStart identity read`);
 			}
 		}
 		expect(problems, FIX).toEqual([]);
