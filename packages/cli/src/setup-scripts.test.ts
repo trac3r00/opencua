@@ -337,13 +337,18 @@ describe("#given a cua-history login service from an earlier version #when setup
 });
 
 describe("#given a Mac without opencua's signing identity #when setup asks for one #then it is made without asking the person and kept on every later run", () => {
-	function identity(args: readonly string[]) {
+	function identity(args: readonly string[], interruptBefore?: "create-keychain") {
 		const bin = join(home, "bin");
 		mkdirSync(bin, { recursive: true });
 		// Records every security call and refuses trust changes, which show the person a password dialog.
 		writeFileSync(
 			join(bin, "security"),
-			`#!/bin/bash\necho "$1" >>"${join(home, "security-calls")}"\ncase "$1" in add-trusted-cert | trust-settings-import) exit 99 ;; esac\nexec /usr/bin/security "$@"\n`,
+			`#!/bin/bash
+echo "$1" >>"${join(home, "security-calls")}"
+case "$1" in add-trusted-cert | trust-settings-import) exit 99 ;; esac
+if [[ "$1" == "${interruptBefore ?? ""}" ]]; then exit 98; fi
+exec /usr/bin/security "$@"
+`,
 			{ mode: 0o755 },
 		);
 		return run("scripts/create-signing-identity.sh", args, {
@@ -472,9 +477,10 @@ exec /usr/bin/codesign "$@"
 	}, 30_000);
 
 	it("finishes an identity whose keychain is missing with the same certificate, and refuses to replace it on a plain run", () => {
-		expect(identity(["--if-missing"]).status).toBe(0);
+		expect(identity(["--if-missing"], "create-keychain").status).toBe(98);
+		expect(existsSync(keychain())).toBe(false);
 		const before = fingerprint();
-		rmSync(keychain());
+		expect(before).not.toBe("");
 
 		const repaired = identity(["--if-missing"]);
 		expect(repaired.status).toBe(0);
