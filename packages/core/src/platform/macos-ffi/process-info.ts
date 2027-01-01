@@ -47,7 +47,14 @@ function libSystem(): ReturnType<typeof koffi.load> {
  * holds the pid or the platform does not say. A later process that reuses the pid starts at another time. The value
  * is the same in every process that asks, whatever its time zone or locale.
  */
+let processStartTimeForTesting: ((pid: number) => string | undefined) | undefined;
+
+export function setProcessStartTimeForTesting(read: ((pid: number) => string | undefined) | undefined): void {
+	processStartTimeForTesting = read;
+}
+
 export function processStartTime(pid: number): string | undefined {
+	if (processStartTimeForTesting !== undefined) return processStartTimeForTesting(pid);
 	const info = bsdInfo(pid);
 	return info === undefined
 		? undefined

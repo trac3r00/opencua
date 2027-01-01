@@ -49,8 +49,10 @@ vi.mock("./macos-input.js", () => ({
 }));
 
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	accessibilityMock.extractAccessibilityTree.mockReset();
 	accessibilityMock.elementFrameByIndex.mockReset();
 	accessibilityMock.performActionByIndex.mockReset();

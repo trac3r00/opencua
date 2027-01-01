@@ -147,11 +147,16 @@ const { MacOSInputController, setFocusStealWatcherForTesting, setOnscreenWindowI
 	"./macos-input.js"
 );
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 
 setFocusStealWatcherForTesting(() => undefined);
 
 const PID = 4242;
+
+beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
+});
 
 function showOtherWindowsEditor() {
 	const owner = { processId: PID };
@@ -253,6 +258,8 @@ describe("#given a standalone Open panel #when Go to Folder is pressed", () => {
 		const press = vi.spyOn(MacOSInputController.prototype, "pressKey").mockResolvedValue();
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: 7700,
 			windowBounds: { x: 0, y: 0, width: 880, height: 448 },
 		});
@@ -340,6 +347,8 @@ describe("#given Edit menu commands that AppKit validates only while its menu is
 			});
 		const computer = new MacOSHostComputer({ delivery: "background" });
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: 7505,
 			windowBounds: { x: 0, y: 0, width: 600, height: 400 },
 		});
@@ -389,6 +398,8 @@ describe("#given Edit menu commands that AppKit validates only while its menu is
 describe("#given an app-level observation, bound to no window, of an app whose focused window is someone else's", () => {
 	const observeAppLevel = (computer: InstanceType<typeof MacOSHostComputer>) =>
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: 0,
 			windowBounds: { x: 0, y: 0, width: 0, height: 0 },
 			windowless: true,
@@ -434,6 +445,8 @@ describe("#given an app-level observation, bound to no window, of an app whose f
 describe("#given a menu command bound to an observed document while another document of the app is main", () => {
 	const observe = (computer: InstanceType<typeof MacOSHostComputer>) =>
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: 7505,
 			windowBounds: { x: 0, y: 0, width: 600, height: 400 },
 		});
@@ -520,6 +533,8 @@ describe("#given File > Close Window for a bound window that fades out after its
 	const boundComputer = () => {
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: INFO_WINDOW,
 			windowBounds: { x: 0, y: 0, width: 260, height: 500 },
 		});
@@ -577,6 +592,8 @@ describe("#given an Edit command for a bound window while another window of the 
 	const boundComputer = () => {
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: BOUND,
 			windowBounds: { x: 0, y: 0, width: 600, height: 400 },
 		});
@@ -730,6 +747,8 @@ describe("#given a bound Finder window whose focus is its file list, not a text 
 	const boundComputer = () => {
 		const computer = new MacOSHostComputer({ defaultTargetPid: PID, delivery: "background" });
 		Reflect.get(computer, "inputObservations").set(PID, {
+			pid: PID,
+			processStart: "100.1",
 			windowId: BOUND,
 			windowBounds: { x: 0, y: 0, width: 600, height: 400 },
 		});

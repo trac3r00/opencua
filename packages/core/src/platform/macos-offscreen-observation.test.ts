@@ -176,6 +176,7 @@ const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { setAppHiddenSourceForTesting, setFocusStealWatcherForTesting, setOnscreenWindowIdsSourceForTesting } =
 	await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 const { setUserPresenceSourceForTesting } = await import("./user-presence.js");
 const { setWindowPlacementSourcesForTesting } = await import("./window-minimized.js");
@@ -214,6 +215,7 @@ function walkedWindowIds(): (number | undefined)[] {
 }
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	fixture.openWindowsForTargeting.mockClear();
 	fixture.extractAccessibilityTree.mockClear();
 	fixture.captureWindowImage.mockClear();

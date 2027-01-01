@@ -139,11 +139,13 @@ vi.mock("./screenshot.js", () => ({
 
 const { setOnscreenWindowIdsSourceForTesting } = await import("../macos-input.js");
 const { MacOSHostComputer } = await import("../macos.js");
+const { setProcessStartTimeForTesting } = await import("./process-info.js");
 const accessibility = await import("./accessibility.js");
 
 setOnscreenWindowIdsSourceForTesting(() => []);
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	vi.spyOn(process, "kill").mockImplementation(() => true);
 	fixture.release.mockClear();
 	fixture.retain.mockClear();
