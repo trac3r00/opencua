@@ -107,7 +107,10 @@ for _pass in 1 2 3 4 5; do
 			progress=1
 			updated=1
 		else
-			git rebase --abort || true
+			if ! git rebase --abort; then
+				echo "#$number failed to abort rebase" >&2
+				exit 1
+			fi
 			if ! grep -Fxq "$conflict_label" <<<"$labels"; then
 				gh pr comment "$number" --repo "$repo" --body "Auto-rebase could not rebase \`$head\` onto \`$base\` because of conflicts. The branch was left unchanged. Resolve the conflicts and push, or add the \`$skip_label\` label to leave this pull request out of later runs." || failed=1
 				gh pr edit "$number" --repo "$repo" --add-label "$conflict_label" || failed=1
