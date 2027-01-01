@@ -5,7 +5,11 @@ const PAGE = "/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.
 const owners = new Map<number, number>();
 const paths = new Map<number, string>();
 vi.mock("./process-info.js", () => ({
+	processStartTime: () => undefined,
+	parentProcessId: () => undefined,
 	listProcessIds: () => [...paths.keys()],
+	parseProcessArguments: () => undefined,
+	processArguments: () => undefined,
 	processExecutablePath: (pid: number) => paths.get(pid),
 	responsibleProcess: (pid: number) => owners.get(pid),
 }));

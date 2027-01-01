@@ -42,6 +42,8 @@ jobs:
               run: pnpm check:model
             - name: Check macOS process identity before input
               run: bun test scripts/test-support/mac-process-identity.test.ts
+            - name: Check process-info test mocks
+              run: bun test scripts/test-support/process-info-mock.test.ts
             - name: shellcheck
               run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
             - name: actionlint
