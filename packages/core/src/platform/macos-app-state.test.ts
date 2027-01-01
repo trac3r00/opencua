@@ -124,6 +124,7 @@ const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const displayList = await import("./macos-ffi/display-list.js");
 const { MacOSHostComputer, OBSERVATION_FRAME_GRACE_MILLISECONDS } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 const { setWindowPlacementSourcesForTesting } = await import("./window-minimized.js");
 // The in-process WindowServer listings, current-Space and all-Spaces, are pinned away so the get-windows fixtures
@@ -160,6 +161,7 @@ function fakePng(width: number, height: number): Buffer {
 }
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	setOpenWindowsSourceForTesting(
 		() => undefined,
 		() => undefined,

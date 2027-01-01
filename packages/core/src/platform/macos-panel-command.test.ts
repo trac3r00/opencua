@@ -136,6 +136,7 @@ vi.mock("./macos-menu.js", () => ({ ...menu, ...onFakeMenu }));
 
 const input = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 const { AWAY_SETTLE_SECONDS, UserPresenceReader, setUserPresenceSourceForTesting } = await import("./user-presence.js");
 setOpenWindowsSourceForTesting(() => undefined);
@@ -152,6 +153,8 @@ function sessionOnDocument(): InstanceType<typeof MacOSHostComputer> {
 		displaySleep: { acquire: vi.fn(), release: vi.fn() },
 	});
 	Reflect.get(computer, "inputObservations").set(PID, {
+		pid: PID,
+		processStart: "100.1",
 		windowId: DOCUMENT.id,
 		windowBounds: DOCUMENT.bounds,
 		bundleId: "com.apple.TextEdit",
@@ -167,6 +170,7 @@ async function refusalOf(action: Promise<unknown>): Promise<unknown> {
 }
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	mac.events.length = 0;
 	mac.presence = undefined;
 	mac.behindPerson = true;

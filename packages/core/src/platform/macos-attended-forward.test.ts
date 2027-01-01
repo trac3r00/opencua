@@ -129,6 +129,7 @@ const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { setKeyboardWindowFocuserForTesting, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 
 type Delivery = "attended" | "background";
@@ -142,6 +143,7 @@ function computerFor(delivery: Delivery): InstanceType<typeof MacOSHostComputer>
 }
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	vi.clearAllMocks();
 	desktop.activated = false;
 	desktop.raised = false;

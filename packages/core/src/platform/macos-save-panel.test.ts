@@ -76,11 +76,13 @@ vi.mock("./keyboard-fence.js", () => ({
 
 const { MacOSInputController } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 let computer: InstanceType<typeof MacOSHostComputer>;
 const bound = (send: () => Promise<void>) =>
 	runInInputScope({ target: { pid: process.pid, windowId: observed.windowId } }, send);
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	events.length = 0;
 	field = { AXRole: "AXTextField", AXIdentifier: "saveAsNameTextField", AXValue: "draft" };
 	vi.spyOn(MacOSInputController.prototype, "typeText").mockImplementation(async (text) => {

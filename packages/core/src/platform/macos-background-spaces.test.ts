@@ -113,6 +113,7 @@ const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { MacOSInputController, setOnscreenWindowIdsSourceForTesting } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 const { setSystemPromptWindowSourceForTesting } = await import("./system-prompts.js");
 
 const PID = 1234;
@@ -159,6 +160,7 @@ async function observeOffSpace(computer: InstanceType<typeof MacOSHostComputer>)
 }
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	fixture.openWindowsForTargeting.mockClear();
 	fixture.minimizedStatus = false;
 	fixture.focusedWindowId = undefined;

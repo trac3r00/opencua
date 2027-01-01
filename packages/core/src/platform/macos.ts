@@ -1996,25 +1996,30 @@ export class MacOSHostComputer implements ComputerInterface {
 		if (targetWindow === undefined && !windowless) {
 			this.inputObservations.delete(app.pid);
 		} else if (tree !== undefined && options?.probe !== true) {
-			this.observationGeneration += 1;
-			const bounds = targetWindow?.bounds ?? NO_WINDOW_BOUNDS;
-			this.inputObservations.set(app.pid, {
-				generation: this.observationGeneration,
-				...(processStart === undefined ? {} : { processStart }),
-				pid: app.pid,
-				bundleId: app.bundleId,
-				windowId: targetWindow?.id ?? NO_WINDOW_ID,
-				windowBounds: { ...bounds },
-				screenshotViewport: {
-					width: screenshot.width,
-					height: screenshot.height,
-					bounds: { ...bounds },
-				},
-				observedElementIds: new Set(elements.map((element) => element.id)),
-				...(offscreen?.minimized ? { minimized: true as const } : {}),
-				...(windowless ? { windowless: true as const } : {}),
-				...(hidden.length === 0 && checkedWhole ? {} : { mayShowSecrets: true as const }),
-			});
+			const processStartAfter = processStartTime(app.pid);
+			if (processStart === undefined || processStartAfter !== processStart) {
+				this.inputObservations.delete(app.pid);
+			} else {
+				this.observationGeneration += 1;
+				const bounds = targetWindow?.bounds ?? NO_WINDOW_BOUNDS;
+				this.inputObservations.set(app.pid, {
+					generation: this.observationGeneration,
+					processStart,
+					pid: app.pid,
+					bundleId: app.bundleId,
+					windowId: targetWindow?.id ?? NO_WINDOW_ID,
+					windowBounds: { ...bounds },
+					screenshotViewport: {
+						width: screenshot.width,
+						height: screenshot.height,
+						bounds: { ...bounds },
+					},
+					observedElementIds: new Set(elements.map((element) => element.id)),
+					...(offscreen?.minimized ? { minimized: true as const } : {}),
+					...(windowless ? { windowless: true as const } : {}),
+					...(hidden.length === 0 && checkedWhole ? {} : { mayShowSecrets: true as const }),
+				});
+			}
 		}
 		// The agent reads this observation next, so the overlay dot pulses until the next action.
 		if (options?.probe !== true) {
@@ -3038,7 +3043,7 @@ async function readCurrentBrowserUrl(bundleId: string): Promise<string | undefin
 }
 
 function processChanged(observation: InputObservation): boolean {
-	return observation.processStart !== undefined && processStartTime(observation.pid) !== observation.processStart;
+	return observation.processStart === undefined || processStartTime(observation.pid) !== observation.processStart;
 }
 
 function sameObservation(left: InputObservation, right: InputObservation): boolean {

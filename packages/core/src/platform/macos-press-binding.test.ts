@@ -11,8 +11,12 @@ vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 const { runInInputScope } = await import("../computer/input-scope.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 
-beforeEach(() => accessibilityMock.pressElementAtScreenPoint.mockClear());
+beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
+	accessibilityMock.pressElementAtScreenPoint.mockClear();
+});
 
 describe("#given an accessibility press at a screen point #when it runs inside a dispatch #then it is held to that dispatch's window", () => {
 	it("#given a different default app #when pressing an explicit pid #then the press goes to that pid", async () => {

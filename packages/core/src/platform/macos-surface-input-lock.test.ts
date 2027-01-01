@@ -18,11 +18,13 @@ const { InputLock } = await import("./input-lock.js");
 const { PendingWrites } = await import("./keyboard-fence.js");
 const { MacOSInputController } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 
 describe("#given an opencua-owned surface #when agents send pointer input to it #then no burst waits on the machine-wide input lock", () => {
 	let computer: InstanceType<typeof MacOSHostComputer>;
 	let stateDir = "";
 	beforeEach(() => {
+		setProcessStartTimeForTesting(() => "100.1");
 		// The machine-wide lock file lives in the state directory; a test never touches a running opencua's lock.
 		stateDir = realpathSync(mkdtempSync(join(tmpdir(), "opencua-surface-lock-")));
 		vi.stubEnv("OPENCUA_STATE_DIR", stateDir);

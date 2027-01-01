@@ -41,10 +41,12 @@ const { runInInputScope } = await import("../computer/input-scope.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { MacOSInputController } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 
 describe("#given Finder commands that activate their app", () => {
 	let computer: InstanceType<typeof MacOSHostComputer>;
 	beforeEach(() => {
+		setProcessStartTimeForTesting(() => "100.1");
 		vi.clearAllMocks();
 		state.bundleId = "com.apple.finder";
 		state.frontmost = false;

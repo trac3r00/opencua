@@ -87,6 +87,7 @@ const { AppApprovalStore } = await import("../permission/app-approval.js");
 const { setAttendedHostDelivery } = await import("../computer/host-interaction-policy.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { MacOSHostComputer } = await import("./macos.js");
+const { setProcessStartTimeForTesting } = await import("./macos-ffi/process-info.js");
 // The in-process WindowServer listing is pinned away so the get-windows fixtures above stay authoritative.
 setOpenWindowsSourceForTesting(() => undefined);
 
@@ -148,6 +149,7 @@ async function observe(computer: InstanceType<typeof MacOSHostComputer>, diffOnl
 }
 
 beforeEach(() => {
+	setProcessStartTimeForTesting(() => "100.1");
 	runtime.apps = [{ name: "Finder", bundleId: BUNDLE_ID, pid: TARGET_PID, isActive: true }];
 	runtime.browserUrl = "https://example.com/";
 	runtime.browserUrlError = undefined;
@@ -286,6 +288,7 @@ describe("MacOSHostComputer input observations", () => {
 		expect(secondState.elements).toEqual([]);
 		expect(second).toEqual({
 			generation: first.generation + 1,
+			processStart: "100.1",
 			pid: TARGET_PID,
 			bundleId: BUNDLE_ID,
 			windowId: 99,
@@ -531,17 +534,29 @@ describe("MacOSHostComputer preflightInput", () => {
 	});
 
 	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
-		const processInfo = await import("./macos-ffi/process-info.js");
-		const started = vi.spyOn(processInfo, "processStartTime").mockReturnValue("100.1");
-		try {
-			const computer = approvedComputer({ delivery: "background" });
-			const expected = await observe(computer);
-			expect(await computer.preflightInput(expected)).toEqual({ ok: true });
-			started.mockReturnValue("100.2");
-			expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
-		} finally {
-			started.mockRestore();
-		}
+		const computer = approvedComputer({ delivery: "background" });
+		const expected = await observe(computer);
+		expect(await computer.preflightInput(expected)).toEqual({ ok: true });
+		setProcessStartTimeForTesting(() => "100.2");
+		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
+	});
+
+	it("refuses input when the observation has no process start time", async () => {
+		setProcessStartTimeForTesting(() => undefined);
+		const computer = approvedComputer({ delivery: "background" });
+		await computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+		expect(computer.getInputObservation(TARGET_PID)).toBeUndefined();
+	});
+
+	it("drops the observation when the process start time changes during the read", async () => {
+		let reads = 0;
+		setProcessStartTimeForTesting(() => {
+			reads += 1;
+			return reads <= 1 ? "100.1" : "100.2";
+		});
+		const computer = approvedComputer({ delivery: "background" });
+		await computer.getAppState(TARGET_PID, { settleMs: 0, requireWindow: true });
+		expect(computer.getInputObservation(TARGET_PID)).toBeUndefined();
 	});
 
 	it("rejects approval revoked after the observation", async () => {
