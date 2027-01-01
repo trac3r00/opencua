@@ -339,13 +339,29 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 		}
 	}
 	const sameCount = new Map<string, number>();
-	const sameKey = (control: LiveControl): string | undefined =>
-		control.label === undefined ? undefined : `${control.element.role}|${normalizeText(control.label)}`;
-	for (const control of named) {
-		const key = sameKey(control);
-		if (key !== undefined) {
-			sameCount.set(key, (sameCount.get(key) ?? 0) + 1);
+	const liveByLabel = new Map<string, LiveControl[]>();
+	const historyByLabel = new Map<string, HistoryControl[]>();
+	const addToBucket = <T>(buckets: Map<string, T[]>, label: string, item: T): void => {
+		const bucket = buckets.get(label);
+		if (bucket === undefined) {
+			buckets.set(label, [item]);
+		} else {
+			bucket.push(item);
 		}
+	};
+	for (const control of named) {
+		if (control.label === undefined) {
+			continue;
+		}
+		const label = normalizeText(control.label);
+		const key = `${control.element.role}|${label}`;
+		sameCount.set(key, (sameCount.get(key) ?? 0) + 1);
+		if (history !== undefined) {
+			addToBucket(liveByLabel, label, control);
+		}
+	}
+	for (const control of history?.controls ?? []) {
+		addToBucket(historyByLabel, normalizeText(control.label), control);
 	}
 
 	const controls = ranked(
@@ -371,7 +387,8 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 					: []),
 				...effectRisks(did),
 			];
-			const same = sameCount.get(sameKey(control) ?? "") ?? 0;
+			const same =
+				control.label === undefined ? 0 : (sameCount.get(`${element.role}|${normalizeText(control.label)}`) ?? 0);
 			const support = status === "usable" ? 30 : status === "unconfirmed" ? 15 : status === "secure" ? 10 : 0;
 			return {
 				value: {
@@ -397,24 +414,17 @@ export function buildActionMap({ goal, state, recall, partial = false }: ActionM
 	const liveIdsNamed = (name: string): number[] => {
 		const parsed = parseControlName(name);
 		const label = normalizeText(parsed.label);
-		return named
-			.filter(
-				(control) =>
-					control.label !== undefined &&
-					normalizeText(control.label) === label &&
-					(parsed.role === undefined || shortRole(control.element.role) === parsed.role),
-			)
+		return (liveByLabel.get(label) ?? [])
+			.filter((control) => parsed.role === undefined || shortRole(control.element.role) === parsed.role)
 			.map((control) => control.element.id)
 			.sort((left, right) => left - right);
 	};
 	const historyNamed = (name: string): HistoryControl | undefined => {
 		const parsed = parseControlName(name);
 		const label = normalizeText(parsed.label);
-		return history?.controls.find(
-			(control) =>
-				normalizeText(control.label) === label &&
-				(parsed.role === undefined || shortRole(control.role) === parsed.role),
-		);
+		return historyByLabel
+			.get(label)
+			?.find((control) => parsed.role === undefined || shortRole(control.role) === parsed.role);
 	};
 	const liveById = new Map(
 		named.filter((control) => !control.secure).map((control) => [control.element.id, control.element] as const),

@@ -532,6 +532,27 @@ describe("action map #given a learned route #when its first action is not live i
 		});
 	});
 
+	it("resolves repeated qualified steps to the sorted matching role, not a same-named field", async () => {
+		const dir = freshDir();
+		learn(dir, [
+			{ type: "click", control: "OPEN|button" },
+			{ type: "click", control: "Open|button" },
+		]);
+		const computer = new FakeGuardedComputer();
+		computer.extraElements.push(
+			textField(75, "Open"),
+			...[83, 72].map((id) => ({
+				...textField(id, "Open"),
+				role: "AXButton",
+				actions: ["AXPress"],
+			})),
+		);
+		expect(await routeStatus(dir, computer)).toMatchObject({
+			status: "ambiguous",
+			ids: [[OPEN, 72, 83], [OPEN, 72, 83], null, null],
+		});
+	});
+
 	it("is unconfirmed when the label matches a control that has no press action", async () => {
 		const dir = freshDir();
 		learn(dir, [{ type: "click", control: "Open" }]);
