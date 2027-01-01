@@ -311,10 +311,12 @@ export interface Verification {
 export interface SetFieldStepReport {
 	readonly element_index: number;
 	readonly requested_value: string;
-	readonly input_dispatched: boolean;
+	/** Absent only when the write failed without saying whether it reached the app. */
+	readonly input_dispatched?: boolean;
 	readonly observed_value?: string | null;
 	readonly status: "verified" | "unverified" | "skipped";
 	readonly reason?: string;
+	readonly failure?: ToolFailureFields;
 }
 
 export interface SetFieldsReport {
@@ -1098,10 +1100,17 @@ export function observedSetFieldsResult(
 	timing?: Readonly<Record<string, number>>,
 ): ToolResult {
 	const observationStatus = contextUnchanged ? axObservationStatus(state) : "context-changed";
+	const { actionDispatched } = setFieldsDelivery(report);
 	const effect: ActionEffect =
-		report.verified === 0 ? "unverifiable" : report.outcomeVerified ? "confirmed" : "partial";
+		actionDispatched === false
+			? "refused"
+			: report.verified === 0
+				? "unverifiable"
+				: report.outcomeVerified
+					? "confirmed"
+					: "partial";
 	const envelope = actionEnvelope({
-		dispatch: { route: "accessibility", delivery: "background" },
+		dispatch: actionDispatched === true ? { route: "accessibility", delivery: "background" } : undefined,
 		batchEffect: effect,
 		observationStatus,
 		windowChanged: false,
@@ -1110,7 +1119,7 @@ export function observedSetFieldsResult(
 	return stateToolResult(
 		state,
 		{
-			actionDispatched: true,
+			...(actionDispatched === undefined ? {} : { actionDispatched }),
 			observationStatus,
 			paused: observationToken === undefined,
 			needsExplicitObservation: observationToken === undefined,
@@ -1121,6 +1130,19 @@ export function observedSetFieldsResult(
 		},
 		{ boundDiff: true },
 	);
+}
+
+/**
+ * Whether a set_fields call sent input: yes once a write went out; unknown (no `actionDispatched`) while a failed write
+ * may have reached the app; no only when every step is known to have sent nothing.
+ */
+export function setFieldsDelivery(report: SetFieldsReport) {
+	if (report.inputDispatched > 0) return { actionDispatched: true };
+	const failure = report.steps.find((step) => step.failure !== undefined)?.failure;
+	return {
+		actionDispatched: report.steps.some((step) => step.input_dispatched === undefined) ? undefined : false,
+		...(failure === undefined ? {} : { failure }),
+	};
 }
 
 export interface DeferredOutcomeSettleReport {
