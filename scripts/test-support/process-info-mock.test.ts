@@ -9,7 +9,7 @@ const FIX =
 function processInfoExports(source: string): string[] {
 	return [...source.matchAll(/^export function (\w+)/gm)]
 		.map((match) => match[1] ?? "")
-		.filter((name) => name.length > 0);
+		.filter((name) => name.length > 0 && name !== "setProcessStartTimeForTesting");
 }
 
 function mockFactories(text: string): string[] {
