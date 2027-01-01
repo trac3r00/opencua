@@ -235,6 +235,7 @@ static int fill(CGWindowID number, StillRequested requested) {
     return refuse(@"window-refused-input");
   }
   for (int check = 0; check < 20; check++) {
+    if (!requested()) return refuse(@"cancelled");
     usleep(100000);
     if (read_prompt(number) == nil) return finish(@{@"filled" : @YES}, 0);
   }

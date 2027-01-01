@@ -71,6 +71,16 @@ export async function runPasswordHelper(
 ): Promise<string> {
 	if (signal?.aborted) return JSON.stringify({ filled: false, reason: "cancelled" });
 	const directory = await mkdtemp(join(tmpdir(), "opencua-password-"));
+	const stopHelper = (): void => {
+		void rm(directory, { recursive: true, force: true }).catch(() => undefined);
+	};
+	const onAbort = (): void => {
+		stopHelper();
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
+	if (signal?.aborted) stopHelper();
+	const stopAfter = timeout ?? (args[0] === "fill" ? FILL_TIMEOUT_MILLISECONDS : undefined);
+	const timer = stopAfter === undefined ? undefined : setTimeout(stopHelper, stopAfter);
 	try {
 		const outputPath = join(directory, "answer");
 		const request =
@@ -83,6 +93,8 @@ export async function runPasswordHelper(
 		});
 		return await readFile(outputPath, "utf8").catch(() => "");
 	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		signal?.removeEventListener("abort", onAbort);
 		await rm(directory, { recursive: true, force: true });
 	}
 }
