@@ -58,6 +58,21 @@ const point = { x: -30, y: 100 };
 const bounds = { ...point, width: 400, height: 200 };
 
 describe("Windows driver targeting", () => {
+	it("reassembles fragmented screenshot replies while ignoring malformed, blank and unrelated lines", async () => {
+		const driver = new PowerShellWindowsDriver();
+		const data = Buffer.alloc(256 * 1024, 123);
+		const stdin = {
+			write(line: string) {
+				const { id }: Request = JSON.parse(line);
+				const result = { dataBase64: data.toString("base64"), width: 1, height: 1, mimeType: "image/png" };
+				const reply = `bad\n\n{"id":-1}\n${JSON.stringify({ id, result })}\r\n`;
+				for (let i = 0; i < reply.length; i += 511) driver["receive"](reply.slice(i, i + 511));
+			},
+		};
+		Object.defineProperty(driver, "ensureWorker", { value: () => ({ stdin }) });
+		expect((await driver.screenshot()).data).toEqual(data);
+	});
+
 	it("refuses queued and newly submitted writes during takeover, but still allows reads and recovery", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "opencua-driver-stop-"));
 		try {

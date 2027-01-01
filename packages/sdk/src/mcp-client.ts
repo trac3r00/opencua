@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { LineBuffer } from "@opencua/core/light";
 import { SdkError } from "./errors.js";
 
 /** One tool the OpenCUA server offers, as tools/list describes it. */
@@ -111,7 +112,7 @@ interface JsonRpcMessage {
 export class OpenCUAMcpClient {
 	private nextId = 1;
 	private readonly pending = new Map<number, Pending>();
-	private buffer = "";
+	private readonly lines = new LineBuffer();
 	private cachedTools: readonly McpTool[] = [];
 	private exited: string | undefined;
 	private readonly exit: Promise<void>;
@@ -244,10 +245,8 @@ export class OpenCUAMcpClient {
 	}
 
 	private receive(chunk: string): void {
-		this.buffer += chunk;
-		for (let newline = this.buffer.indexOf("\n"); newline >= 0; newline = this.buffer.indexOf("\n")) {
-			const line = this.buffer.slice(0, newline).trim();
-			this.buffer = this.buffer.slice(newline + 1);
+		for (const raw of this.lines.push(chunk)) {
+			const line = raw.trim();
 			if (line === "") continue;
 			let message: JsonRpcMessage;
 			try {

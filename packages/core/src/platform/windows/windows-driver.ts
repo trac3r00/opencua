@@ -9,6 +9,7 @@ import type { Readable, Writable } from "node:stream";
 import type { AXTreeElement, AppInfo, DisplayInventoryEntry } from "../../accessibility/types.js";
 import { InputInterrupted, assertInputMayContinue, currentInputScope } from "../../computer/input-scope.js";
 import type { ElementHit, ScreenshotResult } from "../../computer/interface.js";
+import { LineBuffer } from "../../line-buffer.js";
 import type {
 	AppStateOptions,
 	DragOptions,
@@ -1326,7 +1327,7 @@ export class PowerShellWindowsDriver implements WindowsDriver {
 	private child: WorkerProcess | undefined;
 	private scriptPath: string | undefined;
 	private nextId = 1;
-	private buffer = "";
+	private lines = new LineBuffer();
 	private readonly pending = new Map<number, PendingCall>();
 	private exited: string | undefined;
 	private exitPromise: Promise<void> | undefined;
@@ -1734,7 +1735,7 @@ export class PowerShellWindowsDriver implements WindowsDriver {
 		}
 		this.cleanupScript();
 		this.exited = undefined;
-		this.buffer = "";
+		this.lines = new LineBuffer();
 		const scriptPath = join(tmpdir(), `opencua-win-worker-${process.pid}-${randomUUID()}.ps1`);
 		writeFileSync(scriptPath, `\uFEFF${WINDOWS_WORKER_SCRIPT}`, "utf8");
 		this.scriptPath = scriptPath;
@@ -1935,10 +1936,8 @@ export class PowerShellWindowsDriver implements WindowsDriver {
 	}
 
 	private receive(chunk: string): void {
-		this.buffer += chunk;
-		for (let newline = this.buffer.indexOf("\n"); newline >= 0; newline = this.buffer.indexOf("\n")) {
-			const line = this.buffer.slice(0, newline).trim();
-			this.buffer = this.buffer.slice(newline + 1);
+		for (const raw of this.lines.push(chunk)) {
+			const line = raw.trim();
 			if (line.length === 0) {
 				continue;
 			}

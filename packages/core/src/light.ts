@@ -1,6 +1,7 @@
 // The parts of core that load without the macOS native bindings, for short-lived callers such as the CLI.
 // The full entry (index.ts) evaluates the FFI modules, which costs most of a CLI command's startup time.
 import "./env-compat.js";
+export { LineBuffer } from "./line-buffer.js";
 export {
 	DEFAULT_LEASE_MS,
 	LEASE_HOLDER_ENV,
