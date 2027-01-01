@@ -66,6 +66,9 @@ const screenshotMock = vi.hoisted(() => ({
 	getMainDisplayNativePixelSize: vi.fn(),
 	screenCaptureAllowed: vi.fn(() => true),
 }));
+const processInfoMock = vi.hoisted(() => ({
+	processStartTime: vi.fn((): string | undefined => undefined),
+}));
 
 vi.mock("node:child_process", () => ({ execFile: childProcessMock.execFile }));
 vi.mock("get-windows", () => ({ openWindows: windowMock.openWindows }));
@@ -76,6 +79,7 @@ vi.mock("./macos-ffi/window-list.js", () => ({
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 vi.mock("./macos-ffi/screenshot.js", () => screenshotMock);
+vi.mock("./macos-ffi/process-info.js", () => processInfoMock);
 
 const { InputInterrupted, runInInputScope } = await import("../computer/input-scope.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
@@ -156,6 +160,8 @@ beforeEach(() => {
 	// NSWorkspace lookup is declared unavailable and the documented fallback runs.
 	setRunningApplicationLookupForTesting(unavailableNativeLookup);
 
+	processInfoMock.processStartTime.mockReset();
+	processInfoMock.processStartTime.mockReturnValue(undefined);
 	childProcessMock.execFile.mockReset();
 	childProcessMock.execFile.mockImplementation((file, args, _options, callback) => {
 		if (file === "osascript" && args.includes("JavaScript")) {
