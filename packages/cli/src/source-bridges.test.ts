@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 const SRC_DIR = dirname(fileURLToPath(import.meta.url));
 const ENTRY = "cli.ts";
 const RELATIVE_SPECIFIER = /(?:from|import)\s*\(?\s*["'](\.\/[^"']+)["']/g;
-
-const isCodeLine = (line: string): boolean => line.trim() !== "" && !line.trimStart().startsWith("//");
+const FIX =
+	"Do not add a .js bridge beside a CLI module. Node loads CLI source through scripts/register-cli-ts-specifiers.mjs, which resolves a missing relative .js import to the .ts file.";
 
 const relativeImportsOf = (file: string): string[] =>
 	[...readFileSync(join(SRC_DIR, file), "utf8").matchAll(RELATIVE_SPECIFIER)]
@@ -16,26 +16,12 @@ const relativeImportsOf = (file: string): string[] =>
 		.map((specifier) => specifier.slice("./".length));
 
 describe("source bridges", () => {
-	test("#given every .js file in src #when its code lines are read #then it re-exports exactly its sibling .ts and the sibling exists", () => {
-		const violations = readdirSync(SRC_DIR)
-			.filter((file) => file.endsWith(".js"))
-			.flatMap((file) => {
-				const name = file.slice(0, -".js".length);
-				const codeLines = readFileSync(join(SRC_DIR, file), "utf8").split("\n").filter(isCodeLine);
-				const expected = [`export * from "./${name}.ts";`];
-				const problems: string[] = [];
-				if (JSON.stringify(codeLines) !== JSON.stringify(expected)) {
-					problems.push(`${file}: code lines ${JSON.stringify(codeLines)}`);
-				}
-				if (!existsSync(join(SRC_DIR, `${name}.ts`))) {
-					problems.push(`${file}: sibling ${name}.ts is missing`);
-				}
-				return problems;
-			});
-		expect(violations).toEqual([]);
+	test("#given src #when it is listed #then no .js bridge sits beside a .ts module", () => {
+		const bridges = readdirSync(SRC_DIR).filter((file) => file.endsWith(".js"));
+		expect(bridges, FIX).toEqual([]);
 	});
 
-	test("#given cli.ts and its transitive relative imports #when the import graph is walked #then every imported .ts module has a .js bridge", () => {
+	test("#given cli.ts and its transitive relative imports #when the import graph is walked #then each .js specifier names a .ts module and no bridge file", () => {
 		const visited = new Set<string>([ENTRY]);
 		const queue = [ENTRY];
 		const problems: string[] = [];
@@ -56,10 +42,10 @@ describe("source bridges", () => {
 		for (const target of visited) {
 			if (target === ENTRY) continue;
 			const bridge = target.replace(/\.ts$/, ".js");
-			if (!existsSync(join(SRC_DIR, bridge))) {
-				problems.push(`${target} is imported as ./${bridge} but the bridge is missing`);
+			if (existsSync(join(SRC_DIR, bridge))) {
+				problems.push(`${bridge} is a source bridge; ${FIX}`);
 			}
 		}
-		expect(problems).toEqual([]);
+		expect(problems, FIX).toEqual([]);
 	});
 });
