@@ -28,6 +28,9 @@ class Editors extends PowerShellWindowsDriver {
 	constructor(surfaces = new WindowsSurfaces()) {
 		super({ shell: "nonexistent-windows-test-shell", surfaces });
 	}
+	override async processStart() {
+		return "100.1";
+	}
 	readonly fields = new Map([
 		[10, "one"],
 		[11, "two"],

@@ -40,6 +40,8 @@ jobs:
               run: pnpm install --frozen-lockfile --ignore-scripts && pnpm typecheck
             - name: Check live observation and recovery transitions
               run: pnpm check:model
+            - name: Check process identity before input
+              run: bun test scripts/test-support/process-identity.test.ts
             - name: shellcheck
               run: shellcheck install.sh scripts/*.sh packages/core/native/build.sh
             - name: actionlint

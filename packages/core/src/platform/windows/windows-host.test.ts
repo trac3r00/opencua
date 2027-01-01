@@ -41,6 +41,7 @@ function createFakeWindowsDriver() {
 		},
 	];
 	let clipboardText = "initial";
+	let processStart = "100.1";
 	const windows = [9001, 9002].map((id, index) => ({
 		id,
 		title: "Untitled - Notepad",
@@ -57,6 +58,10 @@ function createFakeWindowsDriver() {
 		async listWindows() {
 			calls.push({ method: "listWindows", args: [] });
 			return windows;
+		},
+		async processStart(target) {
+			calls.push({ method: "processStart", args: [target] });
+			return processStart;
 		},
 		async activeWindow() {
 			calls.push({ method: "activeWindow", args: [] });
@@ -200,6 +205,9 @@ function createFakeWindowsDriver() {
 		setApps: (next: AppInfo[]) => {
 			apps = next;
 		},
+		setProcessStart: (next: string) => {
+			processStart = next;
+		},
 	};
 }
 
@@ -342,8 +350,55 @@ describe("WindowsHostComputer window isolation", () => {
 			ok: false,
 			reason: "window-changed",
 		});
+		window.processId = pid;
 		windows.length = 0;
 		expect(await host.preflightInput(observed)).toEqual({ ok: false, reason: "window-missing" });
+	});
+
+	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
+		const { driver, setProcessStart } = createFakeWindowsDriver();
+		const host = new WindowsHostComputer({ driver });
+		await host.getAppState(pid);
+		const observed = host.getInputObservation(pid);
+		if (!observed) throw new Error("Missing observed window");
+		expect(observed.processStart).toBe("100.1");
+		expect(await host.preflightInput(observed)).toEqual({ ok: true });
+		setProcessStart("100.2");
+		expect(await host.preflightInput(observed)).toEqual({ ok: false, reason: "observation-replaced" });
+	});
+
+	it("refuses an observation whose process was replaced while the tree was read", async () => {
+		const { driver, setProcessStart } = createFakeWindowsDriver();
+		const read = driver.getAppState.bind(driver);
+		driver.getAppState = async (target, options) => {
+			const state = await read(target, options);
+			setProcessStart("100.2");
+			return state;
+		};
+		const host = new WindowsHostComputer({ driver });
+		await expect(host.getAppState(pid)).rejects.toThrow(/replaced during observation/);
+		expect(host.getInputObservation(pid)).toBeUndefined();
+	});
+
+	it("refuses input when the process is replaced during the window check", async () => {
+		const { driver, setProcessStart } = createFakeWindowsDriver();
+		const host = new WindowsHostComputer({ driver });
+		await host.getAppState(pid);
+		const observed = host.getInputObservation(pid);
+		if (!observed) throw new Error("Missing observed window");
+		const list = driver.listWindows.bind(driver);
+		driver.listWindows = async () => {
+			setProcessStart("100.2");
+			return list();
+		};
+		expect(await host.preflightInput(observed)).toEqual({ ok: false, reason: "observation-replaced" });
+	});
+
+	it("refuses an observation when the driver cannot read the creation time", async () => {
+		const { driver } = createFakeWindowsDriver();
+		driver.processStart = async () => undefined;
+		const host = new WindowsHostComputer({ driver });
+		await expect(host.getAppState(pid)).rejects.toThrow(/no creation time/);
 	});
 
 	it("pins SDK element and PID-only input to the observed window without leaking the scope", async () => {

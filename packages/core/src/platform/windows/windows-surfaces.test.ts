@@ -99,6 +99,10 @@ test("an owned web observation takes pixels from its private pipe and paints the
 			value: async (method: string, params: Record<string, unknown>) => {
 				methods.push(method);
 				if (method === "listDisplays") return [{ id: 3, x: 0, y: 0, width: 1024, height: 768, scaleFactor: 2 }];
+				if (method === "processStart") {
+					expect(params).toMatchObject({ pid });
+					return "100.1";
+				}
 				if (method !== "getAppState") throw new Error(`unexpected Win32 call: ${method}`);
 				expect(params).toMatchObject({ ...target, includeScreenshot: false });
 				return {
@@ -117,7 +121,7 @@ test("an owned web observation takes pixels from its private pipe and paints the
 		const point = { x: 150, y: 160 };
 		await runInInputScope({ target }, () => computer.click(point));
 		expect(paints).toEqual([[point, true, "OpenCUA", target]]);
-		expect(methods).toEqual(["getAppState", "listDisplays"]);
+		expect(methods).toEqual(["processStart", "getAppState", "listDisplays", "processStart"]);
 	} finally {
 		await computer.close();
 		await driver.close();
