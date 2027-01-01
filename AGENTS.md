@@ -4,7 +4,7 @@
 | --- | --- |
 | explicit `any`, a value import used only as a type, tab or width drift | `biome.json`, `pnpm lint` |
 | a strict-flag violation, a relative import without `.js` | `tsconfig.json`, `pnpm typecheck` |
-| macOS input preflight that accepts a missing or reused process start time | `scripts/test-support/mac-process-identity.test.ts` |
+| macOS input preflight that accepts a missing process start time or a reused PID | `scripts/test-support/mac-process-identity.test.ts` |
 
 Screenshot capture uses ScreenCaptureKit. The `screencapture` fallback is the command in `packages/core/src/platform/macos.ts`. Input is CGEvent through koffi. `CGEventPost` posts to the global tap. `CGEventPostToPid` posts to one process. Do not add a CLI keystroke tool. UI queries use `osascript`.
 

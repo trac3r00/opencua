@@ -33,10 +33,13 @@ describe("#given a macOS input observation #when preflight authorizes input #the
 		if (firstStart < 0 || secondStart < 0 || store < 0 || secondStart > store) {
 			problems.push("macOS observation does not re-read processStartTime before it is stored");
 		}
+		if (!capture.includes("processStart === undefined || processStartAfter !== processStart")) {
+			problems.push("macOS observation is kept when the start time is missing or changes during the read");
+		}
 		if (!capture.includes("processStart,")) {
 			problems.push("macOS observation can be stored without processStart");
 		}
-		if (!preflightTest.includes("setProcessStartTimeForTesting")) {
+		if (!preflightTest.includes('setProcessStartTimeForTesting(() => "100.1")')) {
 			problems.push("macOS preflight tests read the live process start time");
 		}
 		expect(problems, FIX).toEqual([]);
