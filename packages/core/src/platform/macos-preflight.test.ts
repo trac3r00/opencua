@@ -66,6 +66,15 @@ const screenshotMock = vi.hoisted(() => ({
 	getMainDisplayNativePixelSize: vi.fn(),
 	screenCaptureAllowed: vi.fn(() => true),
 }));
+const processInfoMock = vi.hoisted(() => {
+	let read: ((pid: number) => string | undefined) | undefined;
+	return {
+		processStartTime: vi.fn((pid: number): string | undefined => (read === undefined ? "100.1" : read(pid))),
+		setProcessStartTimeForTesting: (next: ((pid: number) => string | undefined) | undefined): void => {
+			read = next;
+		},
+	};
+});
 
 vi.mock("node:child_process", () => ({ execFile: childProcessMock.execFile }));
 vi.mock("get-windows", () => ({ openWindows: windowMock.openWindows }));
@@ -76,6 +85,13 @@ vi.mock("./macos-ffi/window-list.js", () => ({
 vi.mock("./macos-ffi/accessibility.js", () => accessibilityMock);
 vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 vi.mock("./macos-ffi/screenshot.js", () => screenshotMock);
+vi.mock("./macos-ffi/process-info.js", () => ({
+	...processInfoMock,
+	listProcessIds: (): readonly number[] => [],
+	parentProcessId: (): number | undefined => undefined,
+	processExecutablePath: (): string | undefined => undefined,
+	responsibleProcess: (): number | undefined => undefined,
+}));
 
 const { InputInterrupted, runInInputScope } = await import("../computer/input-scope.js");
 const { setRunningApplicationLookupForTesting } = await import("./app-list.js");
@@ -156,6 +172,8 @@ beforeEach(() => {
 	// NSWorkspace lookup is declared unavailable and the documented fallback runs.
 	setRunningApplicationLookupForTesting(unavailableNativeLookup);
 
+	processInfoMock.processStartTime.mockClear();
+	processInfoMock.setProcessStartTimeForTesting(() => "100.1");
 	childProcessMock.execFile.mockReset();
 	childProcessMock.execFile.mockImplementation((file, args, _options, callback) => {
 		if (file === "osascript" && args.includes("JavaScript")) {
@@ -286,6 +304,7 @@ describe("MacOSHostComputer input observations", () => {
 		expect(secondState.elements).toEqual([]);
 		expect(second).toEqual({
 			generation: first.generation + 1,
+			processStart: "100.1",
 			pid: TARGET_PID,
 			bundleId: BUNDLE_ID,
 			windowId: 99,
