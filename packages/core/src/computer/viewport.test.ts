@@ -6,6 +6,8 @@ import {
 	resolveWindowScreenshotSize,
 	screenRectToScreenshot,
 	screenshotPointToScreen,
+	screenshotViewportKey,
+	storedScreenshotViewport,
 } from "./viewport.js";
 
 describe("#given a window smaller than the cap #when resolving screenshot size #then dimensions pass through", () => {
@@ -166,5 +168,35 @@ describe("#given a window screenshot viewport #when mapping an accessibility fra
 		const pixel = screenRectToScreenshot({ x: 700, y: 470, width: 10, height: 10 }, viewport);
 
 		expect(screenshotPointToScreen({ x: pixel.x, y: pixel.y }, viewport)).toEqual({ x: 700, y: 470 });
+	});
+});
+
+describe("#given two windows of one process #when a screenshot point is mapped #then the scoped window's viewport wins", () => {
+	const left: ScreenshotViewport = {
+		windowBounds: { x: -500, y: 20, width: 500, height: 350 },
+		screenshotWidth: 1000,
+		screenshotHeight: 700,
+	};
+	const right: ScreenshotViewport = {
+		windowBounds: { x: 800, y: 100, width: 1000, height: 700 },
+		screenshotWidth: 2000,
+		screenshotHeight: 1400,
+	};
+	const byWindow = new Map([
+		[screenshotViewportKey(101, 1010), left],
+		[screenshotViewportKey(101, 1011), right],
+	]);
+	const lastByPid = new Map([[101, right]]);
+
+	it("returns the scoped window even after the other window was read last", () => {
+		expect(storedScreenshotViewport(101, 1010, byWindow, lastByPid)).toEqual(left);
+	});
+
+	it("returns the process's last observation when the call names no window", () => {
+		expect(storedScreenshotViewport(101, undefined, byWindow, lastByPid)).toEqual(right);
+	});
+
+	it("does not fall back to another window when the scoped window has no stored viewport", () => {
+		expect(storedScreenshotViewport(101, 1012, byWindow, lastByPid)).toBeUndefined();
 	});
 });
