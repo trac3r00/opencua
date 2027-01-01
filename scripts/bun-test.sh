@@ -13,7 +13,7 @@ export OPENCUA_CURSOR=off
 # Unit tests run on fakes, so the gesture pacing meant for real apps only spends wall-clock time; a focus wait that
 # polls a fake for its full bound took a second per case. Each test that checks pacing sets its own values.
 export OPENCUA_GESTURE_FOCUS_SETTLE_MS=1 OPENCUA_GESTURE_HOVER_MS=1 OPENCUA_GESTURE_PRIMER_TO_CLICK_MS=1 OPENCUA_GESTURE_CLICK_DRAIN_MS=1
-export OPENCUA_GESTURE_PRIMER_SETTLE_MS=1
+export OPENCUA_GESTURE_PRIMER_SETTLE_MS=1 OPENCUA_TYPE_CHAR_DELAY_MS=1
 # Whether the person is at the Mac is read from the real keyboard and mouse, so a unit test would follow whoever uses
 # this desktop. 0 counts them as away, as before the presence check; the tests of that check set their own source.
 export OPENCUA_USER_IDLE_SECONDS=0
@@ -31,7 +31,8 @@ files_to_rerun() {
 
 run() {
 	# One worker per CPU core: 10 here measured 22-24 s against 25-29 s for 4, interleaved at load 55-70.
-	bun test --parallel --reporter=junit --reporter-outfile="$scratch/junit.xml" "$@" 2>&1 | tee "$scratch/log"
+	# 30 s per test, not Bun's 5: Intel CI runners stall for seconds. slop-ok: constraint of runners we cannot change
+	bun test --parallel --timeout=30000 --reporter=junit --reporter-outfile="$scratch/junit.xml" "$@" 2>&1 | tee "$scratch/log"
 	return "${PIPESTATUS[0]}"
 }
 

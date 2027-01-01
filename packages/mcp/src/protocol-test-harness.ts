@@ -73,7 +73,7 @@ function diffElements(
 /** The subtree of one element with ids restarting at 0, and which original id each new id stands for. */
 function rebaseSubtree(
 	elements: readonly AXTreeElement[],
-	rootId: number,
+	rootId: number | undefined,
 ): { elements: AXTreeElement[]; ids: ReadonlyMap<number, number> } {
 	const byId = new Map(elements.map((element) => [element.id, element] as const));
 	const order: AXTreeElement[] = [];
@@ -86,7 +86,7 @@ function rebaseSubtree(
 			}
 		}
 	};
-	visit(rootId);
+	if (rootId !== undefined) visit(rootId);
 	const renumbered = new Map(order.map((element, index) => [element.id, index] as const));
 	return {
 		elements: order.map((element) => ({
@@ -225,6 +225,11 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	private readonly observations = new Map<number, InputObservation>();
 	private actionDispatched = false;
 
+	/** While a subtree is active, a missing local id never names an element in the full tree. */
+	private originalId(observedId: number): number | undefined {
+		return this.subtreeIds === undefined ? observedId : this.subtreeIds.get(observedId);
+	}
+
 	async getAppState(targetPid = 1234, options?: AppStateOptions): Promise<AppState> {
 		this.stateCalls += 1;
 		this.onStateCall?.(this.stateCalls);
@@ -252,7 +257,7 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 			const rebased = rebaseSubtree(
 				elements,
 				// Like the real driver, the id names an element of the previous snapshot: after a subtree read, its own ids.
-				this.subtreeIds?.get(options.subtreeOf) ?? options.subtreeOf,
+				this.originalId(options.subtreeOf),
 			);
 			elements = rebased.elements;
 			this.subtreeIds = rebased.ids;
@@ -357,7 +362,8 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 		if (this.performActionError !== undefined) {
 			throw this.performActionError;
 		}
-		const id = this.subtreeIds?.get(observedId) ?? observedId;
+		const id = this.originalId(observedId);
+		if (id === undefined) return;
 		this.dispatch({ kind: "performAction", pid, id, action });
 		if (this.performActionLateAnswer !== undefined) {
 			throw this.performActionLateAnswer;
@@ -374,17 +380,18 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 		}
 	}
 	async elementFrame(_pid: number, observedId: number): Promise<Rect | undefined> {
-		const id = this.subtreeIds?.get(observedId) ?? observedId;
+		const id = this.originalId(observedId);
+		if (id === undefined) return undefined;
 		return id >= FIRST_ROW_ID ? this.globalRowFrame(id) : this.elementFrames.get(id);
 	}
 	async refreshElementFrame(_pid: number, observedId: number): Promise<Rect | undefined> {
-		const id = this.subtreeIds?.get(observedId) ?? observedId;
-		return id >= FIRST_ROW_ID ? this.globalRowFrame(id) : undefined;
+		const id = this.originalId(observedId);
+		return id !== undefined && id >= FIRST_ROW_ID ? this.globalRowFrame(id) : undefined;
 	}
 	async scrollElementIntoView(pid: number, observedId: number): Promise<Rect | undefined> {
-		const id = this.subtreeIds?.get(observedId) ?? observedId;
+		const id = this.originalId(observedId);
 		const list = this.scrollList;
-		if (list === undefined || !this.scrollIntoViewAdvertised || id < FIRST_ROW_ID) {
+		if (id === undefined || list === undefined || !this.scrollIntoViewAdvertised || id < FIRST_ROW_ID) {
 			return undefined;
 		}
 		this.dispatch({ kind: "scrollIntoView", pid, id });
@@ -420,7 +427,9 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 	showPointerAt(position: Point): void {
 		this.pointerHints.push(position);
 	}
-	async setValue(pid: number, id: number, value: string): Promise<void> {
+	async setValue(pid: number, observedId: number, value: string): Promise<void> {
+		const id = this.originalId(observedId);
+		if (id === undefined) return;
 		this.dispatch({ kind: "setValue", pid, id, value });
 		if (this.valueWriteEffect === "apply") {
 			this.fieldValues.set(id, value);
@@ -431,9 +440,11 @@ export class FakeGuardedComputer implements GuardedComputerInterface {
 
 	async selectText(
 		pid: number,
-		id: number,
+		observedId: number,
 		_options: SelectTextOptions,
 	): Promise<{ readonly verified: boolean } | undefined> {
+		const id = this.originalId(observedId);
+		if (id === undefined) return undefined;
 		this.dispatch({ kind: "selectText", pid, id });
 		return this.selectionVerified === undefined ? undefined : { verified: this.selectionVerified };
 	}

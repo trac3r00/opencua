@@ -65,3 +65,26 @@ describe("#given a drag in flight #when the process is told to terminate #then t
 		expect(dragSent(computer)).toBe(true);
 	});
 });
+
+describe("#given the computer still delivering its last overlay hides #when the client leaves #then exit waits for them", () => {
+	it("calls exit only once the computer has closed, so the drawn cursors and borders are taken down first", async () => {
+		const computer = new FakeGuardedComputer();
+		const harness = await createHarness(computer);
+		const closing = new Deferred<void>();
+		const delivered = new Deferred<void>();
+		computer.close = async () => {
+			closing.resolve();
+			await delivered.promise;
+		};
+		const exits: number[] = [];
+		const shutdown = gracefulShutdown(harness.server, 10_000, (code) => exits.push(code));
+
+		const done = shutdown(0);
+		await closing.promise;
+
+		expect(exits).toEqual([]);
+		delivered.resolve();
+		await done;
+		expect(exits).toEqual([0]);
+	});
+});

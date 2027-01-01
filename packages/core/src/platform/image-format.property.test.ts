@@ -49,32 +49,29 @@ describe("image-format properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given SOI plus fill bytes or standalone markers and segments with SOF lookalikes in payload #when parsed #then the real SOF dimensions are returned (invariant inv-486)",
-		() => {
-			const run = forAll(
-				gen.record<{ anomaly: number[]; segments: number[]; height: number; width: number }>({
-					anomaly: anomalyGen,
-					segments: segmentsGen,
-					height: dimGen,
-					width: dimGen,
-				}),
-				({ anomaly, segments, height, width }) => {
-					const data = Buffer.from([
-						0xff,
-						0xd8,
-						...anomaly,
-						...segments,
-						...sofBytes(height, width),
-						0x03,
-						...new Array<number>(10).fill(0),
-					]);
-					expect(parseImageDimensions(data)).toEqual({ width, height });
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given SOI plus fill bytes or standalone markers and segments with SOF lookalikes in payload #when parsed #then the real SOF dimensions are returned (invariant inv-486)", () => {
+		const run = forAll(
+			gen.record<{ anomaly: number[]; segments: number[]; height: number; width: number }>({
+				anomaly: anomalyGen,
+				segments: segmentsGen,
+				height: dimGen,
+				width: dimGen,
+			}),
+			({ anomaly, segments, height, width }) => {
+				const data = Buffer.from([
+					0xff,
+					0xd8,
+					...anomaly,
+					...segments,
+					...sofBytes(height, width),
+					0x03,
+					...new Array<number>(10).fill(0),
+				]);
+				expect(parseImageDimensions(data)).toEqual({ width, height });
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it.failing(
 		"#given a PNG signature followed by arbitrary chunk header bytes #when parsing succeeds #then the first chunk is IHDR with length 13 (invariant inv-483)",

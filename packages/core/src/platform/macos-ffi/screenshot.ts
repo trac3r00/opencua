@@ -1,11 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { KoffiFunc } from "koffi";
 import type { Rect } from "../../types/index.js";
 import { CaptureMaskedError, maskedCaptureWindows } from "../capture-mask.js";
-import { type CFTypeRef, cfRelease, toCFString, withCFString } from "./corefoundation.js";
+import { type CFTypeRef, cfRelease, toCFString } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
 import {
 	captureMainDisplayPngViaSck,
@@ -88,6 +89,53 @@ const CGImageGetWidth = coreGraphics.func("CGImageGetWidth", "size_t", [CG_IMAGE
 const CGImageGetHeight = coreGraphics.func("CGImageGetHeight", "size_t", [CG_IMAGE_REF]) as KoffiFunc<
 	(image: CGImageRef) => number
 >;
+
+const CG_CONTEXT_REF = koffi.pointer("CGContextRefForScreenshot", koffi.opaque());
+const CG_COLOR_SPACE_REF = koffi.pointer("CGColorSpaceRefForScreenshot", koffi.opaque());
+const CGColorSpaceCreateDeviceRGB = coreGraphics.func(
+	"CGColorSpaceCreateDeviceRGB",
+	CG_COLOR_SPACE_REF,
+	[],
+) as KoffiFunc<() => CFTypeRef | null>;
+const CGBitmapContextCreate = coreGraphics.func("CGBitmapContextCreate", CG_CONTEXT_REF, [
+	"void *",
+	"size_t",
+	"size_t",
+	"size_t",
+	"size_t",
+	CG_COLOR_SPACE_REF,
+	"uint32_t",
+]) as KoffiFunc<
+	(
+		data: null,
+		width: number,
+		height: number,
+		bitsPerComponent: number,
+		bytesPerRow: number,
+		space: CFTypeRef,
+		bitmapInfo: number,
+	) => CFTypeRef | null
+>;
+const CGContextDrawImage = coreGraphics.func("CGContextDrawImage", "void", [
+	CG_CONTEXT_REF,
+	CG_RECT,
+	CG_IMAGE_REF,
+]) as KoffiFunc<(context: CFTypeRef, rect: CGRect, image: CGImageRef) => void>;
+const CGContextSetRGBFillColor = coreGraphics.func("CGContextSetRGBFillColor", "void", [
+	CG_CONTEXT_REF,
+	"double",
+	"double",
+	"double",
+	"double",
+]) as KoffiFunc<(context: CFTypeRef, red: number, green: number, blue: number, alpha: number) => void>;
+const CGContextFillRect = coreGraphics.func("CGContextFillRect", "void", [CG_CONTEXT_REF, CG_RECT]) as KoffiFunc<
+	(context: CFTypeRef, rect: CGRect) => void
+>;
+const CGBitmapContextCreateImage = coreGraphics.func("CGBitmapContextCreateImage", CG_IMAGE_REF, [
+	CG_CONTEXT_REF,
+]) as KoffiFunc<(context: CFTypeRef) => CGImageRef | null>;
+const PREMULTIPLIED_ALPHA_LAST = 1;
+const COVER_GRAY = 0.5;
 
 const CGImageDestinationCreateWithData = imageIO.func("CGImageDestinationCreateWithData", CG_IMAGE_DESTINATION_REF, [
 	"void *",
@@ -279,7 +327,7 @@ function inProcessCaptureRefused(): boolean {
 	return Date.now() < inProcessCaptureRefusedUntil;
 }
 
-function openDisplayImage(displayId: number): CGImageRef {
+function activeDisplayArea(displayId: number): Rect {
 	if (!Number.isSafeInteger(displayId) || displayId <= 0) {
 		throw new Error(`display id must be a positive integer, got ${displayId}`);
 	}
@@ -287,20 +335,37 @@ function openDisplayImage(displayId: number): CGImageRef {
 	if (area.width <= 0 || area.height <= 0) {
 		throw new Error(`display ${displayId} is not active`);
 	}
+	return area;
+}
+
+function openDisplayImage(displayId: number): CGImageRef {
+	const area = activeDisplayArea(displayId);
 	if (!inProcessCaptureRefused()) {
 		const sourceImage = CGDisplayCreateImage(displayId);
 		if (sourceImage !== null) {
 			return sourceImage;
 		}
-		// The command would raise macOS's permission prompt where the grant is missing, so it only stands in for a refusal.
-		if (!screenCaptureAllowed()) {
-			throw new Error(
-				`CGDisplayCreateImage returned null for display ${displayId}: Screen Recording permission is not granted`,
-			);
-		}
-		inProcessCaptureRefusedUntil = Date.now() + IN_PROCESS_CAPTURE_REFUSED_COOLDOWN_MILLISECONDS;
+		recordCaptureRefusal(displayId);
 	}
 	return captureAreaViaScreencapture(area);
+}
+
+function assertFallbackPermission(displayId: number): void {
+	// The command would raise macOS's permission prompt where the grant is missing.
+	if (!screenCaptureAllowed()) {
+		throw new Error(
+			`CGDisplayCreateImage returned null for display ${displayId}: Screen Recording permission is not granted`,
+		);
+	}
+}
+
+function recordCaptureRefusal(displayId: number): void {
+	assertFallbackPermission(displayId);
+	inProcessCaptureRefusedUntil = Date.now() + IN_PROCESS_CAPTURE_REFUSED_COOLDOWN_MILLISECONDS;
+}
+
+function screencaptureArgs(area: Rect, path: string): string[] {
+	return ["-x", "-t", "png", `-R${area.x},${area.y},${area.width},${area.height}`, path];
 }
 
 /** The area (global points) as an image at the display's backing scale, the same image CGDisplayCreateImage gives. */
@@ -308,18 +373,51 @@ function captureAreaViaScreencapture(area: Rect): CGImageRef {
 	const directory = mkdtempSync(join(tmpdir(), "opencua-display-"));
 	try {
 		const path = join(directory, "display.png");
-		execFileSync(
-			"/usr/sbin/screencapture",
-			["-x", "-t", "png", `-R${area.x},${area.y},${area.width},${area.height}`, path],
-			{ stdio: "ignore", timeout: SCREENCAPTURE_TIMEOUT_MILLISECONDS },
-		);
+		execFileSync("/usr/sbin/screencapture", screencaptureArgs(area, path), {
+			stdio: "ignore",
+			timeout: SCREENCAPTURE_TIMEOUT_MILLISECONDS,
+		});
 		return decodeImage(readFileSync(path));
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}
 }
 
-function decodeImage(bytes: Buffer): CGImageRef {
+async function captureAreaViaScreencaptureAsync(displayId: number, area: Rect): Promise<CGImageRef> {
+	const directory = await mkdtemp(join(tmpdir(), "opencua-display-"));
+	let bytes: Buffer;
+	try {
+		const path = join(directory, "display.png");
+		assertDisplayUnchanged(displayId, area);
+		assertFallbackPermission(displayId);
+		await new Promise<void>((resolve, reject) => {
+			execFile(
+				"/usr/sbin/screencapture",
+				screencaptureArgs(area, path),
+				{ timeout: SCREENCAPTURE_TIMEOUT_MILLISECONDS },
+				(error) => {
+					if (error != null) reject(error);
+					else resolve();
+				},
+			);
+		});
+		bytes = await readFile(path);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+
+	const { source, data } = openImageSource(bytes);
+	try {
+		const image = await callAsync(CGImageSourceCreateImageAtIndex, source, 0, null);
+		if (image === null) throw new Error("the screencapture image could not be decoded");
+		return image;
+	} finally {
+		cfRelease(source);
+		cfRelease(data);
+	}
+}
+
+function openImageSource(bytes: Buffer) {
 	const data = CFDataCreate(null, bytes, bytes.byteLength);
 	if (data === null) {
 		throw new Error("CFDataCreate returned null for the screencapture image");
@@ -329,17 +427,66 @@ function decodeImage(bytes: Buffer): CGImageRef {
 		if (source === null) {
 			throw new Error("the screencapture image could not be read");
 		}
-		try {
-			const image = CGImageSourceCreateImageAtIndex(source, 0, null);
-			if (image === null) {
-				throw new Error("the screencapture image could not be decoded");
-			}
-			return image;
-		} finally {
-			cfRelease(source);
-		}
-	} finally {
+		return { source, data };
+	} catch (error) {
 		cfRelease(data);
+		throw error;
+	}
+}
+
+function decodeImage(bytes: Buffer): CGImageRef {
+	const { source, data } = openImageSource(bytes);
+	try {
+		const image = CGImageSourceCreateImageAtIndex(source, 0, null);
+		if (image === null) throw new Error("the screencapture image could not be decoded");
+		return image;
+	} finally {
+		cfRelease(source);
+		cfRelease(data);
+	}
+}
+
+/**
+ * The encoded image with `regions` (its own pixels, from the top left) painted over, one pixel wider on each side so no
+ * edge of what they hid is left. It keeps its size and format.
+ */
+export function coverImageRegions(
+	image: Buffer,
+	regions: readonly Rect[],
+	format: CapturedImageFormat,
+	quality: number,
+): Buffer {
+	const owned: CFTypeRef[] = [];
+	const keep = <T extends CFTypeRef>(ref: T | null, made: string): T => {
+		if (ref === null) throw new Error(`${made} returned null while covering part of an image`);
+		owned.push(ref);
+		return ref;
+	};
+	try {
+		const source = keep(decodeImage(image), "the decoder");
+		const width = Number(CGImageGetWidth(source));
+		const height = Number(CGImageGetHeight(source));
+		const space = keep(CGColorSpaceCreateDeviceRGB(), "CGColorSpaceCreateDeviceRGB");
+		const context = keep(
+			CGBitmapContextCreate(null, width, height, 8, 0, space, PREMULTIPLIED_ALPHA_LAST),
+			"CGBitmapContextCreate",
+		);
+		CGContextDrawImage(context, { origin: { x: 0, y: 0 }, size: { width, height } }, source);
+		CGContextSetRGBFillColor(context, COVER_GRAY, COVER_GRAY, COVER_GRAY, 1);
+		for (const region of regions) {
+			const left = Math.floor(region.x) - 1;
+			const top = Math.floor(region.y) - 1;
+			const right = Math.ceil(region.x + region.width) + 1;
+			const bottom = Math.ceil(region.y + region.height) + 1;
+			CGContextFillRect(context, {
+				origin: { x: left, y: height - bottom },
+				size: { width: right - left, height: bottom - top },
+			});
+		}
+		const covered = keep(CGBitmapContextCreateImage(context), "CGBitmapContextCreateImage");
+		return encodeImage(covered, Math.max(width, height), format, quality);
+	} finally {
+		for (const ref of owned.reverse()) cfRelease(ref);
 	}
 }
 
@@ -429,6 +576,74 @@ export function captureDisplayImage(
 		}
 		throw error;
 	}
+	return encodeDisplayImage(sourceImage, maxPixelSize, format, quality);
+}
+
+function callAsync<Args extends unknown[], Result>(
+	fn: KoffiFunc<(...args: Args) => Result>,
+	...args: Args
+): Promise<Result> {
+	return new Promise((resolve, reject) => {
+		fn.async(...args, (error: unknown, result: Result) => {
+			if (error != null) reject(error);
+			else resolve(result);
+		});
+	});
+}
+
+function assertDisplayUnchanged(displayId: number, area: Rect): void {
+	const current = activeDisplayArea(displayId);
+	if (current.x !== area.x || current.y !== area.y || current.width !== area.width || current.height !== area.height) {
+		throw new Error(`Display ${displayId} moved during capture`);
+	}
+	assertAreaHasNoMaskedWindow(() => current);
+}
+
+/** Allow different displays to acquire and encode pixels concurrently. */
+export async function captureDisplayJpegAsync(
+	displayId: number,
+	width: number,
+	height: number,
+	quality: number,
+): Promise<CapturedScreenshot> {
+	if (width <= 0 || height <= 0) throw new Error(`Invalid display dimensions ${width}x${height}`);
+	const area = activeDisplayArea(displayId);
+	assertAreaHasNoMaskedWindow(() => area);
+	let image: CGImageRef | null = null;
+	const owned: CFTypeRef[] = [];
+	try {
+		if (!inProcessCaptureRefused()) {
+			image = await callAsync(CGDisplayCreateImage, displayId);
+			assertDisplayUnchanged(displayId, area);
+			if (image === null) recordCaptureRefusal(displayId);
+		}
+		if (image === null) {
+			image = await captureAreaViaScreencaptureAsync(displayId, area);
+			assertDisplayUnchanged(displayId, area);
+		}
+		const maxPixelSize = Math.max(Math.round(width), Math.round(height));
+		const dimensions = computeAspectPreservedDimensions(
+			CGImageGetWidth(image),
+			CGImageGetHeight(image),
+			maxPixelSize,
+		);
+		const { destination, properties, data } = prepareEncoding(owned, image, maxPixelSize, "jpeg", quality);
+		await callAsync(CGImageDestinationAddImage, destination, image, properties);
+		const finalized = await callAsync(CGImageDestinationFinalize, destination);
+		assertDisplayUnchanged(displayId, area);
+		return { ...dimensions, data: encodedBytes(data, finalized) };
+	} finally {
+		for (const ref of owned.reverse()) cfRelease(ref);
+		if (image !== null) cfRelease(image);
+	}
+}
+
+function encodeDisplayImage(
+	sourceImage: CGImageRef,
+	maxPixelSize: number,
+	format: CapturedImageFormat,
+	quality: number,
+): CapturedScreenshot {
 	try {
 		const sourceWidth = CGImageGetWidth(sourceImage);
 		const sourceHeight = CGImageGetHeight(sourceImage);
@@ -563,65 +778,62 @@ function createCFNumberDouble(value: number): CFNumberRef {
 }
 
 function encodeImage(image: CGImageRef, maxPixelSize: number, format: CapturedImageFormat, quality: number): Buffer {
+	const owned: CFTypeRef[] = [];
+	try {
+		const { destination, properties, data } = prepareEncoding(owned, image, maxPixelSize, format, quality);
+		CGImageDestinationAddImage(destination, image, properties);
+		return encodedBytes(data, CGImageDestinationFinalize(destination));
+	} finally {
+		for (const ref of owned.reverse()) cfRelease(ref);
+	}
+}
+
+function prepareEncoding(
+	owned: CFTypeRef[],
+	image: CGImageRef,
+	maxPixelSize: number,
+	format: CapturedImageFormat,
+	quality: number,
+) {
+	// The dictionary has no retain callbacks. Keep even its keys and values alive through
+	// finalization, and register each allocation immediately so partial setup is safe too.
+	function keep(ref: CFTypeRef): CFTypeRef {
+		owned.push(ref);
+		return ref;
+	}
+
 	// ImageIO's max-pixel-size property resizes to the requested edge in both directions, so a
 	// small crop would be upscaled into invented pixels and a dimension mismatch. Clamp it to
 	// the source edge, which keeps the metadata this module reports equal to the real image.
 	const longestSourceEdge = Math.max(CGImageGetWidth(image), CGImageGetHeight(image));
 	const effectiveMaxPixelSize = Math.max(1, Math.min(Math.round(maxPixelSize), longestSourceEdge));
 
-	return withCFString(format === "jpeg" ? JPEG_UNIFORM_TYPE : PNG_UNIFORM_TYPE, (imageType) =>
-		withCFString(MAX_PIXEL_SIZE_KEY, (maxPixelSizeKey) => {
-			const properties = CFDictionaryCreateMutable(null, 0, null, null);
-			if (properties === null) {
-				throw new Error("CFDictionaryCreateMutable returned null");
-			}
-			// The dictionary is created without retain callbacks, so every value has to outlive
-			// the encode call below instead of being released once it is set.
-			const propertyValues: CFTypeRef[] = [];
-			try {
-				const maxPixelSizeValue = createCFNumberInt32(effectiveMaxPixelSize);
-				propertyValues.push(maxPixelSizeValue);
-				CFDictionarySetValue(properties, maxPixelSizeKey, maxPixelSizeValue);
-				if (format === "jpeg") {
-					const qualityKey = toCFString(LOSSY_QUALITY_KEY);
-					const qualityValue = createCFNumberDouble(Math.min(1, Math.max(0, quality / 100)));
-					propertyValues.push(qualityKey, qualityValue);
-					CFDictionarySetValue(properties, qualityKey, qualityValue);
-				}
+	const imageType = keep(toCFString(format === "jpeg" ? JPEG_UNIFORM_TYPE : PNG_UNIFORM_TYPE));
+	const properties = CFDictionaryCreateMutable(null, 0, null, null);
+	if (properties === null) throw new Error("CFDictionaryCreateMutable returned null");
+	keep(properties);
+	const maxPixelSizeKey = keep(toCFString(MAX_PIXEL_SIZE_KEY));
+	CFDictionarySetValue(properties, maxPixelSizeKey, keep(createCFNumberInt32(effectiveMaxPixelSize)));
+	if (format === "jpeg") {
+		const qualityKey = keep(toCFString(LOSSY_QUALITY_KEY));
+		const qualityValue = keep(createCFNumberDouble(Math.min(1, Math.max(0, quality / 100))));
+		CFDictionarySetValue(properties, qualityKey, qualityValue);
+	}
 
-				const cfData = CFDataCreateMutable(null, 0);
-				if (cfData === null) {
-					throw new Error("CFDataCreateMutable returned null");
-				}
-				try {
-					const destination = CGImageDestinationCreateWithData(cfData, imageType, 1, null);
-					if (destination === null) {
-						throw new Error("CGImageDestinationCreateWithData returned null");
-					}
-					try {
-						CGImageDestinationAddImage(destination, image, properties);
-						if (!CGImageDestinationFinalize(destination)) {
-							throw new Error("CGImageDestinationFinalize returned false");
-						}
-						const length = CFDataGetLength(cfData);
-						if (length <= 0) {
-							throw new Error(`Image encode produced no bytes (length=${length})`);
-						}
-						const buffer = Buffer.alloc(length);
-						CFDataGetBytes(cfData, { location: 0, length }, buffer);
-						return buffer;
-					} finally {
-						cfRelease(destination);
-					}
-				} finally {
-					cfRelease(cfData);
-				}
-			} finally {
-				for (const value of propertyValues) {
-					cfRelease(value);
-				}
-				cfRelease(properties);
-			}
-		}),
-	);
+	const data = CFDataCreateMutable(null, 0);
+	if (data === null) throw new Error("CFDataCreateMutable returned null");
+	keep(data);
+	const destination = CGImageDestinationCreateWithData(data, imageType, 1, null);
+	if (destination === null) throw new Error("CGImageDestinationCreateWithData returned null");
+	keep(destination);
+	return { destination, properties, data };
+}
+
+function encodedBytes(data: CFMutableDataRef, finalized: boolean): Buffer {
+	if (!finalized) throw new Error("CGImageDestinationFinalize returned false");
+	const length = CFDataGetLength(data);
+	if (length <= 0) throw new Error(`Image encode produced no bytes (length=${length})`);
+	const buffer = Buffer.alloc(length);
+	CFDataGetBytes(data, { location: 0, length }, buffer);
+	return buffer;
 }

@@ -4,6 +4,6 @@
 		"noEmit": true,
 		"types": ["node", "bun"]
 	},
-	"include": ["packages/*/src/**/*", "packages/*/test/**/*", "scripts/test-support/**/*.ts"],
+	"include": ["packages/*/src/**/*", "packages/*/test/**/*", "scripts/test-support/**/*.ts", "specs/tla/**/*.tla.ts"],
 	"exclude": ["node_modules", "dist"]
 }

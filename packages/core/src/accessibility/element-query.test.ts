@@ -14,6 +14,24 @@ function el(partial: Partial<AXTreeElement> & { id: number; role: string }): AXT
 	};
 }
 
+it("ranks a native control above a web match even with a wide, cyclic child list", () => {
+	const elements = [
+		el({ id: 1, role: "AXWebArea", children: [2] }),
+		el({ id: 2, role: "AXGroup", children: new Array<number>(1_000_000).fill(3) }),
+		el({ id: 3, role: "AXButton", label: "Open", children: [2, 99] }),
+		el({ id: 4, role: "AXButton", label: "Open" }),
+	];
+	expect(matchElements(elements, { text: "open" }).map((match) => match.element.id)).toEqual([4, 3]);
+});
+
+it("breaks substring ties by normalized length even when ids repeat", () => {
+	const long = el({ id: 7, role: "AXButton", label: "Report today" });
+	const short = el({ id: 7, role: "AXButton", label: "Report     \t  1" });
+	const matches = matchElements([long, short], { text: "report" });
+	expect(matches.map((match) => match.element)).toEqual([short, long]);
+	expect(Object.keys(matches[0] ?? {}).sort()).toEqual(["element", "matchedBy", "score"]);
+});
+
 describe("#given a pressable control and decoys sharing its label #when queried #then the pressable control outranks them", () => {
 	it("ranks the AXPress button above the static text with the same label", () => {
 		const elements = [

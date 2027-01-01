@@ -160,9 +160,21 @@ mapping; window-scoped AX frames must not be scaled a second time.
   known control answer from the read your fresh token came from (`reused_observation: true`).
   Nothing a person typed, opened or named is stored: values, titles, file names and anything in a
   secure field stay out. `OPENCUA_LEARNING=off` turns learning and `known` off.
+- On macOS, `get_capabilities` with `detail:true` lists the profile's tools and script step types.
+  Use `app.hover(target)` to reveal a control without clicking it and `app.pinch(scale, target?)`
+  to zoom. In `run_steps`, use `{type:"hover",target:{label:"Details"}}` or `{type:"pinch",scale:1.5}`.
+  A point is in screenshot pixels; observe before using an id or point. `read_only` forbids both.
+  Verify the effect in the app. A failed gesture with `sent` or `unknown` delivery is unsafe to replay.
+- For a specific macOS window while the person is away, use `app.windowState("minimize")`,
+  `"maximize"` or `"restore"`. The equivalent `window_state` step takes `action` and must run alone.
+  Restore unminimizes first; undo a maximize in the same task, before cleanup. Check `detail.verified`.
+  Moving or restoring a frame also requires the person to be away. Inspect the cleanup report.
+- For `notificationcenter`, use only the exact `element_index` and `action` from an open
+  `notifications.items` entry's `actions` with `perform_secondary_action` and its observation token.
+  Never use clicks or clear a whole group. A closed or partial panel cannot prove item removal.
 - `run_hands`: one guarded call for a person-like two-handed action. `keyboard` accepts
-  `type_text`/`press_keys`; `pointer` accepts `click`/`drag`/`scroll` with an explicit
-  `element_index` or `x`/`y`; `vision` optionally captures the window while the lanes run.
+  `type_text`/`press_keys`; on macOS `pointer` accepts `click`/`hover`/`pinch` with an explicit
+  `element_index` or `x`/`y`, `drag` by points and `scroll` by id; `vision` optionally captures the window.
   `overlap` defaults to `auto`: disjoint lanes may overlap in background delivery, while
   attended focus-sensitive lanes serialize. `always` is refused when lanes share a resource.
   The answer includes per-lane `wait_ms`, `duration_ms`, `overlap_ms`, the final fresh state,
@@ -200,6 +212,7 @@ returns every display's Spaces as Mission Control shows them (`index`, `name` su
 person's display to the Space that window is on by bringing the window forward; it runs in
 attended delivery, or in background delivery while the person is away, and is refused
 otherwise (`USER_PRESENT_WOULD_RAISE`). A Space that holds no window cannot be shown.
+If the window's Space is missing or conflicts with the layout, list the windows again instead of assuming visibility.
 `apple.menubar()` reads the menu extras of every process that hosts one with `observe()` and
 presses an observed id with `press(id)`. A press opens the extra's menu or panel on screen,
 so it follows the same presence rule; it also needs a fresh observation, accessibility

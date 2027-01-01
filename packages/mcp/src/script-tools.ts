@@ -19,12 +19,14 @@ import type {
 	TopLevelWindow,
 } from "@opencua/core";
 import { z } from "zod/v4";
+import { AppInputLane } from "./app-input-lane.js";
 import type { AppleScriptGuardSession } from "./applescript-session.js";
 import { cleanupDeps, cleanupLedger } from "./cleanup-ledger.js";
 import type { DockGuardSession } from "./dock-session.js";
 import type { ExtrasGuardSession } from "./extras-session.js";
 import type { GuardedSession, RunPace, RunStepDriver, VerifyCheckRequest, VerifyRequest } from "./guarded-session.js";
 import { handsChunksFrom } from "./hands-tools.js";
+import { isRecord, pick } from "./payload.js";
 import type {
 	CallError,
 	HostMessage,
@@ -55,6 +57,16 @@ const MAX_LOG_ENTRIES = 200;
 const MAX_LOG_CHARS = 2_000;
 const MAX_FIND_RESULTS = 25;
 const MAX_BATCH_STEPS = MAX_RUN_STEPS;
+const SCRIPT_SURFACES = {
+	dock: "Dock",
+	"terminal.run": "Terminal",
+	"terminal.read": "Terminal",
+	osascript: "osascript",
+	"menubar.observe": "menubar",
+	"menubar.press": "menubar",
+	"spaces.show": "Spaces",
+	cleanUp: "apple",
+};
 /** The calls of a run that only read: a run made only of these (and refusals) sent nothing. */
 const READ_KINDS: ReadonlySet<string> = new Set([
 	"observe",
@@ -76,8 +88,12 @@ const observationOptionsSchema = z
 		subtreeOf: z.number().int().nonnegative().optional(),
 		visibleOnly: z.boolean().optional(),
 		elementFormat: z.enum(["json", "table"]).optional(),
+		frame: z.boolean().optional(),
 	})
 	.strict();
+
+/** Frames one run keeps for a video-input model (see ScriptRun.frames); the reply carries them in order. */
+const MAX_SCRIPT_FRAMES = 8;
 
 /** snake_case spellings agents write for the observe options, and hints that have no effect here. */
 const OBSERVE_OPTION_ALIASES: Readonly<Record<string, string>> = {
@@ -119,18 +135,18 @@ const runScriptSchema = z.object({
 	include_screenshot: z.boolean().optional(),
 });
 
-const RUN_SCRIPT_DESCRIPTION = `Run trusted async JavaScript with guarded actions; no persistent state or require/process/import (not a security sandbox).
-const app=apple.app("Finder",{window:"title or id"}); await apple.apps(); await apple.windows("App"). Window title must match uniquely.
-app.observe(options); app.find(query); app.click(target|{x,y},options); app.setValue(target,value); app.type(text); app.press(keys); app.selectText(target,text,options); app.secondaryAction(target,action); app.menu(path); app.scroll(target,direction,pages); app.drag(from,to,options).
-Targets are observed ids or unique queries {role,label,label_contains,value_contains,text,index}. IDs/coordinates need observe/find first; queries and keyboard/menu actions observe themselves. Scroll modifiers are refused.
-app.waitFor(target|{window_title},options); app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast; batch verifies intermediate targets by default); app.reveal(query,findOptions) only scrolls.
-app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{},intent:{keyboard,pointer,vision},expect}...]},{expect}) runs each chunk's lanes at once, chunk after chunk; pointer steps need observed ids or x/y. intent labels each hand's cursor; a chunk expect that misses stops the rest (hands.stoppedEarly).
+const RUN_SCRIPT_DESCRIPTION = `Run trusted async JavaScript with guarded actions; no persistent state or require/process/import (no security sandbox).
+const app=apple.app("Finder",{window:"unique title or id"}); await apple.apps(); await apple.windows("App").
+app.observe(options); app.find(query); app.click(target,options); app.hover(target); app.pinch(scale,target?,options?); app.setValue(target,value); app.type(text); app.press(keys); app.selectText(target,text,options); app.secondaryAction(target,action); app.menu(path); app.scroll(target,direction,pages); app.drag(from,to,{waypoints}).
+Targets: id, unique query {role,label,label_contains,value_contains,text,index}, or {x,y} for click/hover/pinch. Observe/find before ids or points. Queries, keyboard and menu auto-observe. No scroll modifiers.
+app.waitFor(target|{window_title},options); app.watch({timeoutMs,intervalMs,until(e),frames}): timed added/removed/changed events; app.verify(checks,options); app.step(step); app.batch(steps,options); app.chain(steps) (fast); app.reveal(query,findOptions) scrolls only. app.windowState("minimize"|"maximize"|"restore") when away.
+app.hands({chunks:[{keyboard:[steps],pointer:[steps],vision:{},intent:{keyboard,pointer,vision},expect}...]},{expect}): serial chunks, parallel lanes. Pointer needs observed ids or x/y. intent labels cursors. Failed expect stops later chunks (hands.stoppedEarly).
 Find options: scrollWithin,maxPages,vision,direction. OCR needs Screen Recording; finds click targets only.
 const dock=apple.dock(); await dock.observe(); dock.click/showMenu/cancel(target). Dock/menubar actions show on screen: attended, or person away.
-apple.terminal(): run/read; approval required. apple.osascript(source,{language,args,timeoutMs}): AppleScript/JXA; screen-taking statements refused.
-apple.arrange([a,b]) tiles windows; then use Promise.all. apple.cleanUp({keep}) when done; it also cancels Open/Save panels the session left open.
-apple.spaces(): active()/displays()/layout() read; show(windowId) switches to its Space (attended, or person away). apple.menubar(): observe(), press(observedId).
-A step a check refuses before sending (e.g. SAVE_NAME_IS_PATH) returns {ok:false,refused,message,hint}: check it. Other refusals and errors throw ScriptActionError; read_only forbids mutations. Timeout stops input. Background apps overlap. Returns {ok,value,log,actions}.`;
+apple.terminal(): run/read; needs approval. apple.osascript(source,{language,args,timeoutMs}): AppleScript/JXA; screen-taking statements refused.
+apple.arrange([a,b]) tiles windows; Promise.all over apps/windows, then apple.cleanUp({keep}) (also cancels session Open/Save panels).
+apple.spaces(): active()/displays()/layout(); show(windowId) switches Space (attended or away). apple.menubar(): observe(), press(observedId).
+Pre-send refusals: {ok:false,refused,message,hint}. Others throw ScriptActionError. read_only forbids mutations. Timeout stops input. Returns {ok,value,log,actions}.`;
 
 class ScriptActionError extends Error {
 	readonly kind: string;
@@ -167,14 +183,6 @@ interface RunOptions {
 	 * ends, so no other agent's input cuts into the script's sequence on that app.
 	 */
 	readonly turns: InputTurnKeeper | undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function pick(source: unknown, key: string): unknown {
-	return isRecord(source) ? source[key] : undefined;
 }
 
 function errorMessage(error: unknown): string {
@@ -329,21 +337,23 @@ function mutates(step: RunStep): boolean {
 /** Steps that act on ids or coordinates from a specific observation must not run on a silently refreshed one. */
 function needsObservedIds(step: RunStep): boolean {
 	switch (step.type) {
+		case "pinch":
+			if (step.element_index === undefined && step.x === undefined && !step.target && !step.control) return false;
+			break;
 		case "wait_for":
 		case "type_text":
 		case "press_keys":
 		case "invoke_menu":
 		case "set_window_frame":
+		case "window_state":
 		case "clipboard_write":
 		case "open_url":
 			return false;
-		default: {
-			// A described target and a named control are both matched against the read their step runs on.
-			const described =
-				("target" in step && step.target !== undefined) || ("control" in step && step.control !== undefined);
-			return !described || typeof step.find?.scroll_within === "string";
-		}
 	}
+	// A described target and a named control are both matched against the read their step runs on.
+	const described =
+		("target" in step && step.target !== undefined) || ("control" in step && step.control !== undefined);
+	return !described || typeof step.find?.scroll_within === "string";
 }
 
 function checksFrom(checks: unknown): VerifyCheckRequest[] | undefined {
@@ -395,6 +405,7 @@ interface AppTarget {
 
 /** What an action's answer means for the run's tokens. */
 interface ExecScope {
+	readonly frame?: boolean;
 	/** The window the action's observation was bound to; undefined when it followed the app's focused window. */
 	readonly windowId?: number | undefined;
 	/** A listing that observes nothing leaves the app's live token alone. */
@@ -442,6 +453,8 @@ class ScriptRun {
 	readonly logLines: string[] = [];
 	logDropped = 0;
 	lastImage: ToolContent | undefined;
+	/** Window images an observe with `frame: true` kept, oldest first: a short clip of the app for a video model. */
+	readonly frames: ToolContent[] = [];
 	lastFailure: ActionRecord | undefined;
 	/** False while every call of the run only read or was refused before sending: a failure then sent nothing. */
 	mayHaveSent = false;
@@ -451,6 +464,7 @@ class ScriptRun {
 	private menubarToken: string | undefined;
 	private menubarItems: readonly { readonly id: number }[] | undefined;
 	private readonly tails = new Map<string, Promise<unknown>>();
+	private readonly inputLane = new AppInputLane<string>();
 	private nextAction: number;
 
 	constructor(
@@ -468,10 +482,11 @@ class ScriptRun {
 
 	osascript(source: unknown, options: unknown): Promise<unknown> {
 		return this.queue("osascript", async () => {
-			if (this.options.readOnly) throw this.refuseDock("read-only", "osascript is refused in a read-only run");
+			if (this.options.readOnly)
+				throw this.refuseCall("osascript", "read-only", "osascript is refused in a read-only run");
 			const appleScriptSession = this.appleScriptSession;
 			if (appleScriptSession === undefined)
-				throw this.refuseDock("applescript-unavailable", "AppleScript is unavailable in this server");
+				throw this.refuseCall("osascript", "applescript-unavailable", "AppleScript is unavailable in this server");
 			const fields = isRecord(options) ? options : {};
 			return await this.execTerminal(
 				"osascript",
@@ -481,7 +496,6 @@ class ScriptRun {
 						args: fields["args"],
 						timeoutMs: fields["timeoutMs"] ?? fields["timeout_ms"],
 					}),
-				"osascript",
 			);
 		});
 	}
@@ -489,11 +503,15 @@ class ScriptRun {
 	terminalRun(command: unknown): Promise<unknown> {
 		return this.queue("terminal", async () => {
 			if (this.options.readOnly)
-				throw this.refuseDock("read-only", "run_script is read_only: Terminal command was not dispatched");
+				throw this.refuseCall(
+					"terminal.run",
+					"read-only",
+					"run_script is read_only: Terminal command was not dispatched",
+				);
 			if (this.signal.aborted) throw this.stopped();
 			const terminalSession = this.terminalSession;
 			if (terminalSession === undefined)
-				throw this.refuseDock("terminal-unavailable", "Terminal session is unavailable");
+				throw this.refuseCall("terminal.run", "terminal-unavailable", "Terminal session is unavailable");
 			return await this.execTerminal("terminal.run", async () => await terminalSession.run(command));
 		});
 	}
@@ -503,7 +521,7 @@ class ScriptRun {
 			if (this.signal.aborted) throw this.stopped();
 			const terminalSession = this.terminalSession;
 			if (terminalSession === undefined)
-				throw this.refuseDock("terminal-unavailable", "Terminal session is unavailable");
+				throw this.refuseCall("terminal.read", "terminal-unavailable", "Terminal session is unavailable");
 			const result = terminalSession.read(windowId);
 			if (typeof result === "string") return result;
 			return await this.execTerminal("terminal.read", () => result);
@@ -525,7 +543,7 @@ class ScriptRun {
 
 	async cleanUp(keep: unknown): Promise<unknown> {
 		if (this.options.readOnly) {
-			throw this.refuseDock("read-only", "run_script is read_only: cleanUp was not run");
+			throw this.refuseCall("cleanUp", "read-only", "run_script is read_only: cleanUp was not run");
 		}
 		const names = Array.isArray(keep) ? keep.filter((entry): entry is string => typeof entry === "string") : [];
 		this.mayHaveSent = true;
@@ -542,10 +560,14 @@ class ScriptRun {
 
 	async spacesShow(windowId: unknown): Promise<unknown> {
 		if (this.options.readOnly) {
-			throw this.refuseDock("read-only", "run_script is read_only: the Space was not switched");
+			throw this.refuseCall("spaces.show", "read-only", "run_script is read_only: the Space was not switched");
 		}
 		if (typeof windowId !== "number" || !Number.isSafeInteger(windowId) || windowId <= 0) {
-			throw this.refuseDock("invalid-argument", "apple.spaces().show(windowId) takes a window id from list_windows");
+			throw this.refuseCall(
+				"spaces.show",
+				"invalid-argument",
+				"apple.spaces().show(windowId) takes a window id from list_windows",
+			);
 		}
 		try {
 			const shown = await this.session.showSpaceOf(windowId);
@@ -571,7 +593,7 @@ class ScriptRun {
 	menubarObserve(): Promise<unknown> {
 		return this.queue("menubar", async () => {
 			if (this.extrasSession === undefined)
-				throw this.refuseDock("menubar-unavailable", "Menu extras are unavailable");
+				throw this.refuseCall("menubar.observe", "menubar-unavailable", "Menu extras are unavailable");
 			const result = await this.extrasSession.observe();
 			const parsed = parseResult(result).payload;
 			const token = pick(parsed, "observation_token");
@@ -581,7 +603,8 @@ class ScriptRun {
 				? items.filter((item): item is { readonly id: number } => isRecord(item) && typeof item["id"] === "number")
 				: undefined;
 			const failure = describeFailure(result, parsed);
-			if (failure !== undefined) throw this.refuseDock(failure.refused ?? "menubar-observe-failed", failure.message);
+			if (failure !== undefined)
+				throw this.refuseCall("menubar.observe", failure.refused ?? "menubar-observe-failed", failure.message);
 			return parsed;
 		});
 	}
@@ -589,20 +612,32 @@ class ScriptRun {
 	menubarPress(elementId: unknown): Promise<unknown> {
 		return this.queue("menubar", async () => {
 			if (this.options.readOnly)
-				throw this.refuseDock("read-only", "run_script is read_only: menu extra press was not dispatched");
+				throw this.refuseCall(
+					"menubar.press",
+					"read-only",
+					"run_script is read_only: menu extra press was not dispatched",
+				);
 			if (this.signal.aborted) throw this.stopped();
 			if (this.extrasSession === undefined)
-				throw this.refuseDock("menubar-unavailable", "Menu extras are unavailable");
+				throw this.refuseCall("menubar.press", "menubar-unavailable", "Menu extras are unavailable");
 			if (typeof elementId !== "number" || !Number.isSafeInteger(elementId) || elementId < 0)
-				throw this.refuseDock("invalid-argument", "menu extra id must be a non-negative integer");
+				throw this.refuseCall("menubar.press", "invalid-argument", "menu extra id must be a non-negative integer");
 			const token = this.menubarToken;
 			const observed = this.menubarItems?.some((item) => item.id === elementId);
 			this.menubarToken = undefined;
 			this.menubarItems = undefined;
 			if (token === undefined)
-				throw this.refuseDock("needs-observation", "call apple.menubar().observe() before pressing an id");
+				throw this.refuseCall(
+					"menubar.press",
+					"needs-observation",
+					"call apple.menubar().observe() before pressing an id",
+				);
 			if (observed !== true)
-				throw this.refuseDock("menubar-element-not-observed", "press only an observed menu extra id");
+				throw this.refuseCall(
+					"menubar.press",
+					"menubar-element-not-observed",
+					"press only an observed menu extra id",
+				);
 			this.mayHaveSent = true;
 			const result = await this.queueExtrasSession(
 				this.extrasSession,
@@ -610,7 +645,8 @@ class ScriptRun {
 			);
 			const parsed = parseResult(result).payload;
 			const failure = describeFailure(result, parsed);
-			if (failure !== undefined) throw this.refuseDock(failure.refused ?? "menubar-action-failed", failure.message);
+			if (failure !== undefined)
+				throw this.refuseCall("menubar.press", failure.refused ?? "menubar-action-failed", failure.message);
 			return parsed;
 		});
 	}
@@ -631,9 +667,8 @@ class ScriptRun {
 	}
 
 	private async execTerminal(
-		kind: string,
+		kind: "terminal.run" | "terminal.read" | "osascript",
 		call: () => Promise<ToolResult> | ToolResult,
-		app = "Terminal",
 	): Promise<unknown> {
 		const startedAt = Date.now();
 		const n = this.nextAction++;
@@ -643,7 +678,7 @@ class ScriptRun {
 		const failure = describeFailure(result, isRecord(payload) ? payload : {});
 		this.actions.push({
 			n,
-			app,
+			app: SCRIPT_SURFACES[kind],
 			kind,
 			ms: Date.now() - startedAt,
 			status: failure === undefined ? "ok" : `refused:${failure.refused ?? "failed"}`,
@@ -753,7 +788,11 @@ class ScriptRun {
 
 	private refuseDock(refused: string, message: string): ScriptActionError {
 		this.clearDockObservation();
-		const entry = { n: this.nextAction++, app: "Dock", kind: "dock", ms: 0, status: `refused:${refused}` };
+		return this.refuseCall("dock", refused, message);
+	}
+
+	private refuseCall(kind: keyof typeof SCRIPT_SURFACES, refused: string, message: string): ScriptActionError {
+		const entry = { n: this.nextAction++, app: SCRIPT_SURFACES[kind], kind, ms: 0, status: `refused:${refused}` };
 		this.actions.push(entry);
 		this.lastFailure = entry;
 		return new ScriptActionError(message, { kind: "refused", refused });
@@ -857,6 +896,30 @@ class ScriptRun {
 		return next;
 	}
 
+	/**
+	 * Queue `work` on a handle's window: windows of one app overlap, and only their input waits for each other. `step`
+	 * work sends its one input through driverFor, `whole` work holds the app's input from its first step to its last.
+	 */
+	private queueTarget<T>(target: AppTarget, kind: "read" | "step" | "whole", work: () => Promise<T>): Promise<T> {
+		const { app, window } = target;
+		if (!this.options.parallelApps) return this.queue(app, work);
+		const alone = kind === "whole" ? () => this.inputLane.exclusive(app.toLowerCase(), work) : work;
+		if (window === undefined) return this.queue(app, alone);
+		return this.queue(JSON.stringify([app, window]), async () => {
+			const id = await this.windowIdFor(target);
+			return id === undefined ? await alone() : await this.session.inScriptWindow(app, id, alone);
+		});
+	}
+
+	/** The driver of a single step, whose input waits its turn among the app's other windows. */
+	private driverFor(app: string): RunStepDriver {
+		return this.options.parallelApps ? this.inputLane.driver(this.driver, app.toLowerCase()) : this.driver;
+	}
+
+	private tokenKey(app: string, windowId: number | undefined): string {
+		return JSON.stringify([app.toLowerCase(), this.options.parallelApps ? windowId : undefined]);
+	}
+
 	private async exec(
 		app: string,
 		kind: string,
@@ -866,7 +929,7 @@ class ScriptRun {
 		if (this.signal.aborted) {
 			throw this.stopped();
 		}
-		const key = app.toLowerCase();
+		const key = this.tokenKey(app, scope.windowId);
 		const n = this.nextAction++;
 		const startedAt = Date.now();
 		const record = (status: string): ActionRecord => {
@@ -918,11 +981,18 @@ class ScriptRun {
 			});
 		}
 		record(firstString(pick(payload, "effect")) ?? "ok");
+		if (scope.frame && this.options.includeScreenshot && image !== undefined && isRecord(payload)) {
+			const previous = this.frames.length - 1;
+			if (sameImage(this.frames[previous], image)) return { ...payload, frame_index: previous };
+			if (this.frames.length >= MAX_SCRIPT_FRAMES) return { ...payload, frame_dropped: "frame limit reached" };
+			this.frames.push(image);
+			return { ...payload, frame_index: this.frames.length - 1 };
+		}
 		return payload;
 	}
 
 	private async tokenFor(target: AppTarget, needsIds: boolean): Promise<string> {
-		const key = target.app.toLowerCase();
+		const key = this.tokenKey(target.app, target.windowId);
 		const existing = this.tokens.get(key);
 		if (existing !== undefined && sameBinding(target, existing.windowId)) {
 			return existing.token;
@@ -933,7 +1003,7 @@ class ScriptRun {
 				{ kind: "refused", refused: "needs-observation" },
 			);
 		}
-		const windowId = await this.windowIdFor(target);
+		const windowId = target.windowId ?? (await this.windowIdFor(target));
 		await this.exec(
 			target.app,
 			"observe",
@@ -946,7 +1016,7 @@ class ScriptRun {
 				}),
 			{ windowId },
 		);
-		const fresh = this.tokens.get(key);
+		const fresh = this.tokens.get(this.tokenKey(target.app, windowId));
 		if (fresh === undefined) {
 			throw new ScriptActionError(`observing ${describeTarget(target)} returned no observation token`, {
 				kind: "refused",
@@ -1015,7 +1085,7 @@ class ScriptRun {
 		return new ScriptActionError(message, { kind: "refused", refused });
 	}
 
-	observe(target: AppTarget, options: unknown): Promise<unknown> {
+	observe(target: AppTarget, options: unknown, sampling = false): Promise<unknown> {
 		const parsed = observationOptionsSchema.safeParse(observeOptions(options));
 		if (!parsed.success) {
 			const valid = Object.keys(observationOptionsSchema.shape).join(", ");
@@ -1029,10 +1099,10 @@ class ScriptRun {
 					.join("; ")}; valid keys: ${valid}`,
 			);
 		}
-		const { diffOnly, maxElements, includeScreenshot, includeMenuBar, subtreeOf, visibleOnly, elementFormat } =
+		const { diffOnly, maxElements, includeScreenshot, includeMenuBar, subtreeOf, visibleOnly, elementFormat, frame } =
 			parsed.data;
-		return this.queue(target.app, async () => {
-			const windowId = await this.windowIdFor(target);
+		return this.queueTarget(target, "read", async () => {
+			const windowId = target.windowId ?? (await this.windowIdFor(target));
 			return await this.exec(
 				target.app,
 				"observe",
@@ -1040,6 +1110,7 @@ class ScriptRun {
 					this.session.observe({
 						app: target.app,
 						diffOnly: diffOnly === true,
+						...(sampling ? { settleMs: 0 } : {}),
 						includeScreenshot: this.options.includeScreenshot && includeScreenshot !== false,
 						...(typeof maxElements === "number" ? { maxElements } : {}),
 						...(includeMenuBar === undefined ? {} : { includeMenuBar }),
@@ -1048,7 +1119,7 @@ class ScriptRun {
 						...(elementFormat === undefined ? {} : { elementFormat }),
 						...windowOption(windowId),
 					}),
-				{ windowId },
+				{ windowId, frame: frame === true },
 			);
 		});
 	}
@@ -1056,8 +1127,8 @@ class ScriptRun {
 	find(target: AppTarget, query: unknown, options: unknown): Promise<unknown> {
 		const maxResults = pick(options, "maxResults");
 		const maxElements = pick(options, "maxElements");
-		return this.queue(target.app, async () => {
-			const windowId = await this.windowIdFor(target);
+		return this.queueTarget(target, "read", async () => {
+			const windowId = target.windowId ?? (await this.windowIdFor(target));
 			return await this.exec(
 				target.app,
 				"find",
@@ -1128,6 +1199,7 @@ class ScriptRun {
 		steps: readonly RunStep[],
 		expectOptions: unknown,
 		pace?: RunPace,
+		driver: RunStepDriver = this.driver,
 	): Promise<unknown> {
 		const expectInput = pick(expectOptions, "expect");
 		const expectation =
@@ -1142,7 +1214,7 @@ class ScriptRun {
 					target.app,
 					steps,
 					expectation,
-					this.driver,
+					driver,
 					{ fullState: false, includeScreenshot: this.options.includeScreenshot, retainTree: true },
 					{ ...this.control(), ...(pace === undefined ? {} : { pace }) },
 				),
@@ -1151,9 +1223,9 @@ class ScriptRun {
 	}
 
 	step(target: AppTarget, raw: StepObject, expectOptions?: unknown): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "step", async () => {
 			const step = this.parseStep(target.app, raw);
-			return await this.runParsed(target, step.type, [step], expectOptions);
+			return await this.runParsed(target, step.type, [step], expectOptions, undefined, this.driverFor(target.app));
 		});
 	}
 
@@ -1162,7 +1234,8 @@ class ScriptRun {
 	 * With pace "fast" they dispatch back to back, guarded by cheap checks instead of a read before each step.
 	 */
 	batch(target: AppTarget, raws: unknown, options?: unknown, forcedPace?: RunPace): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		const waitsOnly = Array.isArray(raws) && raws.every((raw: unknown) => pick(raw, "type") === "wait_for");
+		return this.queueTarget(target, waitsOnly ? "read" : "whole", async () => {
 			const requested = pick(options, "pace");
 			if (requested !== undefined && requested !== "fast" && requested !== "verified") {
 				throw invalid('pace is "verified" or "fast"');
@@ -1183,7 +1256,7 @@ class ScriptRun {
 
 	/** run_hands from a script: each chunk's keyboard, pointer and vision lanes run at once, chunk after chunk. */
 	hands(target: AppTarget, spec: unknown, options?: unknown): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "whole", async () => {
 			const parsed = handsSpecSchema.safeParse(spec);
 			if (!parsed.success) {
 				throw invalid(
@@ -1233,7 +1306,7 @@ class ScriptRun {
 	}
 
 	verify(target: AppTarget, checks: unknown, options: unknown): Promise<unknown> {
-		return this.queue(target.app, async () => {
+		return this.queueTarget(target, "read", async () => {
 			const request = verifyRequestFrom(checks, options);
 			const token = await this.tokenFor(target, request.checks !== undefined && request.checks.length > 0);
 			return await this.exec(target.app, "verify", () => this.session.verify(token, target.app, request), {
@@ -1334,7 +1407,7 @@ async function perform(
 		case "windows":
 			return await run.windows(first);
 		case "observe":
-			return await run.observe(handle(call.target), first);
+			return await run.observe(handle(call.target), first, second === "watch");
 		case "find":
 			return await run.find(handle(call.target), first, second);
 		case "step":
@@ -1459,9 +1532,27 @@ function pickFailure(payload: Record<string, unknown>): { readonly failure?: unk
 	return failure === undefined ? {} : { failure };
 }
 
-function jsonResult(body: Record<string, unknown>, isError: boolean, image: ToolContent | undefined): ToolResult {
-	const content: ToolContent[] = [{ type: "text", text: JSON.stringify(body) }];
-	if (image !== undefined) {
+function sameImage(left: ToolContent | undefined, right: ToolContent): boolean {
+	return (
+		left !== undefined &&
+		left.type === "image" &&
+		right.type === "image" &&
+		left.data === right.data &&
+		left.mimeType === right.mimeType
+	);
+}
+
+function jsonResult(
+	body: Record<string, unknown>,
+	isError: boolean,
+	image: ToolContent | undefined,
+	frames: readonly ToolContent[] = [],
+): ToolResult {
+	const content: ToolContent[] = [
+		{ type: "text", text: JSON.stringify(frames.length === 0 ? body : { ...body, frames: frames.length }) },
+	];
+	content.push(...frames);
+	if (image !== undefined && frames.length === 0) {
 		content.push(image);
 	}
 	return isError ? { isError: true, content } : { content };
@@ -1532,6 +1623,7 @@ export function registerScriptTools(
 						},
 						false,
 						image,
+						run.frames,
 					);
 				}
 				// A run that only read (or was refused before sending) sent nothing, whatever ended it: retrying it is safe, and
@@ -1544,6 +1636,7 @@ export function registerScriptTools(
 						ok: false,
 						kind: outcome.kind,
 						error: outcome.error,
+						...(outcome.refused === undefined ? {} : { refused: outcome.refused }),
 						...sentNothing,
 						...(run.lastFailure === undefined ? {} : { failedAction: run.lastFailure }),
 						...(outcome.payload === undefined ? {} : { payload: outcome.payload }),
@@ -1551,6 +1644,7 @@ export function registerScriptTools(
 					},
 					true,
 					image,
+					run.frames,
 				);
 			} finally {
 				clearTimeout(timer);

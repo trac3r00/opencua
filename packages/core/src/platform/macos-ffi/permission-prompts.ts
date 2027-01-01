@@ -105,6 +105,7 @@ export type TccDecision = "granted" | "denied" | "none" | "unknown";
 const TCC_SERVICES = {
 	accessibility: "kTCCServiceAccessibility",
 	"screen-recording": "kTCCServiceScreenCapture",
+	microphone: "kTCCServiceMicrophone",
 } as const;
 
 /** TCCAccessPreflight's answers: 0 granted, 1 denied, 2 no decision on record. */
@@ -122,6 +123,7 @@ export function tccDecisionFromCode(code: number): TccDecision {
 }
 
 let tccAccessPreflight: KoffiFunc<(service: CFTypeRef, options: null) => number> | undefined;
+let tccAccessRequest: KoffiFunc<(service: CFTypeRef, options: null, callback: unknown) => void> | undefined;
 
 /**
  * Reads the decision without raising a prompt. AXIsProcessTrusted and CGPreflightScreenCaptureAccess answer only yes
@@ -145,6 +147,32 @@ export function tccDecision(permission: keyof typeof TCC_SERVICES): TccDecision 
 	} catch {
 		return "unknown";
 	}
+}
+
+/**
+ * Checks or requests Microphone access for this process. When already granted it returns true without raising a
+ * dialog; otherwise it triggers macOS's TCC Microphone access request and re-reads the preflight status.
+ */
+export function requestMicrophone(): boolean {
+	if (tccDecision("microphone") === "granted") {
+		return true;
+	}
+	try {
+		tccAccessRequest ??= koffi
+			.load("/System/Library/PrivateFrameworks/TCC.framework/TCC")
+			.func("TCCAccessRequest", "void", ["void *", "void *", "void *"]) as KoffiFunc<
+			(service: CFTypeRef, options: null, callback: unknown) => void
+		>;
+		const service = toCFString(TCC_SERVICES.microphone);
+		try {
+			tccAccessRequest(service, null, null);
+		} finally {
+			cfRelease(service);
+		}
+	} catch {
+		return false;
+	}
+	return tccDecision("microphone") === "granted";
 }
 
 /** Whether this process may send Apple Events to an app (System Settings > Privacy & Security > Automation). */

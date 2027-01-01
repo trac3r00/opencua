@@ -107,7 +107,11 @@ vi.mock("./macos-ffi/ax-observer.js", () => ({
 }));
 vi.mock("./keyboard-fence.js", () => ({
 	awaitKeyboardFence: async () => ({ waited: false, events: 0, elapsedMs: 0 }),
-	awaitAccessibilityWriteSettled: async () => ({ waited: false, events: 0, elapsedMs: 0 }),
+	PendingWrites: class {
+		note(): void {}
+		async settle(): Promise<void> {}
+		clear(): void {}
+	},
 }));
 vi.mock("./macos-frontmost.js", () => ({ frontmostPid: () => (mac.behindPerson ? 1 : PID) }));
 

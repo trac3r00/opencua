@@ -8,14 +8,19 @@ coverage/
 *.tsbuildinfo
 .omo/
 .omc/
+.senpi/
 packages/cua-helper/.build/
 packages/cua-helper/.swiftpm/
 .build/
 Package.resolved
 .gstack/
 
-# Local code-signing keychain and key material (never commit).
-.signing/
+# Local code-signing keychain and key material (never commit). No trailing slash: a local
+# checkout may hold .signing as a symlink, which a directory-only pattern does not match.
+.signing
+
+# pnpm-lock.yaml is the lockfile of record; running bun in the checkout writes a stray bun.lock.
+bun.lock
 
 # Copied into the mcp package by its prepack script.
 packages/mcp/skills/

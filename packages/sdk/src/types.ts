@@ -28,6 +28,7 @@ import type {
 	StopStatusSource,
 	WindowInfo,
 } from "@opencua/core";
+import type { WindowsHostComputerOptions } from "@opencua/core/windows";
 import type { Observation } from "./observation.js";
 
 export type AppTarget = string | number;
@@ -42,7 +43,9 @@ export interface PermissionsReport {
 
 export interface OpenCUAOptions {
 	readonly computer?: ComputerInterface;
+	readonly platform?: NodeJS.Platform;
 	readonly hostOptions?: MacOSHostComputerOptions;
+	readonly windowsHostOptions?: WindowsHostComputerOptions;
 	readonly delivery?: InputDelivery;
 	readonly stopSwitch?: StopStatusSource;
 	readonly defaultObserveOptions?: AppStateOptions;
@@ -88,6 +91,12 @@ export interface DragActionOptions {
 	readonly duration?: number;
 	readonly waypoints?: readonly Point[];
 	readonly button?: ComputerUseMouseButton;
+	readonly modifiers?: ReadonlyArray<KeyModifierName>;
+}
+
+export interface PinchActionOptions {
+	readonly target?: ActionTarget;
+	readonly duration?: number;
 	readonly modifiers?: ReadonlyArray<KeyModifierName>;
 }
 
@@ -183,6 +192,17 @@ export type Step =
 	| {
 			readonly kind: "scroll";
 			readonly options: ScrollOptions;
+			readonly expect?: StepExpectation;
+	  }
+	| {
+			readonly kind: "hover";
+			readonly target: ActionTarget;
+			readonly expect?: StepExpectation;
+	  }
+	| {
+			readonly kind: "pinch";
+			readonly scale: number;
+			readonly options?: PinchActionOptions;
 			readonly expect?: StepExpectation;
 	  }
 	| {

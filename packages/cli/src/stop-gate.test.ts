@@ -17,9 +17,12 @@ const INPUT_COMMANDS = [
 	"type",
 	"key",
 	"keypress",
+	"apps menu",
+	"apps pinch",
 	"apps set-value",
 	"apps perform-action",
 	"apps select-text",
+	"browser read",
 ];
 const READ_ONLY_COMMANDS = [
 	"screenshot",

@@ -87,7 +87,7 @@ describe("#given a failing overlay daemon #when querying state #then it resolves
 	it("#given a deadline and a misbehaving socket #when queryState runs #then it resolves null within the deadline after at most 3 attempts (invariant inv-679)", async () => {
 		const run = await forAllAsync(
 			gen.tuple(
-				gen.pick([0, -5, 1, 5, 10, Number.NaN]),
+				gen.pick([0, -5, 1, 5, 10, Number.NaN, 150, 151, 350]),
 				gen.pick(["throws", "errors", "ends", "oversized", "malformed", "silent"]),
 			),
 			async ([deadlineMs, behavior]) => {
@@ -116,22 +116,32 @@ describe("#given a failing overlay daemon #when querying state #then it resolves
 				let settled: { readonly result: unknown; readonly elapsed: number } | undefined;
 				try {
 					const started = Date.now();
-					const querying = transport.queryState?.({ deadlineMs }).then((result) => {
+					const querying = transport.queryState({ deadlineMs }).then((result) => {
 						settled = { result, elapsed: Date.now() - started };
 					});
 					await vi.runAllTimersAsync();
+					if (settled === undefined) {
+						throw new Error(
+							`queryState pending after timer drain: ${behavior}, deadline ${deadlineMs}, attempts ${attempts}`,
+						);
+					}
 					await querying;
 				} finally {
 					jest.useRealTimers();
 				}
-				if (settled === undefined) throw new Error("queryState still pending once no timer was left");
-				expect(settled.result ?? null).toBeNull();
+				expect(settled.result).toBeNull();
 				expect(attempts).toBeLessThanOrEqual(3);
-				expect(settled.elapsed).toBeLessThanOrEqual(Number.isNaN(deadlineMs) ? 10 : Math.max(0, deadlineMs));
+				if (!Number.isFinite(deadlineMs) || deadlineMs <= 0) expect(attempts).toBe(0);
+				if (deadlineMs > 0 && behavior === "throws") {
+					const expectedAttempts = Math.min(3, Math.ceil(deadlineMs / 150));
+					expect(attempts).toBe(expectedAttempts);
+					expect(settled.elapsed).toBe((expectedAttempts - 1) * 150);
+				}
+				expect(settled.elapsed).toBeLessThanOrEqual(Number.isFinite(deadlineMs) ? Math.max(0, deadlineMs) : 0);
 			},
-			{ cases: 30 },
+			{ cases: 200 },
 		);
-		expect(run.cases).toBe(30);
+		expect(run.cases).toBe(200);
 	});
 });
 

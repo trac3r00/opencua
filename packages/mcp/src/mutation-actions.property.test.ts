@@ -183,31 +183,23 @@ it.failing(
 	},
 );
 
-it.failing(
-	"#given pressAtPosition succeeds k times then fails #when an AXError press falls back to a pointer click #then exactly pressCount presses are delivered (invariant inv-1398)",
-	async () => {
-		const run = await forAllAsync(
-			gen.map(gen.tuple<[number, number]>(gen.int(1, 4), gen.int(0, 3)), ([count, k]) => ({
-				count,
-				k: Math.min(k, count - 1),
-			})),
-			async (c) => {
-				reset(AX_ERROR);
-				const input = { element_index: "3", click_count: c.count } as ClickActionInput;
-				await click(
-					fake({ delivery: "background", frame: VALID, pressOk: (call) => call <= c.k }),
-					PID,
-					OBS,
-					input,
-				);
-				const viaPointer = state.effects.clicks.reduce((sum, entry) => sum + entry.count, 0);
-				expect(state.effects.delivered + viaPointer).toBe(c.count);
-			},
-			{ cases: 200 },
-		);
-		expect(run.cases).toBe(200);
-	},
-);
+it("#given pressAtPosition succeeds k times then fails #when an AXError press falls back to a pointer click #then exactly pressCount presses are delivered (invariant inv-1398)", async () => {
+	const run = await forAllAsync(
+		gen.map(gen.tuple<[number, number]>(gen.int(1, 4), gen.int(0, 3)), ([count, k]) => ({
+			count,
+			k: Math.min(k, count - 1),
+		})),
+		async (c) => {
+			reset(AX_ERROR);
+			const input = { element_index: "3", click_count: c.count } as ClickActionInput;
+			await click(fake({ delivery: "background", frame: VALID, pressOk: (call) => call <= c.k }), PID, OBS, input);
+			const viaPointer = state.effects.clicks.reduce((sum, entry) => sum + entry.count, 0);
+			expect(state.effects.delivered + viaPointer).toBe(c.count);
+		},
+		{ cases: 200 },
+	);
+	expect(run.cases).toBe(200);
+});
 
 it.failing(
 	"#given a resolved target with a malformed frame and hoverFirst #when clickResolvedTarget runs #then computer.move never receives a non-finite point (invariant inv-1401)",

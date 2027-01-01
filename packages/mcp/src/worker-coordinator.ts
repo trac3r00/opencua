@@ -7,6 +7,7 @@ import {
 	withCursorIdentity,
 } from "@opencua/core";
 import type { ClaimHolderScope, CursorOwner, GuardedComputerInterface } from "@opencua/core";
+import { AppInputLane } from "./app-input-lane.js";
 import type { GuardedSession, MutationOptions, RunControl, RunStepDriver, VerifyRequest } from "./guarded-session.js";
 import { notificationsEnabled, postNotification } from "./notify.js";
 import { createRunStepDriver } from "./step-actions.js";
@@ -135,8 +136,8 @@ export class WorkerCoordinator {
 	private readonly workers = new Map<string, WorkerState>();
 	private readonly adopted = new Set<string>();
 	private attendedTail: Promise<void> = Promise.resolve();
-	/** The last input step queued per app pid: window workers of one app send input one step at a time. */
-	private readonly inputTails = new Map<number, Promise<void>>();
+	/** Window workers of one app send input one step at a time. */
+	private readonly inputLane = new AppInputLane<number>();
 	private closed = false;
 	private closePromise: Promise<void> | undefined;
 
@@ -292,19 +293,19 @@ export class WorkerCoordinator {
 			this.workers.set(workerKey(sessionId, assignment.worker_id), worker);
 			return worker;
 		});
+		// Keep every app claimed until all sibling reads finish, even when one fails.
+		const settled = await Promise.allSettled(
+			provisional.map(async (worker) => ({
+				worker,
+				observed: await this.observeState(worker, {
+					// A bounded table, not every worker's full tree: a worker that needs more observes again.
+					maxElements: 250,
+					elementFormat: "table",
+					...options,
+				}),
+			})),
+		);
 		try {
-			const settled = await Promise.allSettled(
-				provisional.map(async (worker) => ({
-					worker,
-					observed: await this.observeState(worker, {
-						// A bounded table, not every worker's full tree: a worker that needs more observes again.
-						maxElements: 250,
-						elementFormat: "table",
-						...options,
-					}),
-				})),
-			);
-			// Keep every app claimed until all sibling reads finish, even when one fails.
 			const observations = settled.map((outcome) => {
 				if (outcome.status === "rejected") {
 					throw outcome.reason;
@@ -341,6 +342,12 @@ export class WorkerCoordinator {
 				};
 			});
 		} catch (error: unknown) {
+			// Even the successful siblings' tokens were never handed out. Retire them before dropping their lanes.
+			for (const outcome of settled) {
+				if (outcome.status === "fulfilled" && outcome.value.observed.observation_token !== undefined) {
+					this.session.revokeToken(outcome.value.observed.observation_token);
+				}
+			}
 			for (const worker of provisional) {
 				this.workers.delete(workerKey(sessionId, worker.assignment.worker_id));
 				this.releaseWindowClaims(worker);
@@ -525,7 +532,7 @@ export class WorkerCoordinator {
 				: AbortSignal.any([executionOptions.signal, activeRun.signal]);
 		try {
 			const bare = createRunStepDriver(this.computer);
-			const driver = this.inputTurns(
+			const driver = this.inputLane.driver(
 				sharedRun === undefined ? bare : this.leasedDriver(bare, worker, sharedRun),
 				worker.pid,
 			);
@@ -653,39 +660,17 @@ export class WorkerCoordinator {
 		};
 	}
 
-	/**
-	 * The driver whose input steps take turns per app: background keystrokes reach the app's key window, not a chosen
-	 * one, and a click or press in another window of the app can make that window key, so workers on different windows
-	 * of one app never send input at the same time.
-	 */
-	private inputTurns(driver: RunStepDriver, pid: number): RunStepDriver {
-		return {
-			...driver,
-			dispatch: (step, targetPid, observation, actions, options) => {
-				const send = () => driver.dispatch(step, targetPid, observation, actions, options);
-				if (INPUTLESS_STEP_TYPES.has(step.type)) return send();
-				const turn = (this.inputTails.get(pid) ?? Promise.resolve()).then(send);
-				const tail = turn.then(
-					() => undefined,
-					() => undefined,
-				);
-				this.inputTails.set(pid, tail);
-				void tail.then(() => {
-					if (this.inputTails.get(pid) === tail) this.inputTails.delete(pid);
-				});
-				return turn;
-			},
-		};
-	}
-
 	/** A worker this process assigned, or one another opencua process assigned that this one now acts for. */
 	private lookup(workerId: string, sessionId = DEFAULT_WORKER_SESSION): WorkerState | undefined {
 		const key = workerKey(sessionId, workerId);
 		const cached = this.workers.get(key);
+		if (cached !== undefined && !this.adopted.has(key)) return cached;
+		const shared = this.registry?.find(key);
 		// An adopted worker lives only while the lease it was adopted under does: a release in the assigning process
 		// ends it here too, together with any token this process issued for it. A later claim of the same worker id by
 		// anyone is a different worker, adopted afresh below.
-		if (cached !== undefined && this.adopted.has(key) && this.registry?.find(key)?.lease !== cached.lease) {
+		if (cached !== undefined) {
+			if (shared !== undefined && shared.lease === cached.lease) return cached;
 			if (cached.assignment.observation_token !== undefined) {
 				this.session.revokeToken(cached.assignment.observation_token);
 			}
@@ -693,9 +678,7 @@ export class WorkerCoordinator {
 			this.workers.delete(key);
 			this.adopted.delete(key);
 		}
-		const local = this.workers.get(key);
-		const shared = local === undefined ? this.registry?.find(key) : undefined;
-		if (shared === undefined) return local;
+		if (shared === undefined) return undefined;
 		const worker: WorkerState = {
 			assignment: {
 				worker_id: workerId,
@@ -798,6 +781,34 @@ export class WorkerCoordinator {
 		this.workers.clear();
 	}
 
+	/** Check the window behind the token, not just the requested id or the (sometimes omitted) state windowId. */
+	private checkObservedWindow(worker: WorkerState, fields: Record<string, unknown>): void {
+		const { window_id, cursor_id, worker_id } = worker.assignment;
+		if (window_id === undefined) return;
+		const actual = withCursorIdentity(cursor_id, () => this.computer.getInputObservation(worker.pid)?.windowId);
+		const shown = fields["windowId"];
+		const consistent = actual !== undefined && (shown === undefined || shown === actual);
+		if (consistent && actual === window_id) return;
+		// A guarded read may follow this document's dialog, but never into a sibling's assigned window.
+		const followed = fields["followed_window"];
+		if (
+			consistent &&
+			typeof followed === "object" &&
+			followed !== null &&
+			"window_id" in followed &&
+			followed.window_id === actual &&
+			"reason" in followed &&
+			followed.reason === "dialog_opened" &&
+			!this.localHolders(worker.pid).some((other) => !this.isBranch(other) && other.assignment.window_id === actual)
+		) {
+			return;
+		}
+		throw workerConflict(
+			`worker "${worker_id}" requested window ${window_id} but got input window ${actual ?? "unknown"}` +
+				`${shown === undefined ? "" : ` and state window ${shown}`}; check list_windows and observe again`,
+		);
+	}
+
 	private async observeState(worker: WorkerState, options: WorkerObservationOptions): Promise<WorkerObservation> {
 		if (
 			worker.assignment.observation !== undefined &&
@@ -820,11 +831,18 @@ export class WorkerCoordinator {
 				),
 			worker.assignment.cursor_owner,
 		);
-		const previous = worker.assignment.observation;
-		if (previous !== undefined && payload(previous)["bundleId"] !== payload(result)["bundleId"]) {
-			throw new Error(`worker "${worker.assignment.worker_id}" app identity changed; release and reassign it`);
+		const fields = payload(result);
+		const token = fields["observation_token"];
+		try {
+			const previous = worker.assignment.observation;
+			if (previous !== undefined && payload(previous)["bundleId"] !== fields["bundleId"]) {
+				throw new Error(`worker "${worker.assignment.worker_id}" app identity changed; release and reassign it`);
+			}
+			if (typeof token === "string") this.checkObservedWindow(worker, fields);
+		} catch (error: unknown) {
+			if (typeof token === "string") this.session.revokeToken(token);
+			throw error;
 		}
-		const token = payload(result)["observation_token"];
 		const { worker_id, task, app, cursor_id, cursor_owner } = worker.assignment;
 		return {
 			session_id: worker.session,

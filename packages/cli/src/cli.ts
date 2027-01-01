@@ -5,28 +5,15 @@ import * as nodeModule from "node:module";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import type {
-	ComputerInterface,
-	KeyOptions,
-	MacOSHostComputer,
-	MacOSHostComputerOptions,
-	PointerMode,
-	ScrollOptions,
-} from "@opencua/core";
-import { StopSwitch, resolveStateDir } from "@opencua/core/light";
+import type { ComputerInterface, KeyOptions, PointerMode, ScrollOptions } from "@opencua/core";
 import { Command } from "commander";
-import { registerBuddyCommands } from "./buddy-commands.js";
-import { registerDaemonCommands } from "./daemon-commands.js";
-import { forwardToDaemon } from "./daemon.js";
+import { registerBrowserCommands } from "./browser-commands.js";
 import { IN_HELPER_ENV, needsHelperPermissions } from "./helper-route.js";
-import { approvalFromEnv, createHostComputer, resolveTargetPid } from "./host-computer.js";
-import { registerHudCommands } from "./hud-commands.js";
-import { registerKnowledgeCommands } from "./knowledge-commands.js";
 import { resolveLayout } from "./layout.js";
-import { registerLeaseCommands } from "./lease-commands.js";
-import { registerLifecycleCommands, resolveCursorMotion } from "./lifecycle-commands.js";
+import { registerPhoneCommands } from "./phone-commands.js";
 import {
 	type GlobalOptions,
+	type HostOptions,
 	type ReadCommandHost,
 	registerAppsListCommand,
 	registerAppsStateCommand,
@@ -36,8 +23,7 @@ import {
 	registerWindowsListCommand,
 } from "./read-commands.js";
 import { registerSkillsCommands } from "./skills-command.js";
-import { registerSpaceCommands } from "./space-commands.js";
-import { commandPathOf, isInputCommand, stopRefusalFor } from "./stop-gate.js";
+import { appActions, hostPermissions, hostWindows } from "./windows-routing.js";
 
 // Every CLI run is a fresh process that compiles @opencua/core again; Node's on-disk compile cache keeps that
 // compiled code between runs. Runtimes without it (older Node, Bun under test) simply compile as before; the
@@ -144,6 +130,40 @@ program
 		"--background",
 		"deliver input without changing the frontmost app or moving the cursor (the default; kept for scripts that pass it)",
 	);
+
+if (process.argv.length === 3 && (process.argv[2] === "--version" || process.argv[2] === "-V")) {
+	await program.parseAsync().catch(handleError);
+}
+
+const [
+	{ StopSwitch, resolveStateDir },
+	{ assertAppsInputMode, registerAppsInputCommands },
+	{ registerBuddyActionCommand },
+	{ registerBuddyCommands },
+	{ registerDaemonCommands },
+	{ forwardToDaemon },
+	{ approvalFromEnv, createHostComputer, deliveryFromEnv, resolveTargetPid },
+	{ registerHudCommands },
+	{ registerKnowledgeCommands },
+	{ registerLeaseCommands },
+	{ registerLifecycleCommands, resolveCursorMotion, runBuddyPermissionsGrant },
+	{ registerSpaceCommands },
+	{ commandPathOf, isInputCommand, stopRefusalFor },
+] = await Promise.all([
+	import("@opencua/core/light"),
+	import("./apps-input.js"),
+	import("./buddy-action.js"),
+	import("./buddy-commands.js"),
+	import("./daemon-commands.js"),
+	import("./daemon.js"),
+	import("./host-computer.js"),
+	import("./hud-commands.js"),
+	import("./knowledge-commands.js"),
+	import("./lease-commands.js"),
+	import("./lifecycle-commands.js"),
+	import("./space-commands.js"),
+	import("./stop-gate.js"),
+]);
 
 // The read commands are defined once (read-commands.ts) and shared with the daemon, so both print the same output.
 const inProcessReads: ReadCommandHost = {
@@ -279,6 +299,17 @@ program
 	.argument("<mode>", "pointer | scroll | thinking")
 	.action(async (mode: string) => {
 		const normalized: PointerMode = mode === "scroll" || mode === "thinking" ? mode : "pointer";
+		if (process.platform === "win32") {
+			const { setWindowsCursorMode } = await import("./windows-host-computer.js");
+			const acknowledged =
+				program.opts<GlobalOptions>().cursor !== false && (await setWindowsCursorMode(normalized));
+			writeActionOutput(
+				"cursor-mode",
+				{ mode: normalized, acknowledged },
+				acknowledged ? `Cursor mode: ${normalized}` : `Cursor mode not applied: ${normalized}`,
+			);
+			return;
+		}
 		const { NOOP_POINTER_OVERLAY, agentCursorEnabled, createCursorOverlay } = await import("@opencua/core");
 		// Drive the shared overlay daemon directly (it persists across commands).
 		// setMode writes to the daemon socket asynchronously; await briefly so the
@@ -357,7 +388,7 @@ permissionsCommand
 		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
 	)
 	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
-		const permissions = await macOSPermissions();
+		const permissions = await hostPermissions();
 		const status = await permissions.check(kind, bundleId);
 		writeOutput(status, status);
 	});
@@ -371,19 +402,25 @@ permissionsCommand
 		"for apple-events: the app to be controlled, which must be running (default com.apple.finder)",
 	)
 	.action(async (kind: PermissionKind, bundleId: string | undefined) => {
-		const permissions = await macOSPermissions();
-		await permissions.request(kind, bundleId);
+		const [permissions, { requestPermissionIfNeeded }] = await Promise.all([
+			hostPermissions(),
+			import("./permission-guide.js"),
+		]);
+		const { alreadyGranted } = await requestPermissionIfNeeded(permissions, kind, bundleId);
+		if (alreadyGranted) {
+			writeOutput({ ok: true, kind, alreadyGranted: true }, `${kind} permission is already granted`);
+			return;
+		}
 		writeOutput({ ok: true, kind }, `Requested ${kind} permission`);
 	});
 
-const windowsCommand = program.command("windows").description("Inspect macOS windows");
+const windowsCommand = program.command("windows").description("Inspect windows");
 
 windowsCommand
 	.command("active")
 	.description("Print active window")
 	.action(async () => {
-		const { MacOSWindows } = await import("@opencua/core");
-		const activeWindow = await new MacOSWindows().active();
+		const activeWindow = await (await hostWindows()).active();
 		writeOutput(activeWindow, formatUnknown(activeWindow));
 	});
 
@@ -393,27 +430,30 @@ const appsCommand = program.command("apps").description("Inspect running apps an
 
 registerAppsListCommand(appsCommand, inProcessReads);
 registerAppsStateCommand(appsCommand, inProcessReads);
+registerAppsInputCommands(appsCommand, { withComputer, writeOutput, stopSwitch: new StopSwitch() });
 
 appsCommand
 	.command("set-value <app> <elementIndex> <value>")
 	.description("Set the value of a settable accessibility element (e.g. a text field)")
-	.action(async (app: string, elementIndex: string, value: string) => {
+	.action(async (app: string, rawIndex: string, value: string) => {
+		const elementIndex = parseElementIndexForCli(rawIndex);
 		await withComputer(async (computer) => {
 			const pid = await resolveAppPidForCli(computer, app);
-			const { setElementValue } = await import("@opencua/core");
-			await setElementValue(computer, pid, parseElementIndexForCli(elementIndex), value);
-			writeOutput({ ok: true, app, pid, elementIndex: Number(elementIndex) }, "ok");
+			const { setElementValue } = await appActions();
+			await setElementValue(computer, pid, elementIndex, value);
+			writeOutput({ ok: true, app, pid, elementIndex }, "ok");
 		});
 	});
 
 appsCommand
 	.command("perform-action <app> <elementIndex> <action>")
 	.description("Perform an AX action on an element (e.g. AXPress, AXRaise)")
-	.action(async (app: string, elementIndex: string, action: string) => {
+	.action(async (app: string, rawIndex: string, action: string) => {
+		const elementIndex = parseElementIndexForCli(rawIndex);
 		await withComputer(async (computer) => {
 			const pid = await resolveAppPidForCli(computer, app);
-			await computer.performAction(pid, parseElementIndexForCli(elementIndex), action);
-			writeOutput({ ok: true, app, pid, elementIndex: Number(elementIndex), action }, "ok");
+			await computer.performAction(pid, elementIndex, action);
+			writeOutput({ ok: true, app, pid, elementIndex, action }, "ok");
 		});
 	});
 
@@ -427,18 +467,19 @@ appsCommand
 	.action(
 		async (
 			app: string,
-			elementIndex: string,
+			rawIndex: string,
 			options: { text?: string; prefix?: string; suffix?: string; selection?: string },
 		) => {
+			const elementIndex = parseElementIndexForCli(rawIndex);
 			await withComputer(async (computer) => {
 				const pid = await resolveAppPidForCli(computer, app);
-				await computer.selectText(pid, parseElementIndexForCli(elementIndex), {
+				await computer.selectText(pid, elementIndex, {
 					selection: parseSelectionForCli(options.selection),
 					...(options.text !== undefined ? { text: options.text } : {}),
 					...(options.prefix !== undefined ? { prefix: options.prefix } : {}),
 					...(options.suffix !== undefined ? { suffix: options.suffix } : {}),
 				});
-				writeOutput({ ok: true, app, pid, elementIndex: Number(elementIndex) }, "ok");
+				writeOutput({ ok: true, app, pid, elementIndex }, "ok");
 			});
 		},
 	);
@@ -446,7 +487,9 @@ appsCommand
 program
 	.command("stop")
 	.description(
-		"Stop computer use for every opencua agent on this Mac; only `opencua resume` lifts it (keyboard chord: Control+Option+Command)",
+		process.platform === "win32"
+			? "Stop computer use for agents sharing this Windows state directory until `opencua resume`"
+			: "Stop computer use for every opencua agent on this Mac; only `opencua resume` lifts it (keyboard chord: Control+Option+Command)",
 	)
 	.option("--reason <text>", "why computer use is being stopped", "stopped by user")
 	.action((options: { reason: string }) => {
@@ -460,6 +503,31 @@ program
 	.action(() => {
 		const wasStopped = new StopSwitch().resume();
 		writeOutput({ stopped: false, wasStopped }, wasStopped ? "computer use resumed" : "computer use was not stopped");
+	});
+
+program
+	.command("password <action>")
+	.description(
+		"Your Mac password for password windows an agent meets: set, remove or status. Kept in your login keychain and entered only after you approve that window with Touch ID",
+	)
+	.action(async (action: string) => {
+		if (!["set", "remove", "status"].includes(action)) throw new Error("password takes set, remove or status");
+		const { runPasswordHelper } = await import("@opencua/core");
+		if (action === "set") process.stderr.write("Enter the password in the OpenCUA window on this Mac's screen.\n");
+		const answer = await runPasswordHelper([action], resolveLayout().helperApp);
+		if (answer === "") throw new Error("the OpenCUA helper app did not answer; run opencua doctor");
+		process.stdout.write(answer);
+		const result: unknown = JSON.parse(answer);
+		if (
+			typeof result !== "object" ||
+			result === null ||
+			!("saved" in result) ||
+			typeof result.saved !== "boolean" ||
+			"reason" in result ||
+			(action !== "status" && result.saved !== (action === "set"))
+		) {
+			process.exitCode = 1;
+		}
 	});
 
 program
@@ -477,7 +545,11 @@ program
 
 registerLifecycleCommands(program, { isJsonOutput });
 registerHudCommands(program, { isJsonOutput });
-registerBuddyCommands(program, { isJsonOutput });
+registerBuddyActionCommand(program, { prepare: relaunchInHelper });
+registerBuddyCommands(program, {
+	isJsonOutput,
+	runSetup: (options) => runBuddyPermissionsGrant({ open: options.openPanes, wait: options.wait }, isJsonOutput()),
+});
 registerKnowledgeCommands(program, { isJsonOutput });
 registerLeaseCommands(program, { isJsonOutput });
 registerSkillsCommands(program);
@@ -486,6 +558,8 @@ registerSpaceCommands(program, {
 	stateDir: resolveStateDir(),
 	entryScript: fileURLToPath(import.meta.url),
 });
+registerPhoneCommands(program);
+registerBrowserCommands(program);
 
 // Refuse input commands while the stop switch is on, before any command code can send input.
 program.hook("preAction", (_program, actionCommand) => {
@@ -495,6 +569,7 @@ program.hook("preAction", (_program, actionCommand) => {
 		throw new Error(refusal);
 	}
 	const options = program.opts<GlobalOptions>();
+	assertAppsInputMode(commandPath, options, process.platform, deliveryFromEnv(process.env));
 	if (
 		isInputCommand(commandPath) &&
 		!commandPath.includes(" ") &&
@@ -548,16 +623,16 @@ function relaunchInHelper(): void {
 }
 
 /** Resolve an app name/bundleId to a pid, reusing the same matching as `apps state`. */
-async function resolveAppPidForCli(computer: MacOSHostComputer, app: string): Promise<number> {
-	const { getAppStateForApp } = await import("@opencua/core");
+async function resolveAppPidForCli(computer: ComputerInterface, app: string): Promise<number> {
+	const { getAppStateForApp } = await appActions();
 	const state = await getAppStateForApp(computer, app);
 	return state.pid;
 }
 
 /** Element indices address the AX tree from `apps state`; reject junk rather than sending NaN. */
 function parseElementIndexForCli(raw: string): number {
-	const index = Number(raw);
-	if (!Number.isInteger(index) || index < 0) {
+	const index = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+	if (!Number.isSafeInteger(index)) {
 		throw new Error(`Invalid element index "${raw}": expected a non-negative integer`);
 	}
 	return index;
@@ -583,15 +658,16 @@ function readPackageJson(): PackageJson {
 }
 
 async function withComputer<T>(
-	action: (computer: MacOSHostComputer) => Promise<T>,
-	hostOptions: MacOSHostComputerOptions = {},
+	action: (computer: ComputerInterface) => Promise<T>,
+	hostOptions: HostOptions = {},
 ): Promise<T> {
 	const options = program.opts<GlobalOptions>();
-	const computer = await createHostComputer({
-		cursorRequested: options.cursor !== false,
-		appApproval: approvalFromEnv(process.env),
-		hostOptions,
-	});
+	const spec = { cursorRequested: options.cursor !== false, appApproval: approvalFromEnv(process.env), hostOptions };
+	if (process.platform === "win32") {
+		const { withWindowsComputer } = await import("./windows-host-computer.js");
+		return await withWindowsComputer(spec, options, action);
+	}
+	const computer = await createHostComputer(spec);
 	try {
 		computer.setTarget(await resolveTargetPid(options));
 		return await action(computer);
@@ -618,8 +694,10 @@ async function clickWithButton(
 	}
 }
 
+/** A whole decimal integer (optionally signed, spaces around it ignored); "12abc", "1.9" or "1e3" is refused, not truncated. */
 function parseInteger(value: string, name: string): number {
-	const number = Number.parseInt(value, 10);
+	const text = value.trim();
+	const number = /^[+-]?\d+$/.test(text) ? Number(text) : Number.NaN;
 	if (!Number.isSafeInteger(number)) {
 		throw new Error(`${name} must be an integer`);
 	}
@@ -746,11 +824,6 @@ function writeOutput(jsonValue: unknown, humanValue: string): void {
 
 function writeActionOutput(action: string, args: Record<string, unknown>, humanValue: string): void {
 	writeOutput({ ok: true, action, args }, humanValue);
-}
-
-async function macOSPermissions() {
-	const { MacOSPermissions } = await import("@opencua/core");
-	return new MacOSPermissions();
 }
 
 function formatUnknown(value: unknown): string {

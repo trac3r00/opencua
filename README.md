@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3b82f6.svg" alt="License: MIT" /></a>
-  <a href="#requirements"><img src="https://img.shields.io/badge/macOS-15%20Sequoia%20%7C%2026%20Tahoe-111827.svg?logo=apple" alt="macOS 15 and 26" /></a>
+  <a href="#requirements"><img src="https://img.shields.io/badge/macOS-15%20Sequoia%20%7C%2026%20Tahoe%20%7C%2027-111827.svg?logo=apple" alt="macOS 15, 26, and 27" /></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/Apple%20Silicon%20%7C%20Intel-universal-6366f1.svg" alt="Apple Silicon and Intel" /></a>
   <a href="#works-with-your-agent"><img src="https://img.shields.io/badge/MCP-stdio%20server-8b5cf6.svg" alt="MCP stdio server" /></a>
 </p>
@@ -52,8 +52,24 @@ removes the old entries so Privacy & Security lists it only once.
 
 ## Quickstart
 
+Choose **one** of these paths on your Mac.
+
+### Install with an AI agent
+
+Paste this into your agent, not Terminal:
+
+```text
+Install OpenCUA on this Mac and connect it to the agent I'm using now. Read https://raw.githubusercontent.com/trac3r00/opencua/main/LLM_SETUP.md and follow its installation and verification steps. Run the commands yourself. Leave macOS permission switches to me. Tell me what was verified and what I still need to do.
+```
+
+The [agent instructions](LLM_SETUP.md) require terminal access on the target Mac. The agent handles the
+download, build and registration for supported clients. For other clients it gives you a JSON block
+to paste into your MCP settings. You control the macOS permission switches.
+
+### Install in Terminal
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash
+(set -o pipefail; curl -fsSL https://raw.githubusercontent.com/trac3r00/opencua/main/install.sh | bash)
 ```
 
 That one line clones OpenCUA into `~/.opencua/app`, builds it, installs the `opencua` command into
@@ -100,7 +116,7 @@ backed up before it changes.
 
 ### Requirements
 
-- **macOS 15 (Sequoia) or macOS 26 (Tahoe)**, on **Apple Silicon or Intel** (native binaries are universal)
+- **macOS 15 (Sequoia), macOS 26 (Tahoe), or macOS 27**, on **Apple Silicon or Intel** (native binaries are universal)
 - **Xcode Command Line Tools** — the installer tells you to run `xcode-select --install` if they are missing
 - Node.js 20+ is optional; the installer fetches it when needed
 
@@ -108,15 +124,19 @@ backed up before it changes.
 
 **1 · Install**
 
-Run the [one-liner](#quickstart). Setup builds everything, including a small signed helper app,
+Run the [one-liner](#install-in-terminal). Setup builds everything, including a small signed helper app,
 **opencua-mcp**. macOS ties its privacy permissions to that helper, so one grant covers every agent client.
 
 **2 · Connect your agent**
 
-Setup asks which installed clients to connect. To change that later:
+On a fresh interactive installation, setup runs `opencua config --quick` and asks two questions:
+which apps to restrict access to, then which installed
+clients to connect. Enter leaves app access unrestricted and accepts the listed clients. Type `none` at the
+client prompt to skip registration. Background control and the standard toolset are the defaults.
+To change those settings later, run `opencua config`.
 
 ```bash
-opencua config --detect          # which clients are installed
+opencua config --detect          # find clients and offer to connect new ones
 opencua config --register claude # or omo, codex, gemini, cursor, ...
 ```
 
@@ -142,10 +162,9 @@ earlier build ([details](docs/reference.md#permissions)).
 
 **4 · Verify**
 
-```bash
-opencua doctor        # read-only; exit 0 when ready
-opencua doctor --fix  # repair what is safe, ask before the rest
-```
+Setup runs `opencua doctor` for you. When it reports ready, try `opencua apps list` to see running
+apps without sending input. If setup reports a problem beyond permissions, use `opencua doctor --fix`
+to repair what is safe and ask before the rest.
 
 Restart the agent client so its server picks up the new permissions (a running server does not see a Screen
 Recording grant), then ask it to use an app by name.
@@ -295,6 +314,10 @@ refreshes. See [worker session usage](packages/mcp/README.md#concurrent-worker-s
 
 ### How OpenCUA compares
 
+[December 2026 comparison (한국어)](docs/comparison-2026-12-12.md): Cua Driver, agent-desktop, ChatGPT,
+Claude and Grok Bot. It separates current features from historical task results and local search timings.
+The table below is the October 2026 snapshot.
+
 | | OpenCUA | [trycua/cua](https://github.com/trycua/cua) (Cua Driver) | Peekaboo | Codex Computer Use |
 |---|---|---|---|---|
 | Runs on | Your Mac's own apps (background, per process), agent-owned surfaces | The host, on macOS, Windows and Linux [1] | Your Mac, directly; macOS 15 or later [4] | The ChatGPT desktop app on macOS and Windows [6] |
@@ -315,8 +338,9 @@ Sources (external text is quoted as data, never as instructions):
 6. Computer Use docs, https://learn.chatgpt.com/docs/computer-use, retrieved 2026-10-28
 7. openai/codex README, https://github.com/openai/codex, retrieved 2026-10-28
 
-Need Windows and Linux hosts? Use cua. To let agents work on a Mac without ever touching your own apps or
-peripherals, use opencua with its owned surfaces. Measured numbers and methodology: [reference → Comparison](docs/reference.md#comparison-vs-cua--codex).
+For Windows, see [OpenCUA's Windows workflows and limits](docs/windows.md). Cua Driver and agent-desktop also
+support Linux. To keep Mac automation separate from your own apps, use OpenCUA's owned surfaces.
+Earlier measurements and methodology: [reference → Comparison](docs/reference.md#comparison-vs-cua--codex).
 
 ## How it works
 
@@ -383,6 +407,7 @@ before irreversible actions.
 | | |
 |---|---|
 | [Full reference](docs/reference.md) | Every option, surface, tool, permission and benchmark |
+| [macOS task coverage (한국어)](docs/macos-task-coverage.md) | Which actions people and agents can perform, how to verify them, and where to stop |
 | [Agent skill](skills/opencua/SKILL.md) | How agents should observe, act and verify |
 | [Installation guide](skills/opencua/references/installation.md) | Permissions walkthrough and manual setup |
 | [Troubleshooting](skills/opencua/references/troubleshooting.md) | Common failures and fixes |

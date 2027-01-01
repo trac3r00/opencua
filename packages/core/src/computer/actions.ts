@@ -57,13 +57,24 @@ type AppNaming = Pick<AppInfo, "name" | "bundleId" | "path">;
 function appNames(candidate: Pick<AppInfo, "name" | "path">): string[] {
 	const names = [candidate.name.toLowerCase()];
 	const bundleFile = candidate.path
-		?.split("/")
+		?.split(/[/\\]+/)
 		.filter((part) => part.length > 0)
 		.pop();
 	if (bundleFile !== undefined) {
-		names.push(bundleFile.toLowerCase().replace(/\.app$/, ""));
+		names.push(bundleFile.toLowerCase().replace(/\.(?:app|exe)$/, ""));
 	}
 	return names;
+}
+
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/])/;
+
+/**
+ * An absolute bundle or executable path in a comparable form (trailing separators dropped, lowercase: the default
+ * macOS and Windows volumes ignore case); undefined for a name or bundle id.
+ */
+function comparablePath(value: string): string | undefined {
+	const trimmed = value.trim();
+	return ABSOLUTE_PATH.test(trimmed) ? trimmed.replace(/(?<=.)[/\\]+$/, "").toLowerCase() : undefined;
 }
 
 /** Every lowercase key an app answers to: its names and its bundle id. */
@@ -77,8 +88,7 @@ function appKeys(candidate: AppNaming): string[] {
  */
 export function findMatchingApp(apps: readonly AppInfo[], app: string): AppInfo | undefined {
 	const normalizedApp = app.trim().toLowerCase();
-	// "zoom.us.app" names the bundle file; the request as given is still tried first, since a bundle id can end in .app.
-	const withoutSuffix = normalizedApp.replace(/\.app$/, "");
+	const withoutSuffix = normalizedApp.replace(/\.(?:app|exe)$/, "");
 	const triesSuffixless = withoutSuffix.length > 0 && withoutSuffix !== normalizedApp;
 	return (
 		apps.find((candidate) => namesAppExactly(candidate, app)) ??
@@ -106,6 +116,11 @@ function similarApps(apps: readonly AppInfo[], app: string): AppInfo[] {
 
 /** Whether `app`, as given, is this app's display name, bundle file name or bundle id. */
 function namesAppExactly(candidate: AppNaming, app: string): boolean {
+	// A path names one installation, never another copy with the same bundle file name (issue #85).
+	const requestedPath = comparablePath(app);
+	if (requestedPath !== undefined) {
+		return candidate.path !== undefined && comparablePath(candidate.path) === requestedPath;
+	}
 	return appKeys(candidate).includes(app.trim().toLowerCase());
 }
 
@@ -119,7 +134,10 @@ export async function stillNamesApp(computer: ComputerInterface, app: string, pi
 	return identity !== undefined && namesAppExactly(identity, app);
 }
 
-export async function resolveAppPid(computer: ComputerInterface, app: string): Promise<number> {
+export async function resolveAppPid(
+	computer: Pick<ComputerInterface, "listApps" | "listAppIdentities">,
+	app: string,
+): Promise<number> {
 	const normalizedApp = app.trim().toLowerCase();
 	if (normalizedApp.length === 0) {
 		throw new Error("app must be a non-empty app name, bundle id, or pid");

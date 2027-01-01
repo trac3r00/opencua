@@ -68,15 +68,21 @@ export function registerSurfaceTools(server: McpServer, computer: GuardedCompute
 				frame: { x, y, width, height },
 				pointers: input.pointers ?? (board ? "multi" : "single"),
 			});
-			const deadline = Date.now() + WINDOW_WAIT_MS;
-			while (Date.now() < deadline) {
-				if ((await computer.listApps()).some((app) => app.pid === surface.pid)) {
-					return textResult(JSON.stringify({ pid: surface.pid, app: String(surface.pid), title: surface.title }));
+			try {
+				const deadline = Date.now() + WINDOW_WAIT_MS;
+				while (Date.now() < deadline) {
+					if ((await computer.listApps()).some((app) => app.pid === surface.pid)) {
+						return textResult(
+							JSON.stringify({ pid: surface.pid, app: String(surface.pid), title: surface.title }),
+						);
+					}
+					await new Promise((resolve) => setTimeout(resolve, 100));
 				}
-				await new Promise((resolve) => setTimeout(resolve, 100));
+				throw new Error(`owned surface ${surface.pid} did not show a window within ${WINDOW_WAIT_MS} ms`);
+			} catch (error) {
+				closeOwnedSurface(surface.pid);
+				throw error;
 			}
-			closeOwnedSurface(surface.pid);
-			throw new Error(`owned surface ${surface.pid} did not show a window within ${WINDOW_WAIT_MS} ms`);
 		},
 	);
 }

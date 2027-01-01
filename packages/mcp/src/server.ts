@@ -60,24 +60,44 @@ export const SERVER_BUNDLE = "mcp-server.bundle.js";
  * the compiled modules. A TypeScript-only rebuild (the watch in `pnpm dev`) leaves the bundle behind its sources, and
  * then it must not run. `modified` answers a file's modification time; `names` are the files of the directory.
  */
-export function serverModuleName(names: readonly string[], modified: (name: string) => number): string {
-	if (!names.includes(SERVER_BUNDLE)) {
-		return "mcp-server.js";
+export function serverModuleName(
+	names: readonly string[],
+	modified: (name: string) => number,
+	platform: NodeJS.Platform = "darwin",
+): string {
+	const bundle = platform === "win32" ? "windows-mcp-server.bundle.js" : SERVER_BUNDLE;
+	const entry = platform === "win32" ? "windows-mcp-server.js" : "mcp-server.js";
+	if (!names.includes(bundle)) {
+		return entry;
 	}
-	const bundled = modified(SERVER_BUNDLE);
-	const stale = names.some((name) => name.endsWith(".js") && name !== SERVER_BUNDLE && modified(name) > bundled);
-	return stale ? "mcp-server.js" : SERVER_BUNDLE;
+	const bundled = modified(bundle);
+	const stale = names.some((name) => name.endsWith(".js") && name !== bundle && modified(name) > bundled);
+	return stale ? entry : bundle;
 }
 
 function serverModuleUrl(): URL {
 	const directory = fileURLToPath(new URL(".", import.meta.url));
-	const name = serverModuleName(readdirSync(directory), (file) => statSync(join(directory, file)).mtimeMs);
+	const name = serverModuleName(
+		readdirSync(directory),
+		(file) => statSync(join(directory, file)).mtimeMs,
+		process.platform,
+	);
 	return new URL(`./${name}`, import.meta.url);
 }
 
 async function run(): Promise<void> {
 	const requestIndex = process.argv.indexOf(PERMISSION_REQUEST_FLAG);
-	if (process.argv.includes(SELF_CHECK_FLAG)) {
+	if (process.platform === "win32") {
+		if (requestIndex !== -1) throw new Error("macOS permission prompts are not available on Windows");
+		const windows: typeof import("./windows-mcp-server.js") = await import(serverModuleUrl().href);
+		if (process.argv.includes(SELF_CHECK_FLAG)) {
+			armProcessDeadline(SELF_CHECK_DEADLINE_MS);
+			const report = await windows.windowsSelfCheck();
+			process.stdout.write(`${JSON.stringify(report)}\n`, () => process.exit(0));
+			return;
+		}
+		await windows.main();
+	} else if (process.argv.includes(SELF_CHECK_FLAG)) {
 		armProcessDeadline(SELF_CHECK_DEADLINE_MS);
 		const { selfCheckReport } = await import("./self-check.js");
 		process.stdout.write(`${JSON.stringify(selfCheckReport())}\n`, () => process.exit(0));

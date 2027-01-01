@@ -120,6 +120,82 @@ Choose the smallest read that can answer the concrete question:
 An unchanged accessibility tree is not proof that an action failed. Read the
 action's effect, evidence and escalation; do not replay a non-idempotent action.
 
+## Watch instead of observing again and again
+
+When the next step depends on something the app does by itself (a download
+finishing, a sheet appearing, a list filling, a value counting up), do not call
+`get_app_state` in a loop from the model. Each of those calls is a whole model
+turn. Watch inside one `run_script` call instead:
+
+```js
+const app = apple.app("Safari");
+const seen = await app.watch({
+  timeoutMs: 15000,
+  until: (event) => event.added.some((element) => element.label === "Done"),
+});
+return { stop: seen.stopped_by, last: seen.events.at(-1)?.counts };
+```
+
+Each event lists what appeared, went away or changed (with the old `from`
+label and value), and when. `stopped_by` is `until` or `timeout`; an empty
+`events` list means no change was detected in the samples. Verify the final
+state before acting, especially with a partial tree. `watch` only reads.
+
+For a model that takes video or image sequences, call `run_script` with
+`include_screenshot: true` and `watch({ frames: true, ... })`: the reply then
+carries the window's image at the start and at each change (up to 8, oldest
+first, consecutive byte-identical images share an index), `first_frame_index`
+names the starting picture and each event's `frame_index` names its picture.
+`app.observe({ frame: true })` keeps one frame the same way.
+
+## Choose the agent interface
+
+For a local read, use `opencua --json apps state Finder --max-elements 250`.
+For a specific observed window, add `--window-id <id>`. A missing permission
+(exit 3) is not an empty app. `opencua daemon status` checks the warm read
+service; `opencua daemon start` starts it for repeated CLI reads. Only stop a
+daemon you started. It never handles input.
+
+For continuous decisions inside a local TypeScript agent, iterate
+`session.live({ intervalMs: 1000, maxDurationMs: 30000 })` on a window-bound
+SDK session. Inspect `frame.changes` and `frame.image` together. Break on the
+desired condition, verify the target, then act. `forwardLiveVideo` passes
+images to a caller-supplied session only when explicitly invoked. Never send
+private window contents to an external provider without authorization.
+
+## Reduce model round trips
+
+Batching avoids model round trips, not the native work of each read. See
+`docs/evidence/mcp-transport-cost-2026-12-15.md` for the measured limits.
+
+1. Observe once, then put every known step in one `run_steps` batch or one
+   `run_script`, with `expect` or `verify` at the end.
+2. Wait with `wait_for` (a step) or `app.watch` (a script), never with repeated
+   observations from the model.
+3. Use `profile: "fast"` (no image) unless pixels decide the next step.
+4. Act on the reply: an action reply carries the next `observation_token` and
+   what changed, so a fresh `get_app_state` after every action is wasted.
+
+## Finder with no window open
+
+Finder often has no window. Its observation is then `windowless`: the desktop
+and its items come first, then the menu bar. The desktop items are for reading.
+To work in a folder without bringing Finder forward, call
+`open_app` with `name: "Finder"` and `file` set to the folder's absolute path
+(for example `/Users/<you>/Desktop`), then observe the window it opens. Menu
+commands such as `File > New Finder Window` also work with the windowless token.
+Close a window you opened with `invoke_menu` `File > Close Window` when done.
+
+## System Settings without changing preferences
+
+Use `get_app_state` with `app: "System Settings"` and `profile: "fast"`.
+On `APP_NOT_RUNNING`, use `open_app` with `name: "System Settings"`. In the
+observed sidebar, choose the unique button with the requested pane name and
+`Press`, not a static heading with the same text. Click its observed ID with
+`expect: {window_title: "Appearance"}` for the Appearance pane. Verify the same
+window ID and resulting title. Navigation does not authorize changing a toggle.
+Only if this session launched the app, close it with `open_app` and `quit: true`.
+
 ## Bounded batches and drawing
 
 Use `run_steps` for a coherent sequence of at most 20 known steps. It validates

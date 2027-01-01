@@ -7,6 +7,8 @@ import {
 	OWNED_SURFACE_BUNDLE_ID,
 	StopSwitch,
 	currentSystemPrompts,
+	fileControlStateSource,
+	fillSavedPassword,
 	getRunningApplications,
 	listWindows,
 	onlineDisplaysWithSpaces,
@@ -34,6 +36,7 @@ import type {
 } from "@opencua/core";
 import { activityHudDisabled, defaultActivityFeed } from "@opencua/core/light";
 import { resolveStateDir } from "@opencua/core/stop";
+import { unsupportedActionMap } from "./action-map.js";
 import { AppleScriptGuardSession } from "./applescript-session.js";
 import { registerCapabilityTools, registerSkillResources } from "./capability-tools.js";
 import { cleanupLedger, nativeCleanupDeps } from "./cleanup-ledger.js";
@@ -41,8 +44,9 @@ import { elementQueryFromInput, registerDesktopMutationTools } from "./desktop-m
 import { listDisplaysResult } from "./display-list-result.js";
 import { DockGuardSession } from "./dock-session.js";
 import { ExtrasGuardSession } from "./extras-session.js";
-import { installFreshObservation } from "./fresh-observation.js";
+import { withFreshObservation } from "./fresh-observation.js";
 import { installFrontAppReport, leftInFront } from "./front-app-report.js";
+import { registerGoalTools } from "./goal-tools.js";
 import { GuardedSession } from "./guarded-session.js";
 import { registerHandsTools } from "./hands-tools.js";
 import { detectHost, spawnGuidance } from "./host-detection.js";
@@ -55,9 +59,11 @@ import {
 } from "./native-policy.js";
 import { profileDefaults } from "./observation-profile.js";
 import { registerParallelTools } from "./parallel-tools.js";
+import { registerPasswordTools } from "./password-tools.js";
+import { registerPhoneTools } from "./phone-tools.js";
 import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
-import { type SessionFacts, installReplyEconomy } from "./reply-economy.js";
+import { ReplyLedger, type SessionFacts, compactToolResult } from "./reply-economy.js";
 import { rulesForApp, rulesProfileLoader, rulesProfilePath } from "./rules-profile.js";
 import { NO_SCREEN, ScreenSession, nativeScreenSources, screenTargetOf } from "./screen-session.js";
 import { registerScriptTools } from "./script-tools.js";
@@ -70,6 +76,7 @@ import { activityReporter, agentLabel, cursorHarnessName, installToolActivity } 
 import { installToolErrorEnvelope } from "./tool-errors.js";
 import { installLeanToolList, installToolsetFilter } from "./tool-list.js";
 import { toolNamesFor } from "./tool-names.js";
+import { type ToolResult, withAnswerFields } from "./tool-result.js";
 import {
 	emptySchema,
 	findElementsSchema,
@@ -115,13 +122,21 @@ class ComputerMcpServer extends McpServer {
 		sessionFacts: SessionFacts,
 	) {
 		super(SERVER_INFO, { instructions: serverInstructionsFor(toolset, replies) });
-		// The first installed is the last to see an answer: a fresh observation is added to the error envelope's answer,
-		// and the whole of it is then written compactly.
+		// Validate once at the SDK boundary, normalize failures, then refresh and compact in that order.
 		if (replies === "compact") {
-			installReplyEconomy(this, sessionFacts);
-			installFreshObservation(this, (app, windowId) => this.session.observeAgain(app, windowId));
+			const ledger = new ReplyLedger(sessionFacts);
+			installToolErrorEnvelope(this, async (call, result, parse) => {
+				const fresh = await withFreshObservation(
+					call,
+					result,
+					(app, id) => this.session.observeAgain(app, id),
+					parse,
+				);
+				return compactToolResult(ledger, call, fresh, parse);
+			});
+		} else {
+			installToolErrorEnvelope(this);
 		}
-		installToolErrorEnvelope(this);
 		installLeanToolList(this);
 		this.server.onclose = () => {
 			this.stopChord?.stop();
@@ -131,7 +146,6 @@ class ComputerMcpServer extends McpServer {
 			});
 			this.dockSession.close();
 			this.terminalSession.close();
-			this.appleScriptSession.close();
 			this.appleScriptSession.close();
 			this.extrasSession.close();
 			this.systemUi.close();
@@ -204,6 +218,8 @@ export function createMcpServer(
 				true,
 		});
 	}
+	const controlState =
+		options?.controlState ?? (computer === undefined ? fileControlStateSource(resolveStateDir()) : undefined);
 	const session = new GuardedSession(
 		resolvedComputer,
 		windowProbe ?? (computer === undefined ? createNativeWindowProbe() : undefined),
@@ -211,6 +227,7 @@ export function createMcpServer(
 		systemPromptProbe ?? (computer === undefined ? currentSystemPrompts : undefined),
 		stopGate,
 		options?.hotFramesSource,
+		controlState,
 	);
 	const loadRules =
 		options?.rulesProfile ?? (computer === undefined ? rulesProfileLoader(rulesProfilePath()) : undefined);
@@ -281,11 +298,13 @@ export function createMcpServer(
 		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 		delivery: resolvedComputer.delivery ?? "background",
 		probeHost: probeHostCapabilities,
+		cursor: resolvedComputer,
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
 		...options?.systemUi,
 	});
 	const screen = new ScreenSession(
 		options?.screen ?? (computer === undefined && process.platform === "darwin" ? nativeScreenSources() : NO_SCREEN),
+		controlState,
 	);
 	const workers = new WorkerCoordinator(
 		session,
@@ -327,7 +346,12 @@ export function createMcpServer(
 	if (computer === undefined && !activityHudDisabled(process.env)) {
 		const reporter = activityReporter(defaultActivityFeed(resolveStateDir()), () => agentLabel(host()));
 		installToolActivity(server, reporter);
-		process.once("exit", reporter.clear);
+		const previousOnClose = server.server.onclose;
+		server.server.onclose = () => {
+			(reporter.disconnect ?? reporter.clear)();
+			previousOnClose?.();
+		};
+		process.once("exit", reporter.disconnect ?? reporter.clear);
 	}
 	installToolsetFilter(server, toolNamesFor(toolset));
 	// Each server process is one agent or subagent connection: every cursor it draws is labeled with its harness.
@@ -436,20 +460,26 @@ export function createMcpServer(
 			include_menu_bar,
 			subtree_of,
 			element_format,
+			action_goal,
 		}) => {
+			const unranked = (result: ToolResult): ToolResult =>
+				action_goal === undefined
+					? result
+					: withAnswerFields(result, { action_map: unsupportedActionMap(action_goal, "unsupported_target") });
 			const systemUiTarget = systemUiTargetOf(app);
 			if (systemUiTarget !== undefined) {
-				return await systemUi.observe(
-					systemUiTarget,
-					max_elements === undefined ? {} : { maxElements: max_elements },
+				return unranked(
+					await systemUi.observe(systemUiTarget, max_elements === undefined ? {} : { maxElements: max_elements }),
 				);
 			}
 			const screenTarget = screenTargetOf(app);
 			if (screenTarget !== undefined) {
-				return await screen.observe(screenTarget, {
-					includeScreenshot: include_screenshot ?? profile === "visual",
-					...(max_elements === undefined ? {} : { maxElements: max_elements }),
-				});
+				return unranked(
+					await screen.observe(screenTarget, {
+						includeScreenshot: include_screenshot ?? profile === "visual",
+						...(max_elements === undefined ? {} : { maxElements: max_elements }),
+					}),
+				);
 			}
 			const defaults = profileDefaults(profile);
 			return await session.observe({
@@ -467,6 +497,7 @@ export function createMcpServer(
 				...(include_menu_bar === undefined ? {} : { includeMenuBar: include_menu_bar }),
 				...(subtree_of === undefined ? {} : { subtreeOf: subtree_of }),
 				...(element_format === undefined ? {} : { elementFormat: element_format }),
+				...(action_goal === undefined ? {} : { actionGoal: action_goal }),
 			});
 		},
 	);
@@ -508,6 +539,7 @@ export function createMcpServer(
 	// Standard and full register the same modules: the profile's name list (installToolsetFilter) keeps what each offers.
 	if (toolset !== "lean") {
 		registerDesktopMutationTools(server, session, resolvedComputer, systemUi, screen);
+		registerGoalTools(server, session, resolvedComputer);
 		server.registerTool(
 			"run_applescript",
 			{
@@ -524,7 +556,7 @@ export function createMcpServer(
 		);
 		registerHandsTools(server, session, resolvedComputer);
 		registerPowerTools(server, session, resolvedComputer);
-		registerParallelTools(server, session, resolvedComputer);
+		registerParallelTools(server, session, resolvedComputer, screen);
 		registerWorkerTools(server, workers, () => spawnGuidance(host().name, resolvedComputer.delivery ?? "attended"));
 		registerSurfaceTools(server, resolvedComputer);
 		registerRecordingTools(server, session, resolvedComputer);
@@ -533,6 +565,14 @@ export function createMcpServer(
 			options?.virtualSpaceSource ??
 				(computer === undefined ? nativeVirtualSpaceSource(resolveStateDir()) : undefined),
 		);
+		registerPhoneTools(server, options?.phoneClient);
+		registerPasswordTools(server, {
+			fill:
+				options?.passwordFiller ??
+				(computer === undefined ? fillSavedPassword : async () => ({ filled: false, reason: "helper-failed" })),
+			allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
+			...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
+		});
 	}
 	registerHumanTools(server, session);
 	registerVisualTools(server, session);
@@ -547,13 +587,13 @@ export function createMcpServer(
 	);
 	registerCapabilityTools(server, {
 		delivery: resolvedComputer.delivery,
-		probeHost: probeHostCapabilities,
+		probeHost: options?.capabilityHostProbe ?? probeHostCapabilities,
 		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 		stop: stopGate,
 		toolset,
 		toolNames: toolNamesFor(toolset),
 		host,
-		toolUsage: () => toolUsage.snapshot(),
+		toolUsage: (opts) => toolUsage.snapshot(opts),
 		presence: readUserPresence,
 		desktop: async () => {
 			const spaces = await session.spacesLayout();

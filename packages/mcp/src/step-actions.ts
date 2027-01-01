@@ -5,14 +5,20 @@ import { validateElement, validateKeyboardTarget } from "./guarded-session.js";
 import {
 	click,
 	drag,
+	gestureObservation,
+	hover,
 	performSecondaryAction,
+	pinch,
 	pressKeys,
+	requireHover,
+	requirePinch,
 	scroll,
 	selectText,
 	setValue,
 	typeText,
 	validateClick,
 	validateDrag,
+	validatePinch,
 } from "./mutation-actions.js";
 import { dispatchPowerStep } from "./power-tools.js";
 import type { StepFind } from "./scroll-find.js";
@@ -153,6 +159,8 @@ function validateStep(
 	if ("find" in step && step.find !== undefined && step.target === undefined) {
 		throw new Error(`${step.type} gives find, which needs a target to look for`);
 	}
+	// A named target defers only the lookup, not validation of the gesture itself.
+	if (step.type === "pinch") validatePinch(step, observation);
 	if (stepControl(step) !== undefined) {
 		const clickPoint = step.type === "click" && (step.x !== undefined || step.y !== undefined);
 		const other = ("element_index" in step && step.element_index !== undefined) || clickPoint;
@@ -176,7 +184,10 @@ function validateStep(
 	}
 	switch (step.type) {
 		case "click":
+		case "hover":
 			validateClick(step, observation);
+			return;
+		case "pinch":
 			return;
 		case "drag":
 			validateDrag(step, observation);
@@ -227,6 +238,10 @@ async function dispatchStep(
 		return power;
 	}
 	switch (step.type) {
+		case "hover":
+			return await hover(computer, targetPid, gestureObservation(computer, observation), step);
+		case "pinch":
+			return await pinch(computer, targetPid, gestureObservation(computer, observation), step);
 		case "click":
 			return step.context === true
 				? await withContextClick(() => click(computer, targetPid, observation, step, actions))
@@ -266,6 +281,8 @@ export function createRunStepDriver(computer: GuardedComputerInterface): RunStep
 		resolveAtPoint: resolveStepAtPoint,
 		validate: (step, observation) => {
 			validateStep(step, observation, computer.delivery);
+			if (step.type === "hover") requireHover(computer);
+			if (step.type === "pinch") requirePinch(computer);
 			if (step.type === "open_url") {
 				host.assertUrlAllowed?.(step.url);
 			}

@@ -106,30 +106,27 @@ describe("run step schemas", () => {
 		expect(run.cases).toBe(15);
 	});
 
-	it.failing(
-		"#given an element step with element_index and target present or absent #when runStepSchema parses it #then it accepts exactly when one of them is given (invariant inv-1630)",
-		() => {
-			const bases: Record<string, unknown>[] = [
-				{ type: "click" },
-				{ type: "perform_secondary_action", action: "AXPress" },
-				{ type: "set_value", value: "x" },
-				{ type: "select_text" },
-				{ type: "scroll", direction: "down" },
-			];
-			const run = exhaustive<[Record<string, unknown>, boolean, boolean]>(
-				[bases, [false, true], [false, true]],
-				(base, withIndex, withTarget) => {
-					const step = {
-						...base,
-						...(withIndex ? { element_index: "1" } : {}),
-						...(withTarget ? { target: { role: "button" } } : {}),
-					};
-					expect(runStepSchema.safeParse(step).success).toBe(withIndex !== withTarget);
-				},
-			);
-			expect(run.cases).toBe(20);
-		},
-	);
+	it("#given an element step with element_index and target present or absent #when runStepSchema parses it #then it accepts exactly when one of them is given (invariant inv-1630)", () => {
+		const bases: Record<string, unknown>[] = [
+			{ type: "click" },
+			{ type: "perform_secondary_action", action: "AXPress" },
+			{ type: "set_value", value: "x" },
+			{ type: "select_text" },
+			{ type: "scroll", direction: "down" },
+		];
+		const run = exhaustive<[Record<string, unknown>, boolean, boolean]>(
+			[bases, [false, true], [false, true]],
+			(base, withIndex, withTarget) => {
+				const step = {
+					...base,
+					...(withIndex ? { element_index: "1" } : {}),
+					...(withTarget ? { target: { role: "button" } } : {}),
+				};
+				expect(runStepSchema.safeParse(step).success).toBe(withIndex !== withTarget);
+			},
+		);
+		expect(run.cases).toBe(20);
+	});
 
 	it("#given a coordinate value for any click or drag coordinate field #when the schema accepts it #then it is a finite number (invariant inv-1631)", () => {
 		const tool = { app: "Finder", observation_token: "t" };

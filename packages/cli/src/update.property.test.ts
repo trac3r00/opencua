@@ -3,9 +3,9 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { forAll, gen } from "@opencua/test-support";
-import { HELPER_INPUTS_STAMP } from "./doctor.js";
+import { HELPER_INPUTS_STAMP, nativeOutputNames } from "./doctor.js";
 import type { Git, GitResult } from "./update.js";
-import { runUpdate } from "./update.js";
+import { classifyLocalChanges, runUpdate } from "./update.js";
 
 let root = "";
 let checkout = "";
@@ -44,6 +44,39 @@ function fakeGit(): Git {
 
 const WARNING = /^warning: /m;
 const NOTE = "its permission grants stay";
+
+describe("native output restoration", () => {
+	it("keeps the restore boundary fixed when setup gains more outputs", () => {
+		const paths = [...nativeOutputNames(), "build-inputs.sha256"].map((name) => `packages/core/native/${name}`);
+		const changes = classifyLocalChanges(paths.map((path) => ` M ${path}`).join("\n"));
+		expect(changes.derived.sort()).toEqual([
+			"packages/core/native/build-inputs.sha256",
+			"packages/core/native/cursor-overlay",
+			"packages/core/native/libsckit.dylib",
+		]);
+		expect(changes.blocking).toEqual(
+			paths.filter((path) => !changes.derived.includes(path)).map((path) => ` M ${path}`),
+		);
+	});
+
+	it("blocks untracked, unknown, staged, deleted, renamed and lookalike paths", () => {
+		const path = "packages/core/native/cursor-overlay";
+		const lines = [
+			`?? ${path}`,
+			` M ${path}.m`,
+			`M  ${path}`,
+			`MM ${path}`,
+			` D ${path}`,
+			`R  notes -> ${path}`,
+			` M notes -> ${path}`,
+			`UU ${path}`,
+			"?? packages/core/native/build-inputs.sha256",
+			" M packages/core/native/outputs.txt",
+			" M packages/core/native/unknown",
+		];
+		expect(classifyLocalChanges(lines.join("\n"))).toEqual({ blocking: lines, derived: [] });
+	});
+});
 
 describe("runUpdate grants message", () => {
 	it("#given a helper stamp that differs from the digest #when runUpdate rebuilds #then the message matches rebuildKeepsGrants (fix 7251df5)", () => {

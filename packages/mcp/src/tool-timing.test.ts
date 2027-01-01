@@ -7,6 +7,7 @@ import {
 	TimingHeartbeat,
 	ToolUsageRegistry,
 	finishToolResult,
+	installToolTiming,
 	mergeTiming,
 } from "./tool-timing.js";
 
@@ -57,6 +58,17 @@ describe("#given 400 seeded tool results #when timing and refs are applied #then
 });
 
 describe("#given a tool usage registry #when samples exceed its bounded ring #then counters remain exact", () => {
+	it("reports independent tail latency for each tool using only its latest 512 samples", () => {
+		const registry = new ToolUsageRegistry();
+		for (let i = 0; i < 512; i++) registry.record("read", 900, false, 10);
+		for (let i = 1; i <= 512; i++) registry.record("read", i, false, 10);
+		registry.record("write", 20, true, 2);
+		expect(registry.snapshot().by_tool).toMatchObject({
+			read: { calls: 1024, bytes: 10240, p50_ms: 256, p95_ms: 487, max_ms: 512 },
+			write: { calls: 1, errors: 1, p50_ms: 20, p95_ms: 20, max_ms: 20 },
+		});
+	});
+
 	it("retains exact calls, errors, and bytes after eviction", () => {
 		const registry = new ToolUsageRegistry(() => 123);
 		for (let index = 0; index < 600; index++) registry.record("capture", index, index % 3 === 0, 2);
@@ -81,6 +93,18 @@ describe("#given recorded latencies #when snapshotting #then quantiles use neare
 });
 
 describe("#given JSON tool output #when timing is merged #then existing capture timing remains", () => {
+	it("preserves structured results, metadata and text annotations through both timing paths", () => {
+		for (const text of ['{"ok":true}', "plain text"]) {
+			const item = { type: "text" as const, text, annotations: { priority: 0.5 } };
+			const result = { content: [item], structuredContent: { value: 42 }, _meta: { source: "driver" } };
+			for (const finish of [mergeTiming, finishToolResult]) {
+				const timed = finish(result, { total: 1 });
+				expect(timed).toMatchObject({ structuredContent: result.structuredContent, _meta: result._meta });
+				expect(timed.content.at(-1)).toMatchObject({ annotations: item.annotations });
+			}
+		}
+	});
+
 	it("merges timing into the final JSON object", () => {
 		const result = mergeTiming(
 			{ content: [{ type: "text", text: '{"ok":true,"timing_ms":{"capture":12}}' }] },
@@ -183,6 +207,34 @@ describe("#given a progress token #when a heartbeat runs #then progress increase
 		expect(clears).toBe(1);
 	});
 
+	it("recovers after both synchronous and asynchronous send failures", async () => {
+		let tick: (() => void) | undefined;
+		let sends = 0;
+		const heartbeat = new TimingHeartbeat({
+			progressToken: 0,
+			now: () => Number.NaN,
+			schedule: (fn) => {
+				tick = fn;
+				return {};
+			},
+			cancel: () => {},
+			send: () => {
+				sends++;
+				if (sends === 1) throw new Error("disconnected");
+				if (sends === 2) return Promise.reject(new Error("rejected"));
+				return undefined;
+			},
+		});
+		heartbeat.start();
+		tick?.();
+		tick?.();
+		await Promise.resolve();
+		tick?.();
+		heartbeat.stop();
+		tick?.();
+		expect(sends).toBe(3);
+	});
+
 	it("does not schedule without a progress token", () => {
 		let schedules = 0;
 		const heartbeat = new TimingHeartbeat({
@@ -197,5 +249,92 @@ describe("#given a progress token #when a heartbeat runs #then progress increase
 		heartbeat.start();
 
 		expect(schedules).toBe(0);
+	});
+});
+
+describe("#given installToolTiming #when tools run #then replies carry trace_id, separated timing phases, and metadata-only traces", () => {
+	it("records trace_id, handler/format/total timings, per-app stats and wrong-window failures without screen content", async () => {
+		const registered = new Map<string, (...args: unknown[]) => Promise<ToolResult>>();
+		const fakeServer = {
+			registerTool: (name: string, _config: unknown, callback: (...args: unknown[]) => Promise<ToolResult>) => {
+				registered.set(name, callback);
+			},
+		};
+		const usage = new ToolUsageRegistry(() => 500);
+		installToolTiming(fakeServer as never, usage);
+
+		fakeServer.registerTool("click", { inputSchema: {} }, async () => ({
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({
+						actionDispatched: true,
+						effect: "confirmed",
+						ocrText: "secret-screen-payload",
+					}),
+				},
+			],
+		}));
+		fakeServer.registerTool("type_text", { inputSchema: {} }, async () => ({
+			isError: true,
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify({
+						actionDispatched: false,
+						effect: "refused",
+						reason: "window-changed",
+					}),
+				},
+			],
+		}));
+
+		const okRes = await registered.get("click")?.({ app: "System Settings" }, { _meta: { traceId: "tr_custom_1" } });
+		const okBody = JSON.parse(okRes?.content[0]?.type === "text" ? okRes.content[0].text : "{}") as Record<
+			string,
+			unknown
+		>;
+		expect(okBody["trace_id"]).toBe("tr_custom_1");
+		expect(okBody["timing_ms"]).toMatchObject({
+			handler: expect.any(Number),
+			format: expect.any(Number),
+			total: expect.any(Number),
+			bytes: expect.any(Number),
+		});
+
+		const errRes = await registered.get("type_text")?.({ app: "System Settings" }, {});
+		const errBody = JSON.parse(errRes?.content[0]?.type === "text" ? errRes.content[0].text : "{}") as Record<
+			string,
+			unknown
+		>;
+		expect(errBody["trace_id"]).toEqual(expect.stringMatching(/^tr_[0-9a-f]{12}$/));
+
+		const baseSnap = usage.snapshot();
+		expect(baseSnap.by_app).toBeUndefined();
+		expect(baseSnap.recent_traces).toBeUndefined();
+
+		const tracedSnap = usage.snapshot({ includeTraces: true });
+		expect(tracedSnap.by_app?.["System Settings"]).toMatchObject({
+			calls: 2,
+			errors: 1,
+			wrong_window: 1,
+		});
+		expect(tracedSnap.recent_traces).toHaveLength(2);
+		expect(tracedSnap.recent_traces?.[0]).toMatchObject({
+			trace_id: "tr_custom_1",
+			tool: "click",
+			app: "System Settings",
+			ok: true,
+			effect: "confirmed",
+			verified: true,
+		});
+		expect(tracedSnap.recent_traces?.[1]).toMatchObject({
+			tool: "type_text",
+			app: "System Settings",
+			ok: false,
+			reason: "window-changed",
+			wrong_window: true,
+		});
+		expect(JSON.stringify(tracedSnap.recent_traces)).not.toContain("secret-screen-payload");
 	});
 });

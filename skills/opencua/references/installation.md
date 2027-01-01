@@ -1,7 +1,7 @@
 # Installation and local permissions
 
-OpenCUA runs on the Mac being controlled, in its logged-in graphical session: macOS 15 (Sequoia)
-or macOS 26 (Tahoe), on Apple Silicon or Intel. Older macOS versions are not supported; setup and the
+OpenCUA runs on the Mac being controlled, in its logged-in graphical session: macOS 15 (Sequoia),
+macOS 26 (Tahoe), or macOS 27, on Apple Silicon or Intel. Older macOS versions are not supported; setup and the
 doctor refuse them. Autonomous harnesses should use the guarded MCP server. See
 [harness configuration](harnesses.md) for OpenClaw/Hermes examples and the optional local app
 allowlist.

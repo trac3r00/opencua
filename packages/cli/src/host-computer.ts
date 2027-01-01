@@ -42,7 +42,11 @@ export async function createHostComputer(spec: HostComputerSpec): Promise<MacOSH
 	});
 }
 
-export async function resolveTargetPid(options: GlobalOptions): Promise<number | undefined> {
+/** The pid the global options aim input at; `pidForBundleId` names the platform's running app for a bundle id. */
+export async function resolveTargetPid(
+	options: GlobalOptions,
+	pidForBundleId: (bundleId: string) => Promise<number> = resolvePidForBundleId,
+): Promise<number | undefined> {
 	if (options.targetPid !== undefined && options.targetBundleId !== undefined) {
 		throw new Error("Use only one of --target-pid or --target-bundle-id");
 	}
@@ -50,7 +54,7 @@ export async function resolveTargetPid(options: GlobalOptions): Promise<number |
 		return options.targetPid;
 	}
 	if (options.targetBundleId !== undefined) {
-		return resolvePidForBundleId(options.targetBundleId);
+		return pidForBundleId(options.targetBundleId);
 	}
 	return undefined;
 }

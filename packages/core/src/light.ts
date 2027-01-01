@@ -15,10 +15,22 @@ export {
 } from "./computer/window-lease.js";
 export {
 	type AppKnowledgeRecord,
+	type CachedSpot,
 	type KnowledgeListing,
 	KnowledgeStore,
+	type ResolvedSpot,
+	SPOT_CACHE_TTL_ENV,
+	SPOT_CACHE_TTL_MS,
+	SpotCache,
+	type SpotCacheOptions,
+	type SpotCacheStats,
+	type SpotQuery,
 	describeEffect,
 	learningEnabled,
+	resolveSpotCacheTtlMs,
+	spotKey,
+	withoutSecret,
+	withoutSecrets,
 } from "./knowledge/index.js";
 export { AppApprovalStore } from "./permission/app-approval.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";
@@ -28,7 +40,8 @@ export {
 	cursorMotionFromEnvironment,
 	parseCursorMotion,
 } from "./platform/macos-ffi/cursor-motion-config.js";
-export { StopSwitch, type StopStatusSource, describeUserStop, resolveStateDir } from "./platform/stop-switch.js";
+export { type StopStatusSource, describeUserStop, resolveStateDir } from "./platform/stop-switch.js";
+export { StopSwitch } from "./platform/windows/windows-stop.js";
 export {
 	type ActivityEntry,
 	ActivityFeed,
@@ -44,10 +57,12 @@ export {
 export {
 	type ControlMode,
 	type ControlState,
+	type ControlStateSource,
 	type Harness,
 	type HarnessId,
 	type HudSettings,
 	detectHarnessName,
+	fileControlStateSource,
 	readControlState,
 	readHudSettings,
 	resolveControlMode,
@@ -77,6 +92,8 @@ export {
 	type ElementMatch,
 	type ElementQuery,
 	describeQuery,
+	hasElementMatch,
+	incompleteWindowTree,
 	matchElements,
 	normalizeText,
 	suggestNearMisses,
@@ -102,6 +119,7 @@ export {
 	type ComputerUseMouseButton,
 } from "./computer/actions.js";
 export { resolveScreenPoint } from "./computer/coordinate.js";
+export { screenshotPointToScreen } from "./computer/viewport.js";
 export {
 	type CursorOwner,
 	currentCursorIdentity,
@@ -129,6 +147,7 @@ export {
 	runInInputScope,
 } from "./computer/input-scope.js";
 export { pressKeySequence, type KeySequenceEntry, type KeySequenceOptions } from "./computer/key-sequence.js";
+export * from "./phone/index.js";
 export {
 	type FailureDelivery,
 	type FailureRetry,

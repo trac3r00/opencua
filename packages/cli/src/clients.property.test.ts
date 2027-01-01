@@ -267,18 +267,15 @@ const multiLineValues = [
 	'name = "v"',
 ];
 
-it.failing(
-	"#given an opencua table with a multi-line extra value #when registering codex #then the value stays contiguous in the output (invariant inv-132)",
-	() => {
-		const run = forAll(gen.pick(multiLineValues), (value) => {
-			reset(codexPath());
-			writeConfig(codexPath(), `[mcp_servers.opencua]\ncommand = "old"\n${value}\n\n[other]\nk = 1\n`);
-			registerClient("codex", registration("/new", [], { A: "1" }), ctx());
-			expect(readFileSync(codexPath(), "utf8")).toContain(value);
-		});
-		expect(run.cases).toBe(200);
-	},
-);
+it("#given an opencua table with a multi-line extra value #when registering codex #then the value stays contiguous in the output (invariant inv-132)", () => {
+	const run = forAll(gen.pick(multiLineValues), (value) => {
+		reset(codexPath());
+		writeConfig(codexPath(), `[mcp_servers.opencua]\ncommand = "old"\n${value}\n\n[other]\nk = 1\n`);
+		registerClient("codex", registration("/new", [], { A: "1" }), ctx());
+		expect(readFileSync(codexPath(), "utf8")).toContain(value);
+	});
+	expect(run.cases).toBe(200);
+});
 
 interface IdemCase {
 	readonly client: "omo" | "cursor";

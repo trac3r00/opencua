@@ -5,6 +5,7 @@ import {
 	GRANT_COMMAND,
 	HELPER_DISPLAY_NAME,
 	PRIVACY_PANES,
+	accessibilityPane,
 	evaluateDoctor,
 	formatDoctorReport,
 } from "./doctor.js";
@@ -41,7 +42,7 @@ export function planRepairs(report: DoctorReport): Repair[] {
 	if (notOk(report, (id) => id === "stop-switch").length > 0) {
 		repairs.push({ id: "stop", kind: "confirm", title: "lift the stop switch" });
 	}
-	if (notOk(report, (id) => id.startsWith("permission:")).length > 0) {
+	if (report.checks.some((item) => item.status === "fail" && item.id.startsWith("permission:"))) {
 		repairs.push({
 			id: "permissions",
 			kind: "guide",
@@ -95,9 +96,9 @@ export interface FixOutcome {
 	readonly report: DoctorReport;
 }
 
-function paneFor(checkId: string): { readonly url: string; readonly pane: string } | undefined {
+function paneFor(checkId: string, macosVersion: string): { readonly url: string; readonly pane: string } | undefined {
 	if (checkId === "permission:accessibility") {
-		return { url: PRIVACY_PANES.accessibility, pane: "Accessibility" };
+		return { url: PRIVACY_PANES.accessibility, pane: accessibilityPane(macosVersion) };
 	}
 	if (checkId === "permission:screen-recording") {
 		return { url: PRIVACY_PANES.screenRecording, pane: "Screen & System Audio Recording" };
@@ -152,7 +153,7 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 				const lost = grantsLostOnRebuild(facts);
 				if (lost.length > 0) {
 					deps.print(
-						`  warning: "${HELPER_DISPLAY_NAME}" is signed ad hoc and holds ${lost.join(", ")} now. Rebuilding it makes a new app to macOS, so those grants stop applying and you grant them again (${GRANT_COMMAND}). To keep grants across later rebuilds, create the signing identity first: scripts/create-signing-identity.sh in the checkout.`,
+						`  warning: "${HELPER_DISPLAY_NAME}" is signed ad hoc and holds ${lost.join(", ")} now. Rebuilding it makes a new app to macOS, so those grants stop applying and you grant them again (${GRANT_COMMAND}). This is the last time: the rebuild is signed with this Mac's own signing identity, so later rebuilds keep their grants.`,
 					);
 				}
 				// Dropping grants a person already made takes --rebuild-helper; a yes to a general question is not enough.
@@ -201,10 +202,12 @@ export async function runDoctorFix(options: FixOptions, deps: FixDependencies): 
 					}
 					break;
 				}
-				const panes = notOk(before, (id) => id.startsWith("permission:")).flatMap((item) => {
-					const pane = paneFor(item.id);
-					return pane === undefined ? [] : [pane];
-				});
+				const panes = before.checks
+					.filter((item) => item.status === "fail" && item.id.startsWith("permission:"))
+					.flatMap((item) => {
+						const pane = paneFor(item.id, facts.macos.version);
+						return pane === undefined ? [] : [pane];
+					});
 				const missing = panes.filter((pane, index) => panes.findIndex((other) => other.url === pane.url) === index);
 				await deps.registerPermissions();
 				// One pane at a time: opening a second one only replaces the first in System Settings.

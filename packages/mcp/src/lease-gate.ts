@@ -161,6 +161,13 @@ export interface AppLeaseGate {
 	refuseUnattributed(tool: LeaseTool, detail: string): LeaseRefusal;
 }
 
+function leaseAppKey(value: string): string {
+	return value
+		.trim()
+		.toLowerCase()
+		.replace(/\.app$/, "");
+}
+
 /** The app-wide lease check the server's lease options ask for: none when leases are off. */
 export function appLeaseGate(options: WindowLeaseOptions | undefined): AppLeaseGate | undefined {
 	if (options === undefined) return undefined;
@@ -173,12 +180,10 @@ export function appLeaseGate(options: WindowLeaseOptions | undefined): AppLeaseG
 	});
 	return {
 		refuse(app, tool) {
-			const wanted = app
-				.trim()
-				.toLowerCase()
-				.replace(/\.app$/, "");
+			const wanted = leaseAppKey(app);
 			const running = apps().filter(
-				(candidate) => candidate.bundleId.toLowerCase() === wanted || candidate.name.toLowerCase() === wanted,
+				(candidate) =>
+					wanted !== "" && (leaseAppKey(candidate.bundleId) === wanted || leaseAppKey(candidate.name) === wanted),
 			);
 			if (running.length === 0) {
 				const denial: Denial = {

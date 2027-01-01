@@ -9,6 +9,7 @@ import {
 } from "./macos-ffi/accessibility.js";
 import { type CFTypeRef, cfRelease } from "./macos-ffi/corefoundation.js";
 import { koffi } from "./macos-ffi/koffi.js";
+import { refreshWindowListSnapshot } from "./macos-ffi/window-list-snapshot.js";
 import { openWindowsForTargeting } from "./macos-open-windows.js";
 
 const VERIFY_TOLERANCE_POINTS = 2;
@@ -50,6 +51,7 @@ export async function setWindowFrame(
 	windowId: number,
 	requested: Rect,
 	dependencies: WindowFrameDependencies = nativeWindowFrameDependencies,
+	beforeWrite?: (initial: Rect) => void,
 ): Promise<SetWindowFrameResult> {
 	validateFrame(requested);
 	const initialFrames = await dependencies.windowFrames();
@@ -67,18 +69,22 @@ export async function setWindowFrame(
 	}
 	let attempts = 0;
 	try {
-		applyCorrections(element, requested, null, dependencies);
+		const guard = () => beforeWrite?.(initial.frame);
+		applyCorrections(element, requested, null, dependencies, guard);
 		attempts += 1;
 		const deadline = dependencies.now() + VERIFY_TIMEOUT_MILLISECONDS;
 		let previous: Rect | null = null;
 		while (true) {
-			const frame = (await dependencies.windowFrames()).find((window) => window.id === windowId)?.frame ?? null;
-			if (frame !== null && framesApproximatelyEqual(requested, frame)) {
+			const current = (await dependencies.windowFrames()).find((window) => window.id === windowId);
+			if (current === undefined || current.pid !== initial.pid) {
+				return { requested: { ...requested }, applied: null, verified: false, attempts };
+			}
+			const frame = current.frame;
+			if (framesApproximatelyEqual(requested, frame)) {
 				return { requested: { ...requested }, applied: { ...frame }, verified: true, attempts };
 			}
 			// The window moved off where it was, then held still through a rewrite: the system clamped it there.
 			if (
-				frame !== null &&
 				previous !== null &&
 				framesApproximatelyEqual(previous, frame) &&
 				!framesApproximatelyEqual(initial.frame, frame)
@@ -89,12 +95,12 @@ export async function setWindowFrame(
 			if (dependencies.now() >= deadline) {
 				return {
 					requested: { ...requested },
-					applied: frame === null ? null : { ...frame },
+					applied: { ...frame },
 					verified: false,
 					attempts,
 				};
 			}
-			applyCorrections(element, requested, frame, dependencies);
+			applyCorrections(element, requested, frame, dependencies, guard);
 			attempts += 1;
 			await dependencies.delay(VERIFY_POLL_MILLISECONDS);
 		}
@@ -127,11 +133,14 @@ function applyCorrections(
 	requested: Rect,
 	observed: Rect | null,
 	dependencies: WindowFrameDependencies,
+	beforeWrite: () => void,
 ): void {
 	if (observed === null || !positionApproximatelyEqual(requested, observed, VERIFY_TOLERANCE_POINTS)) {
+		beforeWrite();
 		dependencies.setPosition(element, requested.x, requested.y);
 	}
 	if (observed === null || !sizeApproximatelyEqual(requested, observed, VERIFY_TOLERANCE_POINTS)) {
+		beforeWrite();
 		dependencies.setSize(element, requested.width, requested.height);
 	}
 }
@@ -174,8 +183,9 @@ const nativeWindowFrameDependencies: WindowFrameDependencies = {
 	release: releaseAXElement,
 	// An observation can name a window that is not on screen (another Space, an app launched hidden), so the lookup
 	// reads the all-Spaces listing; a build without one falls back to the on-screen listing.
-	windowFrames: async () =>
-		(
+	windowFrames: async () => {
+		refreshWindowListSnapshot();
+		return (
 			await openWindowsForTargeting(undefined, { includeOffscreen: true }).catch(
 				async () => await openWindowsForTargeting(),
 			)
@@ -183,7 +193,8 @@ const nativeWindowFrameDependencies: WindowFrameDependencies = {
 			id: window.id,
 			...(window.owner?.processId === undefined ? {} : { pid: window.owner.processId }),
 			frame: { ...window.bounds },
-		})),
+		}));
+	},
 	now: () => Date.now(),
 	delay: async (milliseconds) => await sleep(milliseconds),
 };

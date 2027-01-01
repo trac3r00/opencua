@@ -63,6 +63,7 @@ import {
 } from "./corefoundation.js";
 import { koffi } from "./koffi.js";
 import { processExecutablePath } from "./process-info.js";
+import { drawnWindowId } from "./window-shell.js";
 
 export type { AxRestoreResult } from "./ax-activation.js";
 export {
@@ -305,15 +306,16 @@ let isAttributeSettableBinding:
 	| KoffiFunc<(element: AXUIElementRef, attribute: CFStringRef, settable: Uint8Array) => number>
 	| undefined;
 
-/**
- * Whether the element takes a write of `attribute`. An element that cannot say takes none. Bound on first use: only
- * a date picker is asked.
- */
-function isAttributeSettable(element: AXUIElementRef, attribute: string): boolean {
+function attributeSettableFunction(): NonNullable<typeof isAttributeSettableBinding> {
 	isAttributeSettableBinding ??= applicationServices.func(
 		"int32_t AXUIElementIsAttributeSettable(void *element, void *attribute, _Out_ uint8_t *settable)",
 	) as NonNullable<typeof isAttributeSettableBinding>;
-	const ask = isAttributeSettableBinding;
+	return isAttributeSettableBinding;
+}
+
+/** A picker that cannot say whether it takes a write of `attribute` takes none. */
+function isAttributeSettable(element: AXUIElementRef, attribute: string): boolean {
+	const ask = attributeSettableFunction();
 	const settable = new Uint8Array(1);
 	const error = withCFString(attribute, (attributeReference) => ask(element, attributeReference, settable));
 	if (error === AX_ERROR_CANNOT_COMPLETE) {
@@ -1097,6 +1099,17 @@ export function windowDocumentPath(pid: number, windowId: number): string | unde
 	}
 }
 
+export function setWindowMinimized(pid: number, windowId: number, minimized: boolean, beforeWrite: () => void): void {
+	const window = copyWindowElementForPid(pid, windowId);
+	if (window === null) throw new Error("window_state: the observed AX window is no longer available");
+	try {
+		beforeWrite();
+		setAttributeValue(window, "AXMinimized", minimized ? cfBooleanTrue() : cfBooleanFalse());
+	} finally {
+		cfRelease(window);
+	}
+}
+
 /** Returns the AXMinimized state for a reachable window, or undefined when unavailable. */
 export function windowMinimizedForPid(pid: number, windowId: number): boolean | undefined {
 	let minimized: CFTypeRef | null = null;
@@ -1286,6 +1299,31 @@ export function performAction(element: AXUIElementRef, action: string): void {
 	withCFString(action, (actionReference) => {
 		assertAXSuccess("AXUIElementPerformAction", AXUIElementPerformAction(element, actionReference));
 	});
+}
+
+/** Controls that show their press. A row or cell is not here: a press it refuses is sent to another element. */
+const BUTTON_ROLES: ReadonlySet<string> = new Set([
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+	"AXMenuButton",
+]);
+
+/** performAction off this thread: it settles once the app has carried the action out. */
+function performActionOffThread(element: AXUIElementRef, action: string): Promise<void> {
+	const name = toCFString(action);
+	return new Promise<void>((resolve, reject) => {
+		AXUIElementPerformAction.async(element, name, (failure: unknown, error: number) => {
+			try {
+				if (failure !== null && failure !== undefined) throw failure;
+				assertAXSuccess("AXUIElementPerformAction", error);
+				resolve();
+			} catch (reason) {
+				reject(reason);
+			}
+		});
+	}).finally(() => cfRelease(name));
 }
 
 export function setAttributeValue(element: AXUIElementRef, attribute: string, value: CFTypeRef): void {
@@ -1514,9 +1552,7 @@ function retainedRelocatableElement(pid: number, elementIndex: number): AXUIElem
 			releaseAXElement(child);
 		}
 		if (facts.role !== observed.role || facts.label !== observed.label) {
-			throw new Error(
-				`element ${elementIndex} is now ${facts.role} "${facts.label ?? ""}", not the observed control; observe the app again before acting`,
-			);
+			throw notObservedControl(elementIndex, facts);
 		}
 		return element;
 	} catch (error) {
@@ -1608,6 +1644,8 @@ export interface AccessibilityTreeOptions {
 	 * real observation (including a `subtreeOf` anchor) keep resolving. Settle polls use this.
 	 */
 	readonly signatureOnly?: boolean;
+	/** Opt in to AXValue writability evidence for non-secure text controls. Never queried on signature-only walks. */
+	readonly probeValueSettable?: boolean;
 	/**
 	 * Walk only the subtree rooted at this element index from the previous observation of
 	 * the same app, instead of the window or whole application. Ids restart at 0 inside the
@@ -1616,11 +1654,18 @@ export interface AccessibilityTreeOptions {
 	 */
 	readonly subtreeOf?: number | undefined;
 	/**
+	 * The index the subtree was first asked for by, when it is walked again from its root's index in the walk before: the
+	 * result's keys name the subtree by it, so both walks count as reads of one scope. Default `subtreeOf`.
+	 */
+	readonly subtreeAskedAs?: number | undefined;
+	/**
 	 * Walk an outline, table or list by the rows it shows (AXVisibleRows, AXVisibleChildren) instead of every
 	 * row it holds, so a long list costs a page of rows. A list that names no visible rows is walked whole.
 	 * Ids number the walk that was made, and an action on one re-walks the same way.
 	 */
 	readonly visibleOnly?: boolean;
+	/** Ask no element for its action names, for a read that only looks: half the requests of a walk. */
+	readonly withoutActions?: boolean;
 	/**
 	 * Milliseconds the read may take. An app that answers slowly stops the walk there, and the elements read so far
 	 * come back marked truncated and timedOut; ids number the same walk order, so each still means the control a full
@@ -1641,6 +1686,9 @@ export function extractAccessibilityTree(pid: number, options: AccessibilityTree
 		let read: WalkedElement | undefined;
 		try {
 			read = readWalkedElementPatiently(element, depth, state);
+			if (needsValueProbe(options, read, state)) {
+				probeValueSettable(element, read);
+			}
 		} catch (error) {
 			// Raised where the walk waits for this read, so the walk lets go of everything it holds.
 			step = walk.throw(error);
@@ -1662,13 +1710,16 @@ export async function readAccessibilityTree(
 	options: AccessibilityTreeOptions = {},
 ): Promise<AccessibilityTreeResult> {
 	const walk = treeWalk(pid, options);
-	const ahead = new ElementReadAhead();
+	const ahead = new ElementReadAhead(options.withoutActions === true);
 	try {
 		let step = walk.next();
 		while (step.done !== true) {
 			let read: WalkedElement | undefined;
 			try {
 				read = await ahead.read(step.value);
+				if (needsValueProbe(options, read, step.value.state)) {
+					await probeValueSettableAsync(step.value.element, read);
+				}
 			} catch (error) {
 				step = walk.throw(error);
 				continue;
@@ -1762,6 +1813,7 @@ function* treeWalk(pid: number, options: AccessibilityTreeOptions): TreeWalk<Acc
 			descriptor.visibleOnly,
 			deadline,
 			extensionMs,
+			options.withoutActions === true,
 		);
 		composePickerValues(elements);
 		const contentUnavailable =
@@ -1912,29 +1964,43 @@ function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOption
 			}
 		}
 		cfRelease(axWindows);
-		const childWindowIds = new Set(children.map((child) => windowIdOf(child)));
-		const windowsFromAttribute = availableWindows.filter((window) => {
-			return !childWindowIds.has(windowIdOf(window));
-		});
+		// The top-level elements are sorted several ways below, and each answer is a message to the app, so each element
+		// is asked its window id and its role once for this resolution.
+		const windowIds = new Map<AXUIElementRef, number | undefined>();
+		const idOf = (element: AXUIElementRef): number | undefined => {
+			if (!windowIds.has(element)) windowIds.set(element, windowIdOf(element));
+			return windowIds.get(element);
+		};
+		const roles = new Map<AXUIElementRef, string>();
+		const roleOf = (element: AXUIElementRef): string => {
+			let role = roles.get(element);
+			if (role === undefined) {
+				role = copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "";
+				roles.set(element, role);
+			}
+			return role;
+		};
+		const childWindowIds = new Set(children.map(idOf));
+		const windowsFromAttribute = availableWindows.filter((window) => !childWindowIds.has(idOf(window)));
 		const candidates = [...children, ...windowsFromAttribute];
 		// Finder lists its desktop among its windows: a scroll area with no WindowServer window. What an app lists as a
 		// window that way is a window of its own, never part of another window's observation.
 		const windowlessWindowRoles = new Set(
 			availableWindows
-				.filter((window) => windowIdOf(window) === undefined)
-				.map((window) => copyStringAttribute(window, K_AX_ROLE_ATTRIBUTE) ?? "")
+				.filter((window) => idOf(window) === undefined)
+				.map(roleOf)
 				.filter((role) => !WINDOW_ROLES.has(role)),
 		);
 		const windows: AXUIElementRef[] = [];
 		const attached: AXUIElementRef[] = [];
 		const degenerate: AXUIElementRef[] = [];
 		for (const child of candidates) {
-			const childWindowId = windowIdOf(child);
+			const childWindowId = idOf(child);
 			if (childWindowId === windowId) {
 				windows.push(child);
 				continue;
 			}
-			const role = copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) ?? "";
+			const role = roleOf(child);
 			if (role === "AXApplication") {
 				degenerate.push(child);
 			} else if (
@@ -1950,7 +2016,7 @@ function resolveWalkScope(root: AXUIElementRef, options: AccessibilityTreeOption
 		// A sheet is no app child and not in AXWindows: asked for by its own window id, it is found under its window.
 		if (windows.length === 0) {
 			const sheet = copySheetForId(
-				candidates.filter((candidate) => copyStringAttribute(candidate, K_AX_ROLE_ATTRIBUTE) === "AXWindow"),
+				candidates.filter((candidate) => roleOf(candidate) === "AXWindow"),
 				windowId,
 			);
 			if (sheet !== null) {
@@ -2113,7 +2179,7 @@ function resolveSubtreeWalkScope(pid: number, subtreeOf: number, options: Access
 			windowId: options.windowId,
 			includeMenuBar: options.includeMenuBar === true,
 			scoped: true,
-			subtreeOf,
+			subtreeOf: options.subtreeAskedAs ?? subtreeOf,
 			visibleOnly: false,
 		},
 		scoped: true,
@@ -2133,7 +2199,9 @@ export function windowIdOf(element: AXUIElementRef): number | undefined {
 		return undefined;
 	}
 	const out = new Uint32Array(1);
-	return AXUIElementGetWindowSpi(element, out) === AX_SUCCESS ? out[0] : undefined;
+	return AXUIElementGetWindowSpi(element, out) === AX_SUCCESS && out[0] !== undefined
+		? drawnWindowId(out[0])
+		: undefined;
 }
 
 function copyFocusedWindowForId(root: AXUIElementRef, windowId: number): AXUIElementRef | null {
@@ -2155,6 +2223,7 @@ function* walkElements(
 	visibleOnly: boolean,
 	deadline: number,
 	extensionMs: number,
+	withoutActions = false,
 ): TreeWalk<{
 	skippedApplications: number;
 	depthTruncated: boolean;
@@ -2168,6 +2237,7 @@ function* walkElements(
 		skippedApplications: 0,
 		depthTruncated: false,
 		visibleOnly,
+		withoutActions,
 		deadline,
 		extensionMs,
 		slowReply: false,
@@ -2213,6 +2283,7 @@ interface WalkState {
 	timedOut: boolean;
 	depthTruncated: boolean;
 	readonly visibleOnly: boolean;
+	readonly withoutActions?: boolean;
 	/** Sheets, popovers, dialogs and modal windows walked so far, read from facts the walk already fetched. */
 	readonly overlays: AXOverlay[];
 }
@@ -2622,11 +2693,52 @@ function actOnGoToFolder(element: AXUIElementRef, sheet: AXUIElementRef, action:
 	return true;
 }
 
-export function performActionByIndex(pid: number, elementIndex: number, requested: string): void {
+function assertMinimizedButton(element: AXUIElementRef, windowId: number): void {
+	const owner = copyOptionalAttributeValue(element, "AXWindow") as AXUIElementRef | null;
+	let minimized: CFTypeRef | null = null;
+	try {
+		if (
+			owner === null ||
+			windowIdOf(owner) !== windowId ||
+			copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) !== "AXButton" ||
+			TITLE_BAR_BUTTON_SUBROLES.has(copyStringAttribute(element, K_AX_SUBROLE_ATTRIBUTE) ?? "")
+		) {
+			throw new Error("The minimized button no longer belongs to the observed document");
+		}
+		minimized = copyOptionalAttributeValue(owner, "AXMinimized");
+		if (minimized === null || !isCFBoolean(minimized) || !fromCFBoolean(minimized)) {
+			throw new Error("Minimized window changed; observe again");
+		}
+	} finally {
+		cfRelease(minimized);
+		cfRelease(owner);
+	}
+}
+
+/**
+ * With `offThread` the press of a control goes out off this thread and a promise says when the app is done with it: a
+ * native button holds its press for about 100 ms while it shows it, and every other app this process drives would
+ * wait. Everything else is carried out before this returns.
+ */
+export function performActionByIndex(
+	pid: number,
+	elementIndex: number,
+	requested: string,
+	options: { readonly offThread?: boolean; readonly minimizedWindowId?: number } = {},
+): void | Promise<void> {
 	const element = refetchElement(pid, elementIndex);
+	let handedOver = false;
 	try {
 		if (!requested.startsWith("AXScroll")) {
 			assertNotUnderOpenSheet(element);
+		}
+		if (options.minimizedWindowId !== undefined) {
+			if (requested !== K_AX_PRESS_ACTION || !copyActionNames(element).includes(K_AX_PRESS_ACTION)) {
+				throw new Error("Minimized window requires AXPress");
+			}
+			assertMinimizedButton(element, options.minimizedWindowId);
+			handedOver = true;
+			return performActionOffThread(element, K_AX_PRESS_ACTION).finally(() => releaseAXElement(element));
 		}
 		const add = ROW_SELECTION_ACTIONS[requested];
 		if (add !== undefined) {
@@ -2653,6 +2765,15 @@ export function performActionByIndex(pid: number, elementIndex: number, requeste
 		if (action in SCROLL_PAGE_DIRECTIONS && scrollOnePageWithScrollBar(element, action)) {
 			return;
 		}
+		if (
+			options.offThread === true &&
+			action === K_AX_PRESS_ACTION &&
+			BUTTON_ROLES.has(copyStringAttribute(element, K_AX_ROLE_ATTRIBUTE) ?? "")
+		) {
+			webFieldFocusedByPress.delete(pid);
+			handedOver = true;
+			return performActionOffThread(element, action).finally(() => releaseAXElement(element));
+		}
 		performElementAction(element, action);
 		// Pressing a text field in web content does not move keyboard focus to it, so typing that
 		// follows would land wherever focus was (Safari's address bar). A click focuses the field, so
@@ -2672,7 +2793,7 @@ export function performActionByIndex(pid: number, elementIndex: number, requeste
 			}
 		}
 	} finally {
-		releaseAXElement(element);
+		if (!handedOver) releaseAXElement(element);
 	}
 }
 
@@ -3049,7 +3170,22 @@ function containingWindowIds(element: AXUIElementRef): number[] {
  * undefined when accessibility cannot tell.
  */
 export function windowIdsAtScreenPoint(pid: number, x: number, y: number): readonly number[] | undefined {
-	if (!AXIsProcessTrusted() || !isRunning(pid) || AXUIElementGetWindowSpi === null) {
+	return AXUIElementGetWindowSpi === null ? undefined : readElementAtScreenPoint(pid, x, y, containingWindowIds);
+}
+
+/** Whether what `pid` shows at a screen point is part of a web page; undefined when accessibility cannot tell. */
+export function webContentAtScreenPoint(pid: number, x: number, y: number): boolean | undefined {
+	return readElementAtScreenPoint(pid, x, y, isInsideWebArea);
+}
+
+/** `read` applied to the element `pid` itself reports at a screen point, whatever covers it there. */
+function readElementAtScreenPoint<T>(
+	pid: number,
+	x: number,
+	y: number,
+	read: (element: AXUIElementRef) => T,
+): T | undefined {
+	if (!AXIsProcessTrusted() || !isRunning(pid)) {
 		return undefined;
 	}
 	let app: AXUIElementRef | null = null;
@@ -3064,7 +3200,7 @@ export function windowIdsAtScreenPoint(pid: number, x: number, y: number): reado
 			return undefined;
 		}
 		try {
-			return containingWindowIds(element);
+			return read(element);
 		} finally {
 			releaseAXElement(element);
 		}
@@ -3516,20 +3652,66 @@ export function savePanelNameFieldFocused(pid: number): boolean {
 	}
 }
 
-/**
- * Empty the Save panel's name field that holds the keys of `pid`, when it holds a name. True when it did; false for
- * any other focus and for a field already empty.
- */
-export function emptyFocusedSavePanelName(pid: number): boolean {
+/** A different field window must itself be a sheet on the target. The app's AXFocusedWindow proves neither. */
+function saveFieldBelongsToWindow(field: AXUIElementRef, windowId: number): boolean {
+	if (windowId <= 0) return false;
+	const fieldId = windowIdOf(field);
+	const named = copyOptionalAttributeValue(field, "AXWindow");
+	let ancestor: AXUIElementRef | null = null;
+	try {
+		let sheetIdToVerify = fieldId === 0 ? undefined : fieldId;
+		// AXWindow and AXParent are independent evidence. A matching parent cannot overrule a foreign window.
+		if (named !== null) {
+			const namedId = windowIdOf(named);
+			if (namedId !== windowId) {
+				if (!namedId || copyStringAttribute(named, K_AX_ROLE_ATTRIBUTE) !== "AXSheet") return false;
+				if (sheetIdToVerify !== undefined && sheetIdToVerify !== namedId) return false;
+				sheetIdToVerify = namedId;
+			}
+		}
+		ancestor = copyOptionalAttributeValue(field, "AXParent") ?? (named === null ? null : cfRetain(named));
+		if (fieldId === windowId) {
+			if (ancestor === null) return true;
+			// The field may report the document ID. Its parent sheet must still lead back to that document.
+			sheetIdToVerify = undefined;
+		}
+		for (let depth = 0; ancestor !== null && depth < MAX_WINDOW_ANCESTORS; depth++) {
+			const role = copyStringAttribute(ancestor, K_AX_ROLE_ATTRIBUTE);
+			if (role === "AXApplication") return false;
+			if (role !== null && WINDOW_ROLES.has(role)) {
+				const id = windowIdOf(ancestor);
+				if (sheetIdToVerify !== undefined && id !== sheetIdToVerify) return false;
+				if (id === windowId) return true;
+				if (role !== "AXSheet") return false;
+				sheetIdToVerify = undefined;
+			}
+			const parent = copyOptionalAttributeValue(ancestor, "AXParent");
+			cfRelease(ancestor);
+			ancestor = parent;
+		}
+		return false;
+	} finally {
+		cfRelease(ancestor);
+		cfRelease(named);
+	}
+}
+
+/** Empty a focused Save name before slash. Even an empty foreign field must stop the subsequent keystroke. */
+export function emptyFocusedSavePanelName(pid: number, windowId?: number): boolean {
 	const field = focusedTextEntryElement(pid);
 	if (field === null) return false;
 	try {
-		if (
-			copyStringAttribute(field, "AXIdentifier") !== SAVE_PANEL_NAME_FIELD ||
-			(copyStringValueAttribute(field) ?? "") === ""
-		) {
-			return false;
+		if (copyStringAttribute(field, "AXIdentifier") !== SAVE_PANEL_NAME_FIELD) return false;
+		if (windowId !== undefined && !saveFieldBelongsToWindow(field, windowId)) {
+			throw new ToolFailure(`Cannot verify that the focused Save name belongs to window ${windowId}.`, {
+				code: "KEY_FOCUS_NOT_OWNED",
+				delivery: "not_sent",
+				retry: "safe",
+				hint: "Nothing was sent. Observe the intended Save panel again before sending slash.",
+				evidence: { window_id: windowId },
+			});
 		}
+		if ((copyStringValueAttribute(field) ?? "") === "") return false;
 		setStringAttributeValue(field, K_AX_VALUE_ATTRIBUTE, "");
 		return true;
 	} finally {
@@ -3701,6 +3883,7 @@ function* appendAXElement(
 			role: facts.role,
 			label: facts.label,
 			value: facts.value,
+			...(read.valueSettable === undefined ? {} : { valueSettable: read.valueSettable }),
 			frame: facts.frame,
 			actions: read.actions,
 			children: [],
@@ -3755,11 +3938,68 @@ const SLOW_AX_REPLY_MS = 100;
 
 interface WalkedElement {
 	readonly facts: AXElementFacts;
+	valueSettable?: boolean;
 	/** Retained children to walk; the caller releases each one. */
 	readonly children: readonly AXUIElementRef[];
 	readonly actions: string[];
 	/** The role the element is reported under as an overlay, or undefined when it is not one. */
 	readonly overlay: string | undefined;
+}
+
+/** Only probe fields the walk actually took, never speculative reads, password fields or an exhausted budget. */
+function needsValueProbe(
+	options: AccessibilityTreeOptions,
+	read: WalkedElement | undefined,
+	state: WalkState,
+): read is WalkedElement {
+	return (
+		options.probeValueSettable === true &&
+		!options.signatureOnly &&
+		read !== undefined &&
+		TEXT_ENTRY_ROLES.has(read.facts.role) &&
+		read.facts.subrole !== SECURE_TEXT_FIELD_SUBROLE &&
+		Date.now() < state.deadline
+	);
+}
+
+/** Only a successful answer is evidence. An unsupported attribute is not a read-only field. */
+function recordValueSettable(read: WalkedElement, error: number, result: Uint8Array): void {
+	if (error === AX_SUCCESS && (result[0] === 0 || result[0] === 1)) {
+		read.valueSettable = result[0] === 1;
+	}
+}
+
+function probeValueSettable(element: AXUIElementRef, read: WalkedElement): void {
+	try {
+		const ask = attributeSettableFunction();
+		const result = Uint8Array.of(255);
+		const error = withCFString(K_AX_VALUE_ATTRIBUTE, (attribute) => ask(element, attribute, result));
+		recordValueSettable(read, error, result);
+	} catch {
+		return;
+	}
+}
+
+/** The walk holds the element until it resumes. Keep the attribute alive until the off-thread call returns too. */
+async function probeValueSettableAsync(element: AXUIElementRef, read: WalkedElement): Promise<void> {
+	let attribute: CFStringRef | null = null;
+	try {
+		const ask = attributeSettableFunction();
+		const result = Uint8Array.of(255);
+		const name = toCFString(K_AX_VALUE_ATTRIBUTE);
+		attribute = name;
+		const error = await new Promise<number>((resolve, reject) => {
+			ask.async(element, name, result, (failure: unknown, code: number) => {
+				if (failure !== null && failure !== undefined) reject(failure);
+				else resolve(code);
+			});
+		});
+		recordValueSettable(read, error, result);
+	} catch {
+		return;
+	} finally {
+		cfRelease(attribute);
+	}
 }
 
 /**
@@ -3775,6 +4015,11 @@ function readWalkedElementPatiently(
 	firstAttempt = 1,
 ): WalkedElement | undefined {
 	for (let attempt = firstAttempt; ; attempt += 1) {
+		if (attempt > 1 && Date.now() >= state.deadline + state.extensionMs) {
+			state.timedOut = true;
+			state.skippedSlowElements += 1;
+			return undefined;
+		}
 		const startedAt = Date.now();
 		try {
 			const read = readWalkedElement(element, depth, state);
@@ -3786,6 +4031,7 @@ function readWalkedElementPatiently(
 			}
 			state.slowReply = true;
 			if (attempt === 2) {
+				if (Date.now() >= state.deadline) state.timedOut = true;
 				state.skippedSlowElements += 1;
 				return undefined;
 			}
@@ -3811,10 +4057,12 @@ function walkedElement(
 	}
 	const children = isTitleBarButton(facts)
 		? releasedChildren(facts.children)
-		: walkChildren(element, facts, state.visibleOnly);
+		: depth === 0 && facts.role === "AXApplication"
+			? menuBarLast(walkChildren(element, facts, state.visibleOnly))
+			: walkChildren(element, facts, state.visibleOnly);
 	try {
 		// A role that cannot act has no action list worth a round trip.
-		const actions = NON_ACTIONABLE_ROLES.has(facts.role) ? [] : actionNames();
+		const actions = NON_ACTIONABLE_ROLES.has(facts.role) || state.withoutActions === true ? [] : actionNames();
 		const overlay = overlayRole(facts);
 		return {
 			facts,
@@ -3828,6 +4076,19 @@ function walkedElement(
 		}
 		throw error;
 	}
+}
+
+/**
+ * An app's children with its menu bar last. The menu bar alone can fill the element budget (Finder's has over 300
+ * items), so what the app shows outside it, such as Finder's desktop and its items, is read first.
+ */
+function menuBarLast(children: readonly AXUIElementRef[]): readonly AXUIElementRef[] {
+	const menuBars: AXUIElementRef[] = [];
+	const rest: AXUIElementRef[] = [];
+	for (const child of children) {
+		(copyStringAttribute(child, K_AX_ROLE_ATTRIBUTE) === "AXMenuBar" ? menuBars : rest).push(child);
+	}
+	return menuBars.length === 0 ? children : [...rest, ...menuBars];
 }
 
 /** Let go of children a walk does not descend into; it walks none of them. */
@@ -3855,7 +4116,6 @@ interface ElementReplies {
  * request holds its element for as long as it is out, so nothing the walk lets go of meanwhile is used after that.
  */
 class ElementReadAhead {
-	private attributes: { readonly names: readonly CFStringRef[]; readonly array: CFArrayRef } | undefined;
 	/** Answers on their way that the walk has not taken yet, by the element as the walk names it. */
 	private readonly sent = new Map<AXUIElementRef, Promise<ElementReplies>>();
 	private readonly asked = new WeakSet<AXUIElementRef>();
@@ -3863,6 +4123,8 @@ class ElementReadAhead {
 	private readonly upcoming: { readonly element: AXUIElementRef; readonly held: AXUIElementRef }[] = [];
 	private inFlight = 0;
 	private settled = false;
+
+	constructor(private readonly withoutActions: boolean) {}
 
 	async read({ element, depth, descends, state }: WalkRequest): Promise<WalkedElement | undefined> {
 		if (!state.useMultipleAttributes) {
@@ -3919,12 +4181,6 @@ class ElementReadAhead {
 			}
 		}
 		this.sent.clear();
-		if (this.attributes !== undefined) {
-			cfRelease(this.attributes.array);
-			for (const name of this.attributes.names) {
-				cfRelease(name);
-			}
-		}
 	}
 
 	private take(element: AXUIElementRef): Promise<ElementReplies> {
@@ -3954,21 +4210,33 @@ class ElementReadAhead {
 		this.asked.add(element);
 		this.inFlight += 1;
 		const startedAt = Date.now();
-		const [facts, actions] = await Promise.all([askElementFacts(held, this.factAttributes()), askActionNames(held)]);
+		const [facts, actions] = await Promise.all([
+			askElementFacts(held, factAttributes()),
+			this.withoutActions ? NO_ACTIONS : askActionNames(held),
+		]);
 		releaseAXElement(held);
 		this.inFlight -= 1;
-		this.fill();
+		if (facts.factsError !== AX_ERROR_CANNOT_COMPLETE && actions.actionsError !== AX_ERROR_CANNOT_COMPLETE) {
+			this.fill();
+		}
 		return { ...facts, ...actions, elapsedMs: Date.now() - startedAt };
 	}
+}
 
-	private factAttributes(): CFArrayRef {
-		if (this.attributes === undefined) {
-			const names = ELEMENT_FACT_ATTRIBUTES.map((attribute) => toCFString(attribute));
-			// The array does not retain its values, so the names are kept until the last request is answered.
-			this.attributes = { names, array: withCFArray(names, (array) => cfRetain(array)) };
-		}
-		return this.attributes.array;
+let factAttributeArray: CFArrayRef | undefined;
+
+/**
+ * ELEMENT_FACT_ATTRIBUTES as the CFArray the batched read takes, made on first use and kept for the life of the
+ * process: the names never change, and making them anew cost every element of a walk eleven allocations and eleven
+ * releases (about 5 µs an element measured on CoreFoundation, the cost of a 2,000-element walk's 10 ms).
+ */
+function factAttributes(): CFArrayRef {
+	if (factAttributeArray === undefined) {
+		const names = ELEMENT_FACT_ATTRIBUTES.map((attribute) => toCFString(attribute));
+		// The array does not retain its values, so the names are kept with it, never released.
+		factAttributeArray = withCFArray(names, (array) => cfRetain(array));
 	}
+	return factAttributeArray;
 }
 
 /**
@@ -4011,6 +4279,8 @@ function askElementFacts(
 }
 
 /** The action names of copyActionNames, off this thread; like askElementFacts it never rejects. */
+const NO_ACTIONS: Pick<ElementReplies, "actions" | "actionsError"> = { actions: [], actionsError: AX_SUCCESS };
+
 function askActionNames(element: AXUIElementRef): Promise<Pick<ElementReplies, "actions" | "actionsError">> {
 	return new Promise((resolve) => {
 		const outActions: Array<CFArrayRef | null> = [null];
@@ -4037,28 +4307,18 @@ function copyElementFacts(element: AXUIElementRef, state: WalkState): AXElementF
 		return copyElementFactsOneByOne(element);
 	}
 
-	const attributeReferences = ELEMENT_FACT_ATTRIBUTES.map((attribute) => toCFString(attribute));
+	const outValues: Array<CFArrayRef | null> = [null];
+	const error = AXUIElementCopyMultipleAttributeValues(element, factAttributes(), 0, outValues);
+	if (error === AX_ERROR_CANNOT_COMPLETE) {
+		assertAXSuccess("AXUIElementCopyMultipleAttributeValues", error);
+	}
+	const values = outValues[0];
 	let facts: AXElementFacts | undefined;
-	try {
-		facts = withCFArray(attributeReferences, (attributes) => {
-			const outValues: Array<CFArrayRef | null> = [null];
-			const error = AXUIElementCopyMultipleAttributeValues(element, attributes, 0, outValues);
-			if (error === AX_ERROR_CANNOT_COMPLETE) {
-				assertAXSuccess("AXUIElementCopyMultipleAttributeValues", error);
-			}
-			const values = outValues[0];
-			if (error !== AX_SUCCESS || values === undefined || values === null) {
-				return undefined;
-			}
-			try {
-				return factsFromValues(values, element);
-			} finally {
-				cfRelease(values);
-			}
-		});
-	} finally {
-		for (const reference of attributeReferences) {
-			cfRelease(reference);
+	if (error === AX_SUCCESS && values !== undefined && values !== null) {
+		try {
+			facts = factsFromValues(values, element);
+		} finally {
+			cfRelease(values);
 		}
 	}
 
@@ -4089,8 +4349,9 @@ function copyElementFactsOneByOne(element: AXUIElementRef): AXElementFacts {
 }
 
 function factsFromValues(values: CFArrayRef, element: AXUIElementRef): AXElementFacts {
+	const count = cfArrayLength(values);
 	const valueAt = (index: number): CFTypeRef | null => {
-		if (index >= cfArrayLength(values)) {
+		if (index >= count) {
 			return null;
 		}
 		const value = cfArrayValueAt(values, index);
@@ -4120,21 +4381,24 @@ function nonEmpty(title: string | null): string | null {
 	return title === "" ? null : title;
 }
 
+let elementTypeId: number | undefined;
 function childrenFromValue(value: CFTypeRef | null): AXUIElementRef[] {
 	if (value === null) {
 		return [];
 	}
 	// Some applications hand back a single element instead of an array for AXChildren.
-	if (cfGetTypeId(value) === AXUIElementGetTypeID()) {
+	elementTypeId ??= AXUIElementGetTypeID();
+	if (cfGetTypeId(value) === elementTypeId) {
 		return [cfRetain(value)];
 	}
 	if (!isCFArray(value)) {
 		return [];
 	}
 	const children: AXUIElementRef[] = [];
-	for (let index = 0; index < cfArrayLength(value); index += 1) {
+	const count = cfArrayLength(value);
+	for (let index = 0; index < count; index += 1) {
 		const child = cfArrayValueAt(value, index);
-		if (child !== null && cfGetTypeId(child) === AXUIElementGetTypeID()) {
+		if (child !== null && cfGetTypeId(child) === elementTypeId) {
 			children.push(cfRetain(child));
 		}
 	}
@@ -4219,8 +4483,14 @@ function assertStillObservedControl(
 	if (facts.role === observed.role && facts.label === observed.label && Math.round(facts.frame.y) === observed.y) {
 		return;
 	}
-	throw new Error(
-		`element ${elementIndex} is now ${facts.role} "${facts.label ?? ""}", not the observed control; observe the app again before acting`,
+	throw notObservedControl(elementIndex, facts);
+}
+
+/** A text's label is what it says, which can be the content of a secret field around it, so only a control is quoted. */
+function notObservedControl(elementIndex: number, facts: Pick<AXElementFacts, "role" | "label">): Error {
+	const name = facts.role === "AXStaticText" ? "" : ` "${facts.label ?? ""}"`;
+	return new Error(
+		`element ${elementIndex} is now ${facts.role}${name}, not the observed control; observe the app again before acting`,
 	);
 }
 

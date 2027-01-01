@@ -269,42 +269,35 @@ describe("script-tools properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given an observed Dock #when an unrelated terminal, osascript or menubar call is refused #then the refusal is not labelled Dock and a Dock click on an observed id still dispatches (invariant inv-1507)",
-		async () => {
-			const run = await forAllAsync(
-				gen.pick(["terminalRun", "terminalRead", "osascript", "menubarObserve"]),
-				async (method) => {
-					const dock = {
-						observe: async () => res({ observation_token: "d1" }),
-						observedElements: (token: string) =>
-							token === "d1" ? [{ id: 3, role: "AXDockItem", label: "Finder" }] : undefined,
-						act: async () => res({ actionDispatched: true }),
-					};
-					const handler = setup({}, false, dock);
-					scenario = async (worker) => {
-						await worker.call("dockObserve", []);
-						const refused = await worker.call(method, ["echo hi"]);
-						const clicked = await worker.call("dockAct", [3, "AXPress"]);
-						worker.done({ refusedOk: refused.ok, clickOk: clicked.ok });
-					};
-					const payload = body(await handler({ code: "x" }, signal()));
-					expect(payload["value"]).toEqual({ refusedOk: false, clickOk: true });
-					const actions = payload["actions"];
-					const list: readonly unknown[] = Array.isArray(actions) ? actions : [];
-					for (const action of list) {
-						if (
-							isObj(action) &&
-							typeof action["status"] === "string" &&
-							action["status"].startsWith("refused:")
-						) {
-							expect(action["app"]).not.toBe("Dock");
-						}
+	it("#given an observed Dock #when an unrelated terminal, osascript or menubar call is refused #then the refusal is not labelled Dock and a Dock click on an observed id still dispatches (invariant inv-1507)", async () => {
+		const run = await forAllAsync(
+			gen.pick(["terminalRun", "terminalRead", "osascript", "menubarObserve"]),
+			async (method) => {
+				const dock = {
+					observe: async () => res({ observation_token: "d1" }),
+					observedElements: (token: string) =>
+						token === "d1" ? [{ id: 3, role: "AXDockItem", label: "Finder" }] : undefined,
+					act: async () => res({ actionDispatched: true }),
+				};
+				const handler = setup({}, false, dock);
+				scenario = async (worker) => {
+					await worker.call("dockObserve", []);
+					const refused = await worker.call(method, ["echo hi"]);
+					const clicked = await worker.call("dockAct", [3, "AXPress"]);
+					worker.done({ refusedOk: refused.ok, clickOk: clicked.ok });
+				};
+				const payload = body(await handler({ code: "x" }, signal()));
+				expect(payload["value"]).toEqual({ refusedOk: false, clickOk: true });
+				const actions = payload["actions"];
+				const list: readonly unknown[] = Array.isArray(actions) ? actions : [];
+				for (const action of list) {
+					if (isObj(action) && typeof action["status"] === "string" && action["status"].startsWith("refused:")) {
+						expect(action["app"]).not.toBe("Dock");
 					}
-				},
-				{ cases: 12 },
-			);
-			expect(run.cases).toBe(12);
-		},
-	);
+				}
+			},
+			{ cases: 12 },
+		);
+		expect(run.cases).toBe(12);
+	});
 });

@@ -8,6 +8,7 @@ import type {
 	SystemUiTarget,
 	UserPresence,
 } from "@opencua/core";
+import { type SystemUiFacts, createSystemUiSource } from "../../core/src/platform/system-ui.js";
 import { createHarness, jsonPayload } from "./protocol-client-harness.js";
 import { FakeGuardedComputer } from "./protocol-test-harness.js";
 
@@ -89,6 +90,8 @@ interface Setup {
 	readonly reads: SystemUiTarget[];
 	readonly acted: Array<readonly [SystemUiTarget, number, string]>;
 	readonly pointed: Array<readonly [number, number, string]>;
+	/** The drawn cursor and the actions, in the order they happened. */
+	readonly trail: string[];
 }
 
 async function setup(
@@ -96,9 +99,14 @@ async function setup(
 		readonly delivery?: "background" | "attended";
 		readonly presence?: UserPresence;
 		readonly stopped?: boolean;
+		readonly source?: SystemUiSource;
+		readonly stopStatus?: () => StopStatus;
+		readonly readPresence?: () => UserPresence;
+		/** Runs once the drawn cursor has set off; the glide ends when it resolves. */
+		readonly whileGliding?: () => Promise<void>;
 	} = {},
 ): Promise<Setup> {
-	const state: Omit<Setup, "harness"> = { reads: [], acted: [], pointed: [] };
+	const state: Omit<Setup, "harness"> = { reads: [], acted: [], pointed: [], trail: [] };
 	const presence = options.presence ?? AWAY;
 	// The fake's Control Center panel opens with the first action, as a press of a system extra opens it.
 	let controlCenterOpen = false;
@@ -116,24 +124,37 @@ async function setup(
 					: { open: target === "controlcenter" && controlCenterOpen }),
 			};
 		},
-		act: async (snapshot, elementId, action) => {
+		act: async (snapshot, elementId, action, beforeDispatch) => {
+			if (beforeDispatch?.() === false) return;
 			state.acted.push([snapshot.target, elementId, action]);
+			state.trail.push(action);
 			controlCenterOpen = true;
 		},
 		close: () => undefined,
 	};
 	const computer = new FakeGuardedComputer();
 	computer.delivery = options.delivery ?? "background";
+	Object.assign(computer, {
+		glideScreenPointer: async (point: { readonly x: number; readonly y: number }) => {
+			state.trail.push(`glide ${point.x},${point.y}`);
+			await options.whileGliding?.();
+		},
+		hideScreenPointer: () => {
+			state.trail.push("hide");
+		},
+	});
 	const harness = await createHarness(computer, undefined, undefined, {
 		...(options.stopped === true ? { stopSwitch: { status: () => STOPPED } } : {}),
+		...(options.stopStatus === undefined ? {} : { stopSwitch: { status: options.stopStatus } }),
 		serverOptions: {
 			toolset: "full",
 			systemUi: {
-				source,
+				source: options.source ?? source,
 				probeHost: () => HOST,
-				presence: () => presence,
+				presence: options.readPresence ?? (() => presence),
 				pointerClick: async (point, button) => {
 					state.pointed.push([point.x, point.y, button]);
+					state.trail.push("pointer click");
 				},
 				settle: async () => undefined,
 			},
@@ -170,6 +191,27 @@ describe("get_app_state #given a system UI target as app #when observed #then it
 		expect(typeof payload["observation_token"]).toBe("string");
 		expect(s.reads).toEqual(["dock"]);
 		expect(s.harness.computer.effects).toEqual([]);
+	});
+
+	it("hides the text of a panel's credential field in an observation and in a search", async () => {
+		const source: SystemUiSource = {
+			read: async (target) => ({
+				target,
+				elements: [element(0, "control", "AXTextField", "Verification code", [], { value: "481516" })],
+				truncated: false,
+				unanswered: [],
+				open: true,
+			}),
+			act: async () => undefined,
+			close: () => undefined,
+		};
+		const s = await setup({ source });
+		const seen = await call(s, "get_app_state", { app: "controlcenter" });
+		const found = await call(s, "find_elements", { app: "controlcenter", query: { label: "Verification code" } });
+		for (const reply of [seen, found]) {
+			expect(JSON.stringify(reply)).toContain("Verification code");
+			expect(JSON.stringify(reply)).not.toContain("481516");
+		}
 	});
 
 	it("answers the menu bar with the front app, the apps that did not answer, and each element's owner", async () => {
@@ -225,6 +267,121 @@ describe("find_elements #given a system UI target #when a query matches #then th
 	});
 });
 
+describe("notificationcenter #given fake AX items #when handling one notification by secondary action", () => {
+	const app = "notificationcenter";
+	const action = { app, element_index: "2", action: "AXClose" };
+	function notifications(after: "removed" | "closed" | "partial" | "unanswered" = "removed") {
+		const facts = (role: string, label: string, more: Partial<SystemUiFacts>): SystemUiFacts => ({
+			role,
+			label,
+			value: null,
+			frame: { x: 0, y: 0, width: 100, height: 100 },
+			actions: [],
+			...more,
+		});
+		const panel = facts("AXWindow", "Notification Center", { subrole: "AXSystemDialog" });
+		const list = facts("AXList", "Notifications", { identifier: "notification-list" });
+		const mail = facts("AXGroup", "Mail: Hello", { subrole: "AXNotification", actions: ["AXClose", "AXClearAll"] });
+		const other = facts("AXGroup", "Calendar: Meeting", { subrole: "AXNotification", actions: ["AXDismiss"] });
+		const sent: Array<[SystemUiFacts, string]> = [];
+		let reads = 0;
+		const source = createSystemUiSource<SystemUiFacts>({
+			process: (bundleId) =>
+				bundleId === "com.apple.notificationcenterui" ? { pid: 77, name: "Notification Center" } : undefined,
+			apps: () => [],
+			frontApp: () => undefined,
+			roots: () => {
+				reads++;
+				if (sent.length && after === "unanswered") throw new Error("timeout");
+				return sent.length && after === "closed" ? [] : [panel];
+			},
+			facts: (node) => node,
+			children: (node) => {
+				if (node === panel) return sent.length && after === "partial" ? [] : [list];
+				if (node === list) return sent.length ? [other] : [mail, other];
+				return [];
+			},
+			perform: (node, name) => sent.push([node, name]),
+			release: () => undefined,
+			now: () => 0,
+			unanswered: (error) => error instanceof Error && error.message === "timeout",
+		});
+		return { source, sent, mail, reads: () => reads };
+	}
+
+	it("returns actionable ids in state and find, consumes the newest token and verifies only the selected disappearance", async () => {
+		const fixture = notifications();
+		const s = await setup(fixture);
+		const state = jsonPayload(await call(s, "get_app_state", { app }));
+		const found = jsonPayload(await call(s, "find_elements", { app, query: { label_contains: "Hello" } }));
+		for (const payload of [state, found]) {
+			expect(payload["notifications"]).toMatchObject({
+				status: "open",
+				items: [
+					{ id: 2, text: ["Mail: Hello"], actions: [{ element_index: "2", action: "AXClose" }] },
+					{ id: 3, text: ["Calendar: Meeting"], actions: [{ element_index: "3", action: "AXDismiss" }] },
+				],
+			});
+		}
+		const act = (token: unknown) => call(s, "perform_secondary_action", { ...action, observation_token: token });
+		expect(jsonPayload(await act(state["observation_token"]))).toMatchObject({ code: "STALE_REF" });
+		const result = jsonPayload(await act(found["observation_token"]));
+		expect(result).toMatchObject({
+			actionDispatched: true,
+			user_away: true,
+			effect: "observed_change",
+			notification_effect: "no_longer_observed",
+			notifications: { items: [{ text: ["Calendar: Meeting"] }] },
+		});
+		expect(jsonPayload(await act(found["observation_token"]))).toMatchObject({ code: "STALE_REF" });
+		expect(fixture.sent).toEqual([[fixture.mail, "AXClose"]]);
+		expect(s.pointed).toEqual([]);
+	});
+
+	it.each(["closed", "partial", "unanswered"] as const)("does not infer dismissal from a %s panel", async (after) => {
+		const fixture = notifications(after);
+		const s = await setup(fixture);
+		const observation_token = await observed(s, app);
+		const result = jsonPayload(await call(s, "perform_secondary_action", { ...action, observation_token }));
+		expect(result).toMatchObject({
+			actionDispatched: true,
+			effect: "unverifiable",
+			notification_effect: "unverifiable",
+		});
+		expect(fixture.sent).toHaveLength(1);
+	});
+
+	it("refuses bulk, unlisted actions and both element and point click fallback", async () => {
+		const fixture = notifications();
+		const s = await setup(fixture);
+		for (const [name, args] of [
+			["perform_secondary_action", { ...action, action: "AXClearAll" }],
+			["perform_secondary_action", { ...action, action: "AXDismiss" }],
+			["click", { app, element_index: "2" }],
+			["click", { app, x: 10, y: 10 }],
+		] as const) {
+			const result = await call(s, name, { ...args, observation_token: await observed(s, app) });
+			expect(result.isError).toBe(true);
+		}
+		expect(fixture.sent).toEqual([]);
+		expect(s.pointed).toEqual([]);
+	});
+
+	it.each(["presence", "stop"])("rechecks %s after the native identity walk before sending", async (gate) => {
+		const fixture = notifications();
+		const s = await setup({
+			source: fixture.source,
+			readPresence: () => (gate === "presence" && fixture.reads() > 1 ? PRESENT : AWAY),
+			stopStatus: () => (gate === "stop" && fixture.reads() > 1 ? STOPPED : { stopped: false }),
+		});
+		const observation_token = await observed(s, app);
+		const result = await call(s, "perform_secondary_action", { ...action, observation_token });
+		expect(result.isError).toBe(true);
+		expect(fixture.sent).toEqual([]);
+		expect(s.pointed).toEqual([]);
+	});
+});
+
 describe("click #given an observed menu extra #when the person is away #then it is pressed over accessibility and the reply says what it opened", () => {
 	it("presses it, says the person was away, and names the panel now open", async () => {
 		const s = await setup({ presence: AWAY });
@@ -253,6 +410,55 @@ describe("click #given an observed menu extra #when the person is away #then it 
 		await call(s, "click", { app: "dock", observation_token: token, element_index: "0", mouse_button: "right" });
 
 		expect(s.acted).toEqual([["dock", 0, "AXShowMenu"]]);
+	});
+});
+
+describe("click #given system UI, which no app window holds #when it is clicked #then the drawn cursor is there first and leaves afterwards", () => {
+	it("goes to a pressed menu extra and to a pointer click", async () => {
+		const s = await setup();
+
+		await call(s, "click", { app: "menubar", observation_token: await observed(s, "menubar"), element_index: "1" });
+		await call(s, "click", { app: "menubar", observation_token: await observed(s, "menubar"), element_index: "4" });
+
+		expect(s.trail).toEqual(["glide 112,15", "AXPress", "hide", "glide 412,15", "pointer click", "hide"]);
+	});
+
+	it("stays away for a command that shows nothing on screen", async () => {
+		const s = await setup({ presence: PRESENT });
+
+		await call(s, "click", { app: "menubar", observation_token: await observed(s, "menubar"), element_index: "3" });
+
+		expect(s.trail).toEqual(["AXPress"]);
+	});
+
+	it.each([
+		{ shows: "system-ui", index: "1", glide: "glide 112,15" },
+		{ shows: "pointer", index: "4", glide: "glide 412,15" },
+	])("sends no $shows action when the person comes back while the cursor is on its way", async (sent) => {
+		let presence = AWAY;
+		const setOff = Promise.withResolvers<void>();
+		const arrival = Promise.withResolvers<void>();
+		const s = await setup({
+			readPresence: () => presence,
+			whileGliding: async () => {
+				setOff.resolve();
+				await arrival.promise;
+			},
+		});
+		const token = await observed(s, "menubar");
+
+		const click = call(s, "click", { app: "menubar", observation_token: token, element_index: sent.index });
+		await setOff.promise;
+		presence = PRESENT;
+		arrival.resolve();
+		const result = await click;
+
+		expect(result.isError).toBe(true);
+		expect(jsonPayload(result)).toMatchObject({
+			code: "USER_PRESENT_WOULD_RAISE",
+			disposition: { delivery: "not_sent", evidence: { shows: sent.shows } },
+		});
+		expect(s.trail).toEqual([sent.glide, "hide"]);
 	});
 });
 

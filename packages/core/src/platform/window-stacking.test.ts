@@ -99,7 +99,11 @@ describe("stackWindows #given windows above the app layer in front of the app wi
 	it("#when the menu bar covers the top quarter of a window #then it counts as a cover, named with its app, and takes no z", () => {
 		const stacking = stack([menuBar, window(1, 0, 0, 100, 100)], { listed: [1], displays: [DISPLAY] });
 
-		expect(stacking.get(1)).toEqual({ z: 0, occludedBy: [{ id: 9, app: "Window Server" }], visibleFraction: 0.75 });
+		expect(stacking.get(1)).toEqual({
+			z: 0,
+			occludedBy: [{ id: 9, app: "Window Server", unlistedOwnerPid: 430 }],
+			visibleFraction: 0.75,
+		});
 		expect(stacking.has(9)).toBe(false);
 	});
 
@@ -108,7 +112,11 @@ describe("stackWindows #given windows above the app layer in front of the app wi
 
 		const stacking = stack([panel, window(1, 0, 0, 100, 100)], { listed: [1] });
 
-		expect(stacking.get(1)).toEqual({ z: 0, occludedBy: by(7), visibleFraction: 0.5 });
+		expect(stacking.get(1)).toEqual({
+			z: 0,
+			occludedBy: [{ id: 7, app: "app 70", unlistedOwnerPid: 70 }],
+			visibleFraction: 0.5,
+		});
 	});
 
 	it("#when the window above is fully transparent #then it covers nothing", () => {
@@ -134,7 +142,7 @@ describe("stackWindows #given windows above the app layer in front of the app wi
 
 		expect(stacking.get(1)).toEqual({
 			z: 0,
-			occludedBy: [{ id: 30508, app: "loginwindow" }],
+			occludedBy: [{ id: 30508, app: "loginwindow", unlistedOwnerPid: 400 }],
 			visibleFraction: 0,
 		});
 	});

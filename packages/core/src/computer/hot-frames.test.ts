@@ -50,6 +50,24 @@ describe("#given JPEG bytes #when hot frames are delivered #then hashes are stab
 	});
 });
 
+describe("#given a refresher that was dropped #when its last capture still arrives", () => {
+	it("#then that frame is not kept, for this window or the next refresher's", () => {
+		const workers = [fakeWorker(), fakeWorker()];
+		const [first] = workers;
+		const source = new HotFrameSource({ spawnWorker: () => workers.shift(), idleStopMs: 60_000 });
+		sources.push(source);
+		const late = { type: "frame", bytes: new Uint8Array(Buffer.from("late")), hash: "late" };
+		source.start(1234, 71, { width: 1000, height: 800 });
+		source.drop();
+		first?.deliver(late);
+		expect(source.latestFor(1234, 71)).toBeUndefined();
+		source.start(1234, 71, { width: 1000, height: 800 });
+		first?.deliver(late);
+		expect(source.latestFor(1234, 71)).toBeUndefined();
+		expect(source.warming(1234, 71)).toBe(true);
+	});
+});
+
 describe("#given a refresher #when it has not delivered a frame yet #then it reports warming until the first frame", () => {
 	it("is warming after start, not after a frame, and warming again after a retarget", () => {
 		const worker = fakeWorker();

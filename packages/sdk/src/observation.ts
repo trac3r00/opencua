@@ -1,5 +1,11 @@
 import type { AXTreeElement, AppState, AxTreeChangeSummary, AxTreeChanges, Point } from "@opencua/core";
-import { type ElementMatch, type ElementQuery, diffAxTreeChanges, suggestNearMisses } from "@opencua/core/light";
+import {
+	type ElementMatch,
+	type ElementQuery,
+	diffAxTreeChanges,
+	suggestNearMisses,
+	withoutSecret,
+} from "@opencua/core/light";
 import { ObservationIndex } from "./observation-index.js";
 import type { ObservationScreenshot, TableFormatOptions } from "./types.js";
 
@@ -128,10 +134,11 @@ export class Observation {
 		const lines = new Array<string>(elements.length + 1);
 		lines[0] = headerCols.join("\t");
 		for (let i = 0; i < elements.length; i += 1) {
-			const el = elements[i];
-			if (el === undefined) {
+			const read = elements[i];
+			if (read === undefined) {
 				continue;
 			}
+			const el = withoutSecret(read);
 			const label = el.label === null ? "" : el.label.replace(/\s+/g, " ").trim();
 			const value = el.value === null ? "" : el.value.replace(/\s+/g, " ").trim();
 			let line = `${el.id}\t${el.role}\t${label}\t${value}`;

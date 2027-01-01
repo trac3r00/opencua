@@ -161,4 +161,32 @@ describe("spaceOfWindow #given a layout #when asked where a window is #then the 
 	it("answers nothing for a window on no Space", () => {
 		expect(spaceOfWindow(layout, 100)).toBeUndefined();
 	});
+
+	it("does not guess between two hidden or two current destinations", () => {
+		for (const spaceIds of [
+			[5, 690],
+			[4, 684],
+		]) {
+			const places = layoutSpaces(DISPLAYS, [{ id: 1, ownerName: "Multi", spaceIds }], DISPLAY_IDS);
+			expect(spaceOfWindow(places, 1)).toBeUndefined();
+		}
+	});
+
+	it("matches UUIDs case-insensitively without guessing between conflicting identifiers", () => {
+		const ids = new Map([
+			["29e51a0d", 3],
+			["D56E0972", 2],
+			["d56e0972", 9],
+		]);
+		expect(layoutSpaces(DISPLAYS, WINDOWS, ids).map((row) => row.displayId)).toEqual([3, undefined]);
+	});
+
+	it("does not assign a window or mark current twice when two displays claim the same Space", () => {
+		const collision = { displayIdentifier: "C", currentSpaceId: 4, spaces: [{ id: 4, type: 0 }] };
+		const places = layoutSpaces([...DISPLAYS, collision], WINDOWS, DISPLAY_IDS);
+		expect(spaceOfWindow(places, 41936)).toBeUndefined();
+		expect(places.flatMap((row) => row.spaces.filter((space) => space.current).map((space) => space.id))).toEqual([
+			684,
+		]);
+	});
 });

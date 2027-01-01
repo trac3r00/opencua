@@ -111,38 +111,35 @@ describe("WorkerCoordinator property tests", () => {
 		expect(run.cases).toBe(15);
 	});
 
-	it.failing(
-		"#given an adopted worker whose registry entry has no lease #when the entry is removed and the worker is observed again #then lookup no longer returns the stale worker (invariant inv-1693)",
-		async () => {
-			const run = await forAllAsync(
-				gen.record({ id: ids, task: gen.string({ chars: "abc ", min: 0, max: 10 }) }),
-				async ({ id, task }) => {
-					const computer = new FakeGuardedComputer();
-					computer.delivery = "background";
-					const registry = new FakeRegistry();
-					registry.entries.set(id, {
-						worker_id: id,
-						task,
-						app: "Finder",
-						appPid: await pidOf(computer, "Finder"),
-						ownerPid: 1,
-					});
-					const b = new WorkerCoordinator(
-						new GuardedSession(computer),
-						computer,
-						registry as unknown as WorkerRegistry,
-					);
-					try {
-						await b.observe(id);
-						registry.entries.delete(id);
-						await expect(b.observe(id)).rejects.toThrow(/not assigned/);
-					} finally {
-						await b.close();
-					}
-				},
-				{ cases: 15 },
-			);
-			expect(run.cases).toBe(15);
-		},
-	);
+	it("#given an adopted worker whose registry entry has no lease #when the entry is removed and the worker is observed again #then lookup no longer returns the stale worker (invariant inv-1693)", async () => {
+		const run = await forAllAsync(
+			gen.record({ id: ids, task: gen.string({ chars: "abc ", min: 0, max: 10 }) }),
+			async ({ id, task }) => {
+				const computer = new FakeGuardedComputer();
+				computer.delivery = "background";
+				const registry = new FakeRegistry();
+				registry.entries.set(id, {
+					worker_id: id,
+					task,
+					app: "Finder",
+					appPid: await pidOf(computer, "Finder"),
+					ownerPid: 1,
+				});
+				const b = new WorkerCoordinator(
+					new GuardedSession(computer),
+					computer,
+					registry as unknown as WorkerRegistry,
+				);
+				try {
+					await b.observe(id);
+					registry.entries.delete(id);
+					await expect(b.observe(id)).rejects.toThrow(/not assigned/);
+				} finally {
+					await b.close();
+				}
+			},
+			{ cases: 15 },
+		);
+		expect(run.cases).toBe(15);
+	});
 });

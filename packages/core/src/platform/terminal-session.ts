@@ -131,16 +131,19 @@ export function createTerminalSession(access: TerminalAccess = nativeAccess) {
 
 		readVisibleText(windowId?: number, tailChars = DEFAULT_TAIL_CHARS): string {
 			const terminal = this.findTerminal();
+			if (tailChars === 0) return "";
 			return access.read(terminal.pid, windowId).slice(-tailChars);
 		},
 
 		async runAndCapture(command: string, options: TerminalCaptureOptions = {}): Promise<TerminalCapture> {
 			this.findTerminal();
 			const marker = options.createMarker?.() ?? `opencua-marker-${crypto.randomUUID().replaceAll("-", "")}`;
-			const windowId = await this.runCommand({
+			const target = options.windowId;
+			const resolved = await this.runCommand({
 				command: markerForCommand(command, marker),
-				...(options.windowId === undefined ? {} : { windowId: options.windowId }),
+				...(target === undefined ? {} : { windowId: target }),
 			});
+			const windowId = target ?? resolved;
 			const attempts = options.attempts ?? DEFAULT_ATTEMPTS;
 			let text = "";
 			for (let attempt = 0; attempt < attempts; attempt += 1) {

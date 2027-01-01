@@ -126,7 +126,7 @@ export interface SharedWorkerRun {
 export interface WorkerRegistry {
 	/** The process this registry acts for: the owner it compares on release, and the runner it records. */
 	readonly ownerPid: number;
-	/** Claims every entry or none, each under a fresh lease: refuses a worker id or window another live process already holds. */
+	/** Claims every entry or none. New assignments get fresh leases; an identical retry during a run keeps its lease. */
 	claim(entries: readonly SharedWorkerClaim[]): readonly SharedWorkerEntry[];
 	find(workerId: string): SharedWorkerEntry | undefined;
 	/** A worker holding app `appPid`, whole or one of its windows, in any live process. */
@@ -401,6 +401,22 @@ export function fileWorkerRegistry(
 				}
 				const claimed = new Set(entries.map((entry) => entry.worker_id));
 				const leased = entries.map((entry) => {
+					const active = current.find((other) => other.worker_id === entry.worker_id && other.busy !== undefined);
+					if (active !== undefined) {
+						// The running driver checks both the lease and the run marker before each step.
+						if (
+							active.appPid !== entry.appPid ||
+							active.windowId !== entry.windowId ||
+							active.cursor_id !== entry.cursor_id ||
+							active.app !== entry.app ||
+							active.task !== entry.task ||
+							active.agent_name !== entry.agent_name ||
+							active.parent_agent_name !== entry.parent_agent_name
+						) {
+							throw workerBusy(entry.worker_id);
+						}
+						return active;
+					}
 					const ownerStartedAt = identify(entry.ownerPid);
 					return {
 						...entry,

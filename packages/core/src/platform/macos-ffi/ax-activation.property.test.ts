@@ -250,34 +250,31 @@ describe("#given an activation driven by fake deps", () => {
 		expect(run.cases).toBe(300);
 	});
 
-	it.failing(
-		"#given an app whose flag starts false and reflects writes #when activations and restores that may be refused repeat #then restore only ever reports restoredTo false (invariant inv-619)",
-		() => {
-			const run = forAll(
-				priorOps,
-				(ops) => {
-					const host = makeHost([[10, SLACK]], true);
-					host.attributes.set("10:AXManualAccessibility", false);
-					const activation = createAxActivation(host.deps);
-					for (const op of ops) {
-						if (op.kind === "before") activation.beforeWalk(10);
-						else if (op.kind === "after") activation.afterWalk(10, walk());
-						else if (op.kind === "tick") host.clock += AX_ACTIVATION_TTL_MS;
-						else if (op.kind === "reset") host.attributes.set("10:AXManualAccessibility", false);
-						else {
-							host.refuse = op.refuse;
-							const results = activation.restore();
-							host.refuse = false;
-							for (const result of results) expect(result.restoredTo).toBe(false);
-						}
+	it("#given an app whose flag starts false and reflects writes #when activations and restores that may be refused repeat #then restore only ever reports restoredTo false (invariant inv-619)", () => {
+		const run = forAll(
+			priorOps,
+			(ops) => {
+				const host = makeHost([[10, SLACK]], true);
+				host.attributes.set("10:AXManualAccessibility", false);
+				const activation = createAxActivation(host.deps);
+				for (const op of ops) {
+					if (op.kind === "before") activation.beforeWalk(10);
+					else if (op.kind === "after") activation.afterWalk(10, walk());
+					else if (op.kind === "tick") host.clock += AX_ACTIVATION_TTL_MS;
+					else if (op.kind === "reset") host.attributes.set("10:AXManualAccessibility", false);
+					else {
+						host.refuse = op.refuse;
+						const results = activation.restore();
+						host.refuse = false;
+						for (const result of results) expect(result.restoredTo).toBe(false);
 					}
-					for (const result of activation.restore()) expect(result.restoredTo).toBe(false);
-				},
-				{ cases: 1000, maxSize: 40 },
-			);
-			expect(run.cases).toBe(1000);
-		},
-	);
+				}
+				for (const result of activation.restore()) expect(result.restoredTo).toBe(false);
+			},
+			{ cases: 1000, maxSize: 40 },
+		);
+		expect(run.cases).toBe(1000);
+	});
 
 	it.failing(
 		"#given a live Electron pid never restored or forgotten #when trees grow while its path may read undefined after the TTL #then walkLimits never decreases (invariant inv-621)",

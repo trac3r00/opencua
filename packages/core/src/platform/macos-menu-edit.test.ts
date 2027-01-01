@@ -57,6 +57,7 @@ const accessibility = vi.hoisted(() => ({
 	},
 	extractAccessibilityTree: vi.fn(),
 	focusedWindowIdForPid: vi.fn(() => undefined),
+	windowTitlesForPid: () => new Map<number, string>(),
 	focusedWindowIdsForObservationPid: vi.fn<
 		(pid: number) => {
 			readonly focusedWindowId: number | undefined;
@@ -83,7 +84,11 @@ const filePanel = vi.hoisted(() => ({
 }));
 const keyboardFence = vi.hoisted(() => ({
 	awaitKeyboardFence: vi.fn(async (_lastInput: number | undefined) => ({ waited: false, events: 0, elapsedMs: 0 })),
-	awaitAccessibilityWriteSettled: async () => ({ waited: false, events: 0, elapsedMs: 0 }),
+	PendingWrites: class {
+		note(): void {}
+		async settle(): Promise<void> {}
+		clear(): void {}
+	},
 }));
 
 const windowField = vi.hoisted(() => ({
@@ -142,12 +147,26 @@ const { MacOSInputController, setFocusStealWatcherForTesting, setOnscreenWindowI
 	"./macos-input.js"
 );
 const { MacOSHostComputer } = await import("./macos.js");
+const { setOpenWindowsSourceForTesting } = await import("./macos-open-windows.js");
 
 setFocusStealWatcherForTesting(() => undefined);
 
 const PID = 4242;
 
+function showOtherWindowsEditor() {
+	const owner = { processId: PID };
+	const bounds = { x: 0, y: 0, width: 600, height: 400 };
+	setOpenWindowsSourceForTesting(() => [
+		{ id: 9001, owner, bounds: { x: 10, y: 40, width: 250, height: 22 } },
+		{ id: 9000, owner, bounds },
+		{ id: 7505, owner, bounds },
+	]);
+	setOnscreenWindowIdsSourceForTesting(() => [9001, 9000, 7505]);
+}
+
 afterEach(() => {
+	setOpenWindowsSourceForTesting(undefined);
+	setOnscreenWindowIdsSourceForTesting(() => []);
 	vi.restoreAllMocks();
 	menu.commandChordMask.mockReturnValue(undefined);
 	menu.findMenuKeyEquivalent.mockReturnValue(undefined);
@@ -686,6 +705,7 @@ describe("#given an Edit command for a bound window while another window of the 
 	});
 
 	it("#when another session's inline name editor holds the keys and the app names no key window #then the bound window's own field is copied, never the editor's text", async () => {
+		showOtherWindowsEditor();
 		accessibility.focusedWindowIdsForObservationPid.mockReturnValue({
 			focusedWindowId: undefined,
 			sheetOwnerWindowId: undefined,
@@ -805,6 +825,7 @@ describe("#given a bound Finder window whose focus is its file list, not a text 
 	});
 
 	it("#when another session's inline editor holds Finder's keys and Finder names no key window (wave 10: the clipboard got its 'untitled folder') #then the editor's text is not copied: the bound window's Copy item is pressed, made key first", async () => {
+		showOtherWindowsEditor();
 		accessibility.focusedWindowIdsForObservationPid.mockReturnValue({
 			focusedWindowId: undefined,
 			sheetOwnerWindowId: undefined,
@@ -1028,7 +1049,7 @@ describe("#given an observed menu bar item #when perform_secondary_action presse
 
 		await computer.performAction(PID, 5, "AXPress");
 
-		expect(accessibility.performActionByIndex).toHaveBeenCalledWith(PID, 5, "AXPress");
+		expect(accessibility.performActionByIndex).toHaveBeenCalledWith(PID, 5, "AXPress", { offThread: true });
 		expect(menu.invokeMenu).not.toHaveBeenCalled();
 		await computer.close();
 	});

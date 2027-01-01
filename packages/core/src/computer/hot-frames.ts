@@ -199,7 +199,7 @@ export class HotFrameSource {
 		}
 		this.worker = worker;
 		worker.on("message", (message: unknown) => {
-			if (typeof message !== "object" || message === null) {
+			if (this.worker !== worker || typeof message !== "object" || message === null) {
 				return;
 			}
 			const frame = message as Partial<FrameMessage>;

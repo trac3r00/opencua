@@ -83,4 +83,36 @@ describe("#given host cursor overlay policy", () => {
 		new MacOSHostComputer({ delivery: "background", overlay });
 		expect(overlayMock.createCursorOverlay).not.toHaveBeenCalled();
 	});
+
+	it("#when the host closes #then it resolves only after the overlay delivered the hides its close queued", async () => {
+		const { MacOSHostComputer } = await import("./macos.js");
+		const calls: string[] = [];
+		let delivered: (() => void) | undefined;
+		const overlay = {
+			set: vi.fn(),
+			highlight: vi.fn(),
+			setMode: vi.fn(),
+			hide: vi.fn(),
+			close: vi.fn(() => calls.push("close")),
+			flush: vi.fn((deadlineMs: number) => {
+				calls.push(`flush ${deadlineMs > 0 && deadlineMs <= 2_000}`);
+				return new Promise<void>((resolve) => {
+					delivered = resolve;
+				});
+			}),
+		};
+		const host = new MacOSHostComputer({ delivery: "background", overlay });
+		let closed = false;
+
+		const closing = host.close().then(() => {
+			closed = true;
+		});
+		await Promise.resolve();
+
+		expect(calls).toEqual(["close", "flush true"]);
+		expect(closed).toBe(false);
+		delivered?.();
+		await closing;
+		expect(closed).toBe(true);
+	});
 });

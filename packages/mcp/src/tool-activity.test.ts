@@ -109,4 +109,39 @@ describe("installToolActivity #given a server whose tools are wrapped", () => {
 		reporter.clear();
 		expect(JSON.parse(readFileSync(join(dir, "current.json"), "utf8"))).toEqual({ state: "idle" });
 	});
+
+	it("#when a mutation is unverified #then HUD reports awaiting_verification instead of done, and verified reports done", async () => {
+		root = mkdtempSync(join(tmpdir(), "tool-activity-"));
+		const dir = join(root, "hud");
+		const registered = new Map<string, (...args: unknown[]) => unknown>();
+		const server = {
+			registerTool: (name: string, _config: unknown, callback: (...args: unknown[]) => unknown) => {
+				registered.set(name, callback);
+			},
+		};
+		const reporter = activityReporter(new ActivityFeed(dir), () => "Claude Code", 4242);
+		installToolActivity(server as unknown as McpServer, reporter);
+
+		server.registerTool("click", { inputSchema: {} }, async () => ({
+			content: [{ type: "text", text: JSON.stringify({ actionDispatched: true, effect: "unverifiable" }) }],
+		}));
+		server.registerTool("verify_state", { inputSchema: {} }, async () => ({
+			content: [{ type: "text", text: JSON.stringify({ verified: true }) }],
+		}));
+
+		await registered.get("click")?.({ app: "System Settings" }, {});
+		expect(JSON.parse(readFileSync(join(dir, "mcp-4242.json"), "utf8"))).toMatchObject({
+			state: "awaiting_verification",
+			text: "awaiting verification · System Settings",
+		});
+
+		await registered.get("verify_state")?.({ app: "System Settings" }, {});
+		expect(JSON.parse(readFileSync(join(dir, "mcp-4242.json"), "utf8"))).toMatchObject({
+			state: "done",
+			text: "verified · System Settings",
+		});
+
+		reporter.disconnect?.();
+		expect(JSON.parse(readFileSync(join(dir, "current.json"), "utf8"))).toEqual({ state: "idle" });
+	});
 });

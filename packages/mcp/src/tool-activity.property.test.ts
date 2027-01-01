@@ -21,103 +21,94 @@ function fakeServer(): {
 }
 
 describe("tool-activity properties", () => {
-	it.failing(
-		"#given any name made of underscores and blanks #when describeToolCall runs without an app #then the text is never blank (invariant inv-1590)",
-		() => {
-			const run = forAll(
-				gen.tuple<[string, unknown]>(
-					gen.string({ chars: "_ \t", min: 0, max: 5 }),
-					gen.pick<unknown>([undefined, {}, { app: "  " }]),
-				),
-				([name, input]) => {
-					const text = describeToolCall(name, input);
-					expect(text === undefined || text.trim().length > 0).toBe(true);
-				},
-				{ cases: 100 },
-			);
-			expect(run.cases).toBe(100);
-		},
-	);
+	it("#given any name made of underscores and blanks #when describeToolCall runs without an app #then the text is never blank (invariant inv-1590)", () => {
+		const run = forAll(
+			gen.tuple<[string, unknown]>(
+				gen.string({ chars: "_ \t", min: 0, max: 5 }),
+				gen.pick<unknown>([undefined, {}, { app: "  " }]),
+			),
+			([name, input]) => {
+				const text = describeToolCall(name, input);
+				expect(text === undefined || text.trim().length > 0).toBe(true);
+			},
+			{ cases: 100 },
+		);
+		expect(run.cases).toBe(100);
+	});
 
-	it.failing(
-		"#given any string name and any unknown input #when describeToolCall runs #then it never throws (invariant inv-1592)",
-		() => {
-			const throwingGetter: unknown = Object.defineProperty({}, "app", {
+	it("#given any string name and any unknown input #when describeToolCall runs #then it never throws (invariant inv-1592)", () => {
+		const throwingGetter: unknown = Object.defineProperty({}, "app", {
+			get(): never {
+				throw new Error("boom");
+			},
+		});
+		const throwingProxy: unknown = new Proxy(
+			{},
+			{
 				get(): never {
-					throw new Error("boom");
+					throw new Error("trap");
 				},
-			});
-			const throwingProxy: unknown = new Proxy(
-				{},
-				{
-					get(): never {
-						throw new Error("trap");
-					},
-				},
-			);
-			const inputs: readonly unknown[] = [
-				null,
-				undefined,
-				[],
-				() => 1,
-				{ app: 5 },
-				{ app: "Safari" },
-				0,
-				"x",
-				throwingGetter,
-				throwingProxy,
-			];
-			const run = forAll(
-				gen.tuple<[string, unknown]>(gen.string({ chars: "abcz_ ", min: 1, max: 12 }), gen.pick(inputs)),
-				([name, input]) => {
-					describeToolCall(name, input);
-				},
-				{ cases: 100 },
-			);
-			expect(run.cases).toBe(100);
-		},
-	);
+			},
+		);
+		const inputs: readonly unknown[] = [
+			null,
+			undefined,
+			[],
+			() => 1,
+			{ app: 5 },
+			{ app: "Safari" },
+			0,
+			"x",
+			throwingGetter,
+			throwingProxy,
+		];
+		const run = forAll(
+			gen.tuple<[string, unknown]>(gen.string({ chars: "abcz_ ", min: 1, max: 12 }), gen.pick(inputs)),
+			([name, input]) => {
+				describeToolCall(name, input);
+			},
+			{ cases: 100 },
+		);
+		expect(run.cases).toBe(100);
+	});
 
-	it.failing(
-		"#given a reporter that succeeds or throws #when a wrapped tool is called with 0 to 3 args #then the callback runs once with the same args and its result is returned (invariant inv-1593)",
-		() => {
-			const run = exhaustive<[string, number]>(
-				[
-					["ok", "throws"],
-					[0, 1, 2, 3],
-				],
-				(mode, count) => {
-					const { server, registered } = fakeServer();
-					const reporter: ActivityReporter = {
-						report: () => {
-							if (mode === "throws") throw new Error("report failed");
-						},
-						clear: () => {},
-					};
-					installToolActivity(server as unknown as McpServer, reporter);
-					const calls: unknown[][] = [];
-					const token = { token: true };
-					server.registerTool("click", { inputSchema: {} }, (...args: unknown[]) => {
-						calls.push(args);
-						return token;
-					});
-					const args = Array.from({ length: count }, (_, index) => ({ index }));
-					let result: unknown;
-					try {
-						result = registered.get("click")?.(...args);
-					} catch {
-						result = undefined;
-					}
-					expect(calls.length).toBe(1);
-					const seen = calls[0] ?? [];
-					expect(seen.length).toBe(count);
-					seen.forEach((value, index) => expect(value).toBe(args[index]));
-					expect(result).toBe(token);
-				},
-			);
-			expect(run.cases).toBe(8);
-		},
-	);
+	it("#given a reporter that succeeds or throws #when a wrapped tool is called with 0 to 3 args #then the callback runs once with the same args and its result is returned (invariant inv-1593)", () => {
+		const run = exhaustive<[string, number]>(
+			[
+				["ok", "throws"],
+				[0, 1, 2, 3],
+			],
+			(mode, count) => {
+				const { server, registered } = fakeServer();
+				const reporter: ActivityReporter = {
+					report: () => {
+						if (mode === "throws") throw new Error("report failed");
+					},
+					clear: () => {},
+				};
+				installToolActivity(server as unknown as McpServer, reporter);
+				const calls: unknown[][] = [];
+				const token = { token: true };
+				server.registerTool("click", { inputSchema: {} }, (...args: unknown[]) => {
+					calls.push(args);
+					return token;
+				});
+				const args = Array.from({ length: count }, (_, index) => ({ index }));
+				let result: unknown;
+				try {
+					result = registered.get("click")?.(...args);
+				} catch {
+					result = undefined;
+				}
+				expect(calls.length).toBe(1);
+				const seen = calls[0] ?? [];
+				expect(seen.length).toBe(count);
+				seen.forEach((value, index) => expect(value).toBe(args[index]));
+				expect(result).toBe(token);
+			},
+		);
+		expect(run.cases).toBe(8);
+	});
 
 	it("#given configs with and without inputSchema #when a wrapped tool is called #then the reported input is the first arg only when a schema exists (invariant inv-1594)", () => {
 		const configs: readonly object[] = [

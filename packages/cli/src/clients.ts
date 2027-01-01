@@ -393,6 +393,11 @@ function parseInlineTable(body: string, path: string): Record<string, string> {
 
 /** How many lines a value starting on line `index` spans (multi-line arrays, inline tables and strings). */
 function valueLineCount(lines: readonly string[], index: number): number {
+	return (valueClosingLine(lines, index) ?? lines.length - 1) - index + 1;
+}
+
+/** The line on which the value starting on line `index` ends; undefined when it never closes. */
+function valueClosingLine(lines: readonly string[], index: number): number | undefined {
 	let depth = 0;
 	let multiline: string | null = null;
 	for (let cursor = index; cursor < lines.length; cursor += 1) {
@@ -428,10 +433,23 @@ function valueLineCount(lines: readonly string[], index: number): number {
 			}
 		}
 		if (depth <= 0 && multiline === null) {
-			return cursor - index + 1;
+			return cursor;
 		}
 	}
-	return lines.length - index;
+	return undefined;
+}
+
+/**
+ * Lines taken by the key/value starting on line `index`; 1 for a header, blank, comment or line without a value, and
+ * for a value that never closes, so a malformed value does not swallow the tables after it.
+ */
+function valueSpan(lines: readonly string[], index: number): number {
+	const line = lines[index] ?? "";
+	if (HEADER.test(line) || BLANK_OR_COMMENT.test(line) || !line.includes("=")) {
+		return 1;
+	}
+	const closing = valueClosingLine(lines, index);
+	return closing === undefined ? 1 : closing - index + 1;
 }
 
 function parseStringArray(text: string): string[] {
@@ -473,7 +491,8 @@ function readCodexTable(source: string, path: string, name = SERVER_NAME): Codex
 	if (start !== -1) {
 		end = start + 1;
 		while (end < lines.length && !(HEADER.test(lines[end] ?? "") && !OUR_SUBTABLE.test(lines[end] ?? ""))) {
-			end += 1;
+			// A multi-line string or array may hold a line that looks like a header ("[x]", ' ["b"]'); step over it.
+			end += valueSpan(lines, end);
 		}
 		while (end > start + 1 && BLANK_OR_COMMENT.test(lines[end - 1] ?? "")) {
 			end -= 1;
@@ -532,8 +551,9 @@ function readCodexTable(source: string, path: string, name = SERVER_NAME): Codex
 		}
 		const managed = /^\s*(command|args|env)\s*=\s*(.*)$/.exec(line);
 		if (managed === null) {
-			extras.push(line);
-			index += 1;
+			const span = valueSpan(lines, index);
+			extras.push(...lines.slice(index, index + span));
+			index += span;
 			continue;
 		}
 		const span = valueLineCount(lines, index);

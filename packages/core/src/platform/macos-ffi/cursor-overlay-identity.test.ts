@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { type Server, connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +21,38 @@ function deferred(): { readonly promise: Promise<void>; readonly resolve: () => 
 	};
 }
 
+describe("#given a TMPDIR too long for a unix socket path #when the daemon socket is chosen #then it goes to a short directory only this user can enter", () => {
+	// macOS cuts a socket path past 103 bytes: the daemon would bind a name nobody connects to.
+	const longDirectory = `/var/folders/tz/9h9jcw_s2jn6qm8cfsn5tkr40000gn/T/${"x".repeat(40)}`;
+
+	it("#when the short root is free #then a private directory is made there and the path fits", async () => {
+		const root = await mkdtemp("/tmp/oc-");
+		try {
+			const fallback = cursorOverlaySocketPath("agent-one", longDirectory, root);
+
+			expect(Buffer.byteLength(fallback)).toBeLessThanOrEqual(103);
+			expect(fallback).toMatch(/ac-[a-f0-9]{24}\.sock$/);
+			expect(fallback).not.toBe(cursorOverlaySocketPath("agent-two", longDirectory, root));
+			expect((await stat(join(fallback, ".."))).mode & 0o777).toBe(0o700);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("#when the directory there is open to others #then it is refused instead of used", async () => {
+		const root = await mkdtemp("/tmp/oc-");
+		try {
+			const shared = join(root, `opencua-${process.getuid?.() ?? 0}`);
+			await mkdir(shared);
+			await chmod(shared, 0o777);
+
+			expect(() => cursorOverlaySocketPath("agent-one", longDirectory, root)).toThrow(/private directory/);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+});
+
 describe("#given cursor identities #when resolving daemon sockets #then routing is isolated and stable", () => {
 	it("routes distinct identities separately and repeats the same route deterministically", () => {
 		const first = cursorOverlaySocketPath("agent-one");
@@ -34,6 +66,7 @@ describe("#given cursor identities #when resolving daemon sockets #then routing 
 	it("rejects unsafe identities before they can form socket paths", () => {
 		expect(cursorOverlaySocketPath("../other")).toMatch(/ac-[a-f0-9]{24}\.sock$/);
 		expect(() => cursorOverlaySocketPath("")).toThrow(/identity/);
+		expect(cursorOverlaySocketPath("agent-one", "/tmp/short")).toMatch(/^\/tmp\/short\/ac-[a-f0-9]{24}\.sock$/);
 		expect(() => cursorOverlaySocketPath("bad\u0000identity")).toThrow(/identity/);
 		expect(() => cursorOverlaySocketPath("x".repeat(1_025))).toThrow(/identity/);
 	});
@@ -143,5 +176,74 @@ describe("#given cursor identities #when resolving daemon sockets #then routing 
 			await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
 			await rm(directory, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("#given cursors of several identities #when the overlay closes on the way out #then flush waits for every hide", () => {
+	const refuseSpawn = (): never => {
+		throw new Error("A flush test attempted to start the overlay daemon.");
+	};
+
+	it("#when each daemon takes the hides #then flush resolves only after every identity's hide reached it", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "opencua-flush-test-"));
+		const received = new Map<string, string[]>();
+		const servers: Server[] = [];
+		try {
+			const paths = new Map<string, string>();
+			for (const identity of ["unscoped", "worker-one"]) {
+				const path = join(directory, `${identity}.sock`);
+				const commands: string[] = [];
+				received.set(identity, commands);
+				const server = createServer((socket) => {
+					socket.on("data", (chunk: Buffer) => commands.push(chunk.toString("utf8")));
+				});
+				servers.push(server);
+				const listening = once(server, "listening");
+				server.listen(path);
+				await listening;
+				paths.set(identity, path);
+			}
+			const overlay = createCursorOverlay(
+				(identity) =>
+					defaultSocketTransport(Date.now, refuseSpawn, undefined, paths.get(identity ?? "unscoped"), (path) =>
+						connect(path),
+					),
+				null,
+			);
+			overlay.frame?.({ x: 0, y: 0, width: 100, height: 80 }, 41, 7);
+			withCursorIdentity("worker-one", () => overlay.set({ x: 5, y: 6 }, 42));
+
+			overlay.close();
+			await overlay.flush?.(5_000);
+
+			// Without the flush the process exits here, and both cursors stay drawn on the person's screen.
+			expect(Object.fromEntries(received)).toEqual({
+				unscoped: ["pid 41 frame 0 0 100 80 7\n", "pid 41 hide\n"],
+				"worker-one": ["pid 42 set 5 6\n", "pid 42 hide\n"],
+			});
+		} finally {
+			await Promise.all(servers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))));
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	it("#when a daemon never answers #then flush gives up at its deadline instead of holding the exit", async () => {
+		// A socket that never connects, errors or closes: the hide stays queued for good.
+		const silent = new EventEmitter() as unknown as ReturnType<typeof connect>;
+		const transport = defaultSocketTransport(Date.now, refuseSpawn, undefined, "/tmp/unused.sock", () => silent);
+		transport.send("hide\n", 41);
+
+		const started = Date.now();
+		await transport.flush(25);
+
+		expect(Date.now() - started).toBeGreaterThanOrEqual(20);
+	});
+
+	it("#when nothing is queued #then flush resolves at once", async () => {
+		const transport = defaultSocketTransport(Date.now, refuseSpawn, undefined, "/tmp/unused.sock", () => {
+			throw new Error("nothing was sent, so nothing connects");
+		});
+
+		await transport.flush(60_000);
 	});
 });

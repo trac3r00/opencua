@@ -39,7 +39,13 @@ export type CallMethod =
 
 export type ScriptOutcome =
 	| { readonly ok: true; readonly value: unknown; readonly valueTruncated: boolean }
-	| { readonly ok: false; readonly kind: string; readonly error: string; readonly payload?: unknown };
+	| {
+			readonly ok: false;
+			readonly kind: string;
+			readonly error: string;
+			readonly refused?: string;
+			readonly payload?: unknown;
+	  };
 
 /** A failed host call, rebuilt as a catchable error inside the script. */
 export interface CallError {

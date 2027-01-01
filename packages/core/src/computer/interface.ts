@@ -5,6 +5,7 @@ import type {
 	DragOptions,
 	InputDelivery,
 	KeyOptions,
+	PinchOptions,
 	Point,
 	PointerOptions,
 	Rect,
@@ -57,6 +58,7 @@ export interface ComputerInterface {
 	key(key: string, options?: KeyOptions): Promise<void>;
 	scroll(options: ScrollOptions): Promise<void>;
 	drag(options: DragOptions): Promise<void>;
+	pinch?(options: PinchOptions): Promise<void>;
 	getCursorPosition(): Promise<Point>;
 	getScreenSize(): Promise<{ width: number; height: number }>;
 	getAppState(targetPid?: number, options?: AppStateOptions): Promise<AppState>;
@@ -159,6 +161,11 @@ export interface ComputerInterface {
 	elementHitAt?(targetPid: number, elementIndex: number, point: Point): Promise<ElementHit>;
 	/** Start the drawn cursor toward a click point ahead of the click; sends nothing to the app. */
 	aimPointer?(targetPid: number, point: Point): void;
+	/**
+	 * Outline the part of the app's marked window the agent reads or is about to act in (global logical points): a
+	 * short-lived cue inside the window's border; sends nothing to the app.
+	 */
+	showReadingRegion?(targetPid: number, frame: Rect): void;
 	/** Give the web page holding an observed control keyboard focus before a pointer click; true when moved. */
 	focusWebPage?(targetPid: number, elementIndex: number): Promise<boolean>;
 	/**
@@ -182,6 +189,12 @@ export interface ComputerInterface {
 	recognizeWindowText?(targetPid: number, options?: { readonly region?: Rect }): Promise<WindowTextRead>;
 	/** Show the drawn agent cursor at a point (it glides there); never moves the real pointer. */
 	showPointerAt?(position: Point, press: boolean): void;
+	/**
+	 * Take the drawn cursor to a control of the menu bar, the Dock or a system panel (global logical points), over every
+	 * window, and resolve once it is there. Sends nothing; `hideScreenPointer` takes it down.
+	 */
+	glideScreenPointer?(position: Point): Promise<void>;
+	hideScreenPointer?(): void;
 	/** The task ended: release what it held on the apps it drove (activation, window marks, the idle-sleep hold). */
 	endTask?(): void;
 	typeIntoFocused(targetPid: number, text: string, options?: { readonly settleWrite?: boolean }): Promise<boolean>;

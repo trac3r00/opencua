@@ -121,6 +121,68 @@ describe("#given an app state worth checking #when verify_state runs #then it an
 		expect(typeof payload["observation_token"]).toBe("string");
 	});
 
+	it("does not verify empty strings from unavailable AX attributes", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.extraElements.push({
+			id: 22,
+			role: "AXTextField",
+			label: null,
+			value: null,
+			frame: { x: 10, y: 130, width: 120, height: 24 },
+			actions: [],
+			children: [],
+		});
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const token = await observe(harness);
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "verify_state",
+				arguments: {
+					app: "Finder",
+					observation_token: token,
+					checks: [{ element_index: "22", value: "", label: "" }],
+				},
+			}),
+		);
+
+		expect(payload["verified"]).toBe(false);
+		expect(payload["checks"]).toEqual([
+			{ check: 'element 22 value is ""', verified: false, actual: "value null" },
+			{ check: 'element 22 label is ""', verified: false, actual: "label null" },
+		]);
+	});
+
+	it("keeps polling past a missing value until the field reads back as empty", async () => {
+		const computer = new FakeGuardedComputer();
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		let reads = 0;
+		computer.onStateCall = () => {
+			computer.fieldValues.set(20, ++reads === 1 ? null : "");
+		};
+
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "verify_state",
+				arguments: {
+					app: "Finder",
+					observation_token: token,
+					checks: [{ target: { label: "Note" }, value: "" }],
+					timeout_ms: 1000,
+				},
+			}),
+		);
+
+		expect(reads).toBe(2);
+		expect(payload).toMatchObject({
+			verified: true,
+			checks: [{ verified: true, actual: 'element 20 value ""' }],
+		});
+	});
+
 	it("reports the actual value when the expectation does not hold", async () => {
 		const harness = await createHarness();
 		closeHarness = harness.close;
@@ -178,6 +240,28 @@ describe("#given an app state worth checking #when verify_state runs #then it an
 		);
 		expect(removed["verified"]).toBe(true);
 		await secondHarness.close();
+	});
+
+	it("uses the freshly read title even when the window inventory is unavailable", async () => {
+		const computer = new FakeGuardedComputer();
+		computer.stateExtras = { windowTitle: "Documents" };
+		let inventories = 0;
+		const harness = await createHarness(computer, async () => {
+			inventories++;
+			return [];
+		});
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		inventories = 0;
+		const payload = jsonPayload(
+			await harness.client.callTool({
+				name: "verify_state",
+				arguments: { app: "Finder", observation_token: token, window_title: "Documents" },
+			}),
+		);
+		expect(payload).toMatchObject({ verified: true, observation_token: expect.any(String) });
+		expect(payload["observation_token"]).not.toBe(token);
+		expect(inventories).toBe(0);
 	});
 
 	it("checks a window title through the window probe", async () => {

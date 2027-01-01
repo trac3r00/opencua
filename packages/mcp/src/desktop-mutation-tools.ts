@@ -12,13 +12,16 @@ import {
 	clickResolvedTarget,
 	drag,
 	performSecondaryAction,
+	pinch,
 	pressKeys,
+	requirePinch,
 	scroll,
 	selectText,
 	setValue,
 	typeText,
 	validateClick,
 	validateDrag,
+	validatePinch,
 } from "./mutation-actions.js";
 import {
 	type ScreenHandoff,
@@ -35,6 +38,7 @@ import {
 	clickTargetSchema,
 	dragSchema,
 	keySequenceEntries,
+	macosPinchSchema,
 	parseRunSteps,
 	performSecondaryActionSchema,
 	pressKeysSchema,
@@ -47,7 +51,7 @@ import {
 } from "./tool-schemas.js";
 
 /** The fuller contract (full_state, include_screenshot, the no-token case) is stated once in the server instructions. */
-export const MUTATION_CONTRACT = "Takes the latest observation_token; answers what changed and the next token.";
+export const MUTATION_CONTRACT = "Latest token in; changes + next token out.";
 
 export function elementQueryFromInput(input: {
 	readonly role?: string | undefined;
@@ -73,7 +77,10 @@ function outcomeOptions(input: {
 }
 
 /** Cancellation and progress for a long batch, taken from the MCP request that started it. */
-function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotification>): RunControl {
+function runControlFrom(
+	extra: RequestHandlerExtra<ServerRequest, ServerNotification>,
+	notes?: readonly string[],
+): RunControl {
 	const progressToken = extra._meta?.progressToken;
 	if (progressToken === undefined) {
 		return { signal: extra.signal };
@@ -81,8 +88,13 @@ function runControlFrom(extra: RequestHandlerExtra<ServerRequest, ServerNotifica
 	return {
 		signal: extra.signal,
 		onProgress: (progress, total, message) => {
+			const note = notes?.[progress - 1];
+			const status = note ? `${message}: ${note.replace(/[\r\n\t]/g, " ")}` : message;
 			extra
-				.sendNotification({ method: "notifications/progress", params: { progressToken, progress, total, message } })
+				.sendNotification({
+					method: "notifications/progress",
+					params: { progressToken, progress, total, message: status },
+				})
 				.catch((error: unknown) => {
 					const details = error instanceof Error ? error.message : String(error);
 					process.stderr.write(`Failed to send run_steps progress: ${details}\n`);
@@ -170,7 +182,7 @@ export function registerDesktopMutationTools(
 		"click",
 		{
 			description: mutationDescription(
-				"Click an observed element id or screenshot coordinates x,y. A single unmodified right click uses advertised AXShowMenu or pointer input, never AXPress. modifiers are held during the click; modified element clicks use the pointer at the element centre, not AXPress.",
+				"Click an observed element id or screenshot x,y. Unmodified right click: advertised AXShowMenu or pointer, never AXPress. With modifiers (held), an element click is a pointer click at its centre.",
 			),
 			inputSchema: clickSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -207,7 +219,7 @@ export function registerDesktopMutationTools(
 		"click_target",
 		{
 			description: mutationDescription(
-				"Observe and resolve a described element, optionally wait up to timeout_ms and hover first, then use AXPress when advertised or click its centre. A single right click uses AXShowMenu unless press=pointer, never AXPress. found=false means no input; near misses and the token are returned.",
+				"Resolve a described element on a fresh read (wait up to timeout_ms, optional hover), then AXPress if advertised, else click its centre; right click: AXShowMenu unless press=pointer, never AXPress. found=false: nothing sent; near misses, token returned.",
 			),
 			inputSchema: clickTargetSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -239,7 +251,7 @@ export function registerDesktopMutationTools(
 		"perform_secondary_action",
 		{
 			description: mutationDescription(
-				"Invoke an advertised secondary action (e.g. AXShowMenu) of an observed element; on a table/outline row, select or select_add (multi-select) sets the selection.",
+				"Invoke an observed element's advertised secondary action (e.g. AXShowMenu); on a table/outline row, select or select_add (multi) selects.",
 			),
 			inputSchema: performSecondaryActionSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -267,7 +279,7 @@ export function registerDesktopMutationTools(
 		"set_value",
 		{
 			description: mutationDescription(
-				"Set an observed editable element's value. Answers setValue (requested_value, observed_value, verified) from a fresh read. Use set_fields to change several fields in one verified call.",
+				"Set an observed editable element's value; setValue gives requested_value, observed_value, verified from a fresh read. set_fields sets several.",
 			),
 			inputSchema: setValueSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -295,7 +307,7 @@ export function registerDesktopMutationTools(
 		"set_fields",
 		{
 			description: mutationDescription(
-				"Set up to 10 observed fields in order. Each is checked before dispatch and read back; returns per-field status and counts. Stops at the first unverifiable field.",
+				"Set up to 10 observed fields in order, each checked before dispatch and read back (per-field status, counts); stops at the first unverifiable one.",
 			),
 			inputSchema: setFieldsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -308,7 +320,7 @@ export function registerDesktopMutationTools(
 		"run_steps",
 		{
 			description: mutationDescription(
-				"Run up to 20 ordered steps in one call: a known flow costs one turn. A step names its element by element_index (rechecked) or target (resolved right before it, so UI an earlier step opened is reached); wait_for pauses until a target or window_title shows. All steps validate before dispatch; stops at the first failure, no match or timeout with that step's status and reason. Cancellable between steps; progress needs progressToken. expect verifies the outcome; pace=fast uses cheap guards between actions.",
+				"Prevalidates up to 20 ordered steps; stops on failure, timeout or cancel. Rechecks element_index or resolves target. wait_for waits for target or window_title. progressToken streams status (step_notes). Dispatch isn't success: verify with expect.",
 			),
 			inputSchema: runStepsSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -321,7 +333,7 @@ export function registerDesktopMutationTools(
 				expectFromInput(input.expect),
 				createRunStepDriver(resolvedComputer),
 				outcomeOptions(input),
-				{ ...runControlFrom(extra), ...(input.pace === undefined ? {} : { pace: input.pace }) },
+				{ ...runControlFrom(extra, input.step_notes), ...(input.pace === undefined ? {} : { pace: input.pace }) },
 			),
 	);
 
@@ -353,7 +365,7 @@ export function registerDesktopMutationTools(
 		"drag",
 		{
 			description: mutationDescription(
-				"Drag between screenshot coordinates, optionally through screenshot-local waypoints; modifiers are held throughout.",
+				"Drag between screenshot points, optionally via waypoints (same space); modifiers held throughout.",
 			),
 			inputSchema: dragSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -372,7 +384,7 @@ export function registerDesktopMutationTools(
 		"scroll",
 		{
 			description: mutationDescription(
-				"Page-scroll an observed scrollable element over accessibility; on app screen, the one at x,y. Modifiers are refused, nothing sent. To scroll until something shows, use run_steps target and find.",
+				"Page-scroll an observed scrollable element over accessibility (app screen: the one at x,y). To scroll until something shows: run_steps target with find.",
 			),
 			inputSchema: scrollSchema,
 			annotations: MUTATION_ANNOTATIONS,
@@ -403,6 +415,31 @@ export function registerDesktopMutationTools(
 				outcomeOptions(input),
 			);
 		},
+	);
+
+	server.registerTool(
+		"pinch",
+		{
+			description: mutationDescription(
+				"Trackpad magnify at an observed element, screenshot x,y or window centre; scale > 1 zooms in, < 1 out. Sent is not zoomed: verify the level or the screenshot.",
+			),
+			inputSchema: macosPinchSchema,
+			annotations: MUTATION_ANNOTATIONS,
+		},
+		async (input) =>
+			await session.mutate(
+				input.observation_token,
+				input.app,
+				(observation) => {
+					validatePinch(input, observation);
+					requirePinch(resolvedComputer);
+				},
+				async (targetPid, observation) => await pinch(resolvedComputer, targetPid, observation, input),
+				{
+					...outcomeOptions(input),
+					screenPoints: true,
+				},
+			),
 	);
 
 	server.registerTool(

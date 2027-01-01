@@ -1,4 +1,3 @@
-import type * as MacPermissions from "node-mac-permissions";
 import type { AutomationStatus } from "../platform/macos-ffi/permission-prompts.js";
 import type { PermissionInterface, PermissionKind, PermissionStatus } from "./interface.js";
 
@@ -80,15 +79,21 @@ function mapNativeStatus(status: string): PermissionStatus {
 	}
 }
 
-async function importMacPermissions(): Promise<typeof MacPermissions> {
-	const mod = (await import("node-mac-permissions")) as typeof MacPermissions & {
-		readonly default?: typeof MacPermissions;
-	};
+interface MacPermissions {
+	getAuthStatus(kind: MacPermissionName): unknown;
+	askForScreenCaptureAccess(): unknown;
+	askForAccessibilityAccess(): unknown;
+	askForInputMonitoringAccess(): unknown;
+}
+
+async function importMacPermissions(): Promise<MacPermissions> {
+	const moduleName = "node-mac-permissions";
+	const mod: MacPermissions & { readonly default?: MacPermissions } = await import(moduleName);
 	return mod.default ?? mod;
 }
 
-function getAuthStatus(macPermissions: typeof MacPermissions, kind: MacPermissionName): string {
-	const status: unknown = Reflect.apply(macPermissions.getAuthStatus, undefined, [kind]);
+function getAuthStatus(macPermissions: MacPermissions, kind: MacPermissionName): string {
+	const status = macPermissions.getAuthStatus(kind);
 	if (typeof status !== "string") {
 		throw new TypeError("Expected macOS permission status to be a string");
 	}

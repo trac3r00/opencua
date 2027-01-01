@@ -51,44 +51,39 @@ async function runList(code: string): Promise<Record<string, unknown>[]> {
 }
 
 describe("script-worker properties", () => {
-	it.failing(
-		"#given arrange with any accepted gap and screen area #when frames are computed #then every width and height is a positive integer (invariant inv-1509)",
-		async () => {
-			const run_ = await forAllAsync(
-				gen.record({
-					n: gen.int(1, 6),
-					gap: gen.oneOf(gen.pick([0, 2000, 1e6]), gen.float(0, 1e6)),
-					width: gen.oneOf(gen.pick([0, 1440, 5000]), gen.float(0, 5000)),
-					height: gen.pick([1, 900, 1080]),
-				}),
-				async ({ n, gap, width, height }) => {
-					responder = (method) => {
-						if (method === "observe") return { windowBounds: { x: 0, y: 0, width: 100, height: 100 } };
-						if (method === "windows") return [];
-						if (method === "visibleFrames") return [{ visible: { x: 0, y: 0, width, height } }];
-						return null;
-					};
-					const apps = Array.from({ length: n }, (_v, i) => `apple.app("A${i}")`).join(",");
-					const outcome = await run(`return apple.arrange([${apps}], {gap: ${JSON.stringify(gap)}});`);
-					if (outcome["ok"] !== true) return;
-					const value = outcome["value"];
-					if (!Array.isArray(value)) throw new Error("no frames");
-					for (const entry of value) {
-						const frame: unknown = isRecord(entry) ? entry["frame"] : undefined;
-						if (!isRecord(frame)) throw new Error("no frame");
-						const w = frame["width"];
-						const h = frame["height"];
-						if (!(typeof w === "number" && Number.isInteger(w) && w > 0))
-							throw new Error(`bad width ${String(w)}`);
-						if (!(typeof h === "number" && Number.isInteger(h) && h > 0))
-							throw new Error(`bad height ${String(h)}`);
-					}
-				},
-				{ cases: 60 },
-			);
-			expect(run_.cases).toBe(60);
-		},
-	);
+	it("#given arrange with any accepted gap and screen area #when frames are computed #then every width and height is a positive integer (invariant inv-1509)", async () => {
+		const run_ = await forAllAsync(
+			gen.record({
+				n: gen.int(1, 6),
+				gap: gen.oneOf(gen.pick([0, 2000, 1e6]), gen.float(0, 1e6)),
+				width: gen.oneOf(gen.pick([0, 1440, 5000]), gen.float(0, 5000)),
+				height: gen.pick([1, 900, 1080]),
+			}),
+			async ({ n, gap, width, height }) => {
+				responder = (method) => {
+					if (method === "observe") return { windowBounds: { x: 0, y: 0, width: 100, height: 100 } };
+					if (method === "windows") return [];
+					if (method === "visibleFrames") return [{ visible: { x: 0, y: 0, width, height } }];
+					return null;
+				};
+				const apps = Array.from({ length: n }, (_v, i) => `apple.app("A${i}")`).join(",");
+				const outcome = await run(`return apple.arrange([${apps}], {gap: ${JSON.stringify(gap)}});`);
+				if (outcome["ok"] !== true) return;
+				const value = outcome["value"];
+				if (!Array.isArray(value)) throw new Error("no frames");
+				for (const entry of value) {
+					const frame: unknown = isRecord(entry) ? entry["frame"] : undefined;
+					if (!isRecord(frame)) throw new Error("no frame");
+					const w = frame["width"];
+					const h = frame["height"];
+					if (!(typeof w === "number" && Number.isInteger(w) && w > 0)) throw new Error(`bad width ${String(w)}`);
+					if (!(typeof h === "number" && Number.isInteger(h) && h > 0)) throw new Error(`bad height ${String(h)}`);
+				}
+			},
+			{ cases: 60 },
+		);
+		expect(run_.cases).toBe(60);
+	});
 
 	it.failing(
 		"#given scroll targets with odd indexes and ids #when targetFields builds the step #then target_index is a non-negative integer and element_index a canonical id (invariant inv-1511)",

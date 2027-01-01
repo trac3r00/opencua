@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { AutomationStatus, StopStatus, TccDecision } from "@opencua/core";
 import { StopSwitch } from "@opencua/core/light";
 import { missingSkillLink } from "./client-skills.js";
-import { CLIENT_NAMES, type ClientInspection, inspectClient } from "./clients.js";
+import { type ClientInspection, inspectClient } from "./clients.js";
 import { type Environment, type Layout, displayPath, homeDirectory, resolveLayout } from "./layout.js";
 import {
 	type CodeIdentity,
@@ -18,7 +19,7 @@ import {
 } from "./permission-entries.js";
 import { loadSettings, plannedRegistration } from "./settings.js";
 
-/** The oldest macOS opencua supports: the latest major release and the one before it (Tahoe and Sequoia). */
+/** The oldest macOS opencua supports (macOS 15 Sequoia, macOS 26 Tahoe, and macOS 27). */
 const MINIMUM_MACOS = "15.0";
 const MINIMUM_MACOS_NAME = "Sequoia";
 const MINIMUM_NODE_MAJOR = 20;
@@ -26,10 +27,22 @@ const MINIMUM_NODE_MAJOR = 20;
 export const HELPER_DISPLAY_NAME = "opencua-mcp";
 /** The System Settings panes `opencua doctor --fix` opens for a missing grant. */
 export const PRIVACY_PANES = {
+	microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
 	accessibility: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
 	screenRecording: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
 	automation: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
 } as const;
+/** Whether this macOS asks which apps the helper may control instead of showing one switch (27.3 and later). */
+export function grantsControlPerApp(macosVersion: string): boolean {
+	return versionAtLeast(macosVersion, "27.3");
+}
+
+/** The name System Settings gives the Accessibility list. */
+export function accessibilityPane(macosVersion: string): string {
+	if (grantsControlPerApp(macosVersion)) return "System & App Protection Override";
+	return versionAtLeast(macosVersion, "27.0") ? "Device Control and Data Access" : "Accessibility";
+}
+
 /** The command that walks a person through every permission grant. */
 export const GRANT_COMMAND = "opencua permissions grant";
 const AUTOMATION_STATUSES: readonly AutomationStatus[] = [
@@ -56,7 +69,7 @@ export function automationAppName(bundleId: string): string {
 export const HELPER_INPUTS_STAMP = "Contents/Resources/helper-inputs.sha256";
 const SELF_CHECK_TIMEOUT_MS = 30_000;
 const PERMISSION_REQUEST_TIMEOUT_MS = 5 * 60_000;
-const NATIVE_INPUTS_FILE = "build-inputs.sha256";
+export const NATIVE_INPUTS_FILE = "build-inputs.sha256";
 
 export type MachArchitecture = "arm64" | "x86_64";
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -113,6 +126,7 @@ export interface SelfCheckReport {
 	readonly permissions: {
 		readonly accessibility: boolean;
 		readonly screenRecording: boolean;
+		readonly microphone?: boolean | undefined;
 		/** Why a permission reads false because its check threw in the helper, not because it was denied. */
 		readonly errors?: PermissionErrors | undefined;
 	};
@@ -251,15 +265,19 @@ export function detectArchitecture(probe: ArchitectureProbe): HostArchitecture {
 	return { hardwareArch, nodeArch, nodeTranslated };
 }
 
+const DOT_VERSION_PATTERN = /^\d+(?:\.\d+)*$/;
+
 function versionAtLeast(version: string, minimum: string): boolean {
-	const actual = version.split(".").map((part) => Number.parseInt(part, 10));
-	const wanted = minimum.split(".").map((part) => Number.parseInt(part, 10));
+	const trimmedVersion = version.trim();
+	const trimmedMinimum = minimum.trim();
+	if (!DOT_VERSION_PATTERN.test(trimmedVersion) || !DOT_VERSION_PATTERN.test(trimmedMinimum)) {
+		return false;
+	}
+	const actual = trimmedVersion.split(".").map((part) => Number.parseInt(part, 10));
+	const wanted = trimmedMinimum.split(".").map((part) => Number.parseInt(part, 10));
 	for (let index = 0; index < Math.max(actual.length, wanted.length); index += 1) {
 		const left = actual[index] ?? 0;
 		const right = wanted[index] ?? 0;
-		if (Number.isNaN(left) || Number.isNaN(right)) {
-			return false;
-		}
 		if (left !== right) {
 			return left > right;
 		}
@@ -470,7 +488,8 @@ function missingPermission(
 	const identity = facts.helper.identity;
 	const entry = entryState(decision, note, identity);
 	const helper = `"${HELPER_DISPLAY_NAME}"`;
-	const list = `System Settings > Privacy & Security > ${permission.pane}`;
+	const pane = permission === ACCESSIBILITY ? accessibilityPane(facts.macos.version) : permission.pane;
+	const list = `System Settings > Privacy & Security > ${pane}`;
 	const addByHand = `click + under the list, press Command-Shift-G, paste ${showOf(facts)(facts.helper.app)}, choose Open, then switch it on`;
 	const restart = "Restart your MCP client afterwards.";
 	const missing = `${permission.name} not granted to ${helper} (${permission.need})`;
@@ -480,7 +499,7 @@ function missingPermission(
 			: ` (CDHash ${note.cdhash.slice(0, 8)}, now ${identity.cdhash.slice(0, 8)})`;
 	const texts: Readonly<Record<EntryState, { readonly summary: string; readonly fix: string }>> = {
 		"not-listed": {
-			summary: `${missing}: macOS has no entry for it, so it is not in the ${permission.pane} list`,
+			summary: `${missing}: macOS has no entry for it, so it is not in the ${pane} list`,
 			fix: `Add ${helper} to ${list}: run ${GRANT_COMMAND}, which has the helper ask macOS to list it, opens the list and waits until it is on. If it is still not in the list, ${addByHand}. macOS takes this grant only from that list, so one step in System Settings cannot be avoided. ${restart}`,
 		},
 		"earlier-build": {
@@ -488,7 +507,7 @@ function missingPermission(
 			fix: `Grant ${permission.name} to this build of ${helper}: quit System Settings, then run ${GRANT_COMMAND}, which clears the old entry, has the helper ask macOS again, opens ${list} and waits until it is on. While System Settings stays open it clears nothing: switch ${helper} off and on once there instead. ${restart}`,
 		},
 		off: {
-			summary: `${missing}: it is in the ${permission.pane} list, switched off`,
+			summary: `${missing}: it is in the ${pane} list, switched off`,
 			fix: `Switch on ${helper} in ${list}: ${GRANT_COMMAND} opens it and waits until it is on. ${restart}`,
 		},
 		unverified: {
@@ -633,7 +652,7 @@ function clientChecks(facts: DoctorFacts): DoctorCheck[] {
 				"clients",
 				"warn",
 				"no MCP client is registered, so no agent can use opencua yet",
-				`Register it and allow an app: opencua config --register ${CLIENT_NAMES.join("|")} --allow TextEdit`,
+				"Find installed clients: opencua config --detect. For a manual configuration: opencua config --register json",
 			),
 		];
 	}
@@ -782,17 +801,22 @@ export function formatDoctorReport(report: DoctorReport): string {
 }
 
 function readHeader(path: string): Buffer | undefined {
-	if (!existsSync(path)) {
-		return undefined;
-	}
-	const descriptor = openSync(path, "r");
+	let descriptor: number | undefined;
 	try {
+		descriptor = openSync(path, "r");
 		const header = Buffer.alloc(4096);
 		const length = readSync(descriptor, header, 0, header.length, 0);
 		return header.subarray(0, length);
+	} catch {
+		return undefined;
 	} finally {
-		closeSync(descriptor);
+		if (descriptor !== undefined) closeSync(descriptor);
 	}
+}
+
+/** This Mac's macOS version ("27.2.1"), or "unknown". */
+export function readMacosVersion(): string {
+	return commandOutput("/usr/bin/sw_vers", ["-productVersion"]) ?? "unknown";
 }
 
 function commandOutput(file: string, args: readonly string[]): string | undefined {
@@ -867,6 +891,7 @@ export function parseSelfCheckOutput(stdout: string): SelfCheckReport | undefine
 		permissions: {
 			accessibility: permissions["accessibility"],
 			screenRecording: permissions["screenRecording"],
+			...(typeof permissions["microphone"] === "boolean" ? { microphone: permissions["microphone"] } : {}),
 			errors: Object.keys(errors).length > 0 ? errors : undefined,
 		},
 		sessionMode: typeof session?.["mode"] === "string" ? session["mode"] : undefined,
@@ -931,6 +956,24 @@ export function readRtk(
 ): DoctorFacts["rtk"] {
 	const output = run("rtk", ["--version"]);
 	return { version: output === undefined || output === "" ? undefined : output.replace(/^rtk\s+/, "") };
+}
+
+/** The same one-basename-per-line inventory setup reads, also shipped with @opencua/core. */
+export function nativeOutputNames(): string[] {
+	const inventory = createRequire(import.meta.url).resolve("@opencua/core/native-outputs");
+	const names = readFileSync(inventory, "utf8").replace(/\n$/, "").split("\n");
+	if (names.some((name) => !/^[a-z0-9][a-z0-9.-]*$/.test(name)) || new Set(names).size !== names.length) {
+		throw new Error(`Invalid native output inventory: ${inventory}`);
+	}
+	return names;
+}
+
+export function readNativeBinaries(nativeDir: string): NativeBinaryFacts[] {
+	return nativeOutputNames().map((name) => {
+		const path = join(nativeDir, name);
+		const header = readHeader(path);
+		return { name, path, architectures: header === undefined ? undefined : machOArchitectures(header) };
+	});
 }
 
 /** Compares packages/core/native/build-inputs.sha256 (written by build.sh) with the sources it names. */
@@ -1036,12 +1079,6 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 		procTranslated: commandOutput("/usr/sbin/sysctl", ["-n", "sysctl.proc_translated"]),
 		processArch: process.arch,
 	});
-	const natives = ["libsckit.dylib", "cursor-overlay"].map((name) => {
-		const path = join(layout.nativeDir, name);
-		const header = readHeader(path);
-		return { name, path, architectures: header === undefined ? undefined : machOArchitectures(header) };
-	});
-
 	const launcher = layout.helperExecutable;
 	const bundledNodePath = join(layout.helperApp, "Contents/Resources/node");
 	const present = existsSync(launcher) && existsSync(bundledNodePath);
@@ -1067,7 +1104,7 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 	const home = homeDirectory(env);
 	return {
 		macos: {
-			version: commandOutput("/usr/bin/sw_vers", ["-productVersion"]) ?? "unknown",
+			version: readMacosVersion(),
 			hardwareArch: architecture.hardwareArch,
 		},
 		node: {
@@ -1076,7 +1113,7 @@ export function gatherDoctorFacts(layout: Layout = resolveLayout(), env: Environ
 			arch: architecture.nodeArch,
 			translated: architecture.nodeTranslated,
 		},
-		natives,
+		natives: readNativeBinaries(layout.nativeDir),
 		nativeInputs: readNativeInputs(layout.nativeDir),
 		server: { path: layout.server, present: serverPresent },
 		helper: {

@@ -12,6 +12,85 @@ afterEach(async () => {
 	}
 });
 
+describe("window_state on the observed window only", () => {
+	it("executes the script method, reports an already maximized window without inventing input and honors read_only", async () => {
+		const calls: string[] = [];
+		const computer = Object.assign(new FakeGuardedComputer(), {
+			changeWindowState: async (_target: unknown, action: string) => {
+				calls.push(action);
+				return { action, dispatched: false, verified: true };
+			},
+		});
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const run = async (read_only: boolean) =>
+			jsonPayload(
+				await harness.client.callTool({
+					name: "run_script",
+					arguments: { code: `return await apple.app("Finder").windowState("maximize");`, read_only },
+				}),
+			);
+		expect(await run(true)).toMatchObject({ ok: false, actionDispatched: false });
+		expect(await run(false)).toMatchObject({ ok: true, value: { actionDispatched: false, effect: "confirmed" } });
+		expect(calls).toEqual(["maximize"]);
+	});
+
+	it.each(["minimize", "maximize", "restore"])("gates %s and reports the native read-back", async (action) => {
+		const sent: unknown[] = [];
+		const computer = Object.assign(new FakeGuardedComputer(), {
+			changeWindowState: async (target: { pid: number; windowId: number }, command: string) => {
+				sent.push([target.pid, target.windowId, command]);
+				return { action: command, verified: true, dispatched: true };
+			},
+		});
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const token = await observe(harness);
+		const call = () =>
+			harness.client.callTool({
+				name: "run_steps",
+				arguments: { app: "Finder", observation_token: token, steps: [{ type: "window_state", action }] },
+			});
+		const result = await call();
+		expect(sent).toEqual([[1234, computer.windowId, action]]);
+		expect(computer.preflightOptions[0]).toEqual({
+			requireSameBounds: true,
+			...(action === "restore" ? { restoreMinimized: true } : {}),
+		});
+		expect(jsonPayload(result)).toMatchObject({
+			effect: "confirmed",
+			runSteps: { steps: [{ evidence: "window_state", detail: { action, verified: true } }] },
+		});
+		await call();
+		expect(sent).toHaveLength(1);
+	});
+
+	it("never follows a window transition with input or promotes an unverified write to success", async () => {
+		let sent = 0;
+		const computer = Object.assign(new FakeGuardedComputer(), {
+			changeWindowState: async () => {
+				sent++;
+				return { action: "restore", dispatched: true, verified: false };
+			},
+		});
+		const harness = await createHarness(computer);
+		closeHarness = harness.close;
+		const call = async (steps: unknown[]) =>
+			harness.client.callTool({
+				name: "run_steps",
+				arguments: { app: "Finder", observation_token: await observe(harness), steps },
+			});
+		const restore = { type: "window_state", action: "restore" };
+		await call([restore, { type: "press_keys", keys: ["ENTER"] }]);
+		expect(sent).toBe(0);
+		expect(jsonPayload(await call([restore]))).toMatchObject({
+			effect: "partial",
+			runSteps: { stoppedEarly: true, steps: [{ status: "failed", input_dispatched: true }] },
+		});
+		expect(sent).toBe(1);
+	});
+});
+
 describe("invoke_menu #given an observed target app #when a native path resolves #then dispatch is guard-bound", () => {
 	it("uses the token pid and returns the resolved path", async () => {
 		const computer = Object.assign(new FakeGuardedComputer(), {

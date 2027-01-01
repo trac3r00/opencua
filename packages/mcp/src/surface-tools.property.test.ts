@@ -96,32 +96,29 @@ async function rejects(promise: Promise<unknown>): Promise<boolean> {
 }
 
 describe("surface tool properties", () => {
-	it.failing(
-		"#given a valid open whose listApps poll rejects #when the handler rejects #then the opened surface pid was closed (invariant inv-1573)",
-		async () => {
-			const run = await forAllAsync(
-				gen.record({
-					url: gen.pick(["https://a.example", "opencua:board", "http://x"]),
-					x: gen.int(-2000, 2000),
-					y: gen.int(-2000, 2000),
-					w: gen.int(200, 3000),
-					h: gen.int(150, 3000),
-				}),
-				async ({ url, x, y, w, h }) => {
-					reset();
-					const { handler } = setup(async () => {
-						throw new Error("denied by guard");
-					});
-					const failed = await rejects(handler({ op: "open", url, frame: [x, y, w, h] }));
-					const opened = state.nextPid - 1;
-					expect(failed).toBe(true);
-					expect(state.closed).toContain(opened);
-				},
-				{ cases: 50 },
-			);
-			expect(run.cases).toBe(50);
-		},
-	);
+	it("#given a valid open whose listApps poll rejects #when the handler rejects #then the opened surface pid was closed (invariant inv-1573)", async () => {
+		const run = await forAllAsync(
+			gen.record({
+				url: gen.pick(["https://a.example", "opencua:board", "http://x"]),
+				x: gen.int(-2000, 2000),
+				y: gen.int(-2000, 2000),
+				w: gen.int(200, 3000),
+				h: gen.int(150, 3000),
+			}),
+			async ({ url, x, y, w, h }) => {
+				reset();
+				const { handler } = setup(async () => {
+					throw new Error("denied by guard");
+				});
+				const failed = await rejects(handler({ op: "open", url, frame: [x, y, w, h] }));
+				const opened = state.nextPid - 1;
+				expect(failed).toBe(true);
+				expect(state.closed).toContain(opened);
+			},
+			{ cases: 50 },
+		);
+		expect(run.cases).toBe(50);
+	});
 
 	it.failing(
 		"#given arbitrary url strings #when open is handled #then the url reaching openOwnedSurface is the board url or a parseable http(s) url (invariant inv-1576)",

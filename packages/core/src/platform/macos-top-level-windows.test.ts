@@ -195,7 +195,7 @@ describe("markStacking #given a listing with a window off screen between drawn o
 				{
 					z: 1,
 					occludedBy: [
-						{ id: 9, app: "Window Server" },
+						{ id: 9, app: "Window Server", unlistedOwnerPid: 430 },
 						{ id: 1, app: "app 10" },
 					],
 					visibleFraction: 0.45,
@@ -203,7 +203,7 @@ describe("markStacking #given a listing with a window off screen between drawn o
 				},
 			],
 			[2, undefined],
-			[1, { z: 0, occludedBy: [{ id: 9, app: "Window Server" }], visibleFraction: 0.9 }],
+			[1, { z: 0, occludedBy: [{ id: 9, app: "Window Server", unlistedOwnerPid: 430 }], visibleFraction: 0.9 }],
 		]);
 	});
 });

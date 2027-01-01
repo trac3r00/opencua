@@ -10,30 +10,36 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const packageDirectory = join(dirname(fileURLToPath(import.meta.url)), "..");
-const bundle = join(packageDirectory, "dist", "mcp-server.bundle.js");
+const targets = [
+	{ entry: "dist/mcp-server.js", out: join(packageDirectory, "dist", "mcp-server.bundle.js") },
+	{ entry: "dist/windows-mcp-server.js", out: join(packageDirectory, "dist", "windows-mcp-server.bundle.js") },
+];
 
-// A bundle left from an earlier build would otherwise outlive a failed or skipped one.
-rmSync(bundle, { force: true });
-const result = spawnSync(
-	"bun",
-	[
-		"build",
-		"dist/mcp-server.js",
-		"--target=node",
-		"--format=esm",
-		`--outfile=${bundle}`,
-		...["koffi", "get-windows", "@opencua/core", "@opencua/core/*"].flatMap((name) => ["--external", name]),
-	],
-	{ cwd: packageDirectory, stdio: "inherit" },
-);
-if (result.error !== undefined && "code" in result.error && result.error.code === "ENOENT") {
-	process.stdout.write(
-		"bundle-server: Bun is not installed, so the server loads its compiled modules (about 70 ms slower to start)\n",
+for (const target of targets) {
+	rmSync(target.out, { force: true });
+	const result = spawnSync(
+		"bun",
+		[
+			"build",
+			target.entry,
+			"--target=node",
+			"--format=esm",
+			`--outfile=${target.out}`,
+			...["koffi", "get-windows", "@opencua/core", "@opencua/core/*"].flatMap((name) => ["--external", name]),
+		],
+		{ cwd: packageDirectory, stdio: "inherit" },
 	);
-	process.exit(0);
-}
-if (result.status !== 0) {
-	rmSync(bundle, { force: true });
-	process.stderr.write("bundle-server: bun build failed; the server loads its compiled modules\n");
-	process.exit(result.status ?? 1);
+	if (result.error !== undefined && "code" in result.error && result.error.code === "ENOENT") {
+		process.stdout.write(
+			"bundle-server: Bun is not installed, so the server loads its compiled modules (about 70 ms slower to start)\n",
+		);
+		process.exit(0);
+	}
+	if (result.status !== 0) {
+		rmSync(target.out, { force: true });
+		process.stderr.write(
+			`bundle-server: bun build failed for ${target.entry}; the server loads its compiled modules\n`,
+		);
+		process.exit(result.status ?? 1);
+	}
 }

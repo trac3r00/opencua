@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { anthropicToolResult, openAIToolMessage, runToolCall, toAnthropicTools, toOpenAITools } from "./agent-tools.js";
-import { OpenCUAMcpClient, defaultServerCommand } from "./mcp-client.js";
+import { OpenCUAMcpClient, defaultServerCommand, resolveServerSpawn } from "./mcp-client.js";
 
 // A stand-in MCP server written by this test: newline-delimited JSON-RPC on stdio, as OpenCUA's server speaks it. It
 // never touches the desktop. Its tools: whoami (the client name initialize carried), echo, shot (an image), refuse
@@ -222,10 +222,80 @@ describe("agent tools #given the server's tools #when handed to a model #then ea
 
 describe("defaultServerCommand #given the environment #when the server to start is chosen #then an override wins", () => {
 	it("uses OPENCUA_MCP_COMMAND, else the installed helper, else opencua-mcp on PATH", () => {
-		expect(defaultServerCommand({ OPENCUA_MCP_COMMAND: "/opt/cua/serve", HOME: directory })).toEqual({
+		expect(defaultServerCommand({ OPENCUA_MCP_COMMAND: "/opt/cua/serve", HOME: directory }, "darwin")).toEqual({
 			command: "/opt/cua/serve",
 			args: [],
 		});
-		expect(defaultServerCommand({ HOME: directory })).toEqual({ command: "opencua-mcp", args: [] });
+		expect(defaultServerCommand({ HOME: directory }, "darwin")).toEqual({ command: "opencua-mcp", args: [] });
+	});
+
+	it("resolves Windows USERPROFILE, opencua-mcp.exe, server.js fallback, and PATH fallback", () => {
+		const winHome = mkdtempSync(join(tmpdir(), "opencua-sdk-win-home-"));
+		try {
+			expect(defaultServerCommand({ USERPROFILE: winHome }, "win32")).toEqual({ command: "opencua-mcp", args: [] });
+
+			const distDir = join(winHome, ".opencua", "app", "packages", "mcp", "dist");
+			const serverJs = join(distDir, "server.js");
+			mkdirSync(distDir, { recursive: true });
+			writeFileSync(serverJs, "");
+			expect(defaultServerCommand({ USERPROFILE: winHome }, "win32")).toEqual({
+				command: process.execPath,
+				args: [serverJs],
+			});
+
+			const exePath = join(distDir, "opencua-mcp.exe");
+			writeFileSync(exePath, "MZ");
+			expect(defaultServerCommand({ USERPROFILE: winHome }, "win32")).toEqual({
+				command: exePath,
+				args: [],
+			});
+
+			expect(
+				defaultServerCommand({ OPENCUA_MCP_COMMAND: "C:\\cua\\serve.exe", USERPROFILE: winHome }, "win32"),
+			).toEqual({
+				command: "C:\\cua\\serve.exe",
+				args: [],
+			});
+		} finally {
+			rmSync(winHome, { recursive: true, force: true });
+		}
+	});
+
+	it("resolves Windows spawn shell requirements for .cmd/.bat shims and bare commands without breaking direct executables", () => {
+		expect(resolveServerSpawn("opencua-mcp", [], "win32")).toEqual({
+			command: "opencua-mcp",
+			args: [],
+			shell: true,
+		});
+		expect(resolveServerSpawn("C:\\Users\\alice\\AppData\\Roaming\\npm\\opencua-mcp.cmd", [], "win32")).toEqual({
+			command: "C:\\Users\\alice\\AppData\\Roaming\\npm\\opencua-mcp.cmd",
+			args: [],
+			shell: true,
+		});
+		expect(resolveServerSpawn("C:\\Program Files\\nodejs\\node.exe", ["server.js"], "win32")).toEqual({
+			command: "C:\\Program Files\\nodejs\\node.exe",
+			args: ["server.js"],
+			shell: false,
+		});
+		expect(resolveServerSpawn("opencua-mcp", [], "darwin")).toEqual({
+			command: "opencua-mcp",
+			args: [],
+			shell: false,
+		});
+	});
+});
+
+describe("OpenCUAMcpClient CRLF framing #given a Windows-style CRLF stdio server #when calls run #then responses parse cleanly", () => {
+	it("handles CRLF line endings identically to LF", async () => {
+		const crlfScript = join(directory, "server-crlf.cjs");
+		writeFileSync(crlfScript, SERVER.replace(/\+ "\\n"/g, '+ "\\r\\n"'));
+		const client = await OpenCUAMcpClient.connect({ command: process.execPath, args: [crlfScript] });
+		try {
+			expect((await client.callTool("echo", { value: "windows-crlf" })).content).toEqual([
+				{ type: "text", text: '{"value":"windows-crlf"}' },
+			]);
+		} finally {
+			await client.close();
+		}
 	});
 });

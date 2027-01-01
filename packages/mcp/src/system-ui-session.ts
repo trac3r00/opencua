@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
+	ComputerInterface,
 	ElementQuery,
 	HostCapabilities,
 	InputDelivery,
@@ -22,6 +23,7 @@ import {
 	suggestNearMisses,
 	systemUiActionShows,
 	userPresentWouldRaise,
+	withoutSecret,
 } from "@opencua/core";
 import { staleRef } from "./snapshot-refs.js";
 import type { ToolResult } from "./tool-result.js";
@@ -61,6 +63,8 @@ export interface SystemUiSessionOptions extends SystemUiSeams {
 	readonly allowedBundleIds: readonly string[] | undefined;
 	readonly probeHost: () => HostCapabilities;
 	readonly stopSwitch?: StopStatusSource;
+	/** Draws the agent's cursor where an action lands; without it nothing is drawn. */
+	readonly cursor?: Pick<ComputerInterface, "glideScreenPointer" | "hideScreenPointer">;
 }
 
 interface Observation {
@@ -76,7 +80,7 @@ export interface SystemUiClick {
 
 function compact(element: SystemUiElement): Record<string, unknown> {
 	const { id, role, label, value, kind, owner, actions, frame, subrole, identifier, parent, running, disabled } =
-		element;
+		withoutSecret(element);
 	return {
 		id,
 		role,
@@ -213,6 +217,11 @@ export class SystemUiSession {
 			const snapshot = this.take(target, token);
 			const refusal = this.policyRefusal(target, true);
 			if (refusal !== undefined) return refusal;
+			if (target === "notificationcenter") {
+				throw invalid(
+					"Use perform_secondary_action with one action listed in notifications.items; clicks are unsafe.",
+				);
+			}
 			if (click.button === "middle") throw invalid("system UI takes left and right clicks only");
 			const button = click.button ?? "left";
 			if (click.elementId !== undefined) {
@@ -238,13 +247,58 @@ export class SystemUiSession {
 	}
 
 	private async perform(snapshot: SystemUiSnapshot, element: SystemUiElement, action: string): Promise<ToolResult> {
-		const away = this.requireAwayToShow(
-			systemUiActionShows(element, action),
-			`${action} on ${describe(element)}`,
-			"system-ui",
-		);
-		await this.source.act(snapshot, element.id, action);
-		return await this.outcome(snapshot, element, { route: "accessibility", action }, away);
+		const checkPresence = () =>
+			this.requireAwayToShow(systemUiActionShows(element, action), `${action} on ${describe(element)}`, "system-ui");
+		const away = checkPresence();
+		const sent = { route: "accessibility", action };
+		if (systemUiActionShows(element, action) && element.frame.width > 0 && element.frame.height > 0) {
+			return await this.underCursor(centre(element.frame), () =>
+				this.dispatch(snapshot, element, action, checkPresence, sent, away),
+			);
+		}
+		return await this.dispatch(snapshot, element, action, checkPresence, sent, away);
+	}
+
+	/** Runs `act` with the drawn cursor on `point`: it is there before the action, and gone once the result is read. */
+	private async underCursor(point: Point, act: () => Promise<ToolResult>): Promise<ToolResult> {
+		try {
+			await this.options.cursor?.glideScreenPointer?.(point);
+			return await act();
+		} finally {
+			this.options.cursor?.hideScreenPointer?.();
+		}
+	}
+
+	private async dispatch(
+		snapshot: SystemUiSnapshot,
+		element: SystemUiElement,
+		action: string,
+		checkPresence: () => boolean,
+		sent: Record<string, unknown>,
+		away: boolean,
+	): Promise<ToolResult> {
+		let refusal: ToolResult | undefined;
+		const beforeDispatch = (): boolean => {
+			refusal = this.policyRefusal(snapshot.target, true);
+			if (refusal !== undefined) return false;
+			checkPresence();
+			return true;
+		};
+		if (snapshot.target === "notificationcenter") {
+			const center = snapshot.notifications;
+			const item = center?.items.find((item) =>
+				item.actions.some((entry) => entry.element_index === String(element.id) && entry.action === action),
+			);
+			if (center?.status !== "open" || item === undefined) {
+				throw invalid("Choose one observed element_index and action from notifications.items.");
+			}
+			await this.source.act(snapshot, element.id, action, beforeDispatch);
+			if (refusal !== undefined) return refusal;
+			return await this.outcome(snapshot, element, sent, away, item.id);
+		}
+		await this.source.act(snapshot, element.id, action, beforeDispatch);
+		if (refusal !== undefined) return refusal;
+		return await this.outcome(snapshot, element, sent, away);
 	}
 
 	private async point(
@@ -253,9 +307,15 @@ export class SystemUiSession {
 		point: Point,
 		button: "left" | "right",
 	): Promise<ToolResult> {
-		const away = this.requireAwayToShow(true, `A pointer click on ${describe(element)}`, "pointer");
-		await this.pointerClick(point, button);
-		return await this.outcome(snapshot, element, { route: "pointer", point }, away);
+		const checkPresence = () => this.requireAwayToShow(true, `A pointer click on ${describe(element)}`, "pointer");
+		checkPresence();
+		return await this.underCursor(point, async () => {
+			const refusal = this.policyRefusal(snapshot.target, true);
+			if (refusal !== undefined) return refusal;
+			const away = checkPresence();
+			await this.pointerClick(point, button);
+			return await this.outcome(snapshot, element, { route: "pointer", point }, away);
+		});
 	}
 
 	/**
@@ -274,6 +334,7 @@ export class SystemUiSession {
 		element: SystemUiElement,
 		sent: Record<string, unknown>,
 		away: boolean,
+		notificationId?: number,
 	): Promise<ToolResult> {
 		await this.settle(SETTLE_MILLISECONDS);
 		const fresh = await this.source.read(before.target);
@@ -286,12 +347,20 @@ export class SystemUiSession {
 			}
 		}
 		const changed =
-			opened.length > 0 || fresh.open !== before.open || facts(fresh.elements) !== facts(before.elements);
+			notificationId === undefined
+				? opened.length > 0 || fresh.open !== before.open || facts(fresh.elements) !== facts(before.elements)
+				: notificationGone(before, fresh, notificationId);
 		return textResult(
 			JSON.stringify({
 				...this.observation(fresh),
 				actionDispatched: true,
 				effect: changed ? "observed_change" : "unverifiable",
+				...(notificationId === undefined
+					? {}
+					: {
+							notification_id: notificationId,
+							notification_effect: changed ? "no_longer_observed" : "unverifiable",
+						}),
 				delivery: this.options.delivery,
 				...sent,
 				element: compact(element),
@@ -314,6 +383,7 @@ export class SystemUiSession {
 		return {
 			...(snapshot.frontApp === undefined ? {} : { front_app: snapshot.frontApp }),
 			...(snapshot.open === undefined ? {} : { open: snapshot.open }),
+			...(snapshot.notifications === undefined ? {} : { notifications: snapshot.notifications }),
 			truncated: snapshot.truncated,
 			...(snapshot.unanswered.length === 0 ? {} : { unanswered: snapshot.unanswered }),
 			delivery: { mode: this.options.delivery },
@@ -385,12 +455,31 @@ export class SystemUiSession {
 	}
 }
 
+/** Evidence of absence, not a promise of dismissal. Closing the panel or changing another item proves nothing. */
+function notificationGone(before: SystemUiSnapshot, fresh: SystemUiSnapshot, id: number): boolean {
+	const previous = before.notifications;
+	const current = fresh.notifications;
+	if (
+		previous?.status !== "open" ||
+		current?.status !== "open" ||
+		!fresh.open ||
+		fresh.truncated ||
+		fresh.unanswered.length > 0 ||
+		current.groups.some((group) => group.item_ids.length === 0)
+	) {
+		return false;
+	}
+	const remaining = previous.items.filter((item) => item.id !== id);
+	return JSON.stringify(remaining.map((item) => item.text)) === JSON.stringify(current.items.map((item) => item.text));
+}
+
 function centre(frame: SystemUiElement["frame"]): Point {
 	return { x: Math.round(frame.x + frame.width / 2), y: Math.round(frame.y + frame.height / 2) };
 }
 
 function describe(element: SystemUiElement): string {
-	return `${element.label === null ? element.role : `"${element.label}"`} (${element.owner})`;
+	const { role, label, owner } = withoutSecret(element);
+	return `${label === null ? role : `"${label}"`} (${owner})`;
 }
 
 function facts(elements: readonly SystemUiElement[]): string {

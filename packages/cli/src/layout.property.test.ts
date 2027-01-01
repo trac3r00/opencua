@@ -19,23 +19,20 @@ function within(path: string, root: string): boolean {
 }
 
 describe("layout properties", () => {
-	it.failing(
-		"#given a home with or without trailing slash #when displayPath shortens a path #then the result is unchanged, ~ or starts with ~/ (invariant inv-152)",
-		() => {
-			const run = exhaustive<[string, string]>(
-				[
-					[base, `${base}/`],
-					["", "/x", "/x/y", "x", "-other"],
-				],
-				(home, suffix) => {
-					const path = base + suffix;
-					const out = displayPath(path, home);
-					expect(out === path || out === "~" || out.startsWith("~/")).toBe(true);
-				},
-			);
-			expect(run.cases).toBe(10);
-		},
-	);
+	it("#given a home with or without trailing slash #when displayPath shortens a path #then the result is unchanged, ~ or starts with ~/ (invariant inv-152)", () => {
+		const run = exhaustive<[string, string]>(
+			[
+				[base, `${base}/`],
+				["", "/x", "/x/y", "x", "-other"],
+			],
+			(home, suffix) => {
+				const path = base + suffix;
+				const out = displayPath(path, home);
+				expect(out === path || out === "~" || out.startsWith("~/")).toBe(true);
+			},
+		);
+		expect(run.cases).toBe(10);
+	});
 
 	it.failing(
 		"#given a checkout spelled through a symlink or with a trailing slash #when resolveLayout and readInstallMarker see it #then checkout strings compare equal (invariant inv-156)",

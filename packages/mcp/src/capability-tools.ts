@@ -9,6 +9,7 @@ import { type HostInfo, detectHost, spawnGuidance } from "./host-detection.js";
 import { SERVER_INFO } from "./server-info.js";
 import { toolNamesFor } from "./tool-names.js";
 import { textResult } from "./tool-result.js";
+import { compactStepSchema } from "./tool-schemas.js";
 import type { ToolUsageSnapshot } from "./tool-timing.js";
 import type { ToolsetProfile } from "./toolset.js";
 
@@ -38,8 +39,8 @@ export interface CapabilitySources {
 	readonly toolNames?: readonly string[] | undefined;
 	/** Which agent harness is connected, from the client's initialize clientInfo or its environment. */
 	readonly host?: (() => HostInfo) | undefined;
-	/** This server session's tool-call counts, bytes, and latency quantiles. */
-	readonly toolUsage?: (() => ToolUsageSnapshot) | undefined;
+	/** This server session's tool-call counts, bytes, latency quantiles, and optional metadata-only traces. */
+	readonly toolUsage?: ((options?: { readonly includeTraces?: boolean }) => ToolUsageSnapshot) | undefined;
 	/** Whether the person is at the Mac now (see readUserPresence). */
 	readonly presence?: (() => UserPresence) | undefined;
 	/** What the screen and the processes tell when asked: the Spaces of each display, the virtual machines running. */
@@ -72,7 +73,7 @@ function adviceFor(
 	}
 	if (!host.permissions.accessibility) {
 		advice.push(
-			'Accessibility is not granted to the process that launched this server ("opencua-mcp" when it runs through the helper): no observation or input will work. Ask the user to run opencua permissions grant (or switch it on in System Settings > Privacy & Security > Accessibility), then restart the MCP client.',
+			'Accessibility is not granted to the process that launched this server ("opencua-mcp" when it runs through the helper): no observation or input will work. Ask the user to run opencua permissions grant (or switch it on in System Settings > Privacy & Security > Accessibility, which macOS 27 calls Device Control and Data Access and 27.3 System & App Protection Override), then restart the MCP client.',
 		);
 	}
 	if (!host.permissions.screenRecording) {
@@ -204,11 +205,20 @@ export function registerCapabilityTools(server: McpServer, sources: CapabilitySo
 		"get_tool_usage",
 		{
 			description:
-				"Read-only session usage: tool calls, errors, bytes, p50/p95/max latency, and per-tool counts. The current call is counted after this answer is built. No observation token is needed.",
-			inputSchema: z.object({}),
+				"Session tool counts, errors, bytes, and p50/p95/max latency; include_traces=true adds per-app stats and metadata-only traces. No token needed.",
+			inputSchema: z.object({
+				include_traces: z.boolean().optional(),
+			}),
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
-		async () => textResult(JSON.stringify(sources.toolUsage?.() ?? EMPTY_USAGE)),
+		async (input = {}) => {
+			const includeTraces = input?.include_traces === true;
+			const snapshot = sources.toolUsage?.({ includeTraces });
+			if (snapshot !== undefined) return textResult(JSON.stringify(snapshot));
+			return textResult(
+				JSON.stringify(includeTraces ? { ...EMPTY_USAGE, by_app: {}, recent_traces: [] } : EMPTY_USAGE),
+			);
+		},
 	);
 
 	server.registerTool(
@@ -217,11 +227,19 @@ export function registerCapabilityTools(server: McpServer, sources: CapabilitySo
 			description:
 				"What this server can do on this Mac now, read without raising a permission prompt: Accessibility and Screen Recording permission, screen lock, console or remote session, delivery mode, approved apps, the stop switch, and whether the person is at the Mac and why (session.presence). advice lists what blocks work and what to tell the user. Not needed before a task: call it when a call fails for an unclear reason, before retrying.",
 			inputSchema: z.object({
-				detail: z.boolean().optional().describe("Add the standing guide: system UI, Spaces, VMs, workers."),
+				detail: z.boolean().optional().describe("Add tools, step types, system UI, Spaces, VMs, workers."),
 			}),
 			annotations: { readOnlyHint: true, destructiveHint: false },
 		},
-		async () => textResult(JSON.stringify({ ...capabilityReport(sources), ...(await sources.desktop?.()) })),
+		async ({ detail } = {}) => {
+			const actions = detail
+				? {
+						tools: sources.toolNames ?? toolNamesFor(sources.toolset ?? "full"),
+						step_types: compactStepSchema.shape.type.options,
+					}
+				: undefined;
+			return textResult(JSON.stringify({ ...capabilityReport(sources), actions, ...(await sources.desktop?.()) }));
+		},
 	);
 }
 

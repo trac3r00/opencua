@@ -6,6 +6,7 @@
 		"paths": {
 			"@opencua/core": ["./packages/core/src/index.ts"],
 			"@opencua/core/light": ["./packages/core/src/light.ts"],
+			"@opencua/core/windows": ["./packages/core/src/windows.ts"],
 			"@opencua/core/stop": ["./packages/core/src/platform/stop-switch.ts"],
 			"@opencua/core/hud": ["./packages/core/src/platform/hud-settings.ts"],
 			"@opencua/core/buddy": ["./packages/core/src/buddy/assistant.ts"],

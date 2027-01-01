@@ -125,7 +125,7 @@ export async function invokeMenu(
 			const leaf = depth + 1 === normalizedPath.length;
 			const target = resolvePrefix(
 				application,
-				normalizedPath.slice(0, depth + 1),
+				menuPrefix(normalizedPath, depth + 1),
 				accessibility,
 				leaf ? options : undefined,
 			);
@@ -161,7 +161,7 @@ export async function invokeMenu(
 			}
 		}
 	} catch (error) {
-		if (openedMenu && !closeOpenedMenu(application, normalizedPath[0] ?? "", accessibility)) {
+		if (openedMenu && !closeOpenedMenu(application, normalizedPath, accessibility)) {
 			const details = error instanceof Error ? error.message : String(error);
 			throw new Error(`${details}; the menu it opened could not be closed, so the app may stay busy until Escape`);
 		}
@@ -204,7 +204,17 @@ function pressLeafDirectly(
 		}
 		// Read before the press: once pressed, the app may be busy opening what the command opens.
 		const shortcut = keyEquivalentOf(item, accessibility);
-		accessibility.perform(item, "AXPress");
+		try {
+			accessibility.perform(item, "AXPress");
+		} catch (cause) {
+			// Unlike a lookup failure, a failed native call does not prove that nothing reached the app.
+			const depth = path.length - 1;
+			const details = cause instanceof Error ? cause.message : String(cause);
+			throw new Error(
+				`invoke_menu: path segment ${depth} ("${path[depth]}") native action AXPress failed: ${details}; failed at hop ${depth}`,
+				{ cause },
+			);
+		}
 		return shortcut === undefined ? {} : { shortcut };
 	} finally {
 		accessibility.release(item);
@@ -243,10 +253,14 @@ function assertLeafRunsCommand(item: AXUIElementRef, path: readonly string[], ac
 }
 
 /** Cancel the menu a menu-bar item opened, which also closes every submenu opened under it. */
-function closeOpenedMenu(application: AXUIElementRef, title: string, accessibility: MenuAccessibility): boolean {
+function closeOpenedMenu(
+	application: AXUIElementRef,
+	path: readonly string[],
+	accessibility: MenuAccessibility,
+): boolean {
 	let item: AXUIElementRef;
 	try {
-		item = resolvePrefix(application, [title], accessibility);
+		item = resolvePrefix(application, menuPrefix(path, 1), accessibility);
 	} catch {
 		return false;
 	}
@@ -287,6 +301,15 @@ export interface MenuKeyEquivalent {
 	readonly path: readonly string[];
 	readonly enabled: boolean;
 }
+
+// Keep the public path readable, but don't rely on titles alone: even a parent menu can be unnamed or duplicated.
+// Store no AX references. The live titles and shortcut must still agree before the item can be pressed.
+interface MenuPathSource {
+	readonly titles: readonly string[];
+	readonly shortcut?: { readonly indices: readonly number[]; readonly key: string; readonly mask: number };
+}
+
+const menuPathSources = new WeakMap<readonly string[], MenuPathSource>();
 
 /**
  * The menu mask a Command chord corresponds to, or undefined when the chord has no Command key
@@ -332,7 +355,7 @@ export function findMenuKeyEquivalent(
 			return undefined;
 		}
 		try {
-			return searchKeyEquivalent(menuBar, [], key.toLowerCase(), mask, 0, accessibility);
+			return searchKeyEquivalent(menuBar, [], key.toLowerCase(), mask, [], accessibility);
 		} finally {
 			accessibility.release(menuBar);
 		}
@@ -341,32 +364,32 @@ export function findMenuKeyEquivalent(
 	}
 }
 
+function matchesShortcut(item: AXUIElementRef, key: string, mask: number, accessibility: MenuAccessibility): boolean {
+	const character = accessibility.stringAttribute(item, "AXMenuItemCmdChar");
+	const modifiers = accessibility.numberAttribute(item, "AXMenuItemCmdModifiers") ?? 0;
+	return character?.toLowerCase() === key && (modifiers & (MENU_MODIFIER_NO_COMMAND | MENU_MODIFIER_KEYS)) === mask;
+}
+
 function searchKeyEquivalent(
 	parent: AXUIElementRef,
 	path: readonly string[],
 	key: string,
 	mask: number,
-	depth: number,
+	indices: readonly number[],
 	accessibility: MenuAccessibility,
 ): MenuKeyEquivalent | undefined {
 	const children = semanticChildren(parent, accessibility);
 	try {
-		for (const child of children) {
+		for (const [index, child] of children.entries()) {
 			const title = accessibility.stringAttribute(child, "AXTitle") ?? "";
 			const itemPath = [...path, title];
-			const character = accessibility.stringAttribute(child, "AXMenuItemCmdChar");
-			const itemModifiers = accessibility.numberAttribute(child, "AXMenuItemCmdModifiers") ?? 0;
-			if (
-				character !== null &&
-				character.toLowerCase() === key &&
-				(itemModifiers & MENU_MODIFIER_NO_COMMAND) === 0 &&
-				(itemModifiers & MENU_MODIFIER_KEYS) === mask
-			) {
+			if (matchesShortcut(child, key, mask, accessibility)) {
+				menuPathSources.set(itemPath, { titles: itemPath, shortcut: { indices: [...indices, index], key, mask } });
 				return { path: itemPath, enabled: accessibility.booleanAttribute(child, "AXEnabled") !== false };
 			}
 			// The menu bar's items are menus; below them one submenu level is searched.
-			if (depth < 2) {
-				const found = searchKeyEquivalent(child, itemPath, key, mask, depth + 1, accessibility);
+			if (indices.length < 2) {
+				const found = searchKeyEquivalent(child, itemPath, key, mask, [...indices, index], accessibility);
 				if (found !== undefined) {
 					return found;
 				}
@@ -513,7 +536,7 @@ export async function invokeWindowMenu(
 ): Promise<InvokeMenuResult> {
 	const normalizedPath = normalizeMenuPath(path);
 	return await runWindowCommand(
-		() => menuItemEnabled(pid, normalizedPath.slice(0, 1), accessibility) !== undefined,
+		() => menuItemEnabled(pid, menuPrefix(normalizedPath, 1), accessibility) !== undefined,
 		async (held, beforePress) => {
 			if (held) {
 				await waitForMenuItemEnabled(pid, normalizedPath, accessibility, options);
@@ -902,13 +925,31 @@ export function normalizeMenuPath(path: readonly string[]): string[] {
 	if (path.length < 1 || path.length > 16) {
 		throw new Error("invoke_menu: path must contain between 1 and 16 segments");
 	}
-	return path.map((segment, index) => {
+	const source = menuPathSources.get(path);
+	if (source?.shortcut !== undefined) {
+		const observed = [...source.titles];
+		menuPathSources.set(observed, source);
+		return observed;
+	}
+	const result = path.map((segment, index) => {
 		const normalized = segment.trim();
 		if (normalized.length === 0) {
 			throw new Error(`invoke_menu: path segment ${index} is empty`);
 		}
 		return normalized;
 	});
+	// The driver uses trimmed names for command policy. Keep the caller's spelling for exact AX title matches.
+	if (source !== undefined || result.some((segment, index) => segment !== path[index])) {
+		menuPathSources.set(result, source ?? { titles: [...path] });
+	}
+	return result;
+}
+
+function menuPrefix(path: readonly string[], length: number): readonly string[] {
+	const prefix = path.slice(0, length);
+	const source = menuPathSources.get(path);
+	if (source !== undefined) menuPathSources.set(prefix, source);
+	return prefix;
 }
 
 export function chooseMenuAction(actions: readonly string[]): string | undefined {
@@ -934,15 +975,42 @@ function resolvePrefix(
 		throw new Error("invoke_menu: target exposes no AXMenuBar; failed at hop 0");
 	}
 	let current = menuBar;
+	const source = menuPathSources.get(prefix);
+	const shortcut = source?.shortcut;
 	try {
 		for (let depth = 0; depth < prefix.length; depth += 1) {
 			const children = semanticChildren(current, accessibility);
 			const segment = prefix[depth] ?? "";
+			if (shortcut !== undefined) {
+				const next = children[shortcut.indices[depth] ?? -1];
+				let matched = false;
+				try {
+					matched =
+						next !== undefined &&
+						(accessibility.stringAttribute(next, "AXTitle") ?? "") === segment &&
+						(depth + 1 < shortcut.indices.length ||
+							matchesShortcut(next, shortcut.key, shortcut.mask, accessibility));
+				} finally {
+					for (const child of children) {
+						if (!matched || child !== next) accessibility.release(child);
+					}
+				}
+				if (!matched || next === undefined) {
+					throw menuFailure(depth, prefix, "no longer matches the observed shortcut");
+				}
+				accessibility.release(current);
+				current = next;
+				continue;
+			}
 			const alternate = segment.length > OPTION_ALTERNATE_MARK.length && segment.startsWith(OPTION_ALTERNATE_MARK);
 			const title = alternate ? segment.slice(OPTION_ALTERNATE_MARK.length) : segment;
 			const titled = (wanted: (itemTitle: string) => boolean) =>
 				children.filter((child) => wanted(accessibility.stringAttribute(child, "AXTitle") ?? ""));
-			const exact = titled((itemTitle) => itemTitle === title);
+			const original = alternate ? title : (source?.titles[depth] ?? title);
+			let exact = titled((itemTitle) => itemTitle === original);
+			if (exact.length === 0 && original !== title) {
+				exact = titled((itemTitle) => itemTitle === title);
+			}
 			// An app retitles an item as the main window changes (TextEdit's Save is "Save…" for a document never
 			// saved), so the title observed before the window was made main can differ by the ellipsis alone.
 			const matches =

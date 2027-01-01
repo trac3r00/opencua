@@ -101,7 +101,12 @@ mock.module("./macos-ffi/skylight.js", () => ({
 	},
 }));
 
-mock.module("./macos-physical-intent.js", () => ({ hidPhysicalInputProbe: {} }));
+mock.module("./macos-ffi/event-flags.js", () => ({ readHidKeyDown: () => false }));
+mock.module("./macos-physical-intent.js", () => ({
+	hidPhysicalInputProbe: {},
+	secondsSinceKeyDown: () => 10,
+	TYPING_PAUSE_SECONDS: 0.8,
+}));
 
 const { watchForFocusSteal } = await import("./macos-focus-watch.js");
 
@@ -162,6 +167,33 @@ function probeFor(timeline: Timeline): Probe {
 }
 
 describe("watchForFocusSteal properties", () => {
+	it("a slow pointer hit test cannot restore over a changed or unknown front", () => {
+		for (let i = 0; i < 100; i += 1) {
+			reset();
+			withFakeTimers(() => {
+				clock.now = 0;
+				watchForFocusSteal(
+					{ previousPsn: PREVIOUS, targetPsn: TARGET },
+					{
+						physicalInput: {
+							...QUIET,
+							targetAt: () => {
+								sky.front = i % 2 === 0 ? null : Buffer.from([0, 0, 0, 3]);
+								return undefined;
+							},
+						},
+						nowMilliseconds: () => clock.now,
+					},
+				);
+				sky.front = TARGET;
+				advanceTo(10, true);
+				sky.front = TARGET;
+				advanceTo(1000, true);
+				expect(sky.restores).toEqual([]);
+			});
+		}
+	});
+
 	it("#given a timeline of physical input and a target taking the front #when the watch runs on a fake clock #then deliberate switches are never restored and background steals are (fix ff683f8)", () => {
 		const run = forAll(
 			timelineGen,

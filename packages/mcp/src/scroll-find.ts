@@ -1,4 +1,11 @@
-import { axScrollActionFor, describeQuery, matchElements, normalizeText, suggestNearMisses } from "@opencua/core";
+import {
+	axScrollActionFor,
+	describeQuery,
+	matchElements,
+	normalizeText,
+	suggestNearMisses,
+	withoutSecret,
+} from "@opencua/core";
 import type {
 	AXTreeElement,
 	ElementQuery,
@@ -262,9 +269,10 @@ function matchRecognizedText(
 }
 
 function describeNearMisses(page: Page, query: ElementQuery, needle: TextNeedle | undefined): string {
-	const names = suggestNearMisses([...page.elements.values()], query, MAX_NEAR_MISSES).map(
-		(element) => `${element.role} "${element.label ?? element.value ?? ""}"`,
-	);
+	const names = suggestNearMisses([...page.elements.values()], query, MAX_NEAR_MISSES).map((element) => {
+		const { role, label, value } = withoutSecret(element);
+		return `${role} "${label ?? value ?? ""}"`;
+	});
 	const entries = page.ocr !== undefined && "entries" in page.ocr ? page.ocr.entries : [];
 	const words = [needle?.exact, ...(needle?.contains ?? [])]
 		.flatMap((part) => (part ?? "").split(" "))

@@ -62,21 +62,18 @@ function parseLiteral(script: string, prefix: string): { value: string; rest: st
 }
 
 describe("terminal-session properties", () => {
-	it.failing(
-		"#given arbitrary visible text and a non-negative tail size #when readVisibleText runs #then it returns a suffix of length min(tail, length) (invariant inv-1054)",
-		() => {
-			const run = forAll(
-				gen.tuple(gen.string({ max: 60 }), gen.oneOf(gen.int(0, 80), gen.constant(0))),
-				([full, tail]) => {
-					const session = createTerminalSession(fake(() => full).access);
-					const result = session.readVisibleText(7, tail);
-					expect(result.length).toBe(Math.min(tail, full.length));
-					expect(full.endsWith(result)).toBe(true);
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given arbitrary visible text and a non-negative tail size #when readVisibleText runs #then it returns a suffix of length min(tail, length) (invariant inv-1054)", () => {
+		const run = forAll(
+			gen.tuple(gen.string({ max: 60 }), gen.oneOf(gen.int(0, 80), gen.constant(0))),
+			([full, tail]) => {
+				const session = createTerminalSession(fake(() => full).access);
+				const result = session.readVisibleText(7, tail);
+				expect(result.length).toBe(Math.min(tail, full.length));
+				expect(full.endsWith(result)).toBe(true);
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it.failing(
 		"#given any numeric windowId #when runCommand builds its scripts #then every window id token is a positive safe integer (invariant inv-1056)",
@@ -126,33 +123,30 @@ describe("terminal-session properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given a caller windowId and a resolve step that throws or returns another id #when runAndCapture polls #then every read targets the caller window (invariant inv-1059)",
-		async () => {
-			const run = await forAllAsync(
-				gen.tuple(gen.int(1, 100_000), gen.pick(["throw", "undefined", "other"] as const)),
-				async ([windowId, mode]) => {
-					const f = fake(
-						() => "nothing",
-						async (_script, index) => {
-							if (index === 0) return undefined;
-							if (mode === "throw") throw new Error("resolve failed");
-							return mode === "undefined" ? undefined : windowId + 1;
-						},
-					);
-					await createTerminalSession(f.access).runAndCapture("echo x", {
-						windowId,
-						attempts: 2,
-						createMarker: () => "mk",
-						delay: async () => undefined,
-					});
-					expect(f.reads.length).toBe(2);
-					for (const read of f.reads) expect(read).toBe(windowId);
-				},
-			);
-			expect(run.cases).toBe(200);
-		},
-	);
+	it("#given a caller windowId and a resolve step that throws or returns another id #when runAndCapture polls #then every read targets the caller window (invariant inv-1059)", async () => {
+		const run = await forAllAsync(
+			gen.tuple(gen.int(1, 100_000), gen.pick(["throw", "undefined", "other"] as const)),
+			async ([windowId, mode]) => {
+				const f = fake(
+					() => "nothing",
+					async (_script, index) => {
+						if (index === 0) return undefined;
+						if (mode === "throw") throw new Error("resolve failed");
+						return mode === "undefined" ? undefined : windowId + 1;
+					},
+				);
+				await createTerminalSession(f.access).runAndCapture("echo x", {
+					windowId,
+					attempts: 2,
+					createMarker: () => "mk",
+					delay: async () => undefined,
+				});
+				expect(f.reads.length).toBe(2);
+				for (const read of f.reads) expect(read).toBe(windowId);
+			},
+		);
+		expect(run.cases).toBe(200);
+	});
 
 	it("#given an arbitrary unicode command #when runCommand dispatches it #then the do script literal is well formed and unescapes to the command (invariant inv-1055)", async () => {
 		const run = await forAllAsync(

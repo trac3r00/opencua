@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { resolveStateDir } from "./stop-switch.js";
 
 const LOCK_FILE_NAME = "input-lock.json";
@@ -43,8 +43,8 @@ function processAlive(pid: number): boolean {
 	}
 }
 
-function claim(stateDir: string, path: string): void {
-	mkdirSync(stateDir, { recursive: true });
+function claim(path: string): void {
+	mkdirSync(dirname(path), { recursive: true });
 	const temporary = `${path}.${process.pid}.${randomSuffix()}.tmp`;
 	writeFileSync(temporary, `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`);
 	renameSync(temporary, path);
@@ -101,7 +101,7 @@ export class InputLock {
 		while (true) {
 			const record = readRecord(this.path);
 			if (record === undefined || record.pid === process.pid || !processAlive(record.pid)) {
-				claim(resolveStateDir(), this.path);
+				claim(this.path);
 				this.depth = 1;
 				return true;
 			}

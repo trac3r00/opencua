@@ -20,6 +20,8 @@ export const MAX_DRAG_WAYPOINTS = 100;
 const MAX_WAIT_MILLISECONDS = 10_000;
 /** Upper bound for the matches one element query answers with. */
 const MAX_FIND_RESULTS = 25;
+/** Upper bound for an observation's action_goal: a goal, not a document. */
+export const ACTION_GOAL_MAX_LENGTH = 200;
 
 export const emptySchema = z.object({});
 
@@ -58,7 +60,7 @@ const compactQuerySchema = z
 		},
 		unknownQueryKeys,
 	)
-	.describe("At least one field; all fields must match.");
+	.describe("All given fields must match.");
 
 /** A described element as the wire names it: click and step targets, wait_for, and expect checks. */
 export type ElementQueryInput = z.infer<typeof compactQuerySchema>;
@@ -80,7 +82,7 @@ export function elementQueryFromInput(input: ElementQueryInput): ElementQuery {
 const verifyCheckSchema = z
 	.object({
 		element_index: elementIndexSchema.optional(),
-		target: compactQuerySchema.optional().describe("Instead of element_index; best match in the checked read."),
+		target: compactQuerySchema.optional().describe("Or element_index; best match in the read."),
 		exists: z.boolean().optional(),
 		value: z.string().optional(),
 		label: z.string().optional(),
@@ -150,6 +152,7 @@ export const getAppStateSchema = z.object({
 	include_menu_bar: z.boolean().optional(),
 	subtree_of: z.number().int().nonnegative().optional(),
 	element_format: z.enum(["json", "table"]).optional(),
+	action_goal: z.string().trim().min(1).max(ACTION_GOAL_MAX_LENGTH).optional(),
 });
 
 /**
@@ -160,7 +163,7 @@ const modifiersSchema = z
 	.array(z.enum(["command", "shift", "option", "control", "cmd", "opt", "alt", "ctrl"]))
 	.max(4)
 	.optional()
-	.describe("Held during gesture; aliases cmd/opt/alt/ctrl. Sent to app, not real keyboard.");
+	.describe("Held during the gesture; sent to the app, not the real keyboard.");
 const modifierFields = { modifiers: modifiersSchema };
 
 const clickFields = {
@@ -176,7 +179,7 @@ export const clickSchema = z.object({
 	app: appSchema,
 	observation_token: observationTokenSchema,
 	...clickFields,
-	hover_first: z.boolean().optional().describe("Hover first, for hover-only controls."),
+	hover_first: z.boolean().optional().describe("For hover-only controls."),
 	full_state: fullStateSchema,
 	include_screenshot: includeScreenshotSchema,
 });
@@ -293,9 +296,7 @@ export const dragSchema = z.object({
 });
 
 const scrollFields = {
-	modifiers: modifiersSchema.describe(
-		"Refused: modified wheel events do not scroll a background app, so nothing is dispatched.",
-	),
+	modifiers: modifiersSchema.describe("Refused: a modified wheel does not scroll a background app; nothing is sent."),
 	direction: z.enum(["up", "down", "left", "right"]),
 	element_index: elementIndexSchema,
 	pages: z.number().positive().optional(),
@@ -311,6 +312,38 @@ export const scrollSchema = z.object({
 	full_state: fullStateSchema,
 	include_screenshot: includeScreenshotSchema,
 });
+
+const gestureTarget = {
+	x: coordinateSchema.optional(),
+	y: coordinateSchema.optional(),
+	element_index: elementIndexSchema.optional(),
+};
+
+const pinchFields = {
+	...gestureTarget,
+	scale: z.number().finite().gt(0).lte(10),
+	duration_ms: z.number().finite().min(0).max(30_000).optional(),
+	modifiers: modifiersSchema,
+};
+
+export const pinchSchema = z.object({
+	app: appSchema,
+	observation_token: observationTokenSchema,
+	...pinchFields,
+	full_state: fullStateSchema,
+	include_screenshot: includeScreenshotSchema,
+});
+
+// The Windows compatibility endpoint also accepts the common wheel/zoom argument bag.
+// On macOS an unrecognized selector must never silently become a window-centre gesture.
+export const macosPinchSchema = pinchSchema
+	.strict()
+	.refine(
+		(input) =>
+			(input.x === undefined) === (input.y === undefined) &&
+			(input.element_index === undefined || input.x === undefined),
+		"Use an element, x and y together, or the window centre",
+	);
 
 const typeTextFields = {
 	text: z.string(),
@@ -430,7 +463,7 @@ const findSchema = z
 				"auto (default): accessibility, then window-capture OCR when it has no match; off: accessibility only; only: OCR only. OCR needs Screen Recording and a text-bearing target (skipped with the reason otherwise); OCR hits can only be clicked.",
 			),
 	})
-	.describe("Page-scroll until target appears; returns found_by, pages, and scrolled_into_view.");
+	.describe("Page-scroll until target appears; returns found_by, pages_scrolled, and scrolled_into_view.");
 
 const stepTargetFields = {
 	target: elementQuerySchema.optional(),
@@ -446,10 +479,10 @@ const optionalElementIndex = { element_index: elementIndexSchema.optional() };
 
 /**
  * One ordered action inside a run_steps batch. Element steps name their element by id from the
- * token observation or by `target`; `wait_for` pauses the batch until the UI shows (or stops
+ * token observation, `target` or `control`; `wait_for` pauses the batch until the UI shows (or stops
  * showing) something, so a whole flow can run in one call without guessing sleeps.
  */
-export const runStepSchema = z.discriminatedUnion("type", [
+const stepVariants = z.discriminatedUnion("type", [
 	z.object({
 		type: z.literal("click"),
 		...clickFields,
@@ -465,7 +498,17 @@ export const runStepSchema = z.discriminatedUnion("type", [
 	z.object({ type: z.literal("set_value"), ...setValueFields, ...optionalElementIndex, ...stepTargetFields }),
 	z.object({ type: z.literal("select_text"), ...selectTextFields, ...optionalElementIndex, ...stepTargetFields }),
 	z.object({ type: z.literal("drag"), ...dragFields }),
-	z.object({ type: z.literal("scroll"), ...scrollFields, ...optionalElementIndex, ...stepTargetFields }),
+	z.object({ type: z.literal("hover"), ...gestureTarget, ...stepTargetFields }).strict(),
+	z.object({ type: z.literal("pinch"), ...pinchFields, ...stepTargetFields }).strict(),
+	z.object({
+		type: z.literal("scroll"),
+		...scrollFields,
+		...optionalElementIndex,
+		...stepTargetFields,
+		// Windows also accepts a point for a wheel event on an observed window.
+		x: coordinateSchema.optional(),
+		y: coordinateSchema.optional(),
+	}),
 	/** Scroll the described target into view (default bounded find) and stop: no click, edit, or other action on it. */
 	z
 		.object({
@@ -496,6 +539,7 @@ export const runStepSchema = z.discriminatedUnion("type", [
 		width: z.number().positive().finite(),
 		height: z.number().positive().finite(),
 	}),
+	z.object({ type: z.literal("window_state"), action: z.enum(["minimize", "maximize", "restore"]) }).strict(),
 	z.object({
 		type: z.literal("clipboard_write"),
 		text: z.string().optional(),
@@ -507,6 +551,25 @@ export const runStepSchema = z.discriminatedUnion("type", [
 		.object({ type: z.literal("open_url"), url: z.string().min(1) })
 		.strict(),
 ]);
+
+export const runStepSchema = stepVariants.refine((step) => {
+	if (
+		step.type !== "click" &&
+		step.type !== "hover" &&
+		step.type !== "pinch" &&
+		step.type !== "scroll" &&
+		step.type !== "perform_secondary_action" &&
+		step.type !== "set_value" &&
+		step.type !== "select_text"
+	) {
+		return true;
+	}
+	const selectors = [step.element_index, step.target, step.control].filter((value) => value !== undefined);
+	if ("x" in step || "y" in step) {
+		return step.x !== undefined && step.y !== undefined && selectors.length === 0;
+	}
+	return selectors.length === 1 || (step.type === "pinch" && selectors.length === 0);
+}, "Provide exactly one of element_index, target, control or a supported x/y point");
 
 const paceSchema = z
 	.enum(["verified", "fast"])
@@ -521,7 +584,7 @@ const compactFindSchema = z
 		scroll_within: z
 			.union([elementIndexSchema, z.record(z.string(), z.string())])
 			.optional()
-			.describe("Scrollable area (default largest): element_index or query."),
+			.describe("Area to page (default largest): element_index or query."),
 		direction: directions.optional().describe("default down"),
 		max_pages: z
 			.number()
@@ -532,11 +595,9 @@ const compactFindSchema = z
 		vision: z
 			.enum(["auto", "off", "only"])
 			.optional()
-			.describe(
-				"auto: accessibility then OCR; off: accessibility only; only: OCR only. OCR needs Screen Recording; hits can only be clicked.",
-			),
+			.describe("auto: AX, then OCR (needs Screen Recording; hits click-only); off: AX only; only: OCR only."),
 	})
-	.describe("Scroll until target appears; returns found_by and pages scrolled.");
+	.describe("Page until target shows; returns found_by, pages_scrolled.");
 
 const STEP_TYPES = [
 	"click",
@@ -544,6 +605,8 @@ const STEP_TYPES = [
 	"set_value",
 	"select_text",
 	"drag",
+	"hover",
+	"pinch",
 	"scroll",
 	"reveal",
 	"wait_for",
@@ -551,6 +614,7 @@ const STEP_TYPES = [
 	"press_keys",
 	"invoke_menu",
 	"set_window_frame",
+	"window_state",
 	"clipboard_write",
 	"open_url",
 ] as const;
@@ -566,11 +630,7 @@ export const compactStepSchema = z
 	.looseObject({
 		type: z.enum(STEP_TYPES),
 		element_index: elementIndexSchema.optional(),
-		target: compactQuerySchema
-			.optional()
-			.describe(
-				"Instead of element_index: resolved right before the step, so it reaches UI an earlier step opened.",
-			),
+		target: compactQuerySchema.optional().describe("Instead of element_index; resolved just before the step."),
 		control: z.string().optional(),
 		target_index: z.number().int().nonnegative().optional(),
 		find: compactFindSchema.optional(),
@@ -578,12 +638,12 @@ export const compactStepSchema = z
 		text: z.string().optional(),
 		keys: z.union([z.string(), z.array(z.unknown())]).optional(),
 		path: z.array(z.string()).optional().describe('Menu path, e.g. ["File","New Tab"].'),
-		url: z.string().optional().describe("open_url: absolute URL, opened in the app in the background."),
-		gone: z.boolean().optional().describe("wait_for: until the target is gone."),
+		url: z.string().optional().describe("open_url: absolute URL, in the background."),
+		gone: z.boolean().optional().describe("wait_for: until gone."),
 		window_title: z.string().optional().describe("wait_for: any part, any case."),
 		timeout_ms: z.number().int().positive().max(MAX_WAIT_MILLISECONDS).optional(),
 	})
-	.describe("{type, ...the fields of the tool that type names}. reveal only scrolls its target into view.");
+	.describe("Tool fields by type. reveal scrolls only. window_state alone: action=minimize|maximize|restore.");
 
 /** The arguments a short step lists after its type, in order; a type not listed here is written as an object. */
 const SHORT_STEP_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
@@ -599,7 +659,7 @@ const SHORT_STEP_ARGUMENTS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const SHORT_STEP_NOTE =
-	'Short step [type, ...args]: ["click", el], ["set_value", el, value], ["type_text", text], ["press_keys", keys], ["invoke_menu", ...path], ["wait_for", target or window title, timeout_ms], ["perform_secondary_action", el, action], ["select_text", el, text], ["scroll", el, direction, pages], ["reveal", target]. el is an element id or a target object.';
+	"Short step [type, ...args]: click el; set_value el value; perform_secondary_action el action; select_text el text; scroll el direction pages; type_text text; press_keys keys; invoke_menu ...path; wait_for target|title, timeout_ms; reveal target. el: id or target.";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -679,6 +739,7 @@ export const runStepsSchema = z.object({
 	app: appSchema,
 	observation_token: observationTokenSchema,
 	steps: compactStepsSchema,
+	step_notes: z.array(z.string().trim().min(1).max(160)).max(MAX_RUN_STEPS).optional(),
 	expect: verifyExpectSchema.optional(),
 	pace: paceSchema,
 	full_state: fullStateSchema,
@@ -694,7 +755,7 @@ const handsKeyboardSchema = workerStepsSchema.describe(
 	"Same step objects as run_steps.steps; only type_text and press_keys.",
 );
 const handsPointerSchema = workerStepsSchema.describe(
-	"Same step objects as run_steps.steps; only click, drag, and scroll with explicit targets.",
+	"run_steps pointer steps: click, drag, scroll, hover, pinch. Use ids or x/y.",
 );
 const handsVisionSchema = z.object({
 	include_screenshot: includeScreenshotSchema.describe("default true"),
@@ -931,6 +992,7 @@ export const runParallelSchema = z.object({
 
 export type ClickInput = z.infer<typeof clickSchema>;
 export type DragInput = z.infer<typeof dragSchema>;
+export type PinchInput = z.infer<typeof pinchSchema>;
 export type PressKeysInput = z.infer<typeof pressKeysSchema>;
 export type SelectTextInput = z.infer<typeof selectTextSchema>;
 export type RunStep = z.infer<typeof runStepSchema>;
@@ -939,5 +1001,6 @@ export type HandsSpecInput = z.infer<typeof handsSpecSchema>;
 
 export type ClickActionInput = Omit<ClickInput, "app" | "observation_token" | "full_state">;
 export type DragActionInput = Omit<DragInput, "app" | "observation_token" | "full_state">;
+export type PinchActionInput = Omit<PinchInput, "app" | "observation_token" | "full_state">;
 export type PressKeysActionInput = Omit<PressKeysInput, "app" | "observation_token" | "full_state">;
 export type SelectTextActionInput = Omit<SelectTextInput, "app" | "observation_token" | "full_state">;

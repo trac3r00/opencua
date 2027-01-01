@@ -89,43 +89,40 @@ describe("ask_user properties", () => {
 		},
 	);
 
-	it.failing(
-		"#given any options and allow_free_text #when ask_user elicits #then the requested schema has unique enum values and at least one property (invariant inv-1366)",
-		async () => {
-			const run = await forAllAsync(
-				gen.tuple(
-					gen.oneOf<string[] | undefined>(
-						gen.array(gen.string({ chars: "ab", min: 1, max: 1 }), { min: 2, max: 8 }),
-						gen.constant(undefined),
-					),
-					gen.oneOf<boolean | undefined>(gen.bool(), gen.constant(undefined)),
+	it("#given any options and allow_free_text #when ask_user elicits #then the requested schema has unique enum values and at least one property (invariant inv-1366)", async () => {
+		const run = await forAllAsync(
+			gen.tuple(
+				gen.oneOf<string[] | undefined>(
+					gen.array(gen.string({ chars: "ab", min: 1, max: 1 }), { min: 2, max: 8 }),
+					gen.constant(undefined),
 				),
-				async ([options, allowFreeText]) => {
-					const { handler, requests } = setup({
-						elicitation: true,
-						elicit: async () => ({ action: "cancel" }),
-					});
-					await handler({
-						question: "q",
-						...(options === undefined ? {} : { options }),
-						...(allowFreeText === undefined ? {} : { allow_free_text: allowFreeText }),
-					});
-					const request: { requestedSchema: { properties: Record<string, { enum?: string[] }> } } = JSON.parse(
-						JSON.stringify(requests[0]),
-					);
-					const properties = request.requestedSchema.properties;
-					if (Object.keys(properties).length < 1) return false;
-					for (const property of Object.values(properties)) {
-						const values = property.enum;
-						if (values !== undefined && new Set(values).size !== values.length) return false;
-					}
-					return true;
-				},
-				{ cases: 100 },
-			);
-			expect(run.cases).toBe(100);
-		},
-	);
+				gen.oneOf<boolean | undefined>(gen.bool(), gen.constant(undefined)),
+			),
+			async ([options, allowFreeText]) => {
+				const { handler, requests } = setup({
+					elicitation: true,
+					elicit: async () => ({ action: "cancel" }),
+				});
+				await handler({
+					question: "q",
+					...(options === undefined ? {} : { options }),
+					...(allowFreeText === undefined ? {} : { allow_free_text: allowFreeText }),
+				});
+				const request: { requestedSchema: { properties: Record<string, { enum?: string[] }> } } = JSON.parse(
+					JSON.stringify(requests[0]),
+				);
+				const properties = request.requestedSchema.properties;
+				if (Object.keys(properties).length < 1) return false;
+				for (const property of Object.values(properties)) {
+					const values = property.enum;
+					if (values !== undefined && new Set(values).size !== values.length) return false;
+				}
+				return true;
+			},
+			{ cases: 100 },
+		);
+		expect(run.cases).toBe(100);
+	});
 
 	it("#given every reason app action content and capability combination #when ask_user runs #then observe is called once exactly when an accepted string answer meets app and handoff or screen_locked (invariant inv-1372)", async () => {
 		const reasons = [
