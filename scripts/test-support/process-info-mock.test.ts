@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { readTypeScriptSources, repositoryRoot } from "./ts-sources.js";
 
 const FIX =
-	"A whole-module mock of process-info.js must export every function process-info.ts exports, or spread the real module. macos-preflight.test.ts mocked only processStartTime at 2405336, and hostsWebPages then threw because listProcessIds, processExecutablePath, and responsibleProcess were missing. packages/core/src/platform/macos-input-iphone-mirroring.test.ts still mocks only processStartTime.";
+	"A whole-module mock of process-info.js must export every function process-info.ts exports, or spread the real module. macos-preflight.test.ts mocked only processStartTime at 2405336, and hostsWebPages then threw because listProcessIds, processExecutablePath, and responsibleProcess were missing.";
 
 function processInfoExports(source: string): string[] {
 	return [...source.matchAll(/^export function (\w+)/gm)]
@@ -14,14 +14,25 @@ function processInfoExports(source: string): string[] {
 
 function mockFactories(text: string): string[] {
 	const factories: string[] = [];
-	const pattern = /(?:vi\.mock|mock\.module)\(\s*["'][^"']*process-info\.js["']\s*,\s*\(\)\s*=>\s*/g;
+	const pattern =
+		/(?:vi\.mock|mock\.module)\(\s*["'][^"']*process-info\.js["']\s*,\s*(?:async\s+)?(?:function\s*)?\([^)]*\)\s*(?:=>\s*)?/g;
 	for (const match of text.matchAll(pattern)) {
 		const start = match.index + match[0].length;
-		const rest = text.slice(start);
-		const objectAt = rest.startsWith("({") ? 1 : rest.startsWith("{") ? 0 : -1;
+		const rest = text.slice(start).trimStart();
+		const body = rest.startsWith("{") ? balanced(rest, "{", "}") : rest;
+		const objectAt = body.startsWith("({")
+			? 1
+			: body.startsWith("{") && !body.includes("return")
+				? 0
+				: body.indexOf("return");
 		if (objectAt >= 0) {
-			factories.push(balanced(rest.slice(objectAt), "{", "}"));
-			continue;
+			const returned = body.slice(objectAt).trimStart();
+			const object = returned.startsWith("return") ? returned.slice("return".length).trimStart() : returned;
+			const brace = object.startsWith("({") ? 1 : object.startsWith("{") ? 0 : -1;
+			if (brace >= 0) {
+				factories.push(balanced(object.slice(brace), "{", "}"));
+				continue;
+			}
 		}
 		const ident = /^[A-Za-z_][\w]*/.exec(rest)?.[0];
 		if (ident === undefined) {
@@ -55,11 +66,31 @@ function balanced(text: string, open: string, close: string): string {
 	return text;
 }
 
-function spreadsRealModule(factory: string): boolean {
-	return /\.\.\.\s*(?:real\w*|actual\w*|\w*[Pp]rocessInfo\w*)/.test(factory) || factory.includes("importActual");
+function spreadsRealModule(factory: string, text: string): boolean {
+	if (factory.includes("importActual")) return true;
+	const spread = /\.\.\.\s*([A-Za-z_][\w]*)/.exec(factory);
+	if (spread === null) return false;
+	const name = spread[1] ?? "";
+	return new RegExp(
+		`(?:const|let)\\s+${name}\\b[^=]*=\\s*(?:\\{\\s*)?\\.\\.\\.\\s*\\(?\\s*await\\s+import\\(\\s*["'][^"']*process-info\\.js["']`,
+	).test(text);
 }
 
 describe("#given a test that replaces process-info #when the host loads web content #then the mock keeps every export", () => {
+	it("reads an async factory and does not treat a partial object as the real module", () => {
+		const asyncMock = 'mock.module("./process-info.js", async () => ({ processStartTime: () => undefined }));';
+		expect(mockFactories(asyncMock)[0]).toContain("processStartTime:");
+		expect(
+			spreadsRealModule("{ ...processInfo }", "const processInfo = { processStartTime: () => undefined };"),
+		).toBe(false);
+		expect(
+			spreadsRealModule(
+				"{ ...realProcessInfo }",
+				'const realProcessInfo = { ...(await import("./process-info.js")) };',
+			),
+		).toBe(true);
+	});
+
 	it("rejects a process-info mock that drops an export", () => {
 		const root = repositoryRoot();
 		const exports = processInfoExports(
@@ -69,7 +100,7 @@ describe("#given a test that replaces process-info #when the host loads web cont
 		for (const source of readTypeScriptSources(["packages"])) {
 			if (!source.path.endsWith(".test.ts")) continue;
 			for (const factory of mockFactories(source.text)) {
-				if (spreadsRealModule(factory)) continue;
+				if (spreadsRealModule(factory, source.text)) continue;
 				const missing = exports.filter((name) => !factory.includes(`${name}:`));
 				if (missing.length > 0) problems.push(`${source.path} omits ${missing.join(", ")}`);
 			}
