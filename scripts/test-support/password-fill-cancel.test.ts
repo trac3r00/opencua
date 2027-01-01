@@ -12,10 +12,19 @@ describe("#given a password fill #when the call is aborted or times out #then th
 		const fill = readFileSync(join(root, "packages/core/src/platform/password-fill.ts"), "utf8");
 		const native = readFileSync(join(root, "packages/core/native/password-fill.m"), "utf8");
 		const problems: string[] = [];
+		const abortAt = fill.indexOf('signal?.addEventListener("abort"');
+		const alreadyAbortedAt = fill.indexOf("if (signal?.aborted) stopHelper();");
+		const timerAt = fill.indexOf("setTimeout(stopHelper, stopAfter)");
+		const waitAt = fill.indexOf("execFile(run.command");
 		if (
-			!fill.includes('signal?.addEventListener("abort"') ||
-			!fill.includes("if (signal?.aborted) stopHelper();") ||
-			!fill.includes("setTimeout(stopHelper, timeout)")
+			abortAt < 0 ||
+			alreadyAbortedAt < 0 ||
+			timerAt < 0 ||
+			waitAt < 0 ||
+			abortAt > waitAt ||
+			alreadyAbortedAt > waitAt ||
+			timerAt > waitAt ||
+			!fill.includes('timeout ?? (args[0] === "fill" ? FILL_TIMEOUT_MILLISECONDS : undefined)')
 		) {
 			problems.push("password fill removes the request directory only after the helper wait ends");
 		}

@@ -72,14 +72,15 @@ export async function runPasswordHelper(
 	if (signal?.aborted) return JSON.stringify({ filled: false, reason: "cancelled" });
 	const directory = await mkdtemp(join(tmpdir(), "opencua-password-"));
 	const stopHelper = (): void => {
-		void rm(directory, { recursive: true, force: true });
+		void rm(directory, { recursive: true, force: true }).catch(() => undefined);
 	};
 	const onAbort = (): void => {
 		stopHelper();
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
 	if (signal?.aborted) stopHelper();
-	const timer = timeout === undefined ? undefined : setTimeout(stopHelper, timeout);
+	const stopAfter = timeout ?? (args[0] === "fill" ? FILL_TIMEOUT_MILLISECONDS : undefined);
+	const timer = stopAfter === undefined ? undefined : setTimeout(stopHelper, stopAfter);
 	try {
 		const outputPath = join(directory, "answer");
 		const request =
