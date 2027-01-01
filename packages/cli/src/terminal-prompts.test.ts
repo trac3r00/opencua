@@ -81,7 +81,7 @@ describe("#given opencua config with stdin from a pipe in a terminal #when it as
 	it("saves app access and a skipped registration in two prompts during quick setup", () => {
 		const transcript = expectScript(
 			[
-				`spawn /bin/bash -c {${nodeExecutable()} --experimental-strip-types ${cli} config --quick < /dev/null}`,
+				`spawn /bin/bash -c {${nodeExecutable()} ${cliSourceNodeArgs(cli).join(" ")} config --quick < /dev/null}`,
 				"expect -re {Restrict to apps[^\\n]*: }",
 				'send "com.apple.TextEdit\\r"',
 				"expect {",

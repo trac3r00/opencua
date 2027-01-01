@@ -41,7 +41,7 @@ describe.concurrent("opencua CLI", () => {
 	it("loads both app command modules from source and rejects empty queries before opening the desktop", async () => {
 		const env = { ...process.env, OPENCUA_CLI_IN_HELPER: "1", FORCE_COLOR: "0" };
 		const run = (...args: string[]) =>
-			execa(nodeExecutable(), ["--experimental-strip-types", cliPath, "apps", ...args], {
+			execa(nodeExecutable(), [...cliSourceNodeArgs(cliPath), "apps", ...args], {
 				cwd: workspaceRoot,
 				env,
 				reject: false,
