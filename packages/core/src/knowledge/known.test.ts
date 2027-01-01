@@ -85,6 +85,32 @@ describe("buildKnown #given more knowledge than the cap holds #when built #then 
 });
 
 describe("buildKnown #given routes of mixed standing #when built #then the proven ones are offered, best first", () => {
+	it("scans active controls once per reply, preserving role-qualified routes as visibility changes", () => {
+		const button = control("Save", { uses: 10 });
+		const field = control("SAVE", { role: "AXTextField", in: "document" });
+		const made = record([button, field, control("Other", { seen: 0 })]);
+		let scans = 0;
+		made.controls = new Proxy(made.controls, {
+			ownKeys(target) {
+				scans++;
+				return Reflect.ownKeys(target);
+			},
+		});
+		const steps: RouteStep[] = [
+			{ type: "click", control: " save |button" },
+			{ type: "click", control: "SAVE|textfield" },
+		];
+		made.routes.push({ id: "both", steps, ends: "verified", ok: 3, fail: 0, streak: 0, lastUsed: 1 });
+		const first = buildKnown(made, NOTHING_SHOWN);
+		expect(first?.routes).toEqual([{ steps, ok: 3 }]);
+		expect(first?.controls?.map((entry) => entry.control)).toEqual(["Save|button", "SAVE|textfield"]);
+		expect(scans).toBe(1);
+		field.seen = 0;
+		const next = buildKnown(made, NOTHING_SHOWN);
+		expect(next?.routes).toBeUndefined();
+		expect(next?.controls?.map((entry) => entry.control)).toEqual(["Save"]);
+	});
+
 	it("orders by successes less failures, and offers no route whose control is not known any more", () => {
 		const made = record([control("Export", { uses: 3 })]);
 		const steps = (name: string): RouteStep[] => [

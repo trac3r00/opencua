@@ -43,6 +43,42 @@ export function activeControls(record: AppKnowledgeRecord): KnownControl[] {
 	return Object.values(record.controls).filter((control) => control.seen > 0);
 }
 
+export function indexControls(record: AppKnowledgeRecord) {
+	const active = activeControls(record);
+	const byLabel = new Map<string, KnownControl[]>();
+	for (const control of active) {
+		const label = normalizeText(control.label);
+		const bucket = byLabel.get(label);
+		if (bucket === undefined) {
+			byLabel.set(label, [control]);
+		} else {
+			bucket.push(control);
+		}
+	}
+	return {
+		active,
+		name: (control: KnownControl): string => {
+			const label = normalizeText(control.label);
+			const shared = byLabel.get(label)?.some((other) => other.role !== control.role) ?? false;
+			return controlName(control, shared);
+		},
+		someNamed: (name: string, accept: (control: KnownControl) => boolean): boolean => {
+			const parsed = parseControlName(name);
+			const label = normalizeText(parsed.label);
+			if (label.length === 0) {
+				return false;
+			}
+			return (
+				byLabel
+					.get(label)
+					?.some(
+						(control) => (parsed.role === undefined || roleMatches(control.role, parsed.role)) && accept(control),
+					) ?? false
+			);
+		},
+	};
+}
+
 /** The active controls a step's `control` names: by label whatever its case, and by role when the name gives one. */
 export function controlsNamed(record: AppKnowledgeRecord, name: string): KnownControl[] {
 	const parsed = parseControlName(name);
@@ -100,13 +136,13 @@ function offerable(control: KnownControl, live: LiveView): boolean {
 	return live.present.has(controlKey(control)) || !(live.kinds.has(control.in) && live.complete);
 }
 
-function usable(route: KnownRoute, record: AppKnowledgeRecord, live: LiveView): boolean {
+function usable(route: KnownRoute, index: ReturnType<typeof indexControls>, live: LiveView): boolean {
 	return (
 		!routeSpent(route) &&
-		route.steps.every(
-			(step) =>
-				!("control" in step) || controlsNamed(record, step.control).some((control) => offerable(control, live)),
-		)
+		route.steps.every((step) => {
+			if (!("control" in step)) return true;
+			return index.someNamed(step.control, (control) => offerable(control, live));
+		})
 	);
 }
 
@@ -141,8 +177,10 @@ export function buildKnown(
 	live: LiveView,
 	maxBytes: number = KNOWN_MAX_BYTES,
 ): KnownSection | undefined {
+	const index = indexControls(record);
+	const { active } = index;
 	const routes: Entry[] = record.routes
-		.filter((route) => usable(route, record, live))
+		.filter((route) => usable(route, index, live))
 		.sort((left, right) => routeScore(right) - routeScore(left) || right.lastUsed - left.lastUsed)
 		.slice(0, MAX_KNOWN_ROUTES)
 		.map((route) => ({
@@ -153,7 +191,7 @@ export function buildKnown(
 				ok: route.ok,
 			},
 		}));
-	const controls: Entry[] = activeControls(record)
+	const controls: Entry[] = active
 		.filter((control) => {
 			if (live.present.has(controlKey(control))) {
 				return Object.keys(control.effects).some(telling);
@@ -173,7 +211,7 @@ export function buildKnown(
 			return {
 				list: "controls",
 				value: {
-					control: nameOfControl(record, control),
+					control: index.name(control),
 					...(control.in === "document" ? {} : { in: control.in.replace(":", " ") }),
 					...(does === undefined ? {} : { does }),
 				},

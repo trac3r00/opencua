@@ -1059,6 +1059,27 @@ describe("AppKnowledge #given a window with a date picker #when it is read and i
 });
 
 describe("AppKnowledge.recall #given a read and a record #when recalled #then it answers both apart and learns nothing", () => {
+	it("distinguishes roles sharing a name and removes their routes once the name is tainted", () => {
+		const first = session();
+		learnSave(first);
+		new KnowledgeStore({ stateDir: first.dir }).update({ ...APP, app: APP.name, version: "1.0" }, (record) => {
+			const save = record.controls["sheet:Save|AXButton|Save"];
+			if (!save) throw new Error("Save was not learned");
+			record.controls["document|AXTextField|SAVE"] = { ...save, in: "document", role: "AXTextField", label: "SAVE" };
+		});
+		const { knowledge } = session(first.dir);
+		const before = knowledge.recall(state())?.history;
+		expect(before?.controls.filter((c) => c.label.toLowerCase() === "save").map((c) => c.name)).toEqual([
+			"SAVE|textfield",
+			"Save|button",
+		]);
+		expect(before?.routes).toHaveLength(1);
+		knowledge.taintText("Save");
+		const after = knowledge.recall(state())?.history;
+		expect(after?.controls.filter((c) => c.label.toLowerCase() === "save")).toEqual([]);
+		expect(after?.routes).toEqual([]);
+	});
+
 	it("leaves the file and the first observation's known section as they were, and answers the same again", () => {
 		const first = session();
 		learnSave(first);
