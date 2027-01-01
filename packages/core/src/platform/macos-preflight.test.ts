@@ -56,9 +56,15 @@ const accessibilityMock = vi.hoisted(() => ({
 	setValueByIndex: vi.fn(),
 	typeIntoFocusedAXElement: vi.fn(),
 }));
-const processInfoMock = vi.hoisted(() => ({
-	processStartTime: vi.fn((): string | undefined => undefined),
-}));
+const processInfoMock = vi.hoisted(() => {
+	let read: ((pid: number) => string | undefined) | undefined;
+	return {
+		processStartTime: vi.fn((pid: number): string | undefined => (read === undefined ? "100.1" : read(pid))),
+		setProcessStartTimeForTesting: (next: ((pid: number) => string | undefined) | undefined): void => {
+			read = next;
+		},
+	};
+});
 const screenshotMock = vi.hoisted(() => ({
 	assertWindowCaptureNotMasked: vi.fn(),
 	captureDisplayImage: vi.fn(),
@@ -166,8 +172,8 @@ beforeEach(() => {
 	// NSWorkspace lookup is declared unavailable and the documented fallback runs.
 	setRunningApplicationLookupForTesting(unavailableNativeLookup);
 
-	processInfoMock.processStartTime.mockReset();
-	processInfoMock.processStartTime.mockReturnValue(undefined);
+	processInfoMock.processStartTime.mockClear();
+	processInfoMock.setProcessStartTimeForTesting(() => "100.1");
 	childProcessMock.execFile.mockReset();
 	childProcessMock.execFile.mockImplementation((file, args, _options, callback) => {
 		if (file === "osascript" && args.includes("JavaScript")) {
@@ -298,6 +304,7 @@ describe("MacOSHostComputer input observations", () => {
 		expect(secondState.elements).toEqual([]);
 		expect(second).toEqual({
 			generation: first.generation + 1,
+			processStart: "100.1",
 			pid: TARGET_PID,
 			bundleId: BUNDLE_ID,
 			windowId: 99,
@@ -543,11 +550,11 @@ describe("MacOSHostComputer preflightInput", () => {
 	});
 
 	it("rejects a replacement process even when the PID and bundle are unchanged", async () => {
-		processInfoMock.processStartTime.mockReturnValue("100.1");
+		processInfoMock.setProcessStartTimeForTesting(() => "100.1");
 		const computer = approvedComputer({ delivery: "background" });
 		const expected = await observe(computer);
 		expect(await computer.preflightInput(expected)).toEqual({ ok: true });
-		processInfoMock.processStartTime.mockReturnValue("100.2");
+		processInfoMock.setProcessStartTimeForTesting(() => "100.2");
 		expect(await computer.preflightInput(expected)).toEqual({ ok: false, reason: "observation-replaced" });
 	});
 
