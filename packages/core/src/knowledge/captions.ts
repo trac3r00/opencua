@@ -39,6 +39,45 @@ function visibleFrame({ frame }: Placed): Frame | undefined {
 	return frame !== undefined && frame.width > 0 && frame.height > 0 ? frame : undefined;
 }
 
+function rowHeight(entries: readonly Placed[], texts: readonly Placed[]): number {
+	if (entries.length * texts.length < 4096) return 0;
+	let tallestHeight = 1;
+	for (const item of [...entries, ...texts]) {
+		const frame = visibleFrame(item);
+		if (
+			frame === undefined ||
+			!Number.isFinite(frame.x) ||
+			!Number.isFinite(frame.y) ||
+			!Number.isFinite(frame.width) ||
+			!Number.isFinite(frame.height) ||
+			Math.abs(frame.y) > 2 ** 31
+		) {
+			return 0;
+		}
+		tallestHeight = Math.max(tallestHeight, frame.height);
+	}
+	const maxTopToTop = (1 + Math.max(REACH.above, REACH.below)) * tallestHeight;
+	return Math.ceil(maxTopToTop + tallestHeight);
+}
+
+function nearby<T extends Placed>(items: readonly T[], height: number): (anchor: Placed) => readonly T[] {
+	if (!Number.isFinite(height) || height === 0) return () => items;
+	const rows = new Map<number, T[]>();
+	for (const item of items) {
+		if (item.frame === undefined) return () => items;
+		const row = Math.floor(item.frame.y / height);
+		for (const index of [row - 1, row, row + 1]) {
+			const inRow = rows.get(index) ?? [];
+			inRow.push(item);
+			rows.set(index, inRow);
+		}
+	}
+	return (anchor) => {
+		if (anchor.frame === undefined) return items;
+		return rows.get(Math.floor(anchor.frame.y / height)) ?? [];
+	};
+}
+
 /** What marks a short text as advice to the person rather than the name of a field. */
 const ADVICE =
 	/[.!?\u2026\u3002\uff01\uff1f]$|(?:세요|나요|니다|니까)$|^(?:you|we|use|please|never|forgot)\b|^(?:reset|change|show|hide)\s(?:(?:your|my|the)\s)?password$|\bmust\b|^(?:at least|minimum|caps lock)\b|^최소\s?\d|^(?:optional|required|recommended|weak|fair|medium|good|strong|very strong)$|^(?:선택|필수)(?:\s?(?:사항|입력|항목))?$/iu;
@@ -154,8 +193,12 @@ interface Named {
  * kind around it is left out.
  */
 export function captionsOf<T extends Placed>(entries: readonly T[], texts: readonly Placed[]): ReadonlyMap<T, Caption> {
+	const height = rowHeight(entries, texts);
+	const fieldsNear = nearby(entries, height);
+	const textsNear = nearby(texts, height);
 	const captions = new Map<T, Named[]>();
-	const repeats = texts.filter((text) => repeatsLabel(text, entries));
+	const sharedCounts = new Map<Placed, number>();
+	const repeats = texts.filter((text) => repeatsLabel(text, fieldsNear(text)));
 	const owned = new Set<Placed>(repeats);
 	/** The text a field would go by had it not gone to another; it counts when the field is left without a name. */
 	const passedOver = new Map<T, Placed>();
@@ -168,7 +211,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 		captions.get(field)?.some(({ side }) => side === "left" || side === "above") === true;
 	const hasTextBelow = (field: T, words: string): boolean => {
 		const at = visibleFrame(field);
-		return texts.some((text) => {
+		return textsNear(field).some((text) => {
 			const frame = visibleFrame(text);
 			if (at === undefined || frame === undefined || normalizeText(writtenOn(text)) !== words) return false;
 			return gapOn("below", at, frame) !== undefined;
@@ -188,11 +231,11 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 		counted.set(behind, 0);
 		const frame = visibleFrame(text);
 		const words = normalizeText(writtenOn(text));
-		const counts = entries.flatMap((field) => {
+		const counts = fieldsNear(text).flatMap((field) => {
 			const at = captions.has(field) ? undefined : visibleFrame(field);
 			if (at === undefined || frame === undefined || gapOn("above", at, frame) === undefined) return [];
 			if (namesItself(field)) return normalizeText(field.label) !== words || hasTextBelow(field, words) ? [0] : [-1];
-			const next = texts.flatMap((other) => {
+			const next = textsNear(field).flatMap((other) => {
 				const place = other === text || owned.has(other) || !readsAsName(other) ? undefined : visibleFrame(other);
 				const gap = place === undefined ? undefined : gapOn("below", at, place);
 				return gap !== undefined && isSameGap(gap, behind) ? [namesBelow(other, behind)] : [];
@@ -216,14 +259,14 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	function forwardNames(side: "left" | "above"): (text: Placed) => boolean {
 		const gaps = new Map(
 			texts.flatMap((text) => {
-				const gap = nearestGap(side, text, entries);
+				const gap = nearestGap(side, text, fieldsNear(text));
 				return gap === undefined ? [] : [[text, gap] as const];
 			}),
 		);
 		const settled = new Map<Placed, boolean>();
 		/** Whether the field has another caption; `doubts` takes what makes a no a guess, `rows` how many came before. */
 		const hasOther = (field: T, at: Frame, text: Placed, behind: number, doubts: Placed[], rows: number[]): boolean =>
-			texts.some((other) => {
+			textsNear(field).some((other) => {
 				if (other === text || owned.has(other) || other.frame === undefined) return false;
 				const above = gapOn("above", at, other.frame);
 				if (above !== undefined && above > behind) {
@@ -237,7 +280,8 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 				}
 				if (side === "left" && above !== undefined) return true;
 				const gap = gaps.has(other) ? gapOn(side, at, other.frame) : undefined;
-				if (gap === undefined || isTaken(side, field, at, gap, other.frame.height / 2, entries)) return false;
+				if (gap === undefined || isTaken(side, field, at, gap, other.frame.height / 2, fieldsNear(field)))
+					return false;
 				if (!isBefore(other)) return true;
 				rows.push(claims.get(other)?.row ?? 0);
 				if (claims.get(other)?.doubted) doubts.push(other);
@@ -250,7 +294,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			const frame = visibleFrame(text);
 			const gap = gaps.get(text);
 			if (frame === undefined || gap === undefined || !readsAsName(text)) return false;
-			const verdict = entries.some((field) => {
+			const verdict = fieldsNear(text).some((field) => {
 				const at = captions.has(field) || namesItself(field) ? undefined : visibleFrame(field);
 				const behind = at === undefined ? undefined : gapOn(side === "left" ? "right" : "below", at, frame);
 				if (at === undefined || behind === undefined || Math.max(behind, 0) >= gap) return false;
@@ -276,7 +320,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			const at = visibleFrame(field);
 			if (at === undefined || isCertain(field)) continue;
 			let best: Candidate | undefined;
-			for (const text of texts) {
+			for (const text of textsNear(field)) {
 				const frame = owned.has(text) ? undefined : visibleFrame(text);
 				const gap = frame === undefined ? undefined : gapOn(side, at, frame);
 				if (at === undefined || frame === undefined || gap === undefined) continue;
@@ -286,13 +330,15 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			if (best === undefined) {
 				const repeat = repeats.find((text) => {
 					const gap = text.frame === undefined ? undefined : gapOn(side, at, text.frame);
-					return gap !== undefined && !isTaken(side, field, at, gap, (text.frame?.height ?? 0) / 2, entries);
+					return (
+						gap !== undefined && !isTaken(side, field, at, gap, (text.frame?.height ?? 0) / 2, fieldsNear(field))
+					);
 				});
 				if (repeat !== undefined && !namesItself(field)) passedOver.set(field, repeat);
 				continue;
 			}
 			const line = best.text.frame?.height ?? 0;
-			if (isTaken(side, field, at, best.gap, line / 2, entries)) continue;
+			if (isTaken(side, field, at, best.gap, line / 2, fieldsNear(field))) continue;
 			if (isNamedFrom[side](best.text)) {
 				passedOver.set(field, best.text);
 				continue;
@@ -303,11 +349,11 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 		for (const [field, { text, gap }] of nearest) {
 			if (gap - (closest.get(text) ?? gap) > (text.frame?.height ?? 0) / 2) continue;
 			captions.set(field, [{ text, side, gap }]);
+			sharedCounts.set(text, (sharedCounts.get(text) ?? 0) + 1);
 			owned.add(text);
 		}
 	};
-	const isShared = (text: Placed): boolean =>
-		[...captions.values()].filter((named) => named.some((other) => other.text === text)).length > 1;
+	const isShared = (text: Placed): boolean => (sharedCounts.get(text) ?? 0) > 1;
 	/** A text above a field can be the heading of the form, so one nearer to the field on another side counts as well. */
 	const mayTakeHint = (field: T, gap: number): boolean =>
 		captions
@@ -321,14 +367,14 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 			const frame = owned.has(text) || !readsAsName(text) ? undefined : visibleFrame(text);
 			if (frame === undefined) continue;
 			const line = frame.height;
-			const near = entries.flatMap((field) => {
+			const near = fieldsNear(text).flatMap((field) => {
 				const at = visibleFrame(field);
 				const gap = at === undefined ? undefined : gapOn(side, at, frame);
 				if (
 					at === undefined ||
 					gap === undefined ||
 					!mayTakeHint(field, gap) ||
-					isTaken(side, field, at, gap, line / 2, entries)
+					isTaken(side, field, at, gap, line / 2, fieldsNear(field))
 				)
 					return [];
 				return [{ field, gap, along: along(side, at, frame) }];
@@ -349,7 +395,7 @@ export function captionsOf<T extends Placed>(entries: readonly T[], texts: reado
 	const isOwn = (field: T, { text, side }: Named): boolean => {
 		const frame = visibleFrame(text);
 		if (isShared(text) || side !== "above" || frame === undefined) return !isShared(text);
-		return !entries.some((other) => {
+		return !fieldsNear(text).some((other) => {
 			const at = other === field ? undefined : visibleFrame(other);
 			if (at === undefined || gapOn("above", at, frame) === undefined) return false;
 			return captions.get(other)?.some((named) => named.side === "above") !== true;

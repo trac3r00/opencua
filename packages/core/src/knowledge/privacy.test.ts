@@ -192,6 +192,31 @@ describe("markSecretContents #given fields without a label beside loose captions
 			.filter((element) => element.value === HIDDEN_SECRET)
 			.map((element) => element.id);
 
+	it("matches the full reach of captions across negative and positive rows regardless of walk order", () => {
+		const rows = Array.from({ length: 140 }, (_, i) => {
+			const y = (i - 70) * 101;
+			const name = i % 3 === 0 ? "Password" : "City";
+			return [text(i * 2, name, [10, y - 40, 90, 16]), field(i * 2 + 1, "value", [10, y, 120, 24])];
+		}).flat();
+		const ids = Array.from({ length: 47 }, (_, i) => i * 6 + 1);
+		expect(hidden(rows)).toEqual(ids);
+		expect(hidden([...rows].reverse())).toEqual([...ids].reverse());
+	});
+
+	it("keeps a very tall shared label and ignores distant rows on a large form", () => {
+		const distant = Array.from({ length: 100 }, (_, i) => {
+			const y = 4000 + i * 80;
+			return [text(10 + i * 2, "City", [0, y, 60, 18]), field(11 + i * 2, "a", [80, y, 140, 24])];
+		}).flat();
+		const group = [
+			text(1, "Password", [0, -600, 280, 240]),
+			field(2, "x", [0, 0, 100, 24]),
+			field(3, "y", [180, 0, 100, 24]),
+		];
+		expect(hidden([...distant, ...group])).toEqual([2, 3]);
+		expect(hidden([...group, ...distant, field(4, "other", [0, Number.NaN, 100, -1])])).toEqual([2, 3]);
+	});
+
 	it("reads captions to the left, row by row, at any scale", () => {
 		for (const scale of [1, 2]) {
 			const box = (x: number, y: number, width: number, height: number): Box => [
