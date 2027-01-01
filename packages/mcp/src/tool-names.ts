@@ -17,13 +17,14 @@ export const LEAN_TOOL_NAMES = [
  * What `standard`, the default, adds to the lean surface: the element actions and the batch one agent drives an app
  * with. Every tool a recorded benchmark run called is in lean or here.
  */
-export const STANDARD_ONLY_TOOL_NAMES = [
+export const APP_MUTATION_TOOL_NAMES = [
 	"click",
 	"click_target",
 	"perform_secondary_action",
 	"set_value",
 	"set_fields",
 	"run_steps",
+	"run_goals",
 	"select_text",
 	"drag",
 	"scroll",
@@ -32,6 +33,8 @@ export const STANDARD_ONLY_TOOL_NAMES = [
 	"press_keys",
 	"invoke_menu",
 ] as const;
+
+export const STANDARD_ONLY_TOOL_NAMES = APP_MUTATION_TOOL_NAMES;
 
 /**
  * Tools only `full` registers: two-handed and parallel batches, workers, and OS helpers. A model carries the tool
@@ -53,6 +56,7 @@ export const FULL_ONLY_TOOL_NAMES = [
 	"record_window",
 	"run_applescript",
 	"phone",
+	"enter_saved_password",
 ] as const;
 
 /** Every tool this server can register. */

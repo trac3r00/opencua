@@ -22,6 +22,7 @@ const INPUT_COMMANDS = [
 	"apps set-value",
 	"apps perform-action",
 	"apps select-text",
+	"browser read",
 ];
 const READ_ONLY_COMMANDS = [
 	"screenshot",

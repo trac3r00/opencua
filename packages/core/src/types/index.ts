@@ -57,6 +57,8 @@ export interface AppStateOptions {
 	 * produced, so the answer cannot authorize element actions. Default true.
 	 */
 	includeAccessibilityTree?: boolean;
+	/** Ask macOS whether each non-secure text control accepts AXValue writes. Costs one extra call per field. */
+	probeValueSettable?: boolean;
 	/** Cap the number of accessibility elements walked. Defaults to the driver's own cap. */
 	maxElements?: number;
 	/** Include the application menu bar in the tree. Default false for window-scoped observations. */

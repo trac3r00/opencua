@@ -230,6 +230,26 @@ export function createCursorOverlay(
 		}
 	}
 
+	const lastGlides = new WeakMap<OverlayTransport, { readonly at: number; readonly started: Promise<void> }>();
+
+	/**
+	 * Resolves once the overlay's process is up, so that a glide is timed from when it starts. The first glide waits, and
+	 * one after a pause as long as the overlay's idle exit; in between it takes a command within a few milliseconds. A
+	 * glide that begins while the first still waits shares that wait, so its click does not go out ahead of the cursor.
+	 */
+	async function overlayStarted(): Promise<void> {
+		const transport = transportsByIdentity.get(currentCursorIdentity());
+		if (transport?.flush === undefined) return;
+		const at = performance.now();
+		const last = lastGlides.get(transport);
+		const started =
+			last !== undefined && at - last.at < taskHoldMilliseconds()
+				? last.started
+				: transport.flush(OVERLAY_START_WAIT_MILLISECONDS);
+		lastGlides.set(transport, { at, started });
+		await started;
+	}
+
 	return {
 		state(options?: { readonly deadlineMs?: number }): Promise<CursorState | null> {
 			const identity = currentCursorIdentity();
@@ -252,6 +272,7 @@ export function createCursorOverlay(
 					: `set ${Math.round(point.x)} ${Math.round(point.y)} ${Math.round(from.x)} ${Math.round(from.y)}\n`,
 				pid,
 			);
+			await overlayStarted();
 			// Motion off (configuration undefined) draws the cursor in place: there is nothing to wait for.
 			if (configuration !== undefined) await delay(glideWaitMilliseconds(configuration, from, point));
 		},
@@ -368,13 +389,16 @@ function safeTransport(
  * for the cursor to arrive before its input goes out, so this sets the floor of every click; the glide stays
  * visible without slowing the agent the way a human-paced (Fitts) glide of 300 to 450 ms did.
  */
-export const AGENT_GLIDE_MILLISECONDS = 160;
+export const AGENT_GLIDE_MILLISECONDS = 67;
 
 /** A motion with no explicit duration glides at agent pace; an explicit duration or fixed timing is kept. */
 export function agentPaced(motion: CursorMotionConfig | undefined): CursorMotionConfig | undefined {
 	if (motion === undefined || motion.glideDurationMs !== undefined || motion.timing === "fixed") return motion;
 	return { ...motion, glideDurationMs: AGENT_GLIDE_MILLISECONDS };
 }
+
+/** The longest an action waits for the overlay's process to start; it listened after 250 to 400 ms when measured. */
+const OVERLAY_START_WAIT_MILLISECONDS = 700;
 
 /** The longest an action waits for the drawn cursor to reach its target. */
 export const GLIDE_WAIT_CAP_MILLISECONDS = 450;
@@ -485,6 +509,9 @@ export function defaultSocketTransport(
 			return;
 		}
 		let retrying = false;
+		const moveWithoutTrajectory = (): void => {
+			deliver(command.replace(/set (-?\d+) (-?\d+) .*\n$/, "set $1 $2\n"), attempt, finished, true);
+		};
 		socket.on("close", () => {
 			if (!retrying) {
 				finished?.();
@@ -492,13 +519,18 @@ export function defaultSocketTransport(
 		});
 		socket.on("connect", () => {
 			if (!direct && motion !== undefined && /^(?:pid \d+ )?set /.test(command)) {
+				retrying = true;
 				socket.setTimeout(2_000, () => socket.destroy(new Error("Cursor overlay state request timed out")));
 				void prepareCursorMotion(socket, command, motion).then(
-					(prepared) => socket.end(prepared),
+					(prepared) => {
+						retrying = false;
+						socket.end(prepared);
+					},
 					(error: unknown) => {
 						process.stderr.write(
 							`opencua: cursor motion unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
 						);
+						moveWithoutTrajectory();
 						socket.destroy();
 					},
 				);
@@ -512,6 +544,7 @@ export function defaultSocketTransport(
 			}
 		});
 		socket.on("error", () => {
+			if (retrying) return;
 			// No daemon listening yet — start one and retry briefly so the very first
 			// command still lands once the daemon has bound its socket.
 			try {

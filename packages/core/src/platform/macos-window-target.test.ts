@@ -93,6 +93,17 @@ describe("#given no window id #when a point is supplied #then the containing on-
 	});
 });
 
+describe("#given an app with a raised window in front #when no window id is named #then a palette never replaces the document", () => {
+	const raised: MacOSWindowInfo = { ...window(300, 1234, { x: 100, y: 100, width: 200, height: 200 }), layer: 8 };
+	const resolved = (id: MacOSWindowInfo) => ({ kind: "resolved", window: toTargetWindow(id) }) as const;
+
+	it("takes the front normal window, the raised one under a point, and the raised one when it is alone", () => {
+		expect(resolveTargetWindow([raised, first], 1234, [300, 100])).toEqual(resolved(first));
+		expect(resolveTargetWindow([raised, first], 1234, [300, 100], { x: 150, y: 150 })).toEqual(resolved(raised));
+		expect(resolveTargetWindow([raised], 1234, [300])).toEqual(resolved(raised));
+	});
+});
+
 describe("#given an unreadable on-screen list #when a target is resolved #then input is paused rather than guessed", () => {
 	it("refuses and says why", () => {
 		const resolution = resolveTargetWindow([first, second], 1234, undefined);

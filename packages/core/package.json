@@ -1,6 +1,6 @@
 {
 	"name": "@opencua/core",
-	"version": "0.5.0",
+	"version": "0.7.1",
 	"type": "module",
 	"description": "Platform-abstracted computer-use interfaces",
 	"keywords": ["computer-use", "macos", "accessibility", "screencapturekit", "coregraphics", "koffi"],
@@ -13,6 +13,7 @@
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
 	"exports": {
+		"./native-outputs": "./native/outputs.txt",
 		".": {
 			"types": "./dist/index.d.ts",
 			"import": "./dist/index.js"
@@ -49,7 +50,9 @@
 		"dist",
 		"vendor",
 		"native/sckit.m",
+		"native/workspace-generation.m",
 		"native/build.sh",
+		"native/outputs.txt",
 		"native/build-inputs.sha256",
 		"native/libsckit.dylib",
 		"native/cursor-overlay.m",
@@ -84,6 +87,8 @@
 		"native/voice-input",
 		"native/permission-drag.m",
 		"native/permission-drag",
+		"native/password-fill.m",
+		"native/password-fill",
 		"native/virtual-space.m",
 		"native/virtual-space",
 		"native/surface-pages",

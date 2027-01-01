@@ -64,6 +64,7 @@ import {
 	setSkyLightIntegerField,
 	setSkyLightWindowLocation,
 } from "./skylight.js";
+import { eventWindow } from "./window-shell.js";
 
 export type { MouseButton } from "./coregraphics-types.js";
 export {
@@ -73,7 +74,14 @@ export {
 	K_CG_EVENT_FLAG_MASK_SHIFT,
 } from "./coregraphics-types.js";
 
-export function postMouseEvent(options: MouseEventOptions): void {
+function inEventWindow<T extends { readonly targetWindow?: SkyLightTargetWindow | undefined }>(options: T): T {
+	return options.targetWindow === undefined
+		? options
+		: { ...options, targetWindow: eventWindow(options.targetWindow) };
+}
+
+export function postMouseEvent(drawn: MouseEventOptions): void {
+	const options = inEventWindow(drawn);
 	if (sendToOwnedSurface(options)) return;
 	const event = makeMouseEvent(options.kind, options.position, options.button, options.targetWindow, options.flags);
 	try {
@@ -96,7 +104,8 @@ export function postMouseEvent(options: MouseEventOptions): void {
 	}
 }
 
-export function postKeyboardEvent(options: KeyboardEventOptions): void {
+export function postKeyboardEvent(drawn: KeyboardEventOptions): void {
+	const options = inEventWindow(drawn);
 	if (sendKeyToOwnedSurface(options)) return;
 	const event = createKeyboardEvent(options.keyCode, options.keyDown);
 	try {
@@ -127,7 +136,8 @@ export function postUnicodeText(
 	}
 }
 
-export function postScrollEvent(options: ScrollEventOptions): void {
+export function postScrollEvent(drawn: ScrollEventOptions): void {
+	const options = inEventWindow(drawn);
 	const event = createScrollEvent(options.deltaX, options.deltaY);
 	try {
 		if (options.flags !== undefined) {
@@ -142,7 +152,8 @@ export function postScrollEvent(options: ScrollEventOptions): void {
 	}
 }
 
-export function postPinchEvent(options: PinchEventOptions): void {
+export function postPinchEvent(drawn: PinchEventOptions): void {
+	const options = inEventWindow(drawn);
 	const event = createGestureEvent();
 	try {
 		setIntegerValueField(event, K_CG_EVENT_GESTURE_HID_TYPE, K_CG_GESTURE_TYPE_MAGNIFY);

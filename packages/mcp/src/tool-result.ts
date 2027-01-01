@@ -10,6 +10,8 @@ import {
 	type ToolFailureFields,
 	axUnavailableNote,
 	isPrivateBrowserTitle,
+	withoutSecret,
+	withoutSecrets,
 } from "@opencua/core";
 import { textResult } from "./text-result.js";
 import { UNTRUSTED_CONTENT_NOTE, detectUntrustedContent } from "./untrusted-content.js";
@@ -73,11 +75,14 @@ const SCREENSHOT_UNAVAILABLE_NOTE =
 const WINDOW_CAPTURE_FAILED_NOTE =
 	"no image: the window capture failed twice (ScreenCaptureKit refused or timed out), although Screen Recording is granted. Elements and ids are complete and actions work. Retry the observation; if it keeps failing, ask the user to turn Screen Recording off and on again for the app that launches this server.";
 
+const CREDENTIALS_NOT_COVERED_NOTE =
+	"no image: this window shows, or may show, a credential that could not be covered in it, most often because a web page there has not reached accessibility yet. The elements listed are usable. Observe again in a moment.";
+
 export const CAPTURE_MASKED_NOTE =
 	"no image, on purpose: this window belongs to a password manager or an authentication prompt, and captures mask it. The app is not blocked: elements, ids and actions work as usual, so read and act through them. Never ask the person to unmask it to get pixels.";
 
 export const SYSTEM_PROMPT_NOTE =
-	"a macOS system dialog is on screen (see systemPrompts): it belongs to no app you are driving, only the person at the Mac can answer it, and it can block input or capture until they do. Never click or type into it; call ask_user to hand it over, naming what it asks for.";
+	"a macOS system dialog is on screen (see systemPrompts): it belongs to no app you are driving and can block input or capture until it is answered. To read or answer one of kind permission or system-alert, use get_app_state with app set to its owner and window_id to its window_id, then press its button. Allow or turn on access only when the person asked for exactly that grant; otherwise call ask_user, naming what it asks for. One of kind authentication takes a password or Touch ID: you may read it, to say who asks and what for, or press Cancel, but typing into it is refused; when the task needs that prompt and you have enter_saved_password, call it with the window_id, else call ask_user.";
 
 const OVERLAY_NOTE =
 	"an overlay (see overlays) covers the app's content and takes input first: act inside it (the elements under its element_index) or dismiss it, then continue.";
@@ -137,6 +142,8 @@ export interface ActionDispatch {
 	readonly confirmed?: "selection_readback" | "clipboard_change" | "file_saved" | "window_state";
 	/** The key equivalent of the menu item a menu command pressed, as the app publishes it. */
 	readonly shortcut?: string;
+	/** The input drew a stroke: pixels, which no accessibility tree describes. */
+	readonly stroke?: true;
 }
 
 export interface ActionFallback {
@@ -402,6 +409,7 @@ export interface RunStepReport {
 	readonly delivery?: ActionDelivery;
 	readonly fallback?: ActionFallback;
 	readonly clipboard?: ActionDispatch["clipboard"];
+	readonly stroke?: true;
 	/** What the step read back itself that proves it took effect (see ActionDispatch.confirmed). */
 	readonly evidence?: NonNullable<ActionDispatch["confirmed"]>;
 	/** The app answered the step with this AX error, yet the read after it shows the step took effect. */
@@ -458,7 +466,8 @@ export function verificationResult(verification: Verification, state: AppState, 
 }
 
 export function describeElement(element: AXTreeElement): string {
-	return `${element.role} ${JSON.stringify(element.label ?? element.value ?? "")}`;
+	const shown = withoutSecret(element);
+	return `${shown.role} ${JSON.stringify(shown.label ?? shown.value ?? "")}`;
 }
 
 const REFUSAL_ESCALATIONS: Readonly<Record<string, ActionEscalation>> = {
@@ -956,6 +965,7 @@ export function observedActionResult(
 	const setValue = extra["setValue"];
 	const envelope = actionEnvelope({
 		dispatch,
+		minimized: state.windowOffscreen === "minimized",
 		observationStatus,
 		menuCommand,
 		windowChanged:
@@ -997,6 +1007,7 @@ export function observedActionResult(
 
 function actionEnvelope(input: {
 	readonly dispatch: ActionDispatch | undefined;
+	readonly minimized?: boolean;
 	/** A batch knows its outcome across all steps, not just the last AX observation. */
 	readonly batchEffect?: ActionEffect;
 	readonly observationStatus: "changed" | "unchanged" | "unavailable" | "context-changed";
@@ -1021,14 +1032,17 @@ function actionEnvelope(input: {
 					? "no_change"
 					: input.windowChanged
 						? "observed_change"
-						: input.menuCommand === true && input.observationStatus === "unchanged"
+						: input.menuCommand === true &&
+								input.observationStatus === "unchanged" &&
+								input.dispatch?.stroke !== true
 							? "no_change"
-							: input.observationStatus === "unchanged"
+							: input.observationStatus === "unchanged" && input.dispatch?.stroke !== true
 								? "suspected_noop"
 								: input.observationStatus === "changed"
 									? "observed_change"
 									: "unverifiable";
-	const effect = input.batchEffect ?? observedEffect;
+	const reported = input.batchEffect ?? observedEffect;
+	const effect = input.minimized && reported === "suspected_noop" ? "unverifiable" : reported;
 	const evidence: ActionEvidence[] = [];
 	if (input.readbackConfirmed === true && effect === "confirmed") {
 		evidence.push({ kind: "value_readback" });
@@ -1047,7 +1061,7 @@ function actionEnvelope(input: {
 		route: input.dispatch?.route ?? "unknown",
 		delivery: input.dispatch?.delivery ?? "unknown",
 		evidence,
-		...escalationFor(effect, input.dispatch),
+		...(input.minimized ? {} : escalationFor(effect, input.dispatch)),
 		...(input.dispatch?.fallback === undefined ? {} : { fallback: input.dispatch.fallback }),
 	};
 }
@@ -1207,7 +1221,8 @@ export function observedHandsResult(
 					? "partial"
 					: windowChanged(windowEvents, state)
 						? "observed_change"
-						: observationStatus === "unchanged"
+						: observationStatus === "unchanged" &&
+								!report.lanes.some((lane) => lane.steps.some((step) => step.stroke === true))
 							? "suspected_noop"
 							: observationStatus === "changed"
 								? "observed_change"
@@ -1215,6 +1230,7 @@ export function observedHandsResult(
 	const envelope = actionEnvelope({
 		dispatch: dispatch ?? { route: "unknown", delivery: "unknown" },
 		batchEffect: effect,
+		minimized: state.windowOffscreen === "minimized",
 		observationStatus,
 		windowChanged: windowChanged(windowEvents, state),
 		readbackConfirmed: verification?.verified === true,
@@ -1272,7 +1288,7 @@ export function observedRunStepsResult(
 					? "refused"
 					: windowsChanged || readBack.length > 0
 						? "observed_change"
-						: seen === "unchanged"
+						: seen === "unchanged" && !report.steps.some((step) => step.stroke === true)
 							? "suspected_noop"
 							: seen === "changed"
 								? "observed_change"
@@ -1289,6 +1305,7 @@ export function observedRunStepsResult(
 			delivery: deliveries.size === 1 ? ([...deliveries][0] ?? "unknown") : "unknown",
 		},
 		batchEffect: effect,
+		minimized: state.windowOffscreen === "minimized",
 		observationStatus: seen,
 		windowChanged: windowsChanged,
 		readbackConfirmed: verification?.verified === true,
@@ -1377,7 +1394,7 @@ const OFFSCREEN_WINDOW_NOTES: Readonly<Record<NonNullable<AppState["windowOffscr
 	"other-space":
 		"this window is on a Space no display shows. Its controls were read over accessibility where it is, and background input reaches it without switching the person's Space; if its image is missing, see screenshotNote.",
 	minimized:
-		"this window is minimized into the Dock. Its controls were read over accessibility without restoring it, so reading and verifying work, but there is no image and input to it is refused: a minimized window ignores input. To act on it, ask the person to restore it.",
+		'Minimized in the Dock. Read in place. A single plain click on an observed native AXButton offering AXPress can work without restoring; verify the result. No coordinates, keys or title-bar buttons. For other input only while the person is away, use windowState("restore") alone and observe the same window_id again.',
 	hidden:
 		"this window is not on screen because its app is hidden. Its controls were read over accessibility where it is, without unhiding the app; if its image is missing, see screenshotNote.",
 	offscreen:
@@ -1457,7 +1474,7 @@ function listsNoChange(changes: AppState["axChanges"]): boolean {
 }
 
 function stateToolResult(
-	state: AppState,
+	observed: AppState,
 	extra: Record<string, unknown>,
 	options: {
 		/** An action's answer: its diff is bounded, and what only an observation needs is left out. */
@@ -1469,6 +1486,7 @@ function stateToolResult(
 	} = {},
 	extraImages: readonly ToolContent[] = [],
 ): ToolResult {
+	const state = withoutSecrets(observed);
 	// An action's tree is the table an observation's is: one JSON object per element was five times the size.
 	const format: ElementFormat = options.elementFormat ?? (options.boundDiff === true ? "table" : "json");
 	const imageAvailable = state.screenshotBase64.length > 0;
@@ -1624,13 +1642,15 @@ function stateToolResult(
 		payload["screenshotNote"] =
 			state.screenshotUnavailable === "window-capture-failed"
 				? WINDOW_CAPTURE_FAILED_NOTE
-				: state.screenshotUnavailable === "capture-masked"
-					? CAPTURE_MASKED_NOTE
-					: state.screenshotUnavailable === "window-minimized"
-						? WINDOW_MINIMIZED_SCREENSHOT_NOTE
-						: state.screenshotUnavailable === "screen-locked"
-							? SCREEN_LOCKED_SCREENSHOT_NOTE
-							: SCREENSHOT_UNAVAILABLE_NOTE;
+				: state.screenshotUnavailable === "credentials-not-covered"
+					? CREDENTIALS_NOT_COVERED_NOTE
+					: state.screenshotUnavailable === "capture-masked"
+						? CAPTURE_MASKED_NOTE
+						: state.screenshotUnavailable === "window-minimized"
+							? WINDOW_MINIMIZED_SCREENSHOT_NOTE
+							: state.screenshotUnavailable === "screen-locked"
+								? SCREEN_LOCKED_SCREENSHOT_NOTE
+								: SCREENSHOT_UNAVAILABLE_NOTE;
 	}
 	// Like the system-prompt note below, the overlay note rides on observations only.
 	Object.assign(payload, overlayFields(state, options.boundDiff !== true));
@@ -1774,11 +1794,12 @@ export interface CompactElementMatch extends CompactElement {
 }
 
 export function compactElement(element: AXTreeElement): CompactElement {
+	const shown = withoutSecret(element);
 	return {
 		element_index: String(element.id),
 		role: element.role,
-		label: element.label,
-		value: element.value,
+		label: shown.label,
+		value: shown.value,
 		frame: element.frame,
 		actions: element.actions,
 	};
@@ -1808,7 +1829,7 @@ export function targetStateResult(
 		...extra,
 		...(options.token === undefined ? {} : { observation_token: options.token }),
 		...(options.includeElements === true
-			? { element_columns: ELEMENT_TABLE_COLUMNS, element_rows: state.elements.map(elementRow) }
+			? { element_columns: ELEMENT_TABLE_COLUMNS, element_rows: state.elements.map(withoutSecret).map(elementRow) }
 			: {}),
 	};
 	// Matches, near misses and alternatives quote the observed elements, so the whole observation is checked.

@@ -5,6 +5,7 @@ import {
 	LiveStream,
 	Observation,
 	type SharedFrame,
+	type SharedFrameChange,
 	SharedFrameReader,
 	forwardSharedFrames,
 } from "./index.js";
@@ -119,6 +120,65 @@ describe("local shared live frames", () => {
 				},
 			},
 		);
+	});
+
+	it("preserves exact encoded offsets across block boundaries and an odd trailing byte", async () => {
+		const block = 64 * 1024;
+		const original = "a".repeat(4 * block + 1);
+		const edited = `${original.slice(0, 2 * block - 1)}XY${original.slice(2 * block + 1)}`;
+		const tail = `${edited.slice(0, -1)}Z`;
+		const frames = [original, edited, edited, tail];
+		const reader = new SharedFrameReader();
+		const changes: SharedFrameChange[] = [];
+		await forwardSharedFrames(
+			source(...frames.map((bytes) => image(bytes))).stream,
+			(frame) => {
+				const snapshot = reader.read(frame);
+				const expected = frames[frame.sequence];
+				if (!snapshot || expected === undefined) throw new Error(`Unexpected frame ${frame.sequence}`);
+				expect(Buffer.from(snapshot.data).toString()).toBe(expected);
+				changes.push(frame.change);
+			},
+			{ consent: true },
+		);
+		expect(changes).toEqual([
+			{ kind: "full" },
+			{ kind: "bytes", offset: 2 * block - 1, length: 2 },
+			{ kind: "unchanged" },
+			{ kind: "bytes", offset: 4 * block, length: 1 },
+		]);
+	});
+
+	it("copies a full-width interior band from an unaligned decoder view without retaining it", async () => {
+		const size = { screenshotWidth: 256, screenshotHeight: 256 };
+		const { stream } = source(image("a", size), image("b", size));
+		const pixels = new Uint8Array(256 * 256 * 4 + 3).subarray(3).fill(17);
+		const reader = new SharedFrameReader();
+		let retained: Uint8Array | undefined;
+		await forwardSharedFrames(
+			stream,
+			(frame) => {
+				const expected = pixels.slice();
+				pixels.fill(0);
+				const snapshot = reader.read(frame);
+				expect(snapshot?.data).toEqual(expected);
+				if (frame.sequence === 1) {
+					expect(snapshot?.change).toEqual({ kind: "rect", x: 0, y: 64, width: 256, height: 128 });
+					retained = snapshot?.data;
+				}
+			},
+			{
+				consent: true,
+				decodeRgba: ({ data }) => {
+					pixels.fill(17);
+					if (data.toString() === "b") pixels.fill(255, 64 * 1024, 192 * 1024);
+					return pixels;
+				},
+			},
+		);
+		expect(retained?.[64 * 1024]).toBe(255);
+		reader.reset();
+		expect(retained?.every((byte) => byte === 0)).toBe(true);
 	});
 
 	it("invalidates the base after a missing image, resize, encoding switch or length change", async () => {

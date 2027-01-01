@@ -22,6 +22,7 @@ const INPUT_COMMAND_PATHS: ReadonlySet<string> = new Set([
 	"apps set-value",
 	"apps perform-action",
 	"apps select-text",
+	"browser read",
 ]);
 
 export function isInputCommand(commandPath: string): boolean {

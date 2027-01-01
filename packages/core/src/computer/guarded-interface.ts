@@ -8,6 +8,7 @@ import type { LeaseRefusalCode } from "./window-lease.js";
 
 export interface InputObservation {
 	readonly generation: number;
+	readonly processStart?: string;
 	readonly pid: number;
 	readonly bundleId: string;
 	readonly windowId: number;
@@ -23,6 +24,8 @@ export interface InputObservation {
 	 * bounds are empty. Only app-level input (see {@link PreflightOptions.appLevel}) may use it.
 	 */
 	readonly windowless?: true;
+	/** The window shows the text of a secret field, or was not read whole to tell: only a covered image may leave. */
+	readonly mayShowSecrets?: true;
 	/** Only an explicit restore of this observed minimized window can bypass the normal visibility gate. */
 	readonly minimized?: true;
 }
@@ -61,9 +64,12 @@ export interface PreflightOptions {
 	/** The input acts on the app, not a window (a menu command), so a windowless observation may authorize it. */
 	readonly appLevel?: boolean;
 	readonly restoreMinimized?: boolean;
+	readonly minimizedPress?: number;
 }
 
 export interface GuardedComputerInterface extends ComputerInterface {
+	/** Optional wake-up hint only. A notification never verifies the action. */
+	watchVerificationChanges?(pid: number): { drain(milliseconds: number): number; release(): void } | null;
 	getInputObservation(targetPid: number): InputObservation | undefined;
 	preflightInput(expected: InputObservation, options?: PreflightOptions): Promise<PreflightResult>;
 	/**

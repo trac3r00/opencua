@@ -2,7 +2,15 @@ import { normalizeText } from "../accessibility/normalize-text.js";
 import type { AXTreeElement, AppState } from "../accessibility/types.js";
 import { type ActionOutcome, dialogKind, effectsOf, openedKind } from "./effects.js";
 import { type KnownSection, activeControls, buildKnown, controlsNamed, nameOfControl } from "./known.js";
-import { Taint, chromeTitle, looksLikeBrowser, safeMenuPath, scopedLabel } from "./privacy.js";
+import {
+	type PrivacyScope,
+	Taint,
+	chromeTitle,
+	isSecureElement,
+	looksLikeBrowser,
+	safeMenuPath,
+	scopedLabel,
+} from "./privacy.js";
 import { type LearnableStep, generalizeStep, routeId, routeSpent, stepLiterals } from "./routes.js";
 import { type ResolvedSpot, SpotCache, type SpotCacheStats, type SpotQuery } from "./spot-cache.js";
 import { KnowledgeStore } from "./store.js";
@@ -22,6 +30,7 @@ import {
 	type KnownWindowKind,
 	MAX_ROUTE_STEPS,
 	type RouteStep,
+	type WindowKind,
 	controlKey,
 	menuKey,
 	windowKindKey,
@@ -80,6 +89,61 @@ export interface AppKnowledgeOptions {
 	readonly persistSpotCache?: boolean | undefined;
 }
 
+/** The most live menu paths one recall names: a menu bar read holds hundreds of items. */
+const MAX_RECALLED_MENUS = 40;
+const MENU_ITEM_ROLE = "AXMenuItem";
+const MENU_BAR_ITEM_ROLE = "AXMenuBarItem";
+const MAX_MENU_DEPTH = 8;
+
+/**
+ * What one read shows, through the same privacy filter learning uses: the controls whose labels may be named, by
+ * element id, the secure fields (never named), the window kinds in the read, and the menu bar items with a safe path.
+ */
+export interface RecalledLive {
+	readonly controls: ReadonlyMap<
+		number,
+		{ readonly key: string; readonly role: string; readonly label: string; readonly in: string }
+	>;
+	readonly secure: ReadonlySet<number>;
+	readonly kinds: readonly string[];
+	readonly menus: readonly { readonly elementId: number; readonly path: readonly string[] }[];
+}
+
+/** What earlier runs learned about the app, as copies: hints only, never proof that anything is there now. */
+export interface RecalledHistory {
+	readonly version?: string;
+	readonly controls: readonly {
+		readonly key: string;
+		/** How a step names it (see nameOfControl). */
+		readonly name: string;
+		readonly role: string;
+		readonly label: string;
+		readonly in: string;
+		readonly uses: number;
+		readonly misses: number;
+		readonly effects: Readonly<Record<string, number>>;
+	}[];
+	readonly menus: readonly {
+		readonly path: readonly string[];
+		readonly keys?: string;
+		readonly uses: number;
+		readonly effects: Readonly<Record<string, number>>;
+	}[];
+	readonly routes: readonly {
+		readonly steps: readonly RouteStep[];
+		readonly ends: string;
+		readonly ok: number;
+		readonly fail: number;
+	}[];
+	readonly windows: readonly { readonly key: string; readonly kind: WindowKind; readonly appearMs?: number }[];
+}
+
+/** A read's live facts and, apart from them, what was learned before (only while learning is on). */
+export interface KnowledgeRecall {
+	readonly live?: RecalledLive;
+	readonly history?: RecalledHistory;
+}
+
 interface AppMemory {
 	readonly identity: KnowledgeAppIdentity;
 	record: AppKnowledgeRecord | undefined;
@@ -111,6 +175,103 @@ function learnable(state: AppState): boolean {
 		state.masked !== true &&
 		state.windowContentUnavailable !== true
 	);
+}
+
+function dialogFactsOf(state: AppState): WindowKindFacts | undefined {
+	const dialog = state.focusedDialog;
+	return dialog === undefined
+		? undefined
+		: {
+				kind: dialogKind(dialog.role, dialog.filePanel),
+				role: dialog.role,
+				...(dialog.title === undefined ? {} : { title: dialog.title }),
+				...(dialog.filePanel === undefined ? {} : { panel: dialog.filePanel }),
+			};
+}
+
+function ownsDialog(state: AppState): boolean {
+	return state.focusedDialog !== undefined && state.focusedDialog.windowId === state.windowId;
+}
+
+function rootOf(state: AppState): WindowKindFacts {
+	const dialogFacts = dialogFactsOf(state);
+	return state.windowless === true || state.appOnly === true
+		? { kind: "app", role: "AXApplication" }
+		: ownsDialog(state) && dialogFacts !== undefined
+			? dialogFacts
+			: { kind: "document", role: "AXWindow" };
+}
+
+/** The titles of a read's document windows: never stored, and no label may repeat one. */
+function documentTitles(state: AppState): string[] {
+	const dialog = state.focusedDialog;
+	const titles: string[] = [];
+	if (rootOf(state).kind === "document" && state.windowTitle !== undefined) {
+		titles.push(state.windowTitle);
+	}
+	for (const window of state.windowCandidates ?? []) {
+		if (window.id !== dialog?.windowId && window.title !== dialog?.title) {
+			titles.push(window.title);
+		}
+	}
+	return titles;
+}
+
+function treeContextOf(state: AppState, scope: PrivacyScope, browser: boolean): TreeContext {
+	const dialogFacts = dialogFactsOf(state);
+	const ownDialog = ownsDialog(state);
+	return {
+		appName: scope.appName,
+		titles: [...scope.titles],
+		taint: scope.taint,
+		root: rootOf(state),
+		...(ownDialog || dialogFacts === undefined ? {} : { dialog: dialogFacts }),
+		browser,
+		size: { width: state.screenshotWidth, height: state.screenshotHeight },
+	};
+}
+
+/** The read's menu bar items, by the path from their menu bar title down, when every title passes the filter. */
+function liveMenus(
+	elements: readonly AXTreeElement[],
+	scope: PrivacyScope,
+): { readonly elementId: number; readonly path: readonly string[] }[] {
+	const parentOf = new Map<number, AXTreeElement>();
+	for (const element of elements) {
+		for (const child of element.children) {
+			parentOf.set(child, element);
+		}
+	}
+	const menus: { elementId: number; path: readonly string[] }[] = [];
+	for (const element of elements) {
+		if (menus.length >= MAX_RECALLED_MENUS) {
+			break;
+		}
+		if (element.role !== MENU_ITEM_ROLE || element.children.length > 0) {
+			continue;
+		}
+		const titles: (string | null)[] = [element.label];
+		let barred = false;
+		let at = parentOf.get(element.id);
+		for (let depth = 0; at !== undefined && depth < MAX_MENU_DEPTH; depth += 1) {
+			if (at.role === MENU_ITEM_ROLE || at.role === MENU_BAR_ITEM_ROLE) {
+				titles.unshift(at.label);
+			}
+			if (at.role === MENU_BAR_ITEM_ROLE) {
+				barred = true;
+				break;
+			}
+			at = parentOf.get(at.id);
+		}
+		if (!barred || titles.some((title) => title === null)) {
+			continue;
+		}
+		const path = safeMenuPath(titles as string[]);
+		if (path?.every((title) => scopedLabel(title, scope) !== undefined)) {
+			menus.push({ elementId: element.id, path });
+		}
+	}
+	return menus;
 }
 
 function patienceFor(kind: KnownWindowKind | undefined): number {
@@ -274,6 +435,64 @@ export class AppKnowledge {
 				complete: reading !== undefined && state.treeOmitted !== true && state.elementsTruncated !== true,
 			});
 		});
+	}
+
+	/**
+	 * What a read shows and, apart from it, what was learned before, without learning anything: no record is written,
+	 * no control counted, and the `known` section of the app's first observation is still to come. `observation` is the
+	 * one the read was learned from, when it was. The live part goes through the same filter learning does, and is
+	 * answered with learning off too; the history only with learning on.
+	 */
+	recall(state: AppState, observation?: object): KnowledgeRecall | undefined {
+		return this.guarded(undefined, () => {
+			if (state.bundleId.length === 0 || this.options.learns?.(state.bundleId) === false) {
+				return undefined;
+			}
+			const memory = this.on(state.bundleId)
+				? this.memory({ bundleId: state.bundleId, pid: state.pid, name: state.app })
+				: undefined;
+			const scope: PrivacyScope = {
+				appName: memory?.identity.app ?? state.app,
+				titles: [...new Set([...(memory?.titles ?? []), ...documentTitles(state)])],
+				taint: this.taint,
+			};
+			const live =
+				learnable(state) && state.treeOmitted !== true ? this.liveOf(state, observation, scope) : undefined;
+			const record = memory?.record;
+			const history = record === undefined ? undefined : historyOf(record, scope);
+			return {
+				...(live === undefined ? {} : { live }),
+				...(history === undefined ? {} : { history }),
+			};
+		});
+	}
+
+	private liveOf(state: AppState, observation: object | undefined, scope: PrivacyScope): RecalledLive {
+		const cached = observation === undefined ? undefined : this.readings.get(observation);
+		const reading =
+			cached ??
+			readTree(
+				state.elements,
+				treeContextOf(state, scope, (this.options.isBrowser ?? looksLikeBrowser)(state.bundleId)),
+			);
+		const passesTaintNow = (label: string): boolean => scopedLabel(label, scope) !== undefined;
+		const controls = new Map<number, { key: string; role: string; label: string; in: string }>();
+		for (const [elementId, seen] of reading.byElement) {
+			if (passesTaintNow(seen.control.label)) {
+				controls.set(elementId, {
+					key: seen.key,
+					role: seen.control.role,
+					label: seen.control.label,
+					in: seen.control.in,
+				});
+			}
+		}
+		return {
+			controls,
+			secure: new Set(reading.secure),
+			kinds: reading.kinds.map((facts) => windowKindKey(facts.kind, facts.title)),
+			menus: liveMenus(state.elements, scope),
+		};
 	}
 
 	/** The control an element was read as in `source`: an observation or a tree a read was learned from. */
@@ -662,40 +881,14 @@ export class AppKnowledge {
 	}
 
 	private contextOf(state: AppState, memory: AppMemory): TreeContext {
-		const dialog = state.focusedDialog;
-		const dialogFacts: WindowKindFacts | undefined =
-			dialog === undefined
-				? undefined
-				: {
-						kind: dialogKind(dialog.role, dialog.filePanel),
-						role: dialog.role,
-						...(dialog.title === undefined ? {} : { title: dialog.title }),
-						...(dialog.filePanel === undefined ? {} : { panel: dialog.filePanel }),
-					};
-		const ownDialog = dialog !== undefined && dialog.windowId === state.windowId;
-		const root: WindowKindFacts =
-			state.windowless === true || state.appOnly === true
-				? { kind: "app", role: "AXApplication" }
-				: ownDialog && dialogFacts !== undefined
-					? dialogFacts
-					: { kind: "document", role: "AXWindow" };
-		if (root.kind === "document" && state.windowTitle !== undefined) {
-			memory.titles.add(state.windowTitle);
+		for (const title of documentTitles(state)) {
+			memory.titles.add(title);
 		}
-		for (const window of state.windowCandidates ?? []) {
-			if (window.id !== dialog?.windowId && window.title !== dialog?.title) {
-				memory.titles.add(window.title);
-			}
-		}
-		return {
-			appName: memory.identity.app,
-			titles: [...memory.titles],
-			taint: this.taint,
-			root,
-			...(ownDialog || dialogFacts === undefined ? {} : { dialog: dialogFacts }),
-			browser: (this.options.isBrowser ?? looksLikeBrowser)(state.bundleId),
-			size: { width: state.screenshotWidth, height: state.screenshotHeight },
-		};
+		return treeContextOf(
+			state,
+			{ appName: memory.identity.app, titles: [...memory.titles], taint: this.taint },
+			(this.options.isBrowser ?? looksLikeBrowser)(state.bundleId),
+		);
 	}
 
 	private memory(app: KnowledgeApp): AppMemory {
@@ -743,6 +936,71 @@ export class AppKnowledge {
 			return fallback;
 		}
 	}
+}
+
+/**
+ * Copies of what the record holds that still passes the filter in this session's scope: active controls, used menus,
+ * routes not spent whose every control survives, and the window kinds with how long each took to open.
+ */
+function historyOf(record: AppKnowledgeRecord, scope: PrivacyScope): RecalledHistory {
+	const byKey = (left: string, right: string): number => (left < right ? -1 : left > right ? 1 : 0);
+	const controls = activeControls(record)
+		.filter((control) => !isSecureElement(control) && scopedLabel(control.label, scope) !== undefined)
+		.sort((left, right) => byKey(controlKey(left), controlKey(right)));
+	const kept = new Set(controls.map(controlKey));
+	const named = (step: RouteStep): boolean =>
+		!("control" in step) || controlsNamed(record, step.control).some((control) => kept.has(controlKey(control)));
+	const safePath = (path: readonly string[]): boolean =>
+		path.every((title) => scopedLabel(title, scope) !== undefined);
+	const safeTitle = (code: string): boolean => {
+		const title = code.split(":").slice(2).join(":");
+		return title.length === 0 || scopedLabel(title, scope) !== undefined;
+	};
+	const safeEffects = (effects: Readonly<Record<string, number>>): Record<string, number> =>
+		Object.fromEntries(Object.entries(effects).filter(([effect]) => safeTitle(effect)));
+	return {
+		...(record.version === undefined ? {} : { version: record.version }),
+		controls: controls.map((control) => ({
+			key: controlKey(control),
+			name: nameOfControl(record, control),
+			role: control.role,
+			label: control.label,
+			in: control.in,
+			uses: control.uses,
+			misses: control.misses,
+			effects: safeEffects(control.effects),
+		})),
+		menus: Object.entries(record.menus)
+			.sort(([left], [right]) => byKey(left, right))
+			.map(([, menu]) => menu)
+			.filter((menu) => menu.uses > 0 && safePath(menu.path))
+			.map((menu) => ({
+				path: [...menu.path],
+				...(menu.keys === undefined ? {} : { keys: menu.keys }),
+				uses: menu.uses,
+				effects: safeEffects(menu.effects),
+			})),
+		routes: record.routes
+			.filter(
+				(route) =>
+					!routeSpent(route) &&
+					route.steps.every((step) => named(step) && (step.type !== "invoke_menu" || safePath(step.path))),
+			)
+			.map((route) => ({
+				steps: structuredClone(route.steps),
+				ends: safeTitle(route.ends) ? route.ends : "verified",
+				ok: route.ok,
+				fail: route.fail,
+			})),
+		windows: Object.entries(record.windows)
+			.sort(([left], [right]) => byKey(left, right))
+			.filter(([key]) => safeTitle(`opens:${key}`))
+			.map(([key, window]) => ({
+				key,
+				kind: window.kind,
+				...(window.appearMs === undefined ? {} : { appearMs: window.appearMs.avg }),
+			})),
+	};
 }
 
 function reportToStderr(error: unknown): void {

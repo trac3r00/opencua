@@ -29,6 +29,8 @@ export {
 	learningEnabled,
 	resolveSpotCacheTtlMs,
 	spotKey,
+	withoutSecret,
+	withoutSecrets,
 } from "./knowledge/index.js";
 export { AppApprovalStore } from "./permission/app-approval.js";
 export { isBrowserBundle } from "./permission/url-blocklist.js";
@@ -117,6 +119,7 @@ export {
 	type ComputerUseMouseButton,
 } from "./computer/actions.js";
 export { resolveScreenPoint } from "./computer/coordinate.js";
+export { screenshotPointToScreen } from "./computer/viewport.js";
 export {
 	type CursorOwner,
 	currentCursorIdentity,

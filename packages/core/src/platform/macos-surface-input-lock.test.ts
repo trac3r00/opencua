@@ -15,6 +15,7 @@ vi.mock("./macos-ffi/lock-screen.js", () => ({ isScreenLocked: () => false }));
 const { runInInputScope } = await import("../computer/input-scope.js");
 const { NOOP_POINTER_OVERLAY } = await import("./macos-ffi/cursor-overlay.js");
 const { InputLock } = await import("./input-lock.js");
+const { PendingWrites } = await import("./keyboard-fence.js");
 const { MacOSInputController } = await import("./macos-input.js");
 const { MacOSHostComputer } = await import("./macos.js");
 
@@ -59,6 +60,31 @@ describe("#given an opencua-owned surface #when agents send pointer input to it 
 			await computer.drag({ from: { x: 10, y: 10 }, to: { x: 40, y: 40 }, modifiers: ["option"] });
 		});
 		expect(InputLock.prototype.run).toHaveBeenCalledTimes(4);
+	});
+
+	it.each([
+		["click", "click", () => computer.click({ x: 12, y: 12 })],
+		["double click", "doubleClick", () => computer.doubleClick({ x: 12, y: 12 })],
+		["move", "move", () => computer.move({ x: 12, y: 12 })],
+		["drag", "drag", () => computer.drag({ from: { x: 10, y: 10 }, to: { x: 40, y: 40 } })],
+		[
+			"right-button drag",
+			"drag",
+			() => computer.drag({ from: { x: 10, y: 10 }, to: { x: 40, y: 40 }, button: "right" }),
+		],
+	] as const)("sends a %s only once the text written before it has settled", async (_what, method, send) => {
+		const order: string[] = [];
+		vi.spyOn(PendingWrites.prototype, "settle").mockImplementation(async (pid) => {
+			await Promise.resolve();
+			order.push(`settled ${pid}`);
+		});
+		vi.spyOn(MacOSInputController.prototype, method).mockImplementation(async () => {
+			order.push("sent");
+		});
+
+		await runInInputScope({ target: { pid: SURFACE_PID } }, send);
+
+		expect(order).toEqual([`settled ${SURFACE_PID}`, "sent"]);
 	});
 
 	it("still takes the lock for scroll, which has no surface channel", async () => {

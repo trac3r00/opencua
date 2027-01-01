@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AXTreeElement, AppState } from "../accessibility/types.js";
@@ -1055,5 +1055,101 @@ describe("AppKnowledge #given a window with a date picker #when it is read and i
 		for (const value of ["2026-12-05", "2027-01-15", "December", "January", "2027", "Due"]) {
 			expect(text).not.toContain(value);
 		}
+	});
+});
+
+describe("AppKnowledge.recall #given a read and a record #when recalled #then it answers both apart and learns nothing", () => {
+	it("leaves the file and the first observation's known section as they were, and answers the same again", () => {
+		const first = session();
+		learnSave(first);
+		const before = fileText(first.dir);
+		const second = session(first.dir);
+		const document = state();
+
+		const recalled = second.knowledge.recall(document);
+		const afterRecall = fileText(first.dir);
+		const known = second.knowledge.observe(document, document);
+		const again = second.knowledge.recall(document, document);
+
+		expect(recalled?.history?.menus).toEqual([
+			{ path: ["File", "Save…"], keys: "cmd+s", uses: 1, effects: { "opens:sheet:Save": 1 } },
+		]);
+		expect(recalled?.history?.routes).toHaveLength(1);
+		expect(known).toBeDefined();
+		expect(again?.history).toEqual(recalled?.history);
+		expect(afterRecall).toBe(before);
+	});
+
+	it("names only the app's own controls of the read, by element id, and the secure field only by id", () => {
+		const { knowledge } = session();
+
+		const live = knowledge.recall(state())?.live;
+
+		expect([...(live?.controls.entries() ?? [])].map(([id, control]) => [id, control.label])).toEqual([
+			[2, "Share"],
+			[3, "Add Note"],
+			[8, "Title"],
+		]);
+		expect([...(live?.secure ?? [])]).toEqual([9]);
+		expect(live?.kinds).toEqual(["document"]);
+	});
+
+	it("answers the live part with learning off, without reading or writing a record", () => {
+		const first = session();
+		learnSave(first);
+		const off = new AppKnowledge({ stateDir: first.dir, versionOf: () => "1.0", enabled: () => false });
+		const empty = mkdtempSync(join(root, "case-"));
+		const offEmpty = new AppKnowledge({ stateDir: empty, versionOf: () => "1.0", enabled: () => false });
+
+		const recalled = off.recall(state());
+		offEmpty.recall(state());
+
+		expect(recalled?.history).toBeUndefined();
+		expect(recalled?.live?.controls.size).toBe(3);
+		expect(existsSync(join(empty, "knowledge"))).toBe(false);
+	});
+
+	it("does not recall a credential field from an older knowledge file", () => {
+		const first = session();
+		first.knowledge.observe(state(), state());
+		const legacy = fileText(first.dir).replaceAll("Title", "API Key");
+		writeFileSync(join(first.dir, "knowledge", FILE), legacy);
+		expect(Object.values(stored(first.dir).controls).some((control) => control.label === "API Key")).toBe(true);
+
+		const history = session(first.dir).knowledge.recall(state())?.history;
+		expect(history?.controls.map((control) => control.label)).toContain("Share");
+		expect(JSON.stringify(history)).not.toContain("API Key");
+	});
+
+	it("drops a live or learned label the agent has since typed", () => {
+		const first = session();
+		first.knowledge.observe(state(), state());
+		const second = session(first.dir);
+		const document = state();
+		second.knowledge.observe(document, document);
+
+		second.knowledge.taintText("Add Note");
+		const recalled = second.knowledge.recall(document, document);
+
+		expect([...(recalled?.live?.controls.values() ?? [])].map((control) => control.label)).not.toContain("Add Note");
+		expect(recalled?.history?.controls.map((control) => control.label)).not.toContain("Add Note");
+	});
+
+	it("names a menu bar item by its safe path, and nothing under a menu of a person's things", () => {
+		const { knowledge } = session();
+		const menuBar = state(
+			[
+				el(0, "AXMenuBar", null, { children: [1, 4] }),
+				el(1, "AXMenuBarItem", "File", { children: [2] }),
+				el(2, "AXMenu", null, { children: [3] }),
+				el(3, "AXMenuItem", "Export…", { actions: ["AXPress"] }),
+				el(4, "AXMenuBarItem", "History", { children: [5] }),
+				el(5, "AXMenu", null, { children: [6] }),
+				el(6, "AXMenuItem", "Dentist appointment", { actions: ["AXPress"] }),
+			],
+			{ appOnly: true },
+		);
+
+		expect(knowledge.recall(menuBar)?.live?.menus).toEqual([{ elementId: 3, path: ["File", "Export…"] }]);
 	});
 });

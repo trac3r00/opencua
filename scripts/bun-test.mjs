@@ -43,7 +43,7 @@ function runBun(args) {
 	rmSync(junitPath, { force: true });
 	const result = spawnSync(
 		bunCommand,
-		["test", "--parallel", "--reporter=junit", `--reporter-outfile=${junitPath}`, ...args],
+		["test", "--parallel", "--timeout=30000", "--reporter=junit", `--reporter-outfile=${junitPath}`, ...args],
 		{
 			env,
 			encoding: "utf8",

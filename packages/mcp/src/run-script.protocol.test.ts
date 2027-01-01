@@ -445,6 +445,7 @@ describe("run_script #given consecutive query-target actions #when the outcome r
 
 describe("run_script #given several steps #when the script batches them #then one guarded call runs them all", () => {
 	it("dispatches every step through one run_steps call with a fresh read between steps", async () => {
+		setSystemTime(new Date());
 		const harness = await start();
 
 		const payload = jsonPayload(

@@ -28,7 +28,7 @@ const STANDARD_BUDGET_BYTES = 23_900;
 // 2026-12-06; standard 22,825), then list_displays, in the full list only (36,552 bytes on 2026-12-06), then the
 // `virtual_space` tool, also full only (37,066 bytes on 2026-12-06), then the single `phone` tool for iPhone/iPad
 // control adapted from agent-iphone, full only (38,541 bytes on 2026-12-10).
-const FULL_BUDGET_BYTES = 38_600;
+const FULL_BUDGET_BYTES = 38_850;
 
 let closeHarness: (() => Promise<void>) | undefined;
 

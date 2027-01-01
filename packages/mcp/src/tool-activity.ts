@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { type ActivityFeed, detectHarnessName } from "@opencua/core/light";
 import type { HostInfo } from "./host-detection.js";
+import { APP_MUTATION_TOOL_NAMES } from "./tool-names.js";
 
 // Puts "Claude Code · clicking in Safari" on the person's status pill while an agent drives their Mac through this
 // server, so work happening in the background is never invisible.
@@ -24,21 +25,7 @@ const AWAITING_VERIFICATION_TTL_S = 15;
 /** Bookkeeping calls say nothing about work on screen. */
 const QUIET_TOOLS = new Set(["get_capabilities", "get_tool_usage", "tool_usage", "ask_user"]);
 
-const MUTATION_ACTIVITY_TOOLS = new Set([
-	"click",
-	"click_target",
-	"perform_secondary_action",
-	"set_value",
-	"set_fields",
-	"run_steps",
-	"select_text",
-	"drag",
-	"scroll",
-	"pinch",
-	"type_text",
-	"press_keys",
-	"invoke_menu",
-]);
+const MUTATION_ACTIVITY_TOOLS: ReadonlySet<string> = new Set(APP_MUTATION_TOOL_NAMES);
 
 export function agentLabel(host: HostInfo): string {
 	if (host.name === "unknown" && host.clientName !== undefined && host.clientName.trim().length > 0) {

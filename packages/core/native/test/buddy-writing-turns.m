@@ -47,6 +47,39 @@ int main(void) {
     controller.voiceTurn = [BuddyVoiceTurn new];
     [controller.bubbleView activateButton:BuddyBubbleButtonStop];
     if (controller.voiceListening || controller.voiceTurn.cancelled) return 5;
+    NSUInteger revision = actionRevision;
+    controller.job = nil;
+    buddyActing = YES;
+    [controller routeText:@"멈춰!" mode:@"agent" agent:@"codex"];
+    if (controller.job || actionRevision == revision) return 6;
+    revision = actionRevision;
+    [controller showBubbleState:@"working" title:@"Steps" body:@"1/3" followCursor:NO ttl:0];
+    if (NSIsEmptyRect([controller.bubbleView rectForButton:BuddyBubbleButtonStop])) return 7;
+    [controller.bubbleView activateButton:BuddyBubbleButtonStop];
+    if (actionRevision == revision) return 8;
+    buddyActing = NO;
+    [controller routeText:@"멈춰 있는 화면을 설명해 줘" mode:@"agent" agent:@"codex"];
+    if (![controller.job.lastObject isEqual:@"멈춰 있는 화면을 설명해 줘"]) return 9;
+    NSString *owner = @"test.buddy.editor";
+    buddy_memory_command(@"Save last task as workflow \"주간 보고\"", owner, @"press {field} Title | $input");
+    NSString *spoken = @"주간 보고 워크플로 실행 입력값 서울 입력값 12월";
+    NSArray *parts = buddy_workflow_parts(spoken);
+    if (![parts isEqual:@[@"주간 보고 워크플로 실행", @"서울", @"12월"]]) return 10;
+    if (![buddy_recall_workflow(parts[0], owner) isEqual:@"press {field} Title | $input"] ||
+        buddy_recall_workflow(parts[0], @"test.other")) return 11;
+    if (![buddy_workflow_parts(@"일반 질문 입력값 테스트") isEqual:@[@"일반 질문 입력값 테스트"]]) return 12;
+    if (![buddy_workflow_parts(@"run workflow A :: a 입력값 b") isEqual:@[@"run workflow A", @"a 입력값 b"]]) return 13;
+    NSString *jobsPath = opencua_state_path(@"buddy/jobs.json");
+    NSMutableDictionary *job = [@{@"id":@"job_1234abcd", @"status":@"running", @"agent":@"test"} mutableCopy];
+    if (![[NSJSONSerialization dataWithJSONObject:@[job] options:0 error:nil] writeToFile:jobsPath atomically:YES]) return 14;
+    pendingBuddyJobs = nil;
+    BOOL attention = NO;
+    if (buddy_finished_jobs(&attention)) return 15;
+    job[@"status"] = @"needs-user";
+    if (![[NSJSONSerialization dataWithJSONObject:@[job] options:0 error:nil] writeToFile:jobsPath atomically:YES]) return 16;
+    if (![buddy_finished_jobs(&attention) containsString:@"needs-user"] || !attention ||
+        buddy_finished_jobs(&attention)) return 17;
+    if (![buddy_job_args(@"재개 job_1234abcd") isEqual:@[@"buddy", @"job", @"resume", @"--detach", @"--", @"job_1234abcd"]]) return 18;
     puts("Buddy turns: interrupted answer saved, job received, guide retired, voice finished");
     return 0;
   }

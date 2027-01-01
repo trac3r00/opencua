@@ -8,8 +8,10 @@ import {
 	PhoneGuardError,
 	PhonePolicyError,
 	PhoneSelectorError,
+	type ToolFailureFields,
 } from "@opencua/core/light";
 import { z } from "zod";
+import { failurePayload } from "./tool-errors.js";
 
 const PHONE_TOOL_ANNOTATIONS = { readOnlyHint: false, destructiveHint: true } as const;
 
@@ -29,9 +31,21 @@ function toPhoneActionRequest(raw: Record<string, unknown>): PhoneActionRequest 
 	const confirmRisky = raw["confirm_risky"] ?? raw["confirmRisky"];
 	const observeAfter = raw["observe_after"] ?? raw["observeAfter"];
 	const sessionKey = raw["session_key"] ?? raw["sessionKey"];
+	const [expectText] = [raw["expect_text"], raw["expectText"]].flatMap((value) => {
+		if (value === undefined) return [];
+		if (typeof value === "string") return [value];
+		throw new PhoneSelectorError("INVALID_ARGUMENT", "expect_text must be a string");
+	});
+	const [expectTimeoutMs] = [raw["expect_timeout_ms"], raw["expectTimeoutMs"]].flatMap((value) => {
+		if (value === undefined) return [];
+		if (typeof value === "number") return [value];
+		throw new PhoneSelectorError("INVALID_ARGUMENT", "expect_timeout_ms must be a number");
+	});
 
 	return {
 		action,
+		...(expectText === undefined ? {} : { expectText }),
+		...(expectTimeoutMs === undefined ? {} : { expectTimeoutMs }),
 		...(typeof target === "string" || (typeof target === "object" && target !== null)
 			? { target: target as string | Record<string, unknown> }
 			: {}),
@@ -76,7 +90,12 @@ function jsonReply(
 	};
 }
 
-function errorReply(error: unknown) {
+type CompletedStep = Awaited<ReturnType<PhoneClient["act"]>>;
+
+/** The client throws a ToolFailure once it asked the backend to act; any other error came before that. */
+function phoneFailure(error: unknown, message: string): ToolFailureFields {
+	const { failure } = failurePayload(error);
+	if (failure !== undefined) return failure;
 	if (error instanceof PhonePolicyError || error instanceof PhoneGuardError || error instanceof PhoneSelectorError) {
 		const retry =
 			error.code === "STALE_OBSERVATION" || error.code === "RATE_LIMITED" || error.code === "PUSH_BANNER_BLOCKING"
@@ -84,26 +103,21 @@ function errorReply(error: unknown) {
 				: "never";
 		const evidence = "details" in error && error.details !== undefined ? error.details : undefined;
 		return {
-			isError: true as const,
-			content: [
-				{
-					type: "text" as const,
-					text: JSON.stringify({
-						ok: false,
-						error: error.message,
-						failure: {
-							code: error.code,
-							delivery: "not_sent",
-							retry,
-							hint: error.message,
-							...(evidence === undefined ? {} : { evidence }),
-						},
-					}),
-				},
-			],
+			code: error.code,
+			delivery: "not_sent",
+			retry,
+			hint: message,
+			...(evidence === undefined ? {} : { evidence }),
 		};
 	}
+	return { code: "PHONE_ERROR", delivery: "not_sent", retry: "never", hint: message };
+}
+
+function errorReply(error: unknown, completed: readonly CompletedStep[]) {
+	const sent = completed.some((step) => !step.dryRun);
 	const message = error instanceof Error ? error.message : String(error);
+	const failure = phoneFailure(error, message);
+	const delivery = sent && failure.delivery === "not_sent" ? "sent" : failure.delivery;
 	return {
 		isError: true as const,
 		content: [
@@ -112,12 +126,8 @@ function errorReply(error: unknown) {
 				text: JSON.stringify({
 					ok: false,
 					error: message,
-					failure: {
-						code: "PHONE_ERROR",
-						delivery: "not_sent",
-						retry: "never",
-						hint: message,
-					},
+					...(sent ? { results: completed } : {}),
+					failure: { ...failure, delivery, retry: sent ? "never" : failure.retry },
 				}),
 			},
 		],
@@ -127,7 +137,9 @@ function errorReply(error: unknown) {
 export function createDefaultPhoneClient(options: PhoneClientOptions = {}): PhoneClient {
 	const mockEnv = ["1", "true", "yes"].includes((process.env["OPENCUA_PHONE_MOCK"] ?? "").trim().toLowerCase());
 	const deviceClassEnv = process.env["OPENCUA_PHONE_DEVICE_CLASS"]?.trim().toLowerCase();
+	const transport = process.env["OPENCUA_PHONE_TRANSPORT"]?.trim().toLowerCase();
 	return new PhoneClient({
+		...(transport === "usb" || transport === "wifi" || transport === "tunneld" ? { transport } : {}),
 		...(mockEnv ? { mock: true } : {}),
 		...(deviceClassEnv === "ipad" || deviceClassEnv === "iphone" ? { deviceClass: deviceClassEnv } : {}),
 		...options,
@@ -149,6 +161,7 @@ export function registerPhoneTools(server: McpServer, client: PhoneClient = crea
 		async (input) => {
 			const args = input.args ?? {};
 			const udid = typeof args["udid"] === "string" ? args["udid"] : undefined;
+			const completed: CompletedStep[] = [];
 			try {
 				switch (input.op) {
 					case "devices": {
@@ -214,6 +227,7 @@ export function registerPhoneTools(server: McpServer, client: PhoneClient = crea
 									...(udid === undefined ? {} : { udid }),
 									...(observeAfter === undefined ? {} : { observeAfter }),
 								},
+								(result) => completed.push(result),
 							),
 						);
 					}
@@ -254,7 +268,7 @@ export function registerPhoneTools(server: McpServer, client: PhoneClient = crea
 						return jsonReply(await client.doctor());
 				}
 			} catch (error) {
-				return errorReply(error);
+				return errorReply(error, completed);
 			}
 		},
 	);

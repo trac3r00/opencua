@@ -10,6 +10,7 @@ import { Worker } from "node:worker_threads";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { layoutSpaces } from "@opencua/core/windows";
 import { z } from "zod";
+import { isRecord, pick } from "./payload.js";
 import type {
 	CallError,
 	HostMessage,
@@ -173,14 +174,6 @@ class ScriptActionError extends Error {
 		this.payload = details.payload;
 		this.refused = details.refused;
 	}
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function pick(source: unknown, key: string): unknown {
-	return isRecord(source) ? source[key] : undefined;
 }
 
 function defined(entries: Record<string, unknown>): Record<string, unknown> {

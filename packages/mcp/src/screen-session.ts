@@ -21,6 +21,7 @@ import {
 	screenCaptureAllowed,
 	screenRectToScreenshot,
 	suggestNearMisses,
+	targetableWindows,
 } from "@opencua/core";
 import type { GuardedSession } from "./guarded-session.js";
 import { staleRef } from "./snapshot-refs.js";
@@ -32,6 +33,7 @@ export function nativeScreenSources(): ScreenSources {
 	return {
 		displays: onlineDisplaysWithSpaces,
 		drawnWindows: () => listWindows({ onScreenOnly: true }),
+		appWindowIds: (windows) => new Set(targetableWindows(windows).map((window) => window.id)),
 		pointer: personPointerPosition,
 		ownerAt: (point) => ownerAtScreenPoint(point.x, point.y),
 		capture: (display, size) =>
@@ -114,6 +116,11 @@ export interface ScreenSources {
 	readonly displays: () => readonly DisplaySpaceEntry[] | undefined;
 	/** The windows drawn now, front to back, every layer (menu bar, Dock and panels included). */
 	readonly drawnWindows: () => readonly ListedWindow[] | undefined;
+	/**
+	 * Which of those an app target can name: normal windows, the ones an app raises above them and macOS's permission
+	 * requests. Without it, the normal ones.
+	 */
+	readonly appWindowIds?: (windows: readonly ListedWindow[]) => ReadonlySet<number>;
 	/** Where the person's own pointer is, to pick the display they look at. */
 	readonly pointer: () => Point;
 	/** Who draws what is frontmost at a point: the system's hit test, which transparent windows do not stop. */
@@ -126,9 +133,11 @@ export interface ScreenSources {
 	readonly now?: () => number;
 }
 
-/** A window drawn on the display, as an element: app windows are kind "window", every other layer "system". */
+/** A window drawn on the display, as an element: one an app target can name is kind "window", any other "system". */
 export interface ScreenElement extends AXTreeElement {
 	readonly kind: "window" | "system";
+	/** An app window drawn above the normal ones (a palette, an alert): it may let clicks through to what is behind. */
+	readonly raised: boolean;
 	readonly windowId: number;
 	readonly pid: number;
 	readonly owner: string;
@@ -356,7 +365,12 @@ export class ScreenSession {
 				{ pid: owner.pid },
 			);
 		}
-		const observed = observation.elements.find((item) => item.kind === "window" && contains(item.frame, point));
+		const observed = observation.elements.find(
+			(item) =>
+				item.kind === "window" &&
+				(!item.raised || item.windowId === window.windowId) &&
+				contains(item.frame, point),
+		);
 		if (
 			observed?.pid !== window.pid ||
 			observed.windowId !== window.windowId ||
@@ -415,6 +429,7 @@ export class ScreenSession {
 
 	private drawnOn(display: DisplaySpaceEntry, windows = this.sources.drawnWindows()): ScreenElement[] {
 		const elements: ScreenElement[] = [];
+		const appWindows = this.sources.appWindowIds?.(windows ?? []);
 		for (const window of windows ?? []) {
 			const frame = { ...window.bounds };
 			if (
@@ -435,7 +450,8 @@ export class ScreenSession {
 				frame,
 				actions: [],
 				children: [],
-				kind: window.layer === 0 ? "window" : "system",
+				kind: window.layer === 0 || appWindows?.has(window.id) === true ? "window" : "system",
+				raised: window.layer > 0,
 				windowId: window.id,
 				pid: window.ownerPid,
 				owner,

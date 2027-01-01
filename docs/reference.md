@@ -504,9 +504,9 @@ default lists only what one agent drives apps with:
 
 | Profile | Tools | tools/list |
 |---|---|---|
-| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `pinch`, `type_text`, `press_keys`, `invoke_menu`) and `run_steps` | 22.8 KB |
-| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window`, `run_applescript` and `phone` | 37.1 KB |
-| `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8.8 KB |
+| `standard` (the default) | the lean tools, the element actions (`click`, `click_target`, `perform_secondary_action`, `set_value`, `set_fields`, `select_text`, `drag`, `scroll`, `pinch`, `type_text`, `press_keys`, `invoke_menu`), `run_steps` and `run_goals` | 23,899 bytes |
+| `full` | standard, plus `run_hands`, `run_parallel`, `observe_apps`, `manage_workers`, `run_worker`, `set_window_frame`, `list_displays`, the clipboard tools, `surface`, `virtual_space`, `record_window`, `run_applescript` and `phone` | 38,463 bytes |
+| `lean` | `get_capabilities`, `get_tool_usage`, `list_apps`, `list_windows`, `open_app`, `get_app_state`, `find_elements`, `verify_state`, `run_script`, `ask_user` and `analyze_screen`; everything else goes through `run_script` | 8,710 bytes |
 
 An installation saved before `standard` existed keeps `full` until `opencua config --toolset standard`.
 
@@ -569,6 +569,48 @@ Only an unambiguous item in an open list can offer a dismissal. Pass one adverti
 and `action` pair to `perform_secondary_action` with the latest token. Never click coordinates,
 infer an action from a label, clear a group or treat panel closure as proof of dismissal.
 `notification_effect` distinguishes `no_longer_observed` from `unverifiable`.
+
+**Credential fields.** macOS masks only fields an app marks as secure. A plain text field whose caption names a
+secret (password, API key, token, PIN, verification code, 비밀번호, 인증번호 and similar) returns its value as readable
+text, so on macOS every reply built from the accessibility tree shows `(hidden: credential field)` instead, in rows,
+diffs, matches, checks, scripts, system panels, `opencua apps state` and `apps find`, and for any text nested in that
+field. An empty field still reads as empty. Checks and write read-backs compare the real text, so `verified` stays
+correct. The SDK hides it in formatted tables, while `observation.state` keeps the raw elements for your own code.
+
+A text field without a label of its own goes by the text a person would read as its caption, looked for in this order:
+
+1. the nearest text to its left on the same line, with no other field between;
+2. the nearest one right above it;
+3. what the box before it goes by, for the boxes of a code side by side;
+4. a short text to its right, or right below it. A link, a button's text, a question or an instruction there is a hint,
+   not a name.
+
+A short text to the right or below that is nearer than the one above counts as well, since that one can be a heading.
+A caption names one field, or the fields side by side under it. One between two fields belongs to the nearer, and to
+both when the other has no name at all or nothing tells which one it names. A field hidden in one read stays hidden in
+a read of a part that leaves its caption out.
+
+An image of a window, and the text recognized in one, has the area of each such field that holds a text painted gray.
+The image keeps its size, so coordinates do not change. When the area cannot be painted, the reply says the credential
+could not be covered, has no image and keeps its elements.
+
+An image asked for without the tree, or with a part of it, reads the window beside the capture to find these fields.
+That costs about 0.13 ms an element, so `profile: "visual"` is slower on a page of thousands.
+
+Accessibility does not always tell of all an image shows: a window can be too large to be read in 1.5 s, an app can fail
+to answer, and WebKit can take a while to tell of a page, very long on a Mac under heavy load. Such an image is checked
+by its visible text. When that names a credential no element accounts for, the reply has no image and says so;
+observe again in a moment. macOS can take a minute to start reading text. When it does not answer within 2 s, the image
+is kept only if accessibility tells of some text or field in the window. In an app with a WebKit page open, the first image of a window without a
+page in its tree waits up to 1.5 s for one first. A window accessibility reads in full but that draws text
+without telling of it, as a game or a remote screen does, is shown as captured.
+
+Captions are found by position, so an unusual layout can be misread; a field with an accessibility label of its own does
+not depend on it.
+
+Not hidden: a secret under a name that is not one of these or whose caption a truncated read left out, a field that
+first appears while a `run_hands` call is running, and images that are not of one window (`app:"screen"`,
+`opencua screenshot`, recordings, a Buddy selection). The Windows server does none of this.
 
 `run_steps` publishes what only a step has (how it finds its element, what a wait waits for); a step's other
 fields are those of the tool its `type` names. A step can also be written short, as `[type, ...args]`:
@@ -762,7 +804,9 @@ at a time, and it is what the fields described below are.
    `list_windows` marks such windows `leased_to`, and reads that issue no token
    (`include_accessibility_tree=false`) stay open to everyone. A window is free again when its
    session ends, calls `manage_workers` `release_session`, cleans up, or exits, when the window
-   closes, or after ten idle minutes (`OPENCUA_WINDOW_CLAIM_IDLE_MS`). A worker holds its window
+   closes, or after ten idle minutes (`OPENCUA_WINDOW_CLAIM_IDLE_MS`); a session that has only
+   observed it gives way to another after thirty idle seconds, or at that limit when it is
+   shorter. A worker holds its window
    as itself in every process that acts for it, and draws one cursor in one color there; owned
    surfaces are shared and never claimed. `OPENCUA_WINDOW_CLAIMS=off` turns claims off. The
    person's own front app is never switched: there a bound window that is not key is refused at
@@ -856,6 +900,23 @@ unavailable; window capture falls back to `screencapture -l` plus `sips` when th
 library or the window itself is not capturable.
 
 ## Working while the agent works
+
+`opencua browser read --browser Brave --selector h1 https://playwright.dev/docs/downloads https://playwright.dev/docs/dialogs`
+reads up to four HTTP(S) pages through the connected OpenCUA Browser extension. Use `bsk browsers` to see profiles.
+Each URL gets a fresh background session, an explicit tab ID and its own result. The command closes its sessions,
+not your tabs. A missing selector or wrong tab fails that page without retrying an action or falling back to desktop input.
+If cleanup fails, the page result includes `cleanupError` alongside the original text or error.
+
+For a phone tap, `--expect-text "Done"` checks the accessible screen after delivery. The MCP `phone` action accepts
+`expect_text` and `expect_timeout_ms` in its arguments. `verified` requires text absent before input and visible afterward.
+Text already visible before the action does not establish a change. `sent` alone
+does not prove a change. A missing result stops the batch before the next step. `OPENCUA_PHONE_TRANSPORT=usb` or
+`wifi` selects the physical backend for MCP without granting input permission. A saved Wi-Fi pairing is not a connection.
+
+In Buddy, `주간 보고 워크플로 실행 입력값 서울 입력값 12월` binds the two recorded fields in order.
+Use `run workflow NAME :: value` for literal text containing ` 입력값 `. Say `멈춰!` or use Stop to cancel
+remaining local steps. A step already sent may still complete. To inspect detached work use `작업 목록`,
+then `상태 job_1234abcd`, `중단 job_1234abcd` or `재개 job_1234abcd` with the actual job ID.
 
 The MCP server runs in background delivery by default (set `OPENCUA_DELIVERY=attended` to opt
 out); the CLI takes `--background`. Background delivery keeps a run out of your way: input goes
@@ -973,7 +1034,7 @@ export OPENCUA_CURSOR_MOTION=comet_swoop              # override for subsequentl
 
 - **Styles:** `signature_arc`, `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`.
 - **Timing:** `native` (the chosen Cua style's timing), `fitts` or `fixed`. A motion that names no `glideDurationMs`
-  and no `fixed` timing glides at agent pace (160 ms), since every click waits for the cursor to arrive.
+  and no `fixed` timing glides at agent pace (67 ms), since every click waits for the cursor to arrive.
 - **Fields** (JSON object; only `style` is required, unknown fields and non-finite numbers are rejected): `glideDurationMs`
   0 to 5000, `startHandle` and `endHandle` 0 to 1, `arcSize` 0 to 1, `arcFlow` -1 to 1, `spring` 0.3 to 1,
   `turnRadius` 1 to 1000.
@@ -1020,6 +1081,112 @@ and hands it to the next one: one JSON file per app in `~/.opencua/knowledge/<bu
   `opencua knowledge show <app>` prints one app's file, `opencua knowledge forget <app>` and
   `opencua knowledge forget --all` delete it.
 
+#### Goal-aware actions
+
+Check the live `tools/list` schema for each tool and field before using it. For a short known path, use `run_steps`
+with `expect`. Use `run_script` when the next step depends on a read or a loop. For independent apps, use
+`run_parallel` when advertised. Otherwise use `run_script` with `Promise.all`, including on `standard`.
+Serialize work on the same process or a shared resource, even across windows. Use `run_goals` only
+when you can supply explicit routes and checks and need alternatives, a skip if already satisfied, or dependencies
+that must be verified. It does not infer routes from prose or grant consent.
+
+- **`get_app_state` with `action_goal`** (1-200 characters; all three macOS toolsets) adds a bounded `action_map`
+  (4 KB) to an app accessibility read. Use `profile: "fast"` or `"full"` for a token. The `"visual"` profile
+  returns only an image by default, **no token**. The map holds up to 12 `controls` (`id`, `role`, `can`, `status`: `usable`, `unconfirmed`, `secure` or
+  `no_action`), 4 `combos`, 6 `menus` and 6 `hints`, plus `omitted` counts. `can` lists only confirmed actions.
+  For text controls, the native `AXValue` settable check takes precedence, even when it says no. Without that
+  check, `set_value` requires an advertised `AXSetValue`. A role alone leaves writability unknown and the goal
+  write is denied. `m` (0-100) is a literal word match to the
+  goal. The goal text, values and secure labels are never echoed. A learned route is `ready` only when its first step is
+  live in this read; a chain of learned effects is never `verified`. `stale` and `not_in_read` are said only after a
+  complete read, and a menu path is live only when the read includes the menu bar. Nothing is replayed from history,
+  and with `OPENCUA_LEARNING=off` the map has live facts only. System UI and screen targets answer
+  `unsupported_target`.
+- **`run_goals`** (macOS server `standard` and `full`; not in `lean`) takes `targets` (1-6, one newest token per app, no system
+  UI, screen or two names for one process) and `goals` (1-20: `id`, `target`, `depends_on?`, `resources?`, `expect`,
+  `routes` 1-4 of up to 20 steps). `expect.checks` and steps name a control by exact `target {label, role?}`.
+  A check or a `set_value` may give the role alone (`{"role":"textarea"}`, for a field without a label such as TextEdit's
+  body): `textfield`, `textarea`, `combobox` or `searchfield`. It works only while the window has exactly one such field, from the
+  planning read on.
+  It is refused as secure when that field has no label and any text in the window names a credential, because the read
+  does not say which field a caption belongs to. Every other step needs a label, and so does a `set_value` after a click or
+  secondary action in the same route, because another window or field may be showing by then.
+  Steps are `set_value`, `click`, `perform_secondary_action` (an AX action other than `AXPress`) and `wait_for`; the
+  first step is an action. Omit `execute` to preview the route, impact and rejected alternatives first. Only skip
+  preview if the user already approved that exact route and target. `max_parallel` is 1-6. The input is parsed strictly before
+  any read, so a bad later route refuses the call with the token unspent.
+
+The separate Windows server implements neither `action_goal` nor `run_goals`; `run_goals` is reported there as
+`unavailable`. On Windows use the supported guarded `verify_state` and `run_steps`, or a script suited to that host,
+and do not send those fields.
+
+A goal runs as: verify its checks on a fresh read, and if they hold the goal is `satisfied` and nothing is sent;
+otherwise drop routes whose first control is not live exactly once with the action confirmed, pick the least-impact
+route (narrower side-effect scope first, then fewer conflicts, then estimated cost from action count and reliable history, then your order; this is a ranking, not a latency claim), run it under the `run_steps` guards, and check the outcome on the read taken after the last step.
+Goals planned back to back on one app, with nothing sent to any app between them, share one planning read (at most 300 ms old).
+Input never relies on it: each step finds its control on its own read.
+
+`fallback: true` allows one more thing: when a route made only of `set_value` steps ran, its checks failed, and a new
+read shows every control as before (text, actions, writability and place), the next best listed route runs. A route
+that repeats an input already sent is skipped, and nothing follows a click or a secondary action, because its effect may not show in the window. The reply
+names the earlier routes in `tried`, and `sent` counts every step. Pass it only when the user approved all the routes
+you list, not just the one a preview selected.
+
+A step is judged on the read it is sent on, and a later control that is absent is allowed only after a click or
+secondary action. Dependents start only after `verified` or `satisfied`. Goals on different background apps overlap
+(up to `max_parallel`); goals on one app or sharing a `resources` name run one at a time. Ordinary writes to the same
+window are never simultaneous.
+
+**One goal already met.** In this example the test app has a `Note` field. Ask for the map:
+
+```json
+{"app":"Finder","profile":"fast","action_goal":"set the note to draft"}
+```
+
+Then preview `run_goals` with that token in place of `<token>`. Leave out `execute`:
+
+```json
+{"targets":[{"app":"Finder","observation_token":"<token>"}],"goals":[{"id":"note","target":"Finder","expect":{"checks":[{"target":{"label":"Note","role":"textfield"},"value":"draft"}]},"routes":[{"id":"direct","steps":[{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"draft"}]}]}]}
+```
+
+If the field already reads `draft`, the goal is `satisfied`. If only its value has changed, the preview
+reports `planned` on route `direct`. Neither result writes to the field. Both return a fresh `tokens.Finder`.
+
+**Alternatives and a dependency across two apps.** `note` has a longer and a direct route, and `status` in another app
+waits for it. Omit `execute` to preview:
+
+```json
+{"targets":[{"app":"Finder","observation_token":"<finder token>"},{"app":"Other","observation_token":"<other token>"}],"goals":[{"id":"note","target":"Finder","expect":{"checks":[{"target":{"label":"Note","role":"textfield"},"value":"hello"}]},"routes":[{"id":"long","steps":[{"type":"click","target":{"label":"Open"}},{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"hello"}]},{"id":"direct","steps":[{"type":"set_value","target":{"label":"Note","role":"textfield"},"value":"hello"}]}]},{"id":"status","target":"Other","depends_on":["note"],"expect":{"checks":[{"target":{"label":"Status"},"value":"queued"}]},"routes":[{"id":"s","steps":[{"type":"set_value","target":{"label":"Status"},"value":"queued"}]}]}]}
+```
+
+If neither value is set yet, the preview reports `note` as `planned` on route `direct` (`impact: {actions: 1, scope:
+"window", risk: ["overwrites_value"]}`, `rejected: [{id: "long", reasons: ["ranked_lower"]}]`) and `status` as
+`pending` after `note`, with nothing sent; a goal whose check already holds is `satisfied` instead. A preview and the route options grant no consent; actual execution stays within what the user
+authorized and the side-effect rules. To execute, send a new request with `"execute":true` and the **new tokens from the
+preview reply**, never the old (spent) tokens. It sends one `set_value` for each unmet goal; each is `verified` only
+when its re-read matches, and `status` runs only after `note` is `verified`, else it stays `blocked`. Blocked means nothing was sent for that goal, not necessarily for the others. `Finder`, `Other`,
+`Note` and `Status` here are fake fixture fields, not real Finder controls. In the suite's
+fixture, one `run_steps` batch of two `set_value` steps sent two writes where `run_goals` sent one, because one field
+already held its value (the 2-to-1 count came with 4 to 6 reads). That is a count on one fake, not a speed or
+general efficiency claim.
+
+**Limits and failure cases.** Replies carry fixed codes only, never values or step text. After a partial or
+unverified run, read back the state. Never retry an unsafe write or one whose delivery is uncertain.
+
+| Reply | Meaning and next move |
+|---|---|
+| `blocked` `no_current_token`, `stale_token`, `context_changed`, `refused` | Nothing was sent. Observe the app again. A window or bundle that changed, or an app a worker owns, is not retried blindly. |
+| `blocked` `incomplete_read`, `ambiguous_check`, `secure_check` | The check cannot be trusted (truncated tree, two matches, secure field). Narrow `label`/`role`, or ask the user. |
+| `blocked` `no_live_route`, with `rejected` reasons `target_not_live`, `ambiguous_target`, `secure_target`, `set_value_unconfirmed`, `action_not_advertised` | No listed route is live and supported. Nothing is guessed from a role or a menu. |
+| `failed` `partial_run` with `error.code`, `sent: N` | A later step was refused on its own read (the control became secure, ambiguous or unsupported). The first N steps stay sent; there is no rollback. Observe before choosing again. |
+| `unverified` `outcome_not_met` | The route ran but the checks failed. Some controls report a value as writable and then ignore the write. Dependents stay `blocked`; independent goals still run. |
+| `pending` | A preview only: its dependency is `planned`, not done. |
+
+Limits: labels match exactly (no substrings, indexes or window titles); a guarded `set_value` may type into a date
+picker as `set_value` does; a goal costs two guarded reads plus the batch's own, and a judged batch reads at
+verified pace; a started goal is not interrupted, only halted between steps; route ranking weights are not
+calibrated; and no live run on a real app has been made, only the fake computer.
+
 #### Rules profile
 
 Per-app rules for speed and verification live in `~/.opencua/rules.json` (or the file `OPENCUA_RULES` names). The MCP
@@ -1063,9 +1230,9 @@ any alternatives travel back on the state, and input is validated against that s
 
 The knobs that keep this tunable, all per call: `include_screenshot: false` skips the image
 and returns only element ids and geometry, which is the cheapest way to re-index before an
-element action; `include_accessibility_tree: false` is the mirror image — skip the accessibility
-walk and its settle wait and get the window image with no elements and no observation token, the
-cheapest way to look at pixels; `settle_ms` caps the pre-capture UI settle wait (0 skips it);
+element action; `include_accessibility_tree: false` is the mirror image — skip the
+settle wait and get the window image with no elements and no observation token (the window is still read
+to cover credential fields in the image); `settle_ms` caps the pre-capture UI settle wait (0 skips it);
 `max_elements` caps a very large tree, `subtree_of` re-observes just one branch under the ids its
 elements already have, and `include_menu_bar` adds application menus when they are part of the task.
 When a tree is capped the answer says so in `elementsTruncated`, and a walk at a different budget
@@ -1090,7 +1257,7 @@ accessibility request for that app). `list_displays` (full toolset) answers ever
 there is no window) and `windowDisplayAmbiguous` marks a window split within 10% between two displays; `space`
 (`ids`, `current: false`) says the window is on a Space no display shows, and `spaceUnknown` that the WindowServer
 could not place it.
-When any window is on another Space the answer adds `space_note`, which says what reaches such a window. Drilling in with `subtree_of` costs what the branch costs:
+When any window is on another Space the answer adds `space_note`, which says what reaches such a window. Drilling in with `subtree_of`, without an image, costs what the branch costs:
 on a Finder window whose full tree is 718 elements, re-observing a row returned 10 elements in
 165 ms instead of roughly 810 ms for the window.
 

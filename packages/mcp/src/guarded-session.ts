@@ -34,12 +34,15 @@ import {
 	runInInputScope,
 	setElementValue,
 	spaceOfWindow,
+	splitAppByWindow,
 	stillNamesApp,
 	suggestNearMisses,
 	systemUiTargetOf,
 	userPresentWouldRaise,
 	windowLeased,
+	withCursorIdentity,
 	withCursorPurpose,
+	withoutSecret,
 } from "@opencua/core";
 import type {
 	AXTreeElement,
@@ -74,6 +77,7 @@ import type {
 	WindowClaims,
 	WindowProbe,
 } from "@opencua/core";
+import { type KnowledgeRecall, buildActionMap } from "./action-map.js";
 import { cleanupDeps, cleanupLedger } from "./cleanup-ledger.js";
 import { settleDeferredOutcome } from "./deferred-settle.js";
 import {
@@ -154,12 +158,12 @@ import {
 } from "./tool-result.js";
 import { elementQueryFromInput, keySequenceEntries } from "./tool-schemas.js";
 import type { ElementQueryInput, RunStep } from "./tool-schemas.js";
+import { pollVerification, waitForVerificationChange } from "./verification-poll.js";
 import { VM_NOTE, vmListing } from "./vm-report.js";
 import { explainBlockedRead, unlistedOccluders } from "./window-occlusion.js";
 import { windowRef } from "./window-refs.js";
 import { appOwnedByWorker } from "./worker-registry.js";
 
-const VERIFY_POLL_INTERVAL_MILLISECONDS = 150;
 /** How long the vision lane waits for the refresher's next frame before a live capture. */
 const HOT_FRAME_WAIT_BUDGET_MS = 250;
 /** A refresher that has not delivered its first frame yet is starting a worker and its first capture. */
@@ -173,6 +177,7 @@ const CLOSING_WINDOW_POLL_MILLISECONDS = 40;
 /** How long Finder may keep listing dragged files where they were after the drag returned (~0.5 s). */
 const DRAG_SETTLE_POLLS = 8;
 const DRAG_SETTLE_POLL_MILLISECONDS = 60;
+const LANE_TURN_MILLISECONDS = 1_500;
 /** How long, at most, the windows an action opened or closed are given to settle before raised_over_user is read. */
 const RAISE_SETTLE_MILLISECONDS = 600;
 const RAISE_SETTLE_POLL_MILLISECONDS = 60;
@@ -214,6 +219,11 @@ const MIN_NEW_WINDOW_EDGE = 50;
 // A baseline read only needs element facts; capturing the window image here cost a screen grab
 // per element step for pixels nothing looked at.
 const FIELD_VERIFY_STATE_OPTIONS = { requireWindow: true, settleMs: 80, includeScreenshot: false } as const;
+/**
+ * The element maps that came from a read of the target window's whole tree (no truncation, skipped subtree, timeout
+ * or unavailable content): only such a read can prove a control is the one of its kind.
+ */
+const WHOLE_TREES = new WeakSet<ReadonlyMap<number, AXTreeElement>>();
 /** The outcome is only a token/diff, so cap the walk well below the full-tree budget. */
 const FAST_OUTCOME_MAX_ELEMENTS = 250;
 /**
@@ -335,7 +345,15 @@ export interface ObserveRequest extends ObservationOptions {
 	 * (File > New, Open…, the app menu), so no token is ever taken from a window the person or another agent works in.
 	 */
 	readonly appOnly?: boolean;
+	/** Answer with an action map ranked for this goal as well (see action-map.ts); nothing more is read for it. */
+	readonly actionGoal?: string;
 }
+
+/**
+ * Called with a verify_state's final read, only when its app, token and window checks held and a next token is issued
+ * for it; `recall` is that read's privacy-filtered live facts and, apart from them, what earlier runs learned.
+ */
+export type FreshStateCallback = (state: AppState, recall?: KnowledgeRecall) => void;
 
 /** One expectation about an element, named by its observed id or by a description (see verifyCheckSchema). */
 export interface VerifyCheckRequest {
@@ -347,9 +365,15 @@ export interface VerifyCheckRequest {
 }
 
 export interface VerifyRequest {
+	readonly probeValueSettable?: boolean;
 	readonly checks?: readonly VerifyCheckRequest[] | undefined;
 	readonly windowTitle?: string | undefined;
 	readonly timeoutMs?: number | undefined;
+	/**
+	 * Asked of every read the checks would be judged on, in order. True leaves them uncompared, reported as not verified,
+	 * and ends the wait at that read, so nothing told or learned depends on what a secure field in it holds.
+	 */
+	readonly undecidable?: (state: AppState) => boolean;
 }
 
 export interface SetFieldUpdate {
@@ -436,7 +460,32 @@ export interface RunControl {
 	 * for its app instead of taking and letting go of one of its own.
 	 */
 	readonly turns?: InputTurnKeeper;
+	/**
+	 * Set by a caller that must prove each step's control on the read it is sent on (run_goals): every described target,
+	 * including the re-match after a stale control, is resolved by this judge alone, on that read, right before input.
+	 * A refusal stops the batch at that step with nothing sent for it. A step that names no described target (an id, a
+	 * point, a search) is refused, and the batch reads at verified pace.
+	 */
+	readonly admit?: StepAdmission;
+	/**
+	 * Told the whole read `expect` was judged on, when it is of the window the batch acted in and earned the next token.
+	 * A caller with checks of its own then needs no second read of the same state.
+	 */
+	readonly onOutcome?: FreshStateCallback;
 }
+
+/** The read a run_steps step resolves its control in: its elements and whether it covered the whole window tree. */
+export interface StepAdmissionRead {
+	readonly elements: readonly AXTreeElement[];
+	readonly whole: boolean;
+}
+
+/** The one element a step may act on in that read, or a fixed code saying why none may be. */
+export type StepAdmission = (
+	step: RunStep,
+	position: number,
+	read: StepAdmissionRead,
+) => { readonly element: AXTreeElement } | { readonly refused: string };
 
 export interface RunHandsVisionOptions {
 	readonly includeScreenshot?: boolean;
@@ -551,6 +600,7 @@ type ObservedElementIdentity = ReadonlyMap<
 		readonly actions: readonly string[];
 		/** Where it was observed, in the observation's frame space: where the drawn cursor heads before it is pressed. */
 		readonly frame: Rect;
+		readonly secure?: true;
 	}
 >;
 
@@ -609,8 +659,25 @@ function findObservedElement(
 		return element === undefined
 			? { missing: `element ${elementIndex} is not present in the latest observation` }
 			: {
-					missing: `element ${elementIndex} is now ${element.role} "${element.label ?? ""}", not the observed control; re-observe`,
+					missing: `element ${elementIndex} is now ${element.role} "${withoutSecret(element).label ?? ""}", not the observed control; re-observe`,
 				};
+	};
+}
+
+/** The control a step report names. */
+function resolvedAs(element: AXTreeElement): NonNullable<RunStepReport["resolved_element"]> {
+	return { id: element.id, role: element.role, label: withoutSecret(element).label };
+}
+
+/** A step's control as the caller's judge picks it from the read it is resolved in; nothing else is matched. */
+function findAdmittedTarget(admit: StepAdmission, step: RunStep, position: number): ElementFinder<ElementMatch> {
+	return (elements) => {
+		const verdict = admit(step, position, { elements: [...elements.values()], whole: WHOLE_TREES.has(elements) });
+		return "refused" in verdict
+			? {
+					missing: `the control this step names was refused on the read before input (${verdict.refused}); nothing was sent for it`,
+				}
+			: { found: { element: verdict.element, score: 0, matchedBy: ["admitted"] } };
 	};
 }
 
@@ -659,7 +726,9 @@ const READ_ONLY_VALUE_ROLES: ReadonlySet<string> = new Set(["AXStaticText", "AXI
  */
 export function notEditableReason(
 	index: number,
-	element: { readonly role: string; readonly label: string | null; readonly value: string | null } | undefined,
+	element:
+		| { readonly role: string; readonly label: string | null; readonly value: string | null; readonly secure?: true }
+		| undefined,
 ): string | undefined {
 	if (
 		element === undefined ||
@@ -667,7 +736,7 @@ export function notEditableReason(
 	) {
 		return undefined;
 	}
-	return `element ${index} is ${element.role} "${element.label ?? ""}", which holds no editable value; nothing was sent`;
+	return `element ${index} is ${element.role} "${withoutSecret(element).label ?? ""}", which holds no editable value; nothing was sent`;
 }
 
 /**
@@ -749,11 +818,11 @@ interface LiveToken {
 
 /** What reaches a window parked on another Space, so an agent plans its route instead of learning by refusal. */
 const OFF_SPACE_NOTE =
-	"space \"other\": the window is on a Space not shown now. Only while its app shows it to accessibility there (usually while it is the app's focused window) can it be read and its controls pressed in the background; otherwise get_app_state and find_elements refuse it (WINDOW_NOT_ACCESSIBLE, other-space) and nothing reaches it, so ask the person to bring it to their Space. Keys reach it only while it is its app's focused window. Background delivery never brings it forward.";
+	'space "other": observe by window_id in place. Accessible controls can be pressed in the background. Keys require the app’s focused window. If WINDOW_NOT_ACCESSIBLE, check list_windows for the exact id; do not switch Spaces or substitute another document.';
 
 /** Why a window on the current Space can still be out of reach: its app is hidden. */
 const HIDDEN_NOTE =
-	"hidden: the person hid that app (Cmd-H), so its windows are drawn nowhere, whatever their space says. Keys and window commands are refused until the person shows it again (its Dock icon).";
+	"hidden: the app is hidden (Cmd-H). Try get_app_state by window_id without raising it. Read exposed controls in place; do not send keys or unhide it.";
 
 /**
  * The windows in front of a listed window, as `{app: [window ids]}` in the order the apps first cover it. Naming each
@@ -788,6 +857,11 @@ export class GuardedSession {
 		}
 	>();
 	private readonly resolvedAppPids = new Map<string, number>();
+	private readonly laneTurns = new Map<
+		number,
+		{ readonly turns: InputTurnKeeper; readonly since: number; users: number }
+	>();
+	private readonly resolvingApps = new Map<string, Promise<number>>();
 	/** The windows behind each pre-action baseline of window ids, kept as long as the baseline: what can have closed. */
 	private readonly baselineWindows = new WeakMap<readonly number[], readonly TopLevelWindow[]>();
 	/** The newest listing read after the action that started from each baseline. */
@@ -814,8 +888,7 @@ export class GuardedSession {
 	private readonly openers = new Map<number, number>();
 	/** Every window a read reported as the app's focused sheet or dialog, so its close is told as a dialog's. */
 	private readonly dialogWindows = new Set<number>();
-	/** The dialogs among them that are AppKit's Open panel: one that closes on Open leaves the documents it opened. */
-	private readonly openPanels = new Set<number>();
+	private readonly filePanels = new Map<number, "open" | "save">();
 	/** The lane each reported new window went to, so two lanes of one app that see it appear never both claim it. */
 	private readonly windowClaims = new Map<number, LaneKey>();
 	/** The windows a call named by window_id: chosen on purpose, so a read that names none may return to them. */
@@ -916,6 +989,7 @@ export class GuardedSession {
 						...(window.private === true ? { private: true } : {}),
 						...(window.masked === true ? { masked: true } : {}),
 						...(window.hidden === true ? { hidden: true } : {}),
+						...(window.minimized === true ? { minimized: true } : {}),
 						bounds: window.bounds,
 						...(window.focused === true ? { focused: true } : {}),
 						...(window.displayId === undefined ? {} : { display_id: window.displayId }),
@@ -1040,6 +1114,16 @@ export class GuardedSession {
 		return { pid, windows: await this.windowsForPid(pid) };
 	}
 
+	async inScriptWindow<T>(app: string, windowId: number, work: () => Promise<T>): Promise<T> {
+		const pid = await this.resolvePid(app, windowId);
+		const release = splitAppByWindow(pid);
+		try {
+			return await withCursorIdentity(`script:${pid}:${windowId}`, work);
+		} finally {
+			release();
+		}
+	}
+
 	/**
 	 * The window an observation of `app` would be scoped to (`windowId` when given), for a tool that reads that window
 	 * outside an observation, like a recording. It passes the observation guard (app lane, screen lock, host app
@@ -1086,7 +1170,7 @@ export class GuardedSession {
 	}
 
 	async observe(request: ObserveRequest): Promise<ToolResult> {
-		const targetPid = await this.resolvePid(request.app);
+		const targetPid = await this.resolvePid(request.app, request.windowId);
 		const viaOwner = await this.throughOwner(request.appOnly === true ? undefined : request.windowId, (windowId) =>
 			this.observe({ ...request, windowId }),
 		);
@@ -1101,6 +1185,7 @@ export class GuardedSession {
 			const startedAt = timingEnabled() ? performance.now() : undefined;
 			const stateOptions = {
 				...(request.diffOnly ? STRICT_DIFF_STATE_OPTIONS : STRICT_STATE_OPTIONS),
+				...(request.actionGoal === undefined ? {} : { probeValueSettable: true }),
 				...(request.appOnly === true ? { appOnly: true } : {}),
 				...(request.includeScreenshot === undefined ? {} : { includeScreenshot: request.includeScreenshot }),
 				...(request.includeAccessibilityTree === undefined
@@ -1152,7 +1237,7 @@ export class GuardedSession {
 			) {
 				this.rememberRead(targetPid, observation, state);
 			}
-			const result = stateResult(
+			const observed = stateResult(
 				state,
 				token,
 				request.elementFormat,
@@ -1160,6 +1245,20 @@ export class GuardedSession {
 				request.maxElements === undefined && request.subtreeOf === undefined,
 				this.knowledge?.observe(state, observation),
 			);
+			const result =
+				request.actionGoal === undefined
+					? observed
+					: withAnswerFields(observed, {
+							action_map: buildActionMap({
+								goal: request.actionGoal,
+								state,
+								recall: this.knowledge?.recall(state, observation),
+								partial:
+									request.maxElements !== undefined ||
+									request.subtreeOf !== undefined ||
+									request.visibleOnly === true,
+							}),
+						});
 			const handoffChange = stopped ? undefined : this.takeHandoffChange(targetPid, state, observation?.windowId);
 			return handoffChange === undefined
 				? result
@@ -1355,8 +1454,11 @@ export class GuardedSession {
 				this.aimAt(targetPid, observation, target.frame);
 				// A path an earlier action took while the person was away is that action's to report, not this one's.
 				this.computer.takeUserAway?.(targetPid);
-				const beforeActionPromise = this.captureWindowBaseline();
-				const preflight = await this.computer.preflightInput(observation);
+				const beforeActionPromise = this.captureWindowBaseline(targetPid);
+				const preflight = await this.computer.preflightInput(
+					observation,
+					observation.minimized ? { minimizedPress: target.id } : undefined,
+				);
 				if (!preflight.ok) {
 					this.clearTokenFor(targetPid);
 					return preflight.failure === undefined
@@ -1837,7 +1939,7 @@ export class GuardedSession {
 	}
 
 	/** Text a verification expects to read back is the person's content: no label that repeats it is learned. */
-	private taintExpect(expect: VerifyRequest | undefined): void {
+	taintExpect(expect: VerifyRequest | undefined): void {
 		const knowledge = this.knowledge;
 		if (knowledge === undefined || expect === undefined) {
 			return;
@@ -1912,7 +2014,7 @@ export class GuardedSession {
 		return this.enqueueInput(this.laneForRequestedToken(token), {}, async () => {
 			// This is read-only and independent of the token/preflight work; start it now so the
 			// action never waits for a second listing after the safety gate has already passed.
-			const beforeActionPromise = this.captureWindowBaseline();
+			const beforeActionPromise = this.captureWindowBaseline(this.laneForRequestedToken(token));
 			const learn = options.learn ?? UNLEARNABLE_STEP;
 			this.knowledge?.taintStep(learn);
 			let expected: Awaited<ReturnType<typeof this.beginMutation>>;
@@ -1924,6 +2026,8 @@ export class GuardedSession {
 					options.screenPoints === true,
 					options.appLevel === true,
 					options.targetElement,
+					false,
+					options.targetElement !== undefined && learn.type === "click",
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -2196,7 +2300,7 @@ export class GuardedSession {
 						skippedStep(
 							index,
 							update.value,
-							`element ${index} is now ${element.role} "${element.label ?? ""}", not the observed control; re-observe`,
+							`element ${index} is now ${element.role} "${withoutSecret(element).label ?? ""}", not the observed control; re-observe`,
 						),
 					);
 					stoppedEarly = true;
@@ -2247,7 +2351,7 @@ export class GuardedSession {
 					index,
 					written === undefined ? undefined : { ...written, y: Math.round(written.frame.y) },
 				);
-				const observedValue = readBack?.value ?? null;
+				const observedValue = readBack === undefined ? null : withoutSecret(readBack).value;
 				const verified = readsBackAs(readBack, update.value);
 				steps.push({
 					element_index: index,
@@ -2313,7 +2417,7 @@ export class GuardedSession {
 		// A batch that only waits sends nothing, so it holds no turn other agents would wait for.
 		const sendsInput = steps.some((step) => driver.wait(step) === undefined);
 		return this.enqueueInput(this.laneForRequestedToken(token), { control, sendsInput }, async () => {
-			const beforeActionPromise = this.captureWindowBaseline();
+			const beforeActionPromise = this.captureWindowBaseline(this.laneForRequestedToken(token));
 			for (const step of steps) {
 				this.knowledge?.taintStep(learnableStep(step));
 			}
@@ -2333,8 +2437,9 @@ export class GuardedSession {
 					},
 					steps.some(needsSameBounds),
 					steps.every((step) => APP_LEVEL_STEP_TYPES.has(step.type)),
-					undefined,
+					control.admit === undefined ? firstClickAim(steps[0], driver) : undefined,
 					steps[0]?.type === "window_state" && steps[0].action === "restore",
+					steps.length === 1 && steps[0]?.type === "click" && !steps[0].context,
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -2357,6 +2462,7 @@ export class GuardedSession {
 			// batch waits or dispatches: from then on the UI is what the batch itself made of it.
 			let canReuseRead = true;
 			let treeReads = 0;
+			const probeWrites = control.admit !== undefined && steps.some((step) => step.type === "set_value");
 			// The last tree this batch read, kept so the cursor can head for a step's target before its fresh read.
 			let lastSeen: Awaited<ReturnType<GuardedSession["readFieldBaseline"]>>["elements"] | undefined;
 			const readBaseline = async (): ReturnType<GuardedSession["readFieldBaseline"]> => {
@@ -2367,7 +2473,7 @@ export class GuardedSession {
 					return { elements: reusable, changed: false };
 				}
 				treeReads += 1;
-				const read = await this.readFieldBaseline(expected.pid);
+				const read = await this.readFieldBaseline(expected.pid, probeWrites);
 				lastSeen = read.elements;
 				return read;
 			};
@@ -2375,6 +2481,7 @@ export class GuardedSession {
 			// guard before every step once something has run: a verified read of the tree proves the element, not that
 			// the window, its bounds or the app's approval still hold.
 			const fast =
+				control.admit === undefined &&
 				(control.pace ?? this.appRules?.({ name: app, bundleId: expected.observation.bundleId }).pace) === "fast";
 			const chain: ChainTree = {
 				keep: fast,
@@ -2458,6 +2565,13 @@ export class GuardedSession {
 				let stepElement: AXTreeElement | undefined;
 				let findTarget: ElementFinder<ElementMatch> | undefined;
 				const target = driver.target(step);
+				if (control.admit !== undefined && (target === undefined || target.find !== undefined)) {
+					reports.push(
+						skippedRunStep(position, step.type, "this step names no described control to prove before input"),
+					);
+					stoppedEarly = true;
+					break;
+				}
 				// Eyes and hand together: while this step's fresh read runs, the cursor already heads for where its
 				// target was in the last read, and turns if the fresh read finds it elsewhere.
 				if (step.type === "click" && lastSeen !== undefined && target?.find === undefined) {
@@ -2483,7 +2597,7 @@ export class GuardedSession {
 						stepElement = element;
 						aimFrame = element.frame;
 						targetActions = element.actions;
-						resolvedElement = { id: element.id, role: element.role, label: element.label };
+						resolvedElement = resolvedAs(element);
 						// A control that does not advertise AXPress (a Finder row's name field) takes no accessibility
 						// press, so its click goes to the centre the search just measured, through the pointer route.
 						const pointerClick =
@@ -2509,7 +2623,12 @@ export class GuardedSession {
 					// A step that names a known control is matched by what was learned of it, and waits for it when its window
 					// has to open first; a name knowledge does not hold is matched as the description it is.
 					const known = this.knownControl(expected.pid, target);
-					findTarget = known === undefined ? findQueryTarget(target) : findKnownControl(target, known);
+					findTarget =
+						control.admit !== undefined
+							? findAdmittedTarget(control.admit, step, position)
+							: known === undefined
+								? findQueryTarget(target)
+								: findKnownControl(target, known);
 					let located = await this.resolveStepTarget(chain, findTarget);
 					if ("missing" in located && known !== undefined && known.patienceMs > 0) {
 						located = await this.awaitControl(chain, findTarget, known.patienceMs, control.signal);
@@ -2526,7 +2645,7 @@ export class GuardedSession {
 					stepElement = match.element;
 					aimFrame = match.element.frame;
 					targetActions = match.element.actions;
-					resolvedElement = { id: match.element.id, role: match.element.role, label: match.element.label };
+					resolvedElement = resolvedAs(match.element);
 					runnable = driver.resolve(step, match.element.id);
 				}
 
@@ -2557,7 +2676,7 @@ export class GuardedSession {
 					stepElement = located.found;
 					if (located.found.id !== elementIndex) {
 						runnable = driver.resolve(step, located.found.id);
-						resolvedElement = { id: located.found.id, role: located.found.role, label: located.found.label };
+						resolvedElement = resolvedAs(located.found);
 					}
 				}
 
@@ -2682,7 +2801,7 @@ export class GuardedSession {
 							throw error;
 						}
 						const element = located.found.element;
-						resolvedElement = { id: element.id, role: element.role, label: element.label };
+						resolvedElement = resolvedAs(element);
 						dispatch = await send(driver.resolve(step, element.id), element.actions);
 					}
 					if (dispatch.shortcut !== undefined) {
@@ -2725,6 +2844,7 @@ export class GuardedSession {
 						delivery: dispatch.delivery,
 						...(dispatch.fallback === undefined ? {} : { fallback: dispatch.fallback }),
 						...(dispatch.clipboard === undefined ? {} : { clipboard: dispatch.clipboard }),
+						...(dispatch.stroke === true ? { stroke: true as const } : {}),
 						...(dispatch.confirmed === undefined ? {} : { evidence: dispatch.confirmed }),
 						...(resolvedElement === undefined ? {} : { resolved_element: resolvedElement }),
 						...(foundEvidence === undefined ? {} : { found: foundEvidence }),
@@ -2915,6 +3035,15 @@ export class GuardedSession {
 						windowEvents,
 						options.includeScreenshot === true,
 					)) ?? finalOutcome;
+				if (
+					verification !== undefined &&
+					shown === finalOutcome &&
+					finalOutcome.contextUnchanged &&
+					finalOutcome.nextToken !== undefined
+				) {
+					const read = { ...finalOutcome.state, elements: [...finalOutcome.elements] };
+					control.onOutcome?.(read, this.knowledge?.recall(read));
+				}
 				return observedRunStepsResult(
 					shown.state,
 					renameReturned
@@ -2945,7 +3074,9 @@ export class GuardedSession {
 			const trackWindowSideEffects = request.chunks.some(
 				(chunk) => chunk.pointer.length > 0 || chunk.keyboard.some((step) => step.type !== "type_text"),
 			);
-			const beforeActionPromise = trackWindowSideEffects ? this.captureWindowBaseline() : Promise.resolve(undefined);
+			const beforeActionPromise = trackWindowSideEffects
+				? this.captureWindowBaseline(this.laneForRequestedToken(request.token))
+				: Promise.resolve(undefined);
 			let expected: Awaited<ReturnType<typeof this.beginMutation>>;
 			try {
 				expected = await this.beginMutation(
@@ -2958,6 +3089,10 @@ export class GuardedSession {
 						}
 					},
 					allSteps.some(needsSameBounds),
+					false,
+					firstClickAim(request.chunks[0]?.pointer[0], driver),
+					false,
+					allSteps.length === 1 && allSteps[0]?.type === "click" && !allSteps[0].context,
 				);
 			} catch (error: unknown) {
 				const refused = this.refusalFrom(error);
@@ -2970,7 +3105,12 @@ export class GuardedSession {
 			if (beforeAction !== undefined) {
 				this.forgetClosedBoundWindow(expected.pid, beforeAction);
 			}
-			this.hotFrames.start(expected.pid, expected.observation.windowId, expected.observation.windowBounds);
+			const allowWarm = expected.observation.mayShowSecrets !== true;
+			if (!allowWarm) {
+				this.hotFrames.drop();
+			} else {
+				this.hotFrames.start(expected.pid, expected.observation.windowId, expected.observation.windowBounds);
+			}
 			const halted = this.inputHalt(control.signal);
 			if (halted !== undefined) {
 				return refusalResult(halted.reason, halted.message);
@@ -3118,6 +3258,7 @@ export class GuardedSession {
 											// The hot-frame refresher started above captures this same window; naming it lets the lane
 											// take the refresher's frame instead of racing it for the window's one native capture slot.
 											this.boundWindows.get(expected.pid) ?? expected.observation.windowId,
+											allowWarm,
 										),
 									),
 								),
@@ -3426,10 +3567,11 @@ export class GuardedSession {
 	private async captureVisionLane(
 		pid: number,
 		vision: RunHandsVisionOptions,
-		windowId?: number,
+		windowId: number | undefined,
+		allowWarm: boolean,
 	): Promise<HandsVisionCapture> {
 		const startedAt = performance.now();
-		if (windowId !== undefined && vision.includeScreenshot !== false) {
+		if (allowWarm && windowId !== undefined && vision.includeScreenshot !== false) {
 			const warm = this.hotFrames.latestFor(pid, windowId);
 			if (warm !== undefined) {
 				return {
@@ -3570,7 +3712,23 @@ export class GuardedSession {
 		await this.closePromise;
 	}
 
-	verify(token: string, app: string, request: VerifyRequest): Promise<ToolResult> {
+	private async readWritePlan(pid: number, request: VerifyRequest, windowId?: number) {
+		this.assertOpen();
+		const window = windowId === undefined ? await this.boundWindowOption(pid) : { windowId };
+		this.assertOpen();
+		const state = await this.computer.getAppState(pid, {
+			...STRICT_STATE_OPTIONS,
+			...window,
+			includeScreenshot: false,
+			allowOcrFallback: false,
+			settleMs: 0,
+			probeValueSettable: true,
+		});
+		this.assertOpen();
+		return { state, verification: await this.runChecks(pid, state, request) };
+	}
+
+	verify(token: string, app: string, request: VerifyRequest, onFreshState?: FreshStateCallback): Promise<ToolResult> {
 		return this.enqueue(this.laneForRequestedToken(token), async () => {
 			const active = this.consume(token);
 			const targetPid = await this.resolvePidForToken(app, active.observation.pid);
@@ -3578,20 +3736,35 @@ export class GuardedSession {
 				throw new Error("requested app does not match the token observation");
 			}
 			this.taintExpect(request);
-			const { state, verification } = await this.pollVerification(targetPid, request, active.observation.windowId);
+			const { state, verification } =
+				request.probeValueSettable && (request.timeoutMs ?? 0) === 0
+					? await this.readWritePlan(targetPid, request, active.observation.windowId)
+					: await this.pollVerification(targetPid, request, active.observation.windowId);
 			const observation = this.computer.getInputObservation(targetPid);
 			this.noteRead(state, observation);
+			const sameContext =
+				observation !== undefined &&
+				observation.pid === active.observation.pid &&
+				observation.bundleId === active.observation.bundleId &&
+				observation.windowId === active.observation.windowId &&
+				state.pid === active.observation.pid &&
+				state.bundleId === active.observation.bundleId;
+			if (onFreshState !== undefined && !sameContext) {
+				throw new Error("the app context changed during verification; observe the app again");
+			}
 			const verifiedApp = verification.verified ? this.knownApps.get(targetPid) : undefined;
 			if (verifiedApp !== undefined) {
 				this.knowledge?.verified(verifiedApp);
 			}
 			// The checks are a read and stand either way; the next token is for a window this session still holds.
-			const nextToken =
+			const issuable =
 				observation !== undefined &&
 				observationMatchesState(observation, state) &&
-				this.claimOwn(targetPid, observation.windowId, "observed")
-					? this.issue(observation, observedElementIdentity(state))
-					: undefined;
+				this.claimOwn(targetPid, observation.windowId, "observed");
+			if (issuable && sameContext && onFreshState !== undefined) {
+				onFreshState(structuredClone(state), this.knowledge?.recall(state, observation));
+			}
+			const nextToken = issuable ? this.issue(observation, observedElementIdentity(state)) : undefined;
 			return verificationResult(verification, state, nextToken);
 		});
 	}
@@ -3619,7 +3792,7 @@ export class GuardedSession {
 			if (!firstObservation && !signal?.aborted) {
 				const remaining = deadline - Date.now();
 				if (remaining > 0) {
-					await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, remaining));
+					await waitForVerificationChange(this.computer, targetPid, deadline);
 					this.assertOpen();
 				}
 			}
@@ -3703,59 +3876,17 @@ export class GuardedSession {
 		},
 		{ probe }: { readonly probe?: boolean } = {},
 	): Promise<{ readonly state: AppState; readonly verification: Verification }> {
-		const deadline = (initial?.startedAt ?? Date.now()) + (request.timeoutMs ?? 0);
-		// An absent or zero timeout keeps its single-pass meaning; only a positive budget gates whether work may start.
-		const budgeted = request.timeoutMs !== undefined && request.timeoutMs > 0;
-		let firstObservation = initial === undefined;
-		let lastState: AppState | undefined = initial?.state;
-		let lastVerification: Verification | undefined = initial?.verification;
-		if (initial !== undefined) {
-			if (initial.verification.verified || Date.now() >= deadline) {
-				return { state: initial.state, verification: initial.verification };
-			}
-			this.assertOpen();
-			const remaining = deadline - Date.now();
-			if (remaining > 0) {
-				await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, remaining));
-			}
-		}
-		for (;;) {
-			this.assertOpen();
-			if (!firstObservation && deadline - Date.now() <= 0) {
-				if (lastState === undefined || lastVerification === undefined) {
-					throw new Error("verification deadline expired before an initial observation");
-				}
-				return { state: lastState, verification: lastVerification };
-			}
-			// Resolving the bound window probes the window list, so the budget is checked on both sides of it.
-			const windowOption = windowId === undefined ? await this.boundWindowOption(targetPid) : { windowId };
-			if (budgeted && deadline - Date.now() <= 0) {
-				if (lastState === undefined || lastVerification === undefined) {
-					throw new Error("verification deadline expired before an initial observation");
-				}
-				return { state: lastState, verification: lastVerification };
-			}
-			firstObservation = false;
-			const state = await this.computer.getAppState(targetPid, {
-				...STRICT_STATE_OPTIONS,
-				includeScreenshot: false,
-				allowOcrFallback: false,
-				settleMs: 0,
-				...windowOption,
-				...(probe === true ? { probe } : {}),
-			});
-			this.assertOpen();
-			const verification = await this.runChecks(targetPid, state, request, budgeted ? deadline : undefined);
-			lastState = state;
-			lastVerification = verification;
-			if (verification.verified || Date.now() >= deadline) {
-				return { state, verification };
-			}
-			const remaining = deadline - Date.now();
-			if (remaining > 0) {
-				await delayMilliseconds(Math.min(VERIFY_POLL_INTERVAL_MILLISECONDS, Math.max(0, remaining)));
-			}
-		}
+		return pollVerification({
+			computer: this.computer,
+			pid: targetPid,
+			initial,
+			timeoutMs: request.timeoutMs ?? 0,
+			probe: probe === true,
+			undecidable: request.undecidable,
+			assertOpen: () => this.assertOpen(),
+			window: async () => (windowId === undefined ? this.boundWindowOption(targetPid) : { windowId }),
+			check: (state, deadline) => this.runChecks(targetPid, state, request, deadline),
+		});
 	}
 
 	private async runChecks(
@@ -3764,8 +3895,9 @@ export class GuardedSession {
 		request: VerifyRequest,
 		deadline?: number,
 	): Promise<Verification> {
+		if (request.undecidable?.(state) === true) return { verified: false, checks: [] };
 		const byId = new Map<number, AXTreeElement>();
-		if (request.checks?.length) {
+		if (request.checks?.some((check) => check.target === undefined)) {
 			for (const element of state.elements) byId.set(element.id, element);
 		}
 		const checks: VerificationCheck[] = [];
@@ -3792,14 +3924,14 @@ export class GuardedSession {
 				checks.push({
 					check: `${subject} value is ${JSON.stringify(check.value)}`,
 					verified: element.value === check.value,
-					actual: found(`value ${JSON.stringify(element.value)}`),
+					actual: found(`value ${JSON.stringify(withoutSecret(element).value)}`),
 				});
 			}
 			if (check.label !== undefined) {
 				checks.push({
 					check: `${subject} label is ${JSON.stringify(check.label)}`,
 					verified: element.label === check.label,
-					actual: found(`label ${JSON.stringify(element.label)}`),
+					actual: found(`label ${JSON.stringify(withoutSecret(element).label)}`),
 				});
 			}
 			if (check.value === undefined && check.label === undefined) {
@@ -3856,8 +3988,9 @@ export class GuardedSession {
 		screenPoints: boolean,
 		appLevel = false,
 		/** The observed element the action presses, when it names one: the drawn cursor heads for it at once. */
-		aim?: number,
+		aim?: number | StepTarget,
 		restoreMinimized = false,
+		allowMinimizedButton = false,
 	): Promise<{
 		readonly pid: number;
 		readonly observation: InputObservation;
@@ -3897,16 +4030,27 @@ export class GuardedSession {
 				error instanceof Error ? error.message : undefined,
 			);
 		}
-		if (aim !== undefined) {
-			// Hand and eyes together, as click_target does: the cursor travels while the window checks run, instead of the
-			// press waiting for its whole glide after them. Nothing is sent to the app.
-			this.aimAt(targetPid, active.observation, active.elements?.get(aim)?.frame);
+		let minimizedPress: number | undefined;
+		if (aim !== undefined && !active.deferred) {
+			const id =
+				typeof aim === "number"
+					? aim
+					: active.read && Date.now() - active.read.at <= FRESH_TOKEN_MILLISECONDS
+						? matchElements(active.read.elements, aim.query)[aim.index]?.element.id
+						: undefined;
+			const target = id === undefined ? undefined : active.elements?.get(id);
+			if (active.observation.minimized) {
+				if (allowMinimizedButton && target?.role === "AXButton" && target.actions.includes(AX_PRESS_ACTION)) {
+					minimizedPress = id;
+				}
+			} else this.aimAt(targetPid, active.observation, target?.frame);
 		}
 		const preflight = await timed("preflightInput", () =>
 			this.computer.preflightInput(active.observation, {
 				requireSameBounds: screenPoints,
 				...(appLevel ? { appLevel } : {}),
 				...(restoreMinimized ? { restoreMinimized } : {}),
+				...(minimizedPress === undefined ? {} : { minimizedPress }),
 			}),
 		);
 		if (!preflight.ok) {
@@ -4000,7 +4144,7 @@ export class GuardedSession {
 	 * needs a point at all.
 	 */
 	private aimAt(pid: number, observation: InputObservation, frame: Rect | undefined): void {
-		if (frame === undefined || !(frame.width > 0 && frame.height > 0)) {
+		if (observation.minimized || frame === undefined || !(frame.width > 0 && frame.height > 0)) {
 			return;
 		}
 		const centre = { x: frame.x + frame.width / 2, y: frame.y + frame.height / 2 };
@@ -4081,7 +4225,11 @@ export class GuardedSession {
 		return await this.inInputTurn(pid, signal === undefined ? {} : { signal }, () =>
 			runInInputScope(
 				{ target: { pid, windowId: observation.windowId }, interruption: () => this.inputHalt(signal)?.message },
-				send,
+				async () => {
+					const halt = this.inputHalt(signal);
+					if (halt) throw new InputInterrupted(halt.message);
+					return await send();
+				},
 			),
 		);
 	}
@@ -4092,6 +4240,9 @@ export class GuardedSession {
 	 * script made runs in the turn the script keeps (`control.turns`). A computer that takes no turns just runs it.
 	 */
 	private async inInputTurn<T>(pid: number, control: RunControl, work: () => Promise<T>): Promise<T> {
+		if (control.turns === undefined && hasCursorLanes(pid)) {
+			return await this.inLaneTurn(pid, work, control.signal);
+		}
 		const turns = control.turns ?? this.computer.keepInputTurns?.();
 		if (turns === undefined) {
 			return await work();
@@ -4101,6 +4252,30 @@ export class GuardedSession {
 		} finally {
 			if (control.turns === undefined) {
 				await turns.release();
+			}
+		}
+	}
+
+	/**
+	 * The turn on app `pid` shared by this session's callers in its different windows, so their work overlaps. One that
+	 * has been held for LANE_TURN_MILLISECONDS takes no more of them: the next queues behind the agents already waiting.
+	 */
+	private async inLaneTurn<T>(pid: number, work: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		const turns = this.computer.keepInputTurns?.();
+		if (turns === undefined) return await work();
+		let shared = this.laneTurns.get(pid);
+		if (shared === undefined || performance.now() - shared.since > LANE_TURN_MILLISECONDS) {
+			shared = { turns, since: performance.now(), users: 0 };
+			this.laneTurns.set(pid, shared);
+		}
+		shared.users += 1;
+		try {
+			return await shared.turns.turn(pid, work, signal);
+		} finally {
+			shared.users -= 1;
+			if (shared.users === 0) {
+				if (this.laneTurns.get(pid) === shared) this.laneTurns.delete(pid);
+				await shared.turns.release();
 			}
 		}
 	}
@@ -4420,7 +4595,7 @@ export class GuardedSession {
 						setValue: {
 							element_index: check.elementIndex,
 							requested_value: check.value,
-							observed_value: element?.value ?? null,
+							observed_value: element === undefined ? null : withoutSecret(element).value,
 							verified:
 								contextUnchanged &&
 								element !== undefined &&
@@ -4472,7 +4647,10 @@ export class GuardedSession {
 		};
 	}
 
-	private async readFieldBaseline(targetPid: number): Promise<{
+	private async readFieldBaseline(
+		targetPid: number,
+		probeValueSettable = false,
+	): Promise<{
 		readonly elements: ReadonlyMap<number, AXTreeElement>;
 		readonly changed: boolean;
 		readonly partial?: PartialRead;
@@ -4480,12 +4658,20 @@ export class GuardedSession {
 		this.assertOpen();
 		const bound = await this.boundWindowOption(targetPid);
 		const state = await timed("readFieldBaseline.getAppState", () =>
-			this.computer.getAppState(targetPid, { ...FIELD_VERIFY_STATE_OPTIONS, ...bound }),
+			this.computer.getAppState(targetPid, {
+				...FIELD_VERIFY_STATE_OPTIONS,
+				...bound,
+				...(probeValueSettable ? { probeValueSettable: true } : {}),
+			}),
 		);
 		this.assertOpen();
 		const cut = partialRead(state);
+		const elements = new Map(state.elements.map((element) => [element.id, element] as const));
+		if (incompleteWindowTree(state) === undefined) {
+			WHOLE_TREES.add(elements);
+		}
 		return {
-			elements: new Map(state.elements.map((element) => [element.id, element] as const)),
+			elements,
 			changed: hasAxChange(state),
 			...(cut === undefined ? {} : { partial: cut }),
 		};
@@ -4496,15 +4682,20 @@ export class GuardedSession {
 	 * listing on no Space, and AppKit shows a reused sheet or panel (Go to Folder) again under that same id: counting the
 	 * lingering id as open made its next opening read as no opening at all.
 	 */
-	private async captureWindowBaseline(): Promise<readonly number[] | undefined> {
+	private async captureWindowBaseline(targetPid?: number): Promise<readonly number[] | undefined> {
 		if (this.windowProbe === undefined) {
 			return undefined;
 		}
 		const probe = this.windowProbe;
 		try {
-			const listed = await timed("windowProbe.before", () => probe({ withSpaces: true }));
-			const placed = listed.some((window) => window.space !== undefined);
-			const open = listed.filter((window) => !placed || window.space !== undefined);
+			const listed = await timed("windowProbe.before", () =>
+				probe({
+					withSpaces: true,
+					withHidden: false,
+					...(targetPid === undefined ? {} : { about: { pid: targetPid } }),
+				}),
+			);
+			const open = windowsOnSpaces(listed);
 			const baseline = open.map((window) => window.id);
 			this.baselineWindows.set(baseline, open);
 			// Background delivery's listing holds every window on every Space, so a held window missing from it has closed.
@@ -4609,19 +4800,20 @@ export class GuardedSession {
 	): readonly { readonly window_id: number; readonly title: string }[] {
 		const before = baseline === undefined ? undefined : this.baselineWindows.get(baseline);
 		const after = baseline === undefined ? undefined : this.listingsAfter.get(baseline);
-		if (before === undefined || after === undefined) {
+		const appIsHidden = after?.some((window) => window.ownerPid === targetPid && window.hidden === true);
+		if (before === undefined || after === undefined || appIsHidden === true) {
 			return [];
 		}
 		// As in openWindowIds: once the listing places windows on Spaces, one on none is a window AppKit has just closed,
 		// still listed ordered out for a moment (Finder's File > Close read as nothing happening while it lingered).
-		const placed = after.some((window) => window.space !== undefined);
-		const open = new Set(after.filter((window) => !placed || window.space !== undefined).map((window) => window.id));
+		const open = new Set(windowsOnSpaces(after).map((window) => window.id));
+		const others = this.windowsOfOtherLanes(targetPid, this.laneKey(targetPid), after);
 		return before
 			.filter(
 				(window) =>
 					window.ownerPid === targetPid &&
 					!open.has(window.id) &&
-					window.hidden !== true &&
+					!others.has(window.id) &&
 					window.bounds.width >= MIN_NEW_WINDOW_EDGE &&
 					window.bounds.height >= MIN_NEW_WINDOW_EDGE,
 			)
@@ -4723,7 +4915,9 @@ export class GuardedSession {
 			const known = new Set(baseline);
 			const newestKnown = Math.max(0, ...baseline);
 			const probe = this.windowProbe;
-			const listed = await timed("windowProbe.after", () => probe({ withSpaces: true }));
+			const listed = await timed("windowProbe.after", () =>
+				probe({ withSpaces: true, about: { pid: targetPid, afterId: newestKnown } }),
+			);
 			this.listingsAfter.set(baseline, listed);
 			const placed = listed.some((window) => window.space !== undefined);
 			const lane = this.laneKey(targetPid);
@@ -4920,6 +5114,7 @@ export class GuardedSession {
 		}
 		this.claims?.release(windowId);
 		const owner = this.cameFrom(windowId).find((id) => openWindowIds.includes(id));
+		if (this.filePanels.delete(windowId)) cleanupLedger.forgetPanel(pid, windowId);
 		this.dialogOwners.delete(windowId);
 		if (owner !== undefined) {
 			this.boundWindows.set(pid, owner);
@@ -5024,6 +5219,7 @@ export class GuardedSession {
 			open = await this.openWindowIds(pid, releasedId);
 		}
 		const wasDialog = this.dialogOwners.has(closedId) || this.dialogWindows.has(closedId);
+		const panel = this.filePanels.get(closedId);
 		const next = open === undefined ? undefined : this.releaseClosedWindow(pid, closedId, open);
 		if (open === undefined || next === undefined) {
 			return undefined;
@@ -5036,7 +5232,7 @@ export class GuardedSession {
 		// An Open panel closed by anything but its Cancel opened the documents chosen in it, which reach the WindowServer's
 		// listing a while after the panel left it (read live: about 3 s). The newest of them is where the work goes on, so
 		// they are waited for, bounded, before the window the panel came from is followed instead.
-		const awaitsDocuments = this.openPanels.delete(closedId) && mayHaveOpened && newestBefore !== undefined;
+		const awaitsDocuments = panel === "open" && mayHaveOpened && newestBefore !== undefined;
 		const documentsDeadline = Date.now() + OPENED_DOCUMENTS_WAIT_MILLISECONDS;
 		// A dialog that closed with no window to return to usually opened one (the documents chosen in an Open panel),
 		// which reaches the WindowServer's listing a moment after the dialog left it: that listing is waited for, bounded.
@@ -5058,7 +5254,9 @@ export class GuardedSession {
 							)
 							.sort((left, right) => right - left);
 			const awaiting = awaitsDocuments && Date.now() < documentsDeadline;
-			for (const successor of awaiting ? openedByAction : [...owners, ...own, ...openedByAction]) {
+			const successors =
+				panel === "save" ? owners : awaiting ? openedByAction : [...owners, ...own, ...openedByAction];
+			for (const successor of successors) {
 				if (!listed.includes(successor)) {
 					continue;
 				}
@@ -5081,7 +5279,7 @@ export class GuardedSession {
 					closed: { window_id: closedId, reason },
 				};
 			}
-			if (!awaiting && (!wasDialog || newestBefore === undefined || Date.now() >= deadline)) {
+			if (!awaiting && (panel === "save" || !wasDialog || newestBefore === undefined || Date.now() >= deadline)) {
 				break;
 			}
 			await delayMilliseconds(CLOSING_WINDOW_POLL_MILLISECONDS);
@@ -5163,9 +5361,7 @@ export class GuardedSession {
 			return undefined;
 		}
 		this.dialogWindows.add(dialog.windowId);
-		if (dialog.filePanel === "open") {
-			this.openPanels.add(dialog.windowId);
-		}
+		if (dialog.filePanel !== undefined) this.filePanels.set(dialog.windowId, dialog.filePanel);
 		// A file panel this session's action opened is its to close: a clean-up cancels it if it is left open. Panels left
 		// open pile up in the app, which lays every one out again and stops answering.
 		if (dialog.filePanel !== undefined && opened(dialog.windowId)) {
@@ -5422,18 +5618,30 @@ export class GuardedSession {
 	}
 
 	/** Resolve an app name to a pid, remembering the answer for later requests naming the same app. */
-	private async resolvePid(app: string): Promise<number> {
+	private async resolvePid(app: string, windowId?: number): Promise<number> {
 		if (systemUiTargetOf(app) !== undefined) {
 			throw systemUiTargetOnly(app);
 		}
-		const known = this.resolvedAppPids.get(appKey(app));
-		const pid = await timed("resolveAppPid", async () =>
-			known !== undefined && (await stillNamesApp(this.computer, app, known))
-				? known
-				: await resolveAppPid(this.computer, app),
-		);
-		this.resolvedAppPids.set(appKey(app), pid);
-		return pid;
+		const key = appKey(app);
+		const pending = this.resolvingApps.get(key);
+		if (pending !== undefined) return pending;
+		const known = this.resolvedAppPids.get(key);
+		const resolving = timed("resolveAppPid", async () => {
+			if (known !== undefined && (await stillNamesApp(this.computer, app, known))) return known;
+			if (windowId !== undefined && this.computer.appWithPid !== undefined && !Number.isSafeInteger(Number(app))) {
+				const owner = this.computer.screenStack?.()?.windows.find((window) => window.id === windowId)?.ownerPid;
+				if (owner !== undefined && (await stillNamesApp(this.computer, app, owner))) return owner;
+			}
+			return await resolveAppPid(this.computer, app);
+		});
+		this.resolvingApps.set(key, resolving);
+		try {
+			const pid = await resolving;
+			this.resolvedAppPids.set(key, pid);
+			return pid;
+		} finally {
+			this.resolvingApps.delete(key);
+		}
 	}
 
 	/**
@@ -5462,6 +5670,9 @@ export class GuardedSession {
 			return;
 		}
 		const elements = elementMap(state.elements);
+		if (incompleteWindowTree(state) === undefined) {
+			WHOLE_TREES.add(elements);
+		}
 		const now = Date.now();
 		// Cursors on a shared surface each leave a read behind; one past its reuse window is never taken again.
 		for (const [key, read] of this.reusableReads) {
@@ -5885,6 +6096,11 @@ function withinHalfOpen(value: number, start: number, extent: number): number {
 	return last >= start ? last : start;
 }
 
+function firstClickAim(step: RunStep | undefined, driver: RunStepDriver): number | StepTarget | undefined {
+	if (step?.type !== "click" || step.find !== undefined || step.control !== undefined) return undefined;
+	return driver.elementIndex(step) ?? driver.target(step);
+}
+
 /** Where a click step's target sat in an earlier read of the tree, if it can be found there. */
 function lastSeenFrame(
 	elements: Parameters<ElementFinder<unknown>>[0],
@@ -5984,6 +6200,7 @@ function observedElementIdentity(state: AppState): ObservedElementIdentity | und
 						y: Math.round(element.frame.y),
 						actions: element.actions,
 						frame: element.frame,
+						...(element.secure === true ? { secure: true as const } : {}),
 					},
 				] as const,
 		),
@@ -6316,4 +6533,13 @@ function rectsEqual(left: Rect, right: Rect): boolean {
 function hasAxChange(state: AppState): boolean {
 	const summary = state.axChangeSummary;
 	return summary !== undefined && summary.added + summary.removed + summary.changed > 0;
+}
+
+/**
+ * The windows of a listing that are open: once it places windows on Spaces, one asked about and on none is a window
+ * AppKit has just closed, still listed ordered out for a moment.
+ */
+function windowsOnSpaces(listed: readonly TopLevelWindow[]): readonly TopLevelWindow[] {
+	const placed = listed.some((window) => window.space !== undefined);
+	return placed ? listed.filter((window) => window.space !== undefined || window.spaceNotAsked === true) : listed;
 }

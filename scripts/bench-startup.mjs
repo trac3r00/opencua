@@ -68,6 +68,7 @@ function timeMcp(build, env) {
 		const start = process.hrtime.bigint();
 		const child = spawn(process.execPath, [process.argv[1], SERVE_FLAG, build], {
 			env,
+			timeout: 30_000,
 			stdio: ["pipe", "pipe", "inherit"],
 		});
 		const times = {};
@@ -78,6 +79,14 @@ function timeMcp(build, env) {
 			for (let newline = buffer.indexOf("\n"); newline >= 0; newline = buffer.indexOf("\n")) {
 				const message = JSON.parse(buffer.slice(0, newline));
 				buffer = buffer.slice(newline + 1);
+				if (
+					(message.id === 1 && !message.result?.protocolVersion) ||
+					(message.id === 2 && !Array.isArray(message.result?.tools))
+				) {
+					child.kill();
+					rejectRun(new Error(`Invalid MCP reply ${message.id} from ${build}: ${JSON.stringify(message.error)}`));
+					return;
+				}
 				if (message.id === 1) {
 					times.initialize = elapsedSince(start);
 					send({ jsonrpc: "2.0", method: "notifications/initialized" });
@@ -169,16 +178,15 @@ if (args[0] === SERVE_FLAG && args[1] !== undefined) {
 } else {
 	const runsIndex = args.indexOf("--runs");
 	const runs = runsIndex === -1 ? 15 : Number(args[runsIndex + 1]);
-	const builds = args.filter((_arg, index) => runsIndex === -1 || (index !== runsIndex && index !== runsIndex + 1));
+	const builds = args
+		.filter((_arg, index) => runsIndex === -1 || (index !== runsIndex && index !== runsIndex + 1))
+		.map((build) => realpathSync(build));
 	if (!Number.isInteger(runs) || runs < 1 || builds.length < 1 || builds.length > 2) {
 		process.stderr.write("usage: bench-startup.mjs [--runs N] <build> [<build>]\n");
 		process.exit(2);
 	}
-	report(
-		await bench(
-			builds.map((build) => resolve(build)),
-			runs,
-		),
-		builds,
-	);
+	if (new Set(builds).size !== builds.length) {
+		throw new Error("Compare two distinct build directories");
+	}
+	report(await bench(builds, runs), builds);
 }

@@ -1,5 +1,7 @@
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { systemUiTargetOf } from "@opencua/core";
+import { isRecord } from "./payload.js";
+import { APP_MUTATION_TOOL_NAMES } from "./tool-names.js";
 
 type Payload = Record<string, unknown>;
 
@@ -12,19 +14,7 @@ const APP_TOOLS: ReadonlySet<string> = new Set([
 	"get_app_state",
 	"find_elements",
 	"verify_state",
-	"click",
-	"click_target",
-	"perform_secondary_action",
-	"set_value",
-	"set_fields",
-	"run_steps",
-	"select_text",
-	"drag",
-	"scroll",
-	"pinch",
-	"type_text",
-	"press_keys",
-	"invoke_menu",
+	...APP_MUTATION_TOOL_NAMES,
 ]);
 
 const OBSERVED_AGAIN =
@@ -44,10 +34,6 @@ function withoutObserveAgain(message: string): string {
 
 /** Observes `app` again: `windowId` when given, else the window its reads are bound to (see GuardedSession). */
 export type ObserveAgain = (app: string, windowId: number | undefined) => Promise<CallToolResult>;
-
-function isRecord(value: unknown): value is Payload {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function answerOf(
 	result: CallToolResult,

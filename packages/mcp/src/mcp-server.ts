@@ -8,6 +8,7 @@ import {
 	StopSwitch,
 	currentSystemPrompts,
 	fileControlStateSource,
+	fillSavedPassword,
 	getRunningApplications,
 	listWindows,
 	onlineDisplaysWithSpaces,
@@ -35,6 +36,7 @@ import type {
 } from "@opencua/core";
 import { activityHudDisabled, defaultActivityFeed } from "@opencua/core/light";
 import { resolveStateDir } from "@opencua/core/stop";
+import { unsupportedActionMap } from "./action-map.js";
 import { AppleScriptGuardSession } from "./applescript-session.js";
 import { registerCapabilityTools, registerSkillResources } from "./capability-tools.js";
 import { cleanupLedger, nativeCleanupDeps } from "./cleanup-ledger.js";
@@ -44,6 +46,7 @@ import { DockGuardSession } from "./dock-session.js";
 import { ExtrasGuardSession } from "./extras-session.js";
 import { withFreshObservation } from "./fresh-observation.js";
 import { installFrontAppReport, leftInFront } from "./front-app-report.js";
+import { registerGoalTools } from "./goal-tools.js";
 import { GuardedSession } from "./guarded-session.js";
 import { registerHandsTools } from "./hands-tools.js";
 import { detectHost, spawnGuidance } from "./host-detection.js";
@@ -56,6 +59,7 @@ import {
 } from "./native-policy.js";
 import { profileDefaults } from "./observation-profile.js";
 import { registerParallelTools } from "./parallel-tools.js";
+import { registerPasswordTools } from "./password-tools.js";
 import { registerPhoneTools } from "./phone-tools.js";
 import { registerPowerTools } from "./power-tools.js";
 import { registerRecordingTools } from "./recording-tools.js";
@@ -72,6 +76,7 @@ import { activityReporter, agentLabel, cursorHarnessName, installToolActivity } 
 import { installToolErrorEnvelope } from "./tool-errors.js";
 import { installLeanToolList, installToolsetFilter } from "./tool-list.js";
 import { toolNamesFor } from "./tool-names.js";
+import { type ToolResult, withAnswerFields } from "./tool-result.js";
 import {
 	emptySchema,
 	findElementsSchema,
@@ -293,6 +298,7 @@ export function createMcpServer(
 		allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
 		delivery: resolvedComputer.delivery ?? "background",
 		probeHost: probeHostCapabilities,
+		cursor: resolvedComputer,
 		...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
 		...options?.systemUi,
 	});
@@ -454,20 +460,26 @@ export function createMcpServer(
 			include_menu_bar,
 			subtree_of,
 			element_format,
+			action_goal,
 		}) => {
+			const unranked = (result: ToolResult): ToolResult =>
+				action_goal === undefined
+					? result
+					: withAnswerFields(result, { action_map: unsupportedActionMap(action_goal, "unsupported_target") });
 			const systemUiTarget = systemUiTargetOf(app);
 			if (systemUiTarget !== undefined) {
-				return await systemUi.observe(
-					systemUiTarget,
-					max_elements === undefined ? {} : { maxElements: max_elements },
+				return unranked(
+					await systemUi.observe(systemUiTarget, max_elements === undefined ? {} : { maxElements: max_elements }),
 				);
 			}
 			const screenTarget = screenTargetOf(app);
 			if (screenTarget !== undefined) {
-				return await screen.observe(screenTarget, {
-					includeScreenshot: include_screenshot ?? profile === "visual",
-					...(max_elements === undefined ? {} : { maxElements: max_elements }),
-				});
+				return unranked(
+					await screen.observe(screenTarget, {
+						includeScreenshot: include_screenshot ?? profile === "visual",
+						...(max_elements === undefined ? {} : { maxElements: max_elements }),
+					}),
+				);
 			}
 			const defaults = profileDefaults(profile);
 			return await session.observe({
@@ -485,6 +497,7 @@ export function createMcpServer(
 				...(include_menu_bar === undefined ? {} : { includeMenuBar: include_menu_bar }),
 				...(subtree_of === undefined ? {} : { subtreeOf: subtree_of }),
 				...(element_format === undefined ? {} : { elementFormat: element_format }),
+				...(action_goal === undefined ? {} : { actionGoal: action_goal }),
 			});
 		},
 	);
@@ -526,6 +539,7 @@ export function createMcpServer(
 	// Standard and full register the same modules: the profile's name list (installToolsetFilter) keeps what each offers.
 	if (toolset !== "lean") {
 		registerDesktopMutationTools(server, session, resolvedComputer, systemUi, screen);
+		registerGoalTools(server, session, resolvedComputer);
 		server.registerTool(
 			"run_applescript",
 			{
@@ -552,6 +566,13 @@ export function createMcpServer(
 				(computer === undefined ? nativeVirtualSpaceSource(resolveStateDir()) : undefined),
 		);
 		registerPhoneTools(server, options?.phoneClient);
+		registerPasswordTools(server, {
+			fill:
+				options?.passwordFiller ??
+				(computer === undefined ? fillSavedPassword : async () => ({ filled: false, reason: "helper-failed" })),
+			allowedBundleIds: allowedBundleIdsFromProcessEnvironment(),
+			...(stopGate === undefined ? {} : { stopSwitch: stopGate }),
+		});
 	}
 	registerHumanTools(server, session);
 	registerVisualTools(server, session);

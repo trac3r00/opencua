@@ -1,15 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { HELPER_INPUTS_STAMP } from "./doctor.js";
+import { HELPER_INPUTS_STAMP, NATIVE_INPUTS_FILE, nativeOutputNames } from "./doctor.js";
 import { type Environment, type InstallMarker, type Layout, canonicalPath } from "./layout.js";
 
-/** Build outputs setup regenerates. Rebuilding them locally is not a local change, and an update restores them. */
-const DERIVED_PATHS: readonly string[] = [
-	"packages/core/native/libsckit.dylib",
-	"packages/core/native/cursor-overlay",
-	"packages/core/native/build-inputs.sha256",
-];
+/** Inventory membership alone never authorizes discarding a local change. */
+const RESTORABLE_BINARIES = new Set(["libsckit.dylib", "cursor-overlay"]);
 
 export interface GitResult {
 	readonly status: number;
@@ -33,14 +29,19 @@ export function gitIn(checkout: string, env: Environment): Git {
 
 /** `git status --porcelain=v1` split into changes that block an update and rebuilt outputs that do not. */
 export function classifyLocalChanges(porcelain: string): { blocking: string[]; derived: string[] } {
+	const restorable = new Set(
+		[...nativeOutputNames().filter((name) => RESTORABLE_BINARIES.has(name)), NATIVE_INPUTS_FILE].map(
+			(name) => `packages/core/native/${name}`,
+		),
+	);
 	const blocking: string[] = [];
 	const derived: string[] = [];
 	for (const line of porcelain.split("\n")) {
 		if (line.trim() === "") {
 			continue;
 		}
-		const path = (line.slice(3).split(" -> ").pop() ?? "").replace(/^"(.*)"$/, "$1");
-		if (!line.startsWith("??") && DERIVED_PATHS.includes(path)) {
+		const path = line.slice(3);
+		if (line.startsWith(" M ") && restorable.has(path)) {
 			derived.push(path);
 		} else {
 			blocking.push(line);
@@ -199,8 +200,8 @@ export function runUpdate(layout: Pick<Layout, "checkout" | "helperApp">, deps: 
 	if (stamp !== undefined && digest !== undefined && stamp !== digest) {
 		print(
 			deps.rebuildKeepsGrants
-				? "note: this update changes the helper app's launcher or Info.plist, so setup rebuilds it with the same signing identity and bundle id: its permission grants stay. Reconnect each MCP client once (e.g. /mcp reconnect opencua) so running servers move to the new helper."
-				: "warning: this update changes the helper app's launcher or Info.plist, so setup rebuilds it. Without the same signing identity and bundle id the rebuild is a new code identity: macOS refuses the entries it holds for \"opencua-mcp\", while their switches still show on. Afterwards quit System Settings and run opencua permissions grant, which clears them and waits while you switch both on once. This is the last time: setup signs the new helper with this Mac's own signing identity, so rebuilds after it keep their grants.",
+				? "note: setup checks the new launcher against the existing helper's signing requirement and bundle id before replacing it so its permission grants stay. Reconnect each MCP client after an upgrade."
+				: "warning: the helper launcher or Info.plist changed. Setup keeps the existing helper if replacing it would invalidate macOS permissions.",
 		);
 	}
 	const setupStatus = deps.runSetup();

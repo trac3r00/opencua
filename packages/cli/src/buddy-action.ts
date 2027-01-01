@@ -10,6 +10,8 @@ import {
 } from "@opencua/core/light";
 import type { Command } from "commander";
 import { approvalFromEnv } from "./host-computer.js";
+import { resolveLayout } from "./layout.js";
+import { resolveCursorMotion } from "./lifecycle-commands.js";
 import type { GlobalOptions } from "./read-commands.js";
 
 type BuddyComputer = Pick<
@@ -24,6 +26,7 @@ type BuddyComputer = Pick<
 	| "close"
 >;
 type BuddyComputerSpec = {
+	readonly cursorRequested: boolean;
 	readonly appApproval: AppApprovalStore;
 	readonly delivery: "background";
 	readonly disableBackgroundActivation: boolean;
@@ -81,6 +84,7 @@ export function registerBuddyActionCommand(program: Command, deps: BuddyActionDe
 		.option("--frames", "include global button frames and semantic controls for a Buddy demonstration")
 		.option("--kind <kind>", "replay field, menu, or drag instead of pressing a button")
 		.option("--window-id <id>", "bind to this exact window ID", parseWindowId)
+		.option("--receipt-window", "include the verified window ID for the next replay step")
 		.allowExcessArguments(false)
 		.action(
 			async (
@@ -92,6 +96,7 @@ export function registerBuddyActionCommand(program: Command, deps: BuddyActionDe
 					readonly frames?: boolean;
 					readonly kind?: string;
 					readonly windowId?: number;
+					readonly receiptWindow?: boolean;
 				},
 			) => {
 				const globals = program.opts<GlobalOptions>();
@@ -120,13 +125,21 @@ export function registerBuddyActionCommand(program: Command, deps: BuddyActionDe
 					throw new Error("buddy-action requires exactly one running app with the given bundleId");
 				}
 				const computer = await (deps.createComputer ?? createBuddyComputer)({
+					cursorRequested: intent.mode !== "observe" && globals.cursor !== false,
 					appApproval,
 					delivery: "background",
 					disableBackgroundActivation: intent.mode === "drag",
 				});
 				const result = await runBuddyAction(
 					computer,
-					{ ...intent, bundleId, pid: app.pid, frames: options.frames === true, windowId: options.windowId },
+					{
+						...intent,
+						bundleId,
+						pid: app.pid,
+						frames: options.frames === true,
+						windowId: options.windowId,
+						receiptWindow: options.receiptWindow === true,
+					},
 					{ stop, pause: deps.pause ?? sleep },
 				);
 				(deps.write ?? ((line) => process.stdout.write(line)))(`${JSON.stringify(result)}\n`);
@@ -158,11 +171,15 @@ function parseWindowId(raw: string): number {
 }
 
 async function createBuddyComputer({
+	cursorRequested,
 	disableBackgroundActivation,
 	...spec
 }: BuddyComputerSpec): Promise<BuddyComputer> {
-	const { MacOSHostComputer, NOOP_POINTER_OVERLAY } = await import("@opencua/core");
-	const options = { ...spec, overlay: NOOP_POINTER_OVERLAY };
+	const { MacOSHostComputer, NOOP_POINTER_OVERLAY, agentCursorEnabled } = await import("@opencua/core");
+	const options =
+		cursorRequested && agentCursorEnabled()
+			? { ...spec, cursorMotion: resolveCursorMotion(resolveLayout().configPath) }
+			: { ...spec, overlay: NOOP_POINTER_OVERLAY };
 	if (!disableBackgroundActivation) return new MacOSHostComputer(options);
 	// The controller reads this once, synchronously, when constructed. A drag must not prime a key window.
 	const previous = process.env["OPENCUA_BACKGROUND_ACTIVATION"];
@@ -177,7 +194,12 @@ async function createBuddyComputer({
 
 async function runBuddyAction(
 	computer: BuddyComputer,
-	request: AppIdentity & BuddyIntent & { readonly frames: boolean; readonly windowId: number | undefined },
+	request: AppIdentity &
+		BuddyIntent & {
+			readonly frames: boolean;
+			readonly windowId: number | undefined;
+			readonly receiptWindow: boolean;
+		},
 	{ stop, pause }: { readonly stop: StopStatusSource; readonly pause: (milliseconds: number) => Promise<void> },
 ) {
 	try {
@@ -229,7 +251,15 @@ async function runBuddyAction(
 			await pause(READBACK_INTERVAL_MS);
 			const after = await observeWindow(computer, request, before.windowId);
 			if (action.verified(after)) {
-				return { ok: true, mode, verified: true, bundleId, buttonLabel: label, expectedVisibleText: expected };
+				return {
+					ok: true,
+					mode,
+					verified: true,
+					bundleId,
+					buttonLabel: label,
+					expectedVisibleText: expected,
+					...(request.receiptWindow ? { windowId: before.windowId } : {}),
+				};
 			}
 		}
 		throw new Error(`buddy-action sent ${mode} once but could not verify the expected result; do not retry blindly`);

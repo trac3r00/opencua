@@ -1,5 +1,8 @@
 import { normalizeText } from "../accessibility/normalize-text.js";
+import type { AppState } from "../accessibility/types.js";
 import { isBrowserBundle } from "../permission/url-blocklist.js";
+import type { Rect } from "../types/index.js";
+import { type Placed, captionsOf, writtenOn } from "./captions.js";
 
 /**
  * The hard privacy filter of the knowledge store. A label is kept only when it reads as the app's own wording for a
@@ -32,7 +35,15 @@ const MAX_DIGITS = 4;
 const QUOTED = /["\u201c\u201d\u00ab\u00bb]|\u2018[^\u2019]*\u2019/;
 
 const SECRET_WORDS =
-	/pass(?:word|code|phrase)|secret|\bpin\b|\botp\b|token|credential|verification code|security code|\bcvv\b|\bcvc\b|\bssn\b|api key|private key|\uC554\uD638|\uBE44\uBC00\uBC88\uD638|\uC778\uC99D\uBC88\uD638/i;
+	/pass[\s_-]?(?:word|wd|code|phrase)|secret|(?<![a-z])(?:(?:atm|sim|sms|2fa|mfa|vpn)?(?:pin|otp)|totp|cvv|cvc|ssn|pwd)(?![a-z])|(?<!\bs)pin[\s_-]?code|one[\s_-]?time.{0,24}(?:code|key|pass(?!enger)|pin(?![a-z]))|token(?!i[sz])|tokeni[sz]ation[\s_-]?key|credential|(?:verification|security)[\s_-]?code|(?:api|private|access)[\s_-]?key|암호|비밀\s?번호|(?:인증|보안)\s?(?:번호|코드)|패스워드|密码|验证码|パスワード/iu;
+
+/** Whether a caption names a secret, also when its words are joined by case alone ("cardPinCode", "ATMPinCode"). */
+export function namesSecret(caption: string): boolean {
+	return (
+		SECRET_WORDS.test(caption) ||
+		SECRET_WORDS.test(caption.replace(/(?<=\p{Ll})(?=\p{Lu})|(?<=\p{Lu})(?=\p{Lu}\p{Ll})/gu, " "))
+	);
+}
 
 const TEXT_ENTRY_ROLES: ReadonlySet<string> = new Set(["AXTextField", "AXSearchField", "AXComboBox", "AXTextArea"]);
 
@@ -145,8 +156,209 @@ export function isSecureElement(element: {
 	return (
 		element.secure === true ||
 		element.role.includes("Secure") ||
-		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && SECRET_WORDS.test(element.label))
+		(TEXT_ENTRY_ROLES.has(element.role) && element.label !== null && namesSecret(element.label))
 	);
+}
+
+/** What a reply shows in place of a secret field's text. An empty field still reads as empty. */
+export const HIDDEN_SECRET = "(hidden: credential field)";
+
+/**
+ * The element as a reply may show it: a secret field keeps its caption and place but not what it holds. A text inside
+ * one (a web field repeats its value as a static text) hides its label too, since that label is the text. Checks and
+ * write read-backs compare the element itself, never this copy.
+ */
+export function withoutSecret<T extends { role: string; label: string | null; value: string | null; secure?: true }>(
+	element: T,
+): T {
+	if (!isSecureElement(element)) return element;
+	const hide = (text: string | null): string | null => (text ? HIDDEN_SECRET : text);
+	const namesItself =
+		TEXT_ENTRY_ROLES.has(element.role) || element.role.includes("Secure") || OWN_LABEL_ROLE.test(element.role);
+	return { ...element, label: namesItself ? element.label : hide(element.label), value: hide(element.value) };
+}
+
+/** A control inside a secret field (Show, Clear) names itself, not the secret, so its label is shown. */
+const OWN_LABEL_ROLE = /Button|Image|Menu/;
+
+type Entry = Placed & { readonly id: number; readonly children: readonly number[]; readonly secure?: true };
+
+/** A text on one of these is what pressing it does ("Forgot password?"), not the name of a field near it. */
+const PRESSED_ROLES: ReadonlySet<string> = new Set([
+	"AXLink",
+	"AXButton",
+	"AXCheckBox",
+	"AXRadioButton",
+	"AXPopUpButton",
+]);
+
+function within(elements: readonly Entry[], roots: readonly Entry[]): ReadonlySet<number> {
+	const inside = new Set<number>();
+	const byId = new Map(elements.map((element) => [element.id, element] as const));
+	const pending = roots.flatMap((element) => element.children);
+	for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+		if (inside.has(id)) continue;
+		inside.add(id);
+		pending.push(...(byId.get(id)?.children ?? []));
+	}
+	return inside;
+}
+
+function isEntryRole(role: string): boolean {
+	return TEXT_ENTRY_ROLES.has(role) || role.includes("Secure");
+}
+
+function captionTexts(elements: readonly Entry[]): Entry[] {
+	const held = within(
+		elements,
+		elements.filter(({ role }) => isEntryRole(role) || PRESSED_ROLES.has(role)),
+	);
+	return elements.filter(
+		(element) => element.role === "AXStaticText" && !held.has(element.id) && /\p{L}/u.test(writtenOn(element)),
+	);
+}
+
+/** What the marked fields of an earlier read stood under or beside: a heading among it is no new name for one of them. */
+function captionsOfMarked(before: readonly Entry[]): ReadonlySet<string> {
+	const captions = captionsOf(
+		before.filter(({ role }) => isEntryRole(role)),
+		captionTexts(before),
+	);
+	return new Set(
+		[...captions].flatMap(([field, { texts }]) =>
+			field.secure ? texts.map((text) => normalizeText(writtenOn(text))) : [],
+		),
+	);
+}
+
+/**
+ * The ids of fields without a label that go by a caption naming a secret. One keeps what `earlier` made of it when this
+ * read does not show its caption, or shows only a hint or a text it was marked beside.
+ */
+function captionedSecrets(
+	elements: readonly Entry[],
+	earlier: { readonly wasHidden: (id: number) => boolean; readonly before: readonly Entry[] } | undefined,
+): ReadonlySet<number> {
+	const entries = elements.filter(({ role }) => isEntryRole(role));
+	const fields = entries.filter(({ role, label }) => TEXT_ENTRY_ROLES.has(role) && normalizeText(label) === "");
+	if (fields.length === 0) return new Set();
+	const texts = captionTexts(elements);
+	if (earlier === undefined && !texts.some((text) => namesSecret(writtenOn(text))) && !entries.some(isSecureElement)) {
+		return new Set();
+	}
+	const captions = captionsOf(entries, texts);
+	const known = earlier === undefined ? undefined : captionsOfMarked(earlier.before);
+	const isSecret = (field: Entry): boolean => {
+		const caption = captions.get(field);
+		if (caption?.texts.some((text) => isSecureElement(text) || namesSecret(writtenOn(text)))) return true;
+		if (earlier?.wasHidden(field.id) !== true) return false;
+		return caption?.certain !== true || caption.texts.every((text) => known?.has(normalizeText(writtenOn(text))));
+	};
+	return new Set(fields.filter(isSecret).map(({ id }) => id));
+}
+
+/**
+ * The same tree with every field captioned as a secret, and everything inside a secret field, marked secure, so its text
+ * is hidden wherever it is shown. For a read of one part of a window, `chosen` is the element it was read from, in the
+ * read `before`: a part of a secret field is secret, as is one `before` no longer tells of, and a field whose caption lies outside the
+ * part keeps its mark. When
+ * ids do not carry over between reads (`sameIds` false), one marked field under `chosen` marks every such field.
+ */
+export function markSecretContents<T extends Entry>(
+	elements: T[],
+	part?: { readonly before: readonly Entry[]; readonly chosen: number; readonly sameIds: boolean },
+): T[] {
+	const root = part?.before.find(({ id }) => id === part.chosen);
+	const inside = part !== undefined && (root === undefined || isSecureElement(root));
+	const marked = new Set(part?.before.filter(({ secure }) => secure === true).map(({ id }) => id));
+	const anyMarked =
+		part !== undefined && root !== undefined && [...within(part.before, [root])].some((id) => marked.has(id));
+	const wasHidden = (id: number): boolean => (part?.sameIds ? marked.has(id) : anyMarked);
+	const captioned = captionedSecrets(
+		elements,
+		part === undefined || marked.size === 0 ? undefined : { wasHidden, before: part.before },
+	);
+	const contents = within(
+		elements,
+		elements.filter((element) => isSecureElement(element) || captioned.has(element.id)),
+	);
+	if (!inside && captioned.size === 0 && contents.size === 0) return elements;
+	return elements.map((element) =>
+		inside || captioned.has(element.id) || contents.has(element.id) ? { ...element, secure: true as const } : element,
+	);
+}
+
+/** Where the tree, already marked, draws the text of secret fields: what an image of it must not show. */
+export function secretFrames(elements: readonly (Placed & { readonly secure?: true })[]): Rect[] {
+	return elements.flatMap((element) => {
+		const { role, value, frame } = element;
+		const written = TEXT_ENTRY_ROLES.has(role) || role.includes("Secure") ? value !== "" : role === "AXStaticText";
+		const drawn = frame !== undefined && frame.width > 0 && frame.height > 0;
+		return written && drawn && isSecureElement(element) ? [{ ...frame }] : [];
+	});
+}
+
+interface SeenText {
+	readonly text: string;
+	/** Where it is drawn, in the space of the element frames. */
+	readonly box: Rect;
+}
+
+/** Whether accessibility tells of any text or field in the window, rather than of its frame and buttons alone. */
+export function tellsOfContent(elements: readonly Placed[]): boolean {
+	return elements.some(
+		(element) => TEXT_ENTRY_ROLES.has(element.role) || (element.role === "AXStaticText" && writtenOn(element) !== ""),
+	);
+}
+
+/** Points along a line of text at which it is looked up among the elements. */
+const LINE_SAMPLES = 20;
+
+/**
+ * The texts an image shows that no element of the window accounts for: less than half the line lies on a text, a field
+ * or a control. A window, a page or a group is no account of what is drawn in it.
+ */
+export function unreadTexts<S extends SeenText>(seen: readonly S[], elements: readonly Placed[]): S[] {
+	const read = elements.flatMap((element) => {
+		const { role, frame } = element;
+		const isContent = role === "AXStaticText" || TEXT_ENTRY_ROLES.has(role) || isControlRole(role);
+		return isContent && frame !== undefined && writtenOn(element) !== "" ? [frame] : [];
+	});
+	return seen.filter(({ box }) => {
+		const y = box.y + box.height / 2;
+		const accounted = Array.from(
+			{ length: LINE_SAMPLES },
+			(_, index) => box.x + ((index + 0.5) * box.width) / LINE_SAMPLES,
+		);
+		const found = accounted.filter((x) =>
+			read.some(
+				(frame) => x >= frame.x && x <= frame.x + frame.width && y >= frame.y && y <= frame.y + frame.height,
+			),
+		);
+		return found.length * 2 < LINE_SAMPLES;
+	});
+}
+
+/** The state as a reply may show it: the text of secret fields is hidden in the tree and in every diff entry. */
+export function withoutSecrets<T extends Pick<AppState, "elements" | "axChanges">>(state: T): T {
+	const { axChanges } = state;
+	return {
+		...state,
+		elements: state.elements.map(withoutSecret),
+		...(axChanges === undefined
+			? {}
+			: {
+					axChanges: {
+						added: axChanges.added.map(withoutSecret),
+						removed: axChanges.removed.map(withoutSecret),
+						changed: axChanges.changed.map((entry) => ({
+							...entry,
+							before: withoutSecret(entry.before),
+							after: withoutSecret(entry.after),
+						})),
+					},
+				}),
+	};
 }
 
 /**

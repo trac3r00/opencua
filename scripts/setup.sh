@@ -1,10 +1,6 @@
 #!/usr/bin/env bash
 # One-command setup for opencua on a Mac with Apple Silicon or Intel and macOS 15 (Sequoia) or later.
 #
-#   ./scripts/setup.sh [--add-to-path] [--register <client>]... [--allow <apps>]
-#                      [--delivery background|attended] [--toolset lean|full] [--rebuild-native] [--rebuild-helper]
-#                      [--yes] [--no-doctor]
-#
 # Safe to re-run: every step checks before it acts, and a run after a failure picks up where the last one stopped.
 # Outside this checkout it writes only:
 #   - the `opencua` command, into $OPENCUA_BIN_DIR (default ~/.local/bin);
@@ -15,8 +11,8 @@
 #     (backed up and merged; a client you never registered is not touched).
 #
 # The signed helper app ("opencua-mcp") is built only when it is missing, fails its smoke run, was built from
-# another launcher or Info.plist than this checkout has, or with --rebuild-helper: every build is a new code
-# identity, and macOS then asks for Screen Recording and Accessibility again.
+# another launcher or Info.plist than this checkout has, or with --rebuild-helper. Only --rebuild-helper
+# allows replacing an existing helper with a different code identity.
 #
 # In a terminal (and without --yes) setup asks what only a person can answer: whether to put opencua on PATH, on a
 # first run whether to restrict apps and which MCP clients to register with, and then it walks through macOS's
@@ -71,6 +67,7 @@ readonly lsregister="/System/Library/Frameworks/CoreServices.framework/Framework
 rebuild_native=0
 rebuild_helper=0
 assume_yes=0
+defer_permissions=0
 add_path=0
 run_doctor=1
 registers=()
@@ -96,15 +93,16 @@ Installs, builds and checks opencua in this checkout, and puts the opencua comma
   --allow <apps>          optionally restrict apps by name or bundle id (e.g. TextEdit); replaces the saved list.
                           Without a restriction, any explicitly named app is available
   --delivery <mode>       background (default) or attended
-  --toolset <profile>     full (default) or lean
+  --toolset <profile>     standard (default), lean or full
   --rebuild-native        rebuild packages/core/native (default: use the committed universal binaries, rebuilt only
                           when their sources changed or a slice for this Mac is missing)
-  --rebuild-helper        rebuild the signed helper app even if it works; macOS then asks for Screen Recording and
-                          Accessibility again, because the rebuild is a new code identity
+  --rebuild-helper        allow a new helper identity and rebuild even if it works; a changed identity requires
+                          granting Screen Recording and Accessibility again
   -y, --yes               do not ask: download Node.js when needed, skip the first-run questions and the
                           permission walk-through (opencua config and opencua permissions grant do them later).
                           The helper still asks macOS to list "opencua-mcp" under Accessibility and Screen
                           Recording, which shows macOS's own dialog once; switching them on stays yours
+  --defer-permissions     skip permission requests, even with --yes; run opencua permissions grant later
   --no-doctor             skip the closing doctor run
   -h, --help              show this help
 
@@ -122,6 +120,7 @@ usage_error() {
 add_registers() {
 	local client
 	local -a clients
+	[[ -n "$1" && "$1" != *, ]] || usage_error "--register needs a client"
 	IFS=, read -r -a clients <<<"$1"
 	for client in ${clients[@]+"${clients[@]}"}; do
 		case "$client" in
@@ -137,6 +136,7 @@ while (($# > 0)); do
 		--rebuild-native) rebuild_native=1 ;;
 		--rebuild-helper) rebuild_helper=1 ;;
 		--no-doctor) run_doctor=0 ;;
+		--defer-permissions) defer_permissions=1 ;;
 		--register)
 			(($# >= 2)) || usage_error "--register needs a client"
 			add_registers "$2"
@@ -163,11 +163,12 @@ while (($# > 0)); do
 			;;
 		--toolset | --toolset=*)
 			if [[ "$1" == *=* ]]; then toolset="${1#*=}"; else
-				(($# >= 2)) || usage_error "--toolset needs lean or full"
+				(($# >= 2)) || usage_error "--toolset needs standard, lean or full"
 				toolset="$2"
 				shift
 			fi
-			[[ "$toolset" == lean || "$toolset" == full ]] || usage_error "--toolset must be lean or full"
+			[[ "$toolset" == standard || "$toolset" == lean || "$toolset" == full ]] ||
+				usage_error "--toolset must be standard, lean or full"
 			;;
 		-y | --yes) assume_yes=1 ;;
 		-h | --help)
@@ -607,11 +608,17 @@ ok "node_modules matches pnpm-lock.yaml (log: $opencua_home/logs/setup-dependenc
 # --- 6. Native binaries ------------------------------------------------------------------------------------------
 
 step "native binaries (universal arm64 + x86_64)"
+native_outputs=()
+while IFS= read -r binary || [[ -n "$binary" ]]; do
+	[[ "$binary" =~ ^[a-z0-9][a-z0-9.-]*$ ]] || fail "invalid native output in $native_dir/outputs.txt: $binary"
+	native_outputs+=("$binary")
+done <"$native_dir/outputs.txt"
+((${#native_outputs[@]})) || fail "empty native inventory: $native_dir/outputs.txt"
 native_reason=""
 if ((rebuild_native)); then
 	native_reason="--rebuild-native was given"
 else
-	for binary in libsckit.dylib cursor-overlay opencua-surface buddy-hud; do
+	for binary in "${native_outputs[@]}"; do
 		if [[ ! -f "$native_dir/$binary" ]]; then
 			native_reason="$binary is missing"
 			break
@@ -629,7 +636,12 @@ if [[ -n "$native_reason" ]]; then
 	info "building because $native_reason"
 	"$native_dir/build.sh"
 fi
-ok "libsckit.dylib ($(lipo -archs "$native_dir/libsckit.dylib")), cursor-overlay ($(lipo -archs "$native_dir/cursor-overlay")), opencua-surface, buddy-hud${native_reason:+, rebuilt}"
+native_summary=""
+for binary in "${native_outputs[@]}"; do
+	slices="$(lipo -archs "$native_dir/$binary")" || fail "cannot read architectures of $native_dir/$binary"
+	native_summary+="${native_summary:+, }$binary ($slices)"
+done
+ok "$native_summary${native_reason:+, rebuilt}"
 
 # --- 7. TypeScript -----------------------------------------------------------------------------------------------
 
@@ -688,16 +700,28 @@ if ! signing_output="$(bash "$repo/scripts/create-signing-identity.sh" --if-miss
 	warn "could not make this Mac's signing identity, so a rebuilt helper is signed ad hoc and loses its permission grants"
 fi
 [[ -z "$signing_output" ]] || printf '%s\n' "$signing_output" | sed 's/^/          /'
-helper_reason=""
-if ((rebuild_helper)); then
-	helper_reason="--rebuild-helper was given"
-elif [[ ! -d "$helper_app" ]]; then
-	helper_reason="it does not exist yet"
-elif ! helper_problem="$(helper_smoke)"; then
-	helper_reason="its smoke run failed: $helper_problem"
-elif [[ -f "$helper_stamp" && "$(<"$helper_stamp")" != "$(bash "$repo/scripts/build-tcc-helper.sh" --inputs-digest)" ]]; then
-	helper_reason="this checkout has another launcher or Info.plist than the one it was built from"
-fi
+plan_helper_build() {
+	helper_reason=""
+	previous_requirement=""
+	if [[ -d "$helper_app" ]]; then
+		previous_requirement="$(helper_requirement || true)"
+	fi
+	if ((rebuild_helper)); then
+		helper_reason="--rebuild-helper was given"
+	elif [[ ! -d "$helper_app" ]]; then
+		helper_reason="it does not exist yet"
+	elif ! helper_problem="$(helper_smoke)"; then
+		helper_reason="its smoke run failed: $helper_problem"
+	elif [[ -f "$helper_stamp" && "$(<"$helper_stamp")" != "$(bash "$repo/scripts/build-tcc-helper.sh" --inputs-digest)" ]]; then
+		if [[ -z "$previous_requirement" || "$previous_requirement" == cdhash* ]] || ((!signing_ready)); then
+			warn "kept the working launcher to preserve its macOS permissions; the launcher update was deferred"
+			info "to replace it and grant permissions again, run ./scripts/setup.sh --rebuild-helper"
+		else
+			helper_reason="this checkout has another launcher or Info.plist than the one it was built from"
+		fi
+	fi
+}
+plan_helper_build
 if [[ -z "$helper_reason" ]]; then
 	# Idempotent: System Settings lists the helper, and tccutil finds it, only once LaunchServices knows it.
 	"$lsregister" -f "$helper_app" || warn "LaunchServices did not register $helper_app, so System Settings may not list it"
@@ -708,7 +732,7 @@ else
 		if ((!signing_ready)); then
 			warn "the rebuild is ad-hoc signed, a new code identity: macOS refuses the Accessibility and Screen Recording entries it holds, so both are granted once more"
 			info "to make this the last time, fix what create-signing-identity.sh reported above and re-run setup"
-		elif [[ "$(helper_requirement)" == cdhash* ]]; then
+		elif [[ "$previous_requirement" == cdhash* && "$rebuild_helper" == 1 ]]; then
 			warn "the helper it replaces was signed ad hoc, so macOS refuses its Accessibility and Screen Recording entries: both are granted once more"
 			info "this is the last time: the new helper is signed with this Mac's own identity, and later rebuilds keep its grants"
 		fi
@@ -719,15 +743,17 @@ else
 	fi
 	select_helper_node
 	previous_bundle_id="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$helper_app/Contents/Info.plist" 2>/dev/null || true)"
-	if [[ "$previous_bundle_id" == "dev.applecua.mcp" && "${OPENCUA_BUNDLE_ID:-dev.opencua.mcp}" != "dev.applecua.mcp" ]]; then
+	if ((rebuild_helper)) && [[ "$previous_bundle_id" == "dev.applecua.mcp" && "${OPENCUA_BUNDLE_ID:-dev.opencua.mcp}" != "dev.applecua.mcp" ]]; then
 		clear_legacy_entries
 	fi
 	# macOS keeps a permission for the code requirement it was granted to. When the rebuild changes that requirement
 	# (an ad-hoc build is pinned to its exact hash), the old entries stay switched on in System Settings while macOS
 	# refuses the new helper. Setup leaves them alone: `opencua permissions grant` clears them, only while System
 	# Settings is closed and once per build, and then asks macOS again.
-	previous_requirement="$(helper_requirement)"
-	OPENCUA_NODE="$helper_node_source" "$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'
+	if ! OPENCUA_ALLOW_IDENTITY_CHANGE="$rebuild_helper" OPENCUA_NODE="$helper_node_source" \
+		"$repo/scripts/build-tcc-helper.sh" 2>&1 | sed 's/^/          /'; then
+		fail "could not build or sign opencua-mcp" "check the build output above, then re-run ./scripts/setup.sh"
+	fi
 	if ! helper_problem="$(helper_smoke)"; then
 		fail "the freshly built helper failed its smoke run: $helper_problem" \
 			"re-run with --rebuild-helper; if it fails again, set OPENCUA_NODE to a node from https://nodejs.org"
@@ -743,7 +769,7 @@ retire_history_service
 # --- 9. The opencua command ------------------------------------------------------------------------------------
 
 step "the opencua command"
-cua="node $cli_js"
+printf -v cua '%q %q' "$build_node" "$cli_js"
 if [[ (-e "$launcher" || -L "$launcher") ]] &&
 	! sed -n 2p "$launcher" 2>/dev/null | grep -Eq '^# (opencua|apple-cua)-launcher checkout='; then
 	warn "$launcher exists and was not written by opencua setup, so it was left as it is"
@@ -759,7 +785,7 @@ else
 	else
 		ok "$launcher runs this checkout"
 	fi
-	cua="$launcher"
+	printf -v cua '%q' "$launcher"
 	case ":$PATH:" in
 		*":$bin_dir:"*)
 			ok "$bin_dir is on PATH"
@@ -769,7 +795,6 @@ else
 			if ((add_path)) ||
 				{ can_ask && confirm "$bin_dir is not on PATH. Add it in $(shell_rc_file) (backed up first)?" y; }; then
 				add_to_path
-				cua="opencua"
 			else
 				warn "$bin_dir is not on PATH, so a new terminal does not find opencua yet"
 				info "add it with: $repo/scripts/setup.sh --add-to-path   (appends this line to $(shell_rc_file), backed up first)"
@@ -803,7 +828,7 @@ if [[ -n "$toolset" ]]; then config_arguments+=(--toolset "$toolset"); fi
 if ((${#config_arguments[@]} == 0)) && [[ ! -e "$opencua_home/config.json" ]] && can_ask; then
 	info "first run: optionally restrict apps and choose the MCP clients to register with"
 	# Its questions must reach the terminal, so its output is not piped through sed like the other steps'.
-	node "$cli_js" config ||
+	node "$cli_js" config --quick ||
 		fail "opencua config did not complete" "read the messages above, then run: $cua config"
 	ok "opencua config (answered above)"
 else
@@ -828,6 +853,10 @@ fi
 # --- 11. Permissions -----------------------------------------------------------------------------------------------
 
 grant_permissions() {
+	if ((${defer_permissions:-0})); then
+		info "permission requests deferred; when ready, run: $cua permissions grant"
+		return 0
+	fi
 	if ((assume_yes)); then
 		# Nobody waits for a switch, so there is no walk-through. The helper still asks macOS to list it for each
 		# permission macOS has no entry for: without that request "opencua-mcp" is missing from the Screen Recording
@@ -861,28 +890,26 @@ if ((!run_doctor)); then
 	printf '\nopencua is set up in %s.\n' "$repo"
 	exit 0
 fi
-doctor_verdict=ready
-if ! node "$cli_js" doctor; then
-	# The doctor exits 1 whenever it is not ready; its JSON says whether only the manual permission grants are left.
-	doctor_report="$(node "$cli_js" --json doctor 2>/dev/null || true)"
-	if node -e '
-		try { process.exit(JSON.parse(process.argv[1]).onlyManualStepsRemain === true ? 0 : 1); } catch { process.exit(1); }' \
-		"$doctor_report"; then
-		doctor_verdict=manual
-	else
-		doctor_verdict=blocked
-	fi
-fi
+check_setup() {
+	local status=0
+	node "$cli_js" doctor --setup-status || status=$?
+	case "$status" in
+		0) doctor_verdict=ready ;;
+		20) doctor_verdict=manual ;;
+		*) doctor_verdict=blocked ;;
+	esac
+}
+check_setup
 
 print_next_commands() {
-	printf '\nNext:\n'
-	printf '  %-28s %s\n' "$cua config" "optionally restrict apps and choose the MCP clients to register with"
-	if [[ "$doctor_verdict" != ready ]]; then
-		printf '  %-28s %s\n' "$cua permissions grant" "walk through the macOS permissions of \"opencua-mcp\""
-	fi
-	printf '  %-28s %s\n' "$cua doctor --fix" "check the installation and repair what is safe to repair" \
-		"$cua update" "update this checkout and everything setup built" \
-		"$cua uninstall" "remove opencua again"
+	case "$doctor_verdict" in
+		ready)
+			printf '\nTry: %s apps list\n' "$cua"
+			printf 'Restart your connected agent client. To connect a new one: %s config --detect\n' "$cua"
+			;;
+		manual) printf '\nNext: %s permissions grant\n' "$cua" ;;
+		blocked) printf '\nNext: %s doctor --fix\n' "$cua" ;;
+	esac
 }
 
 print_next_commands
@@ -890,11 +917,10 @@ print_next_commands
 case "$doctor_verdict" in
 	ready) printf '\nopencua is set up and ready.\n' ;;
 	manual)
-		printf '\nopencua is set up. One step is left: grant "opencua-mcp" the permissions the doctor lists above.\n'
-		printf 'Run %s permissions grant: it shows the dialogs, opens System Settings and waits for each switch.\n' "$cua"
+		printf 'Finish the missing permissions for "opencua-mcp", then restart your agent client.\n'
 		;;
 	*)
 		fail "the doctor found problems beyond permissions" \
-			"follow the numbered steps the doctor printed above (opencua doctor --fix repairs most), then re-run ./scripts/setup.sh"
+			"follow the numbered steps above or run: $cua doctor --fix"
 		;;
 esac

@@ -55,6 +55,28 @@ function run(argv: string[], read: ComputerInterface["getAppState"] = async () =
 	});
 }
 
+describe("apps state and find (fake computer) #given a plain text field named for a secret", () => {
+	const key = { ...button, id: 8, role: "AXTextField", label: "API Key", value: "sk-live-93fd" };
+	const after = { ...key, value: "sk-live-94aa" };
+	const read = async (): Promise<AppState> => ({
+		...state,
+		elements: [button, key],
+		axChanges: { added: [], removed: [], changed: [{ before: key, after }] },
+	});
+
+	for (const argv of [
+		["state", "test.editor", "--json"],
+		["state", "test.editor"],
+		["find", "test.editor", "--window-id", "91", "--label", "API Key", "--json"],
+	]) {
+		it(`hides its text in apps ${argv.join(" ")}`, async () => {
+			const { stdout } = await run(argv, read);
+			expect(stdout).toContain("API Key");
+			expect(stdout).not.toContain("sk-live");
+		});
+	}
+});
+
 describe("apps find and wait-for (fake computer)", () => {
 	it("searches only the named window with core semantics and preserves AX ids", async () => {
 		const result = await run(
@@ -153,6 +175,38 @@ describe("apps find and wait-for (fake computer)", () => {
 		expect(count).toBe(2);
 		expect(result.exitCode).toBe(0);
 		expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, status: "gone", windowId: 91, matches: [] });
+	});
+
+	it("stops scanning at the first match while waiting for disappearance and rejects a partial miss", async () => {
+		let reads = 0;
+		let extraVisits = 0;
+		const tail = {
+			...other,
+			get role() {
+				extraVisits++;
+				return other.role;
+			},
+		};
+		const result = await run(["wait-for", "42", "--role", "Button", "--gone", "--json"], async () =>
+			++reads === 1
+				? { ...state, elements: [button, tail] }
+				: { ...state, elements: [other], elementsTruncated: true },
+		);
+		expect(extraVisits).toBe(0);
+		expect(result.exitCode).toBe(1);
+		expect(JSON.parse(result.stdout)).toMatchObject({ ok: false, status: "unknown" });
+	});
+
+	it("points a complete find miss at the observed window without printing its contents", async () => {
+		const miss = await run(["find", "Editor", "--text", "absent"], async () => ({
+			...state,
+			windowId: 137,
+			windowTitle: "Private document",
+		}));
+		expect(miss.exitCode).toBe(1);
+		expect(miss.stdout).toContain("opencua apps state 42 --window-id 137");
+		expect(miss.stdout).not.toContain("Private document");
+		expect(miss.stdout).not.toContain("Draft");
 	});
 
 	it("reports a complete miss and marks positive matches from a partial tree", async () => {

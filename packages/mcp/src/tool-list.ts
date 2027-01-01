@@ -1,8 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-
-function record(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import type { ServerResult } from "@modelcontextprotocol/sdk/types.js";
+import { isRecord } from "./payload.js";
 
 /**
  * A published schema without what the SDK writes into every one and no client reads: the name of JSON Schema's own
@@ -15,7 +13,7 @@ function withoutSchemaBoilerplate(value: unknown): unknown {
 	if (Array.isArray(value)) {
 		return value.map(withoutSchemaBoilerplate);
 	}
-	if (!record(value)) {
+	if (!isRecord(value)) {
 		return value;
 	}
 	return Object.fromEntries(
@@ -34,12 +32,12 @@ function withoutSchemaBoilerplate(value: unknown): unknown {
 
 /** One listed tool, trimmed: its schema as above, and no `execution` block that only states the protocol's default. */
 function leanTool(tool: unknown): unknown {
-	if (!record(tool)) {
+	if (!isRecord(tool)) {
 		return tool;
 	}
 	const { execution, inputSchema, ...rest } = tool;
 	const tasksForbidden =
-		record(execution) && Object.keys(execution).length === 1 && execution["taskSupport"] === "forbidden";
+		isRecord(execution) && Object.keys(execution).length === 1 && execution["taskSupport"] === "forbidden";
 	return {
 		...rest,
 		inputSchema: withoutSchemaBoilerplate(inputSchema),
@@ -61,13 +59,29 @@ export function installToolsetFilter(server: McpServer, names: readonly string[]
 /** Answer tools/list with each tool trimmed (see leanTool); every other request passes through untouched. */
 export function installLeanToolList(server: McpServer): void {
 	const original = server.server.setRequestHandler.bind(server.server);
-	server.server.setRequestHandler = (schema, handler) =>
+	let revision = 0;
+	const notify = server.sendToolListChanged.bind(server);
+	server.sendToolListChanged = () => {
+		revision++;
+		notify();
+	};
+	server.server.setRequestHandler = (schema, handler) => {
+		let cached: { revision: number; result: ServerResult } | undefined;
 		original(schema, async (request, extra) => {
+			if (request.method !== "tools/list") return handler(request, extra);
+			const start = revision;
+			const firstPage = request.params?.cursor === undefined;
+			if (firstPage && cached?.revision === start) return cached.result;
 			const result = await handler(request, extra);
 			const listed: unknown = result;
-			if (request.method !== "tools/list" || !record(listed) || !Array.isArray(listed["tools"])) {
+			if (!isRecord(listed) || !Array.isArray(listed["tools"])) {
 				return result;
 			}
-			return { ...result, tools: listed["tools"].map(leanTool) };
+			const trimmed = { ...result, tools: listed["tools"].map(leanTool) };
+			if (firstPage && start === revision && listed["nextCursor"] === undefined) {
+				cached = { revision, result: trimmed };
+			}
+			return trimmed;
 		});
+	};
 }

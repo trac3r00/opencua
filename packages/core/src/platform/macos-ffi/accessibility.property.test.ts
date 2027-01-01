@@ -1,4 +1,4 @@
-import { describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { exhaustive, forAll, forAllAsync, gen, withOffThreadForm } from "@opencua/test-support";
 import type { Gen } from "@opencua/test-support";
 import type { AXElementFrame } from "./accessibility.js";
@@ -7,6 +7,9 @@ interface AxNode {
 	readonly kind: "ax";
 	readonly name: string;
 	readonly role: string;
+	subrole?: string;
+	frame?: AXElementFrame;
+	settableReply?: { code: number; byte: number } | "throw";
 	children: AxNode[];
 	windowId: number | undefined;
 	windows: AxNode[] | undefined;
@@ -24,7 +27,13 @@ interface ArrRef {
 interface NullRef {
 	readonly kind: "null";
 }
-type Ref = AxNode | StrRef | ArrRef | NullRef;
+interface PairRef {
+	readonly kind: "pair";
+	/** 1 for a point, 2 for a size, as AXValueGetType names them. */
+	readonly type: 1 | 2;
+	readonly pair: readonly [number, number];
+}
+type Ref = AxNode | StrRef | ArrRef | NullRef | PairRef;
 
 interface FakeState {
 	app: AxNode;
@@ -38,6 +47,9 @@ interface FakeState {
 	mostInFlight: number;
 	/** Calls that ran on an element nothing held any more. */
 	ranOnReleased: number;
+	valueQueries: string[];
+	offThreadValueQueries: number;
+	actionQueries: number;
 }
 
 const NULL_REF: NullRef = { kind: "null" };
@@ -85,6 +97,9 @@ const fake: FakeState = {
 	inFlight: 0,
 	mostInFlight: 0,
 	ranOnReleased: 0,
+	valueQueries: [],
+	offThreadValueQueries: 0,
+	actionQueries: 0,
 };
 
 function bump(map: Map<Ref, number>, ref: Ref | null): void {
@@ -97,6 +112,7 @@ function typeIdOf(ref: Ref): number {
 	if (ref.kind === "ax") return 4;
 	if (ref.kind === "str") return 1;
 	if (ref.kind === "arr") return 6;
+	if (ref.kind === "pair") return 5;
 	return 7;
 }
 
@@ -104,10 +120,20 @@ function attributeOf(element: AxNode, name: string): Ref | null {
 	switch (name) {
 		case "AXRole":
 			return { kind: "str", value: element.role };
+		case "AXSubrole":
+			return element.subrole === undefined ? null : { kind: "str", value: element.subrole };
 		case "AXTitle":
 			return { kind: "str", value: element.name };
 		case "AXChildren":
 			return { kind: "arr", items: element.children };
+		case "AXPosition":
+			return element.frame === undefined
+				? null
+				: { kind: "pair", type: 1, pair: [element.frame.x, element.frame.y] };
+		case "AXSize":
+			return element.frame === undefined
+				? null
+				: { kind: "pair", type: 2, pair: [element.frame.width, element.frame.height] };
 		case "AXWindows":
 			return element.windows === undefined ? null : { kind: "arr", items: element.windows };
 		case "AXVisibleRows":
@@ -160,10 +186,23 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 	AXUIElementGetPid: () => -25205,
 	AXUIElementGetTypeID: () => 4,
 	AXValueGetTypeID: () => 5,
-	AXValueGetType: () => 0,
-	AXValueGetValue: () => false,
+	AXValueGetType: (ref: Ref) => (ref.kind === "pair" ? ref.type : 0),
+	AXValueGetValue: (ref: Ref, _type: number, out: Buffer) => {
+		if (ref.kind !== "pair") return false;
+		out.writeDoubleLE(ref.pair[0], 0);
+		out.writeDoubleLE(ref.pair[1], 8);
+		return true;
+	},
 	AXUIElementPerformAction: () => 0,
 	AXUIElementSetAttributeValue: () => 0,
+	AXUIElementIsAttributeSettable: (element: AxNode, attribute: StrRef, out: Uint8Array) => {
+		fake.valueQueries.push(element.name);
+		const reply = element.settableReply;
+		if (attribute.value !== "AXValue" || reply === undefined) return -25205;
+		if (reply === "throw") throw new Error("AX query failed");
+		out[0] = reply.byte;
+		return reply.code;
+	},
 	AXUIElementSetMessagingTimeout: () => 0,
 	AXUIElementCopyAttributeValue: (element: AxNode, attribute: StrRef, out: Array<Ref | null>) => {
 		const name = attribute.value;
@@ -191,12 +230,13 @@ const axFunctions: Record<string, (...args: never[]) => unknown> = {
 				fake.timeouts += 1;
 				return AX_CANNOT_COMPLETE;
 			}
-			if (fake.op === "single") return -25205;
+			if (fake.op === "single" || fake.op === "unbatched") return -25205;
 		}
 		out[0] = { kind: "arr", items: FACT_ORDER.map((name) => attributeOf(element, name) ?? NULL_REF) };
 		return 0;
 	},
 	AXUIElementCopyActionNames: (element: AxNode, out: Array<Ref | null>) => {
+		fake.actionQueries += 1;
 		if (fake.op === "actions" && element === fake.target) {
 			fake.timeouts += 1;
 			return AX_CANNOT_COMPLETE;
@@ -221,6 +261,7 @@ function lookup(path: string, name: string | number): (...args: never[]) => unkn
 			: {};
 	const native = table[key] ?? (() => 0);
 	const offThread = withOffThreadForm((...args: never[]) => {
+		if (key === "AXUIElementIsAttributeSettable") fake.offThreadValueQueries += 1;
 		const [element] = args as readonly unknown[] as readonly (Ref | undefined)[];
 		if (element?.kind === "ax" && (fake.retains.get(element) ?? 0) <= (fake.releases.get(element) ?? 0)) {
 			fake.ranOnReleased += 1;
@@ -306,6 +347,9 @@ function install(world: World): void {
 	fake.inFlight = 0;
 	fake.mostInFlight = 0;
 	fake.ranOnReleased = 0;
+	fake.valueQueries = [];
+	fake.offThreadValueQueries = 0;
+	fake.actionQueries = 0;
 }
 
 function assertBalanced(world: World): void {
@@ -338,7 +382,156 @@ const finiteFrame: Gen<AXElementFrame> = gen.record({
 const maybe = (frame: Gen<AXElementFrame>): Gen<AXElementFrame | undefined> =>
 	gen.oneOf<AXElementFrame | undefined>(gen.constant(undefined), frame);
 
+describe("AXValue writability evidence", () => {
+	for (const [mode, walk] of [
+		["sync", ax.extractAccessibilityTree],
+		["async", ax.readAccessibilityTree],
+	] as const) {
+		it(`${mode} walks text fields without a writability call by default`, async () => {
+			const all: AxNode[] = [];
+			const field = makeNode(all, "AXTextField");
+			field.settableReply = { code: 0, byte: 1 };
+			const app = makeNode(all, "AXApplication", [field]);
+			install({ app, all, target: field });
+
+			const tree = await walk(PID);
+			ax.releaseAccessibilitySnapshot(PID);
+
+			expect(tree.elements[1]?.role).toBe("AXTextField");
+			expect(tree.elements[1]).not.toHaveProperty("valueSettable");
+			expect(fake.valueQueries).toEqual([]);
+		});
+
+		it(`${mode} keeps only explicit answers, including after falling back to individual attributes`, async () => {
+			const all: AxNode[] = [];
+			const writable = makeNode(all, "AXTextField");
+			writable.settableReply = { code: 0, byte: 1 };
+			const readOnly = makeNode(all, "AXTextArea");
+			readOnly.settableReply = { code: 0, byte: 0 };
+			const unsupported = makeNode(all, "AXComboBox");
+			unsupported.settableReply = { code: -25205, byte: 1 };
+			const failed = makeNode(all, "AXTextField");
+			failed.settableReply = "throw";
+			const search = makeNode(all, "AXSearchField");
+			search.settableReply = { code: 0, byte: 1 };
+			const timeout = makeNode(all, "AXTextField");
+			timeout.settableReply = { code: AX_CANNOT_COMPLETE, byte: 0 };
+			const password = makeNode(all, "AXTextField");
+			password.subrole = "AXSecureTextField";
+			const fields = [writable, readOnly, unsupported, failed, search, timeout];
+			const window = makeNode(all, "AXWindow", [...fields, password, makeNode(all, "AXStaticText")], 41);
+			const app = makeNode(all, "AXApplication", [window]);
+			app.windows = [window];
+			const world = { app, all, target: search };
+			install(world);
+			fake.op = "unbatched";
+			fake.target = search;
+
+			const tree = await walk(PID, { windowId: 41, readBudgetMs: BUDGET, probeValueSettable: true });
+			ax.releaseAccessibilitySnapshot(PID);
+
+			expect(tree.truncated).toBe(false);
+			const labels = [window, ...window.children].map((node) => node.name);
+			expect(tree.elements.map((element) => element.label)).toEqual(labels);
+			const evidence = tree.elements.filter((element) => "valueSettable" in element);
+			expect(evidence.map((element) => [element.label, element.valueSettable])).toEqual([
+				[writable.name, true],
+				[readOnly.name, false],
+				[search.name, true],
+			]);
+			expect(tree.elements.find((e) => e.label === password.name)?.secure).toBe(true);
+			expect(fake.valueQueries).toEqual(fields.map((field) => field.name));
+			expect(fake.offThreadValueQueries).toBe(mode === "async" ? fields.length : 0);
+			expect(fake.ranOnReleased).toBe(0);
+			assertBalanced(world);
+		});
+	}
+
+	it("reads the field of a box that itself lies outside the window, without asking for actions", async () => {
+		const all: AxNode[] = [];
+		const field = makeNode(all, "AXTextField");
+		field.frame = { x: 0, y: 50, width: 100, height: 10 };
+		const wrapper = makeNode(all, "AXGroup", [field]);
+		wrapper.frame = { x: 0, y: -200, width: 100, height: 20 };
+		const window = makeNode(all, "AXWindow", [wrapper], 41);
+		window.frame = { x: 0, y: 0, width: 100, height: 100 };
+		const app = makeNode(all, "AXApplication", [window]);
+		app.windows = [window];
+		const world = { app, all, target: window };
+		install(world);
+
+		const tree = ax.extractAccessibilityTree(PID, { windowId: 41, signatureOnly: true, withoutActions: true });
+
+		expect(tree.elements.map(({ label }) => label)).toEqual([window.name, wrapper.name, field.name]);
+		expect(tree.elements[2]?.frame).toEqual({ x: 0, y: 50, width: 100, height: 10 });
+		expect(tree.elements.flatMap(({ actions }) => actions)).toEqual([]);
+		const offThread = await ax.readAccessibilityTree(PID, {
+			windowId: 41,
+			signatureOnly: true,
+			withoutActions: true,
+		});
+		expect(offThread.elements).toEqual(tree.elements);
+		expect(fake.actionQueries).toBe(0);
+		assertBalanced(world);
+	});
+
+	it("does not spend AX calls on writability during a settle poll", () => {
+		const all: AxNode[] = [];
+		const field = makeNode(all, "AXTextField");
+		const app = makeNode(all, "AXApplication", [field]);
+		install({ app, all, target: field });
+
+		const poll = ax.extractAccessibilityTree(PID, { signatureOnly: true, probeValueSettable: true });
+
+		expect(poll.elements.map((element) => element.label)).toContain(field.name);
+		expect(fake.valueQueries).toEqual([]);
+	});
+});
+
 describe("accessibility properties", () => {
+	const hostTimeout = process.env["OPENCUA_AX_TIMEOUT_SECONDS"];
+	beforeEach(() => {
+		Reflect.deleteProperty(process.env, "OPENCUA_AX_TIMEOUT_SECONDS");
+	});
+	afterEach(() => {
+		if (hostTimeout !== undefined) process.env["OPENCUA_AX_TIMEOUT_SECONDS"] = hostTimeout;
+	});
+
+	it.each([
+		{ walk: ax.readAccessibilityTree, delay: 10_000, attempts: 1 },
+		{ walk: ax.extractAccessibilityTree, delay: 10_000, attempts: 1 },
+		{ walk: ax.readAccessibilityTree, delay: 1_510, attempts: 2 },
+		{ walk: ax.extractAccessibilityTree, delay: 1_510, attempts: 2 },
+	])(
+		"stops after a failed recovery that consumed the read budget and releases outstanding references",
+		async ({ walk, delay, attempts }) => {
+			const all: AxNode[] = [];
+			const button = makeNode(all, "AXButton");
+			const window = makeNode(all, "AXWindow", [button, makeNode(all, "AXButton")], 41);
+			const app = makeNode(all, "AXApplication", [window]);
+			app.windows = [window];
+			const world = { app, all, target: button };
+			install(world);
+			fake.op = "batch";
+			fake.target = button;
+			const clock = Date.now;
+			const start = clock();
+			try {
+				Date.now = () => start + fake.timeouts * delay;
+				const tree = await walk(PID, { windowId: 41, readBudgetMs: 1500 });
+				expect(fake.timeouts).toBe(attempts);
+				expect(tree.timedOut).toBe(true);
+				expect(tree.elements.map((entry) => entry.role)).toEqual(["AXWindow", "AXUnknown"]);
+				expect(fake.inFlight).toBe(0);
+			} finally {
+				Date.now = clock;
+				fake.op = "";
+				ax.releaseAccessibilitySnapshot(PID);
+			}
+			assertBalanced(world);
+		},
+	);
+
 	it("#given a fake AX tree and one read that keeps timing out #when extractAccessibilityTree walks it #then a slow scope aborts after one call, a slow control costs two, and every retain is balanced (fix 7568b07)", () => {
 		const run = forAll(
 			gen.tuple(

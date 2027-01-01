@@ -8,7 +8,7 @@
  * - nestedInterruption and postDragSequence: two cursor identities on one PID, starting
  *   after successful down. Native posts succeed. Only moves checkpoint before release.
  * - script-worker.watchApp: 50 ms ticks, 150 ms timeout, unconditional baseline.
- * - GuardedSession.waitForStep: one preceding write, zero or three 150 ms poll periods.
+ * - GuardedSession.waitForStep: one preceding write, zero or three ticks; AX wakes in one, fallback in two.
  *   Unlike watch, a read begun in budget may satisfy the wait after expiry.
  * - defaultSocketTransport.queryState under waitForCursorOverlayAck(requestedMode):
  *   instant errors, silence or replies. Each 100 ms CLI poll gets a new attempt budget.
@@ -72,6 +72,40 @@ function check<S extends { readonly pc: string }>(name: string, model: Model<S>)
 		throw new Error(`${name}: survived ${mutation}`);
 	}
 }
+
+type Inventory = {
+	readonly pc: "observed" | "done";
+	readonly alive: boolean;
+	readonly start: 1 | 2;
+	readonly listed: boolean;
+	readonly focusChanged: boolean;
+	readonly returned: 0 | 1 | 2;
+};
+check<Inventory>("workspace inventory", {
+	Init: [{ pc: "observed", alive: true, start: 1, listed: true, focusChanged: false, returned: 0 }],
+	Next(s, mutation, emit) {
+		if (s.pc === "done") return;
+		if (!s.focusChanged) emit("change focus", { ...s, focusChanged: true });
+		if (s.alive) emit("exit process", { ...s, alive: false });
+		if (!s.alive && s.listed) emit("remove from AppKit", { ...s, listed: false });
+		if (!s.alive && s.start === 1) emit("reuse PID", { ...s, alive: true, start: 2, listed: true });
+		const sameGeneration = !s.focusChanged && s.listed;
+		const matches = s.alive && (s.start === 1 || mutation === "pidOnly");
+		const reuse = sameGeneration && (mutation === "skipIdentity" || matches);
+		const previouslyVerified = !(mutation === "resetOnFocus" && s.focusChanged);
+		const refreshed = s.listed && (s.alive || !previouslyVerified);
+		emit("read inventory", { ...s, pc: "done", returned: reuse ? 1 : refreshed ? s.start : 0 });
+	},
+	invariant: (_, next) => {
+		if (next.pc !== "done") return undefined;
+		if (next.returned && !next.alive) return "NoExitedProcess";
+		if (next.alive && !next.returned) return "KeepRunningProcess";
+		if (next.returned && next.returned !== next.start) return "NoReusedIdentity";
+		return undefined;
+	},
+	cover: ["change focus", "exit process", "remove from AppKit", "reuse PID", "read inventory"],
+	mutations: { skipIdentity: "NoExitedProcess", resetOnFocus: "NoExitedProcess", pidOnly: "NoReusedIdentity" },
+});
 
 type Live = {
 	readonly pc: "initial" | "pull" | "read" | "yield" | "consent" | "sending" | "done";
@@ -297,10 +331,16 @@ check<Wait>("wait_for", {
 			case "delay":
 				emit("cancel", { ...s, pc: "done" });
 				if (s.left <= 1) return emit("expired", { ...s, pc: "done", left: 0 });
+				emit("AX wake", {
+					...s,
+					pc: bug === "trustEvent" ? "successor" : "resolve",
+					left: s.left - 1,
+				});
+				if (s.left === 2) return emit("expired", { ...s, pc: "done", left: 0 });
 				return emit(s.pinned ? "retry pinned" : "repoll", {
 					...s,
 					pc: bug === "replay" ? "write" : "resolve",
-					left: s.left - 1,
+					left: s.left - 2,
 				});
 			case "successor":
 				return emit("dispatch next", { ...s, pc: "done" });
@@ -321,12 +361,13 @@ check<Wait>("wait_for", {
 		"APP_BUSY:not_sent:safe",
 		"WINDOW_NOT_ACCESSIBLE:not_sent:safe",
 		"retry pinned",
+		"AX wake",
 		"expired",
 		"late match",
 		"propagate",
 		"dispatch next",
 	],
-	mutations: { replay: "NoReplay", unpin: "SameWindow", retryHidden: "SafeOnly" },
+	mutations: { replay: "NoReplay", unpin: "SameWindow", retryHidden: "SafeOnly", trustEvent: "EvidenceRequired" },
 });
 
 type Overlay = {
@@ -374,4 +415,59 @@ check<Overlay>("overlay", {
 	},
 	cover: ["retry", "short budget", "exhausted", "timeout", "poll again", "late reply", "mode matches"],
 	mutations: { extraTry: "ThreeAttempts", sleepAtLimit: "RetryHasBudget", acceptLate: "TimelyAck" },
+});
+
+type GoalPhase = "pending" | "running" | "verified" | "failed";
+type Schedule = {
+	readonly pc: "dispatch" | "aborted" | "done";
+	readonly conflict: "pid" | "resource" | "none";
+	readonly a: GoalPhase;
+	readonly b: GoalPhase;
+	readonly c: GoalPhase;
+};
+check<Schedule>("goal scheduler", {
+	Init: (["pid", "resource", "none"] as const).map((conflict) => ({
+		pc: "dispatch",
+		conflict,
+		a: "pending",
+		b: "pending",
+		c: "pending",
+	})),
+	Next(s, bug, emit) {
+		if (s.pc === "done") return;
+		if (s.pc === "dispatch") emit("abort", { ...s, pc: "aborted" });
+		if (s.pc === "dispatch" || bug === "ignoreAbort") {
+			if (s.a === "pending") return emit("start A", { ...s, a: "running" });
+			if (s.b === "pending" && (s.a === "verified" || (bug === "acceptFailure" && s.a === "failed"))) {
+				return emit("start B", { ...s, b: "running" });
+			}
+			const busy = s.a === "running" && s.conflict !== "none";
+			if (s.c === "pending" && (!busy || bug === `ignore:${s.conflict}`)) {
+				return emit(s.a === "running" ? "overlap A/C" : "start C", { ...s, c: "running" });
+			}
+		}
+		const running = (["a", "b", "c"] as const).filter((id) => s[id] === "running");
+		if (!running.length || (s.pc === "aborted" && bug === "skipDrain")) emit("finish", { ...s, pc: "done" });
+		for (const id of running) {
+			emit(s.pc === "aborted" ? "drain" : `verify ${id}`, { ...s, [id]: "verified" });
+			emit(`fail ${id}`, { ...s, [id]: "failed" });
+		}
+	},
+	invariant(s, n) {
+		if (n.b === "running" && s.a !== "verified") return "VerifiedPredecessor";
+		if (n.a === "running" && n.c === "running" && n.conflict !== "none") return `Exclusive:${n.conflict}`;
+		for (const id of ["a", "b", "c"] as const) {
+			if (s.pc === "aborted" && s[id] === "pending" && n[id] === "running") return "NoStartAfterAbort";
+			if (n.pc === "done" && s[id] === "running") return "DrainRunning";
+		}
+		return undefined;
+	},
+	cover: ["start B", "fail a", "start C", "overlap A/C", "abort", "drain"],
+	mutations: {
+		acceptFailure: "VerifiedPredecessor",
+		"ignore:pid": "Exclusive:pid",
+		"ignore:resource": "Exclusive:resource",
+		ignoreAbort: "NoStartAfterAbort",
+		skipDrain: "DrainRunning",
+	},
 });
