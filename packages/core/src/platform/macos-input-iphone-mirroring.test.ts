@@ -43,7 +43,15 @@ vi.mock("./macos-ffi/accessibility.js", () => ({
 	panelWindowsForPid: () => [],
 }));
 vi.mock("./macos-ffi/file-panel-service.js", () => ({ filePanelServicePid: () => undefined }));
-vi.mock("./macos-ffi/process-info.js", () => ({ processStartTime: () => undefined }));
+vi.mock("./macos-ffi/process-info.js", () => ({
+	processStartTime: () => undefined,
+	parentProcessId: () => undefined,
+	listProcessIds: () => [],
+	parseProcessArguments: () => undefined,
+	processArguments: () => undefined,
+	processExecutablePath: () => undefined,
+	responsibleProcess: () => undefined,
+}));
 vi.mock("./macos-ffi/display-list.js", () => ({ onlineDisplayBounds: () => [] }));
 vi.mock("./macos-ffi/pasteboard.js", () => ({ dragPasteboardChangeCount: () => 0 }));
 vi.mock("./macos-ffi/window-text-field.js", () => ({ selectedListItemNames: () => [] }));

@@ -118,7 +118,15 @@ mock.module("./ax-timeout.js", () => ({
 	resolveAxMessagingTimeoutSeconds: () => 0,
 }));
 
-mock.module("./process-info.js", () => ({ processExecutablePath: () => undefined }));
+mock.module("./process-info.js", () => ({
+	processStartTime: () => undefined,
+	parentProcessId: () => undefined,
+	listProcessIds: () => [],
+	parseProcessArguments: () => undefined,
+	processArguments: () => undefined,
+	processExecutablePath: () => undefined,
+	responsibleProcess: () => undefined,
+}));
 mock.module("../../computer/cursor-scope.js", () => ({ currentCursorIdentity: () => undefined }));
 mock.module("../cursor-lanes.js", () => ({ hasCursorLanes: () => false }));
 
